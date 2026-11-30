@@ -393,6 +393,8 @@ export type GhRun = (args: string[]) => GhAnswer;
 export function defaultGhRun(args: string[]): GhAnswer {
 	try {
 		const stdout = execFileSync("gh", args, {
+			// Stryker disable next-line ArrayDeclaration: execFileSync's own default pipes all three,
+			// so the mutant only opens a stdin gh never reads. Stdout and stderr are the same.
 			stdio: ["ignore", "pipe", "pipe"],
 			encoding: "utf8",
 			timeout: 5000,
@@ -421,6 +423,8 @@ export function toReviewState(view: unknown, viewer: string): ReviewState | null
 		const one = review as { author?: { login?: unknown }; state?: unknown } | null;
 		const reviewLogin = one?.author?.login;
 		if (typeof reviewLogin !== "string") return null;
+		// Stryker disable next-line OptionalChaining: `one` is non-null here — the guard above
+		// already dereferenced it and returned when it was not a review.
 		if (typeof one?.state !== "string") return null;
 		parsed.push({ login: reviewLogin, state: one.state });
 	}
