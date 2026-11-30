@@ -634,6 +634,30 @@ herdr_terminals_none() {
 	printf '%s' "$terms" | grep -qE '"terminals"[[:space:]]*:[[:space:]]*\[[[:space:]]*\]'
 }
 
+# HERDR_REPAIR is the one line a reader can act on, wherever herdr cannot be asked. It is quoted
+# word for word by `delegate status`, `delegate list` and `delegate wait`, so a person who reads any
+# of them is handed the same command instead of a different sentence per command.
+HERDR_REPAIR='herdr does not answer — run: hc server restart'
+
+# herdr_unavailable — true when herdr cannot be asked at all: no `hc`, an `hc` that refuses, an empty
+# answer, or a list of no terminals while the record names some. That last case is the one seen in a
+# deadlocked space: the core was gone, `herdr_terminals` answered nothing usable, `worker_state` fell
+# back to the record, and a worker that no longer existed read `working` for as long as the boss was
+# willing to wait. Asking herdr is what makes a word `working`; when herdr cannot be asked the honest
+# word is `unknown`, and the repair goes beside it.
+herdr_unavailable() {
+	local terms record
+	if ! terms=$(herdr_terminals); then
+		return 0
+	fi
+	record=${DELEGATIONS:-}
+	if [ -n "$record" ] && [ -f "$record" ] && grep -q '"terminal"' "$record" &&
+		printf '%s' "$terms" | grep -qE '"terminals"[[:space:]]*:[[:space:]]*\[[[:space:]]*\]'; then
+		return 0
+	fi
+	return 1
+}
+
 # terminal_listed <id> — true when herdr still names that terminal. An answer that lists no
 # terminal at all is a herdr this side cannot see (another core, a socket from inside a sandbox),
 # not a dead tab, so it counts as listed: guessing "gone" from silence is how a live worker gets
@@ -862,12 +886,23 @@ worker_state() {
 		return 0
 	fi
 	terminal=$(delegation_field "$slug" terminal)
-	# The state is only decided when herdr names at least one terminal. An answer of `[]` while the
-	# record names terminals is not "every worker died": it is a herdr this side cannot see — another
-	# core, a socket from inside a sandbox — and reading it as `gone` would call live workers dead.
-	# Same fallback as no answer at all: the record stands.
-	if [ -n "$terminal" ] && terms=$(herdr_terminals) &&
-		printf '%s' "$terms" | grep -qE '"terminals"[[:space:]]*:[[:space:]]*\[[[:space:]]*[{"]'; then
+	# herdr is asked once here, and its one answer decides all three words. A worker with no report is
+	# only `working` while herdr can be asked: an unaskable herdr leaves the record's `working` as the
+	# last thing written, not as a fact, and printing it as one is how a boss waits minutes for a
+	# worker that does not exist. An answer of `[]` while the record names terminals is not "every
+	# worker died" either: it is a herdr this side cannot see — another core, a socket from inside a
+	# sandbox — so it is `unknown` with the repair, not `gone` and not `working`.
+	if ! terms=$(herdr_terminals); then
+		printf 'unknown'
+		return 0
+	fi
+	if printf '%s' "$terms" | grep -qE '"terminals"[[:space:]]*:[[:space:]]*\[[[:space:]]*\]' &&
+		{ [ -n "$terminal" ] || { [ -n "${DELEGATIONS:-}" ] && [ -f "$DELEGATIONS" ] && grep -q '"terminal"' "$DELEGATIONS"; }; }; then
+		printf 'unknown'
+		return 0
+	fi
+	# The state is only decided when herdr names at least one terminal.
+	if [ -n "$terminal" ] && printf '%s' "$terms" | grep -qE '"terminals"[[:space:]]*:[[:space:]]*\[[[:space:]]*[{"]'; then
 		# The id is matched as a JSON token, not parsed out of a shape this side does not own:
 		# `"t16r"` in herdr's answer means herdr knows the terminal, whatever else is in there.
 		if ! printf '%s' "$terms" | grep -qF "\"$terminal\""; then
@@ -2832,6 +2867,13 @@ cmd_wait() {
 			# would still read "gone" from the first poll.
 			herdr_terminals_read=""
 			state=$(worker_state "$slug")
+			# A herdr that cannot be asked is not a worker that is slow: waiting is the boss's loop,
+			# and a boss cannot wait for a herdr that is not running. Stopping here names the repair
+			# instead of polling a word nobody can earn. `unknown` is the only state that comes from
+			# herdr itself, so this is the same fact the word reports, not a second guess.
+			if [ "$state" = unknown ]; then
+				die "$HERDR_REPAIR — then $BIN/delegate wait $slug --forever again. Nothing was waited for: without herdr this loop cannot tell a live worker from a dead one."
+			fi
 			if [ "$state" = reported ]; then
 				say "== $slug reported (decided by the $(worker_fact "$slug")) =="
 				cat "$report"
@@ -2894,6 +2936,12 @@ Its last terminal was $(delegation_field "$slug" terminal), and $(delegation_fie
 				say "  $BIN/delegate finish $slug"
 			fi
 			return 0
+		fi
+		herdr_terminals_read=""
+		# The same refusal a --forever run makes: a herdr that does not answer is not a worker
+		# that is slow, so the timeout is not spent on a question nobody is answering.
+		if [ "$(worker_state "$slug")" = unknown ]; then
+			die "$HERDR_REPAIR — then $BIN/delegate wait $slug again. Nothing was waited for: without herdr this cannot tell a live worker from a dead one."
 		fi
 		sleep 2; waited=$((waited + 2))
 	done
@@ -2961,13 +3009,13 @@ cmd_list() {
 			const where = r.kind === "tab" ? String(r.space||"-")+"/"+String(r.tab||"-") : String(r.space||"-");
 			console.log([String(who).padEnd(22),String(r.spaceName||"-").padEnd(16),String(r.mode||"").padEnd(10),String(level).padEnd(8),state.padEnd(9),jev.padEnd(44),where,"cwd="+String(r.cwd||"-")].join(" "));
 		}' "$DELEGATIONS" "$DECISIONS"
-	if ! herdr_terminals >/dev/null; then
-		printf '%s: herdr did not answer, so reported/working is what state/delegations.json records, not what herdr still runs\n' "$prog" >&2
-	elif herdr_terminals_none && grep -q '"terminal"' "$DELEGATIONS"; then
-		# Not the same thing as one worker gone: a herdr that lists nothing at all while the record
-		# names terminals is a herdr this side cannot see, and saying so is cheaper than a boss
-		# believing `working`.
-		printf '%s: herdr lists no terminals at all, so reported/working is what state/delegations.json records, not what herdr still runs\n' "$prog" >&2
+	# One summary line, always, when herdr cannot be asked: the count of rows that read `unknown`
+	# and the command that fixes it. Said here, once, instead of on every row — a row's `unknown` is
+	# a fact about herdr, and the record underneath it is a note, not a live fact.
+	if herdr_unavailable; then
+		unknown_n=$(printf '%s' "$states" | grep -c '=unknown$' || true)
+		printf '%s: %s worker(s) read unknown because herdr could not be asked — %s, then %s/delegate list again\n' \
+			"$prog" "${unknown_n:-0}" "$HERDR_REPAIR" "$BIN" >&2
 	fi
 }
 
@@ -2993,6 +3041,11 @@ cmd_status() {
 	[ -n "$slug" ] || die 'usage: delegate status <slug> [--json]'
 	DELEGATIONS=$(delegations_all)
 	word=$(worker_word "$slug") || rc=1
+	# `unknown` is a fact about herdr, not about the worker, so the repair goes beside it on stderr:
+	# a reader who has the word and not the command asks the same question again in a minute.
+	if herdr_unavailable; then
+		printf '%s: %s — then %s/delegate status %s again\n' "$prog" "$HERDR_REPAIR" "$BIN" "$slug" >&2
+	fi
 	report=$(report_of "$slug") || report=""
 	# The word is one word; the fact behind it is the second. `working` from a tell and `working`
 	# from a worker that never wrote a report are not the same news, and a reader who can see

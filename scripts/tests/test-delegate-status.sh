@@ -41,17 +41,23 @@ export PI_SPACE_ROOT="$WORK/root"
 export PI_BOSS_ROOT="$WORK/root"
 export PI_LEGACY_BOSS_ROOT="$WORK/legacy"
 mkdir -p "$HOME" "$PI_SPACE_ROOT/state/spaces/demo/specs" "$PI_SPACE_ROOT/state/spaces/demo/reports" \
-	"$WORK/legacy" "$WORK/stub-down" "$WORK/stub-seen"
+	"$WORK/legacy" "$WORK/stub-down" "$WORK/stub-seen" "$WORK/stub-busy"
 
 # herdr's terminal list decides `gone`, and these cases are about the record: `hc` that answers
-# nothing, and `hc` that never lists this worker's terminal, are the two stubs. No hc at all is a
-# third answer, and every case here names the one it wants.
+# with the worker's own terminal listed, `hc` that lists other terminals but never this worker's,
+# and `hc` that does not answer at all, are the three stubs. Every case here names the one it wants.
+# `working` is only printed when herdr positively names the worker's terminal, so the record-only
+# cases are run with the answering stub: their claim is about the record, not about a silent herdr.
 printf '#!/usr/bin/env bash\nexit 1\n' >"$WORK/stub-down/hc"
+cat >"$WORK/stub-busy/hc" <<'STUB'
+#!/usr/bin/env bash
+printf '{"terminals":[{"id":"t1","state":"working"},{"id":"t-other","state":"idle"}]}\n'
+STUB
 cat >"$WORK/stub-seen/hc" <<'STUB'
 #!/usr/bin/env bash
 printf '{"terminals":[{"id":"t-other","state":"idle"}]}\n'
 STUB
-chmod +x "$WORK/stub-down/hc" "$WORK/stub-seen/hc"
+chmod +x "$WORK/stub-down/hc" "$WORK/stub-busy/hc" "$WORK/stub-seen/hc"
 
 SD="$PI_SPACE_ROOT/state/spaces/demo"
 SPEC="$SD/specs/w1.md"
@@ -128,7 +134,7 @@ fail() {
 	[ "$#" -eq 0 ] || printf '%s\n' "$@" | sed 's/^/     /'
 }
 run() { OUT=$("$@" 2>&1); RC=$?; }
-export PATH="$WORK/stub-down:$PATH"
+export PATH="$WORK/stub-busy:$PATH"
 
 # ------------------------------------------------ 1. a record with no report --
 new_case 'a record with no report'

@@ -44,16 +44,16 @@ mkdir -p "$HOME" "$WORK/stub" "$PI_SPACE_ROOT/state/spaces/demo/specs" \
 	"$PI_SPACE_ROOT/state/spaces/demo/reports" "$PI_SPACE_ROOT/state/spaces/demo/state"
 
 # Two stubs, and both are the fixture: `hc` logs the send so a case can say whether one happened,
-# and `hc ls` answers nothing, so herdr is a herdr this side cannot see and the record's own state
-# stands — which is how a record with no report reads as `working`.
+# and `hc ls` names the worker's terminal, so herdr answers and a record with no report reads as
+# `working`. An empty answer is not that: it is a herdr that cannot be seen, which reads `unknown`
+# and lands in `delegate`'s one repair line, so the default answer has to name the terminal.
 # `hc ls --all --json` reads $WORK/terminals.json when a case writes one, so a case can say what
-# herdr still runs. No file is the ambiguous answer (nothing listed), which reads as "herdr this side
-# cannot see", never as "every tab is closed".
+# herdr still runs.
 cat >"$WORK/stub/hc" <<STUB
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >>"$WORK/hc.log"
 if [ "\$1" = ls ]; then
-	if [ -f "$WORK/terminals.json" ]; then cat "$WORK/terminals.json"; else printf '{"terminals":[]}\n'; fi
+	if [ -f "$WORK/terminals.json" ]; then cat "$WORK/terminals.json"; else printf '{"terminals":[{"id":"t1","state":"working"}]}\n'; fi
 	exit 0
 fi
 exit 0
@@ -232,7 +232,7 @@ case $OUT in
 *"names no terminal"*) pass 'it says the record names no terminal' ;;
 *) fail 'the reason is not named' "$OUT" ;;
 esac
-if [ -z "$(hc_log)" ]; then pass 'nothing was sent'; else fail 'it sent anyway' "$(hc_log)"; fi
+if [ -z "$(hc_sends)" ]; then pass 'nothing was sent'; else fail 'it sent anyway' "$(hc_sends)"; fi
 
 printf '\n%s passed, %s failed\n' "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]

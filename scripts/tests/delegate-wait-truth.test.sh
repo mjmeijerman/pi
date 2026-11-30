@@ -50,14 +50,15 @@ mkdir -p "$HOME" "$WORK/stub" "$WORK/proj" \
 	"$PI_SPACE_ROOT/state/spaces/demo/specs" "$PI_SPACE_ROOT/state/spaces/demo/reports" \
 	"$PI_SPACE_ROOT/state/spaces/demo/state"
 
-# hc: `ls` answers $WORK/terminals.json when a case writes one, and lists nothing otherwise (a herdr
-# this side cannot see, which reads as "the record stands"). `send` is logged, so a case can say
-# whether the worker was actually told.
+# hc: `ls` answers $WORK/terminals.json when a case writes one, and otherwise lists the terminal the
+# record names (t1) — herdr that answers and names this worker, which is what `working` now requires:
+# an empty list is `unknown` with the repair, not "the record stands". `send` is logged, so a case
+# can say whether the worker was actually told.
 cat >"$WORK/stub/hc" <<STUB
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >>"$WORK/hc.log"
 if [ "\$1" = ls ]; then
-	if [ -f "$WORK/terminals.json" ]; then cat "$WORK/terminals.json"; else printf '{"terminals":[]}\n'; fi
+	if [ -f "$WORK/terminals.json" ]; then cat "$WORK/terminals.json"; else printf '{"terminals":[{"id":"t1","state":"working"}]}\n'; fi
 	exit 0
 fi
 exit 0

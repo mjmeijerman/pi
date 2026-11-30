@@ -176,10 +176,37 @@ local_head() { # <cwd> <branch> — the sha the branch is at here, empty when gi
 	git -C "$1" rev-parse --verify --quiet "refs/heads/$2" 2>/dev/null || true
 }
 remote_head() { # <cwd> <branch> — the sha origin holds (empty: none); nonzero when the question failed
+	remote_head_at "$1" origin "$2"
+}
+remote_head_at() { # <cwd> <url-or-remote> <branch> — the sha that destination holds; nonzero on a failed question
 	local out
-	out=$(git -C "$1" ls-remote origin "refs/heads/$2" 2>/dev/null) || return 3
+	out=$(git -C "$1" ls-remote "$2" "refs/heads/$3" 2>/dev/null) || return 3
 	printf '%s' "$out" | awk 'NR==1 { print $1 }'
 	return 0
+}
+
+# agent_alias_url <origin-url> — the same repository reached over the `github-vlek` alias, which is
+# vlek-ai-agent's key in ~/.ssh/config, or empty when the url is not a github.com one to derive it
+# from. The alias url is the whole contract with git-hooks/scan-identity.sh: that hook allows every
+# `github-vlek` push and refuses a github.com one from an agent session, and it does not need to learn
+# anyone's new flag. A url on another host is empty on purpose — a rewrite that guesses is how a
+# worker's branch lands on a stranger's repo.
+agent_alias_url() {
+	local url=${1:-} owner_repo
+	case $url in
+	git@github.com:*) owner_repo=${url#git@github.com:} ;;
+	ssh://git@github.com/*) owner_repo=${url#ssh://git@github.com/} ;;
+	https://github.com/*) owner_repo=${url#https://github.com/} ;;
+	http://github.com/*) owner_repo=${url#http://github.com/} ;;
+	*) return 1 ;;
+	esac
+	owner_repo=${owner_repo%/}
+	owner_repo=${owner_repo%.git}
+	case $owner_repo in
+	*/*) ;;
+	*) return 1 ;;
+	esac
+	printf 'git@github-vlek:%s.git' "$owner_repo"
 }
 
 # The pull request's own state, asked of GitHub instead of assumed from what the push said. The head
@@ -907,6 +934,26 @@ fi
 # did not change, so the second run still refreshes the description and still exits 0.
 pushed=$(local_head "$cwd" "$branch")
 [ -n "$pushed" ] || die "git cannot read the head of $branch in $cwd, so there is nothing to prove was pushed"
+# Which identity this push arrives as. A space whose record says `identity: "owner"` is the harness
+# publishing its own work: Mark's key on purpose, `-u origin` exactly as before. Every other space is
+# a worker's, and its branch must arrive as vlek-ai-agent — the identity hook refuses a github.com
+# push from an agent session, which is what left a finished, correct report unpublishable until a
+# person pushed it by hand. The alias url is how that is done, not a flag: scan-identity.sh already
+# allows `github-vlek` and needs no new rule.
+identity=$(space_field "${SPACE:-$space}" identity)
+push_url=""
+if [ "$identity" = owner ]; then
+	note "publishing as the owner: this space's own work"
+else
+	origin_url=$(git -C "$cwd" remote get-url origin 2>/dev/null || true)
+	[ -n "$origin_url" ] || die "git cannot read $cwd's origin remote, so the github-vlek alias for this push cannot be derived — nothing was pushed"
+	if ! push_url=$(agent_alias_url "$origin_url"); then
+		die "origin is $origin_url, which is not a github.com url this can rewrite to the agent alias (git@github-vlek:<owner>/<repo>.git) — nothing was pushed. Push $branch as vlek-ai-agent by hand, or give the space an origin on github.com"
+	fi
+fi
+# What the messages and the read-back call the destination: origin for the owner, the alias url
+# otherwise. One name, so a refusal never sends a reader to a remote that was not the one pushed.
+target=${push_url:-origin}
 push_needed=1
 if [ -n "$open_pr" ]; then
 	if ! there=$(remote_head "$cwd" "$branch"); then
@@ -917,15 +964,19 @@ if [ -n "$open_pr" ]; then
 		note "origin/$branch is already at ${pushed:0:7}: nothing to push"
 		note "refreshing #$open_pr's description from reports/$slug.md"
 	else
-		note "pushing $branch to origin, into #$open_pr"
+		note "pushing $branch to $target, into #$open_pr"
 	fi
 else
-	note "pushing $branch to origin"
+	note "pushing $branch to $target"
 fi
 lease=""
 lease_from=""
 if [ -n "$push_needed" ]; then
-	if ! git -C "$cwd" push -u origin "$branch"; then
+	# `-u` only for the owner: setting a repo's upstream to the alias url would point every later
+	# plain `git push` in that checkout at vlek's key, which is the mistake this exists to avoid.
+	push_args=(-u origin)
+	[ -z "$push_url" ] || push_args=("$push_url")
+	if ! git -C "$cwd" push "${push_args[@]}" "$branch"; then
 		# The rejection is either the rebase this command's own `behind` check asks for, or somebody
 		# else's commit. rewrite_lease decides, and a decision it cannot prove is a refusal.
 		if ! rewrite_lease "$cwd" "$branch" "$pushed"; then
@@ -933,18 +984,18 @@ if [ -n "$push_needed" ]; then
 Nothing was pushed. Rebase onto origin/$branch so their commit is carried, or publish the branch this work became."
 		fi
 		note "origin/$branch is at ${lease_from:0:7}, which this branch rewrote; re-pushing ${pushed:0:7} under a lease that expects ${lease_from:0:7}"
-		if ! git -C "$cwd" push -u "$lease" origin "$branch"; then
-			die "the leased re-push of $branch failed: origin did not stay at ${lease_from:0:7}, or the push was rejected — nothing was published"
+		if ! git -C "$cwd" push "$lease" "$target" "$branch"; then
+			die "the leased re-push of $branch failed: $target did not stay at ${lease_from:0:7}, or the push was rejected — nothing was published"
 		fi
 	fi
-	if ! there=$(remote_head "$cwd" "$branch"); then
-		die "$branch was pushed but its head could not be read back from origin (git ls-remote failed), so the push is unconfirmed — nothing was published"
+	if ! there=$(remote_head_at "$cwd" "$target" "$branch"); then
+		die "$branch was pushed but its head could not be read back from $target (git ls-remote failed), so the push is unconfirmed — nothing was published"
 	fi
 	if [ -z "$there" ]; then
-		die "$branch was pushed but origin lists no branch of that name, so the push did not land — nothing was published"
+		die "$branch was pushed but $target lists no branch of that name, so the push did not land — nothing was published"
 	fi
 	if [ "$there" != "$pushed" ]; then
-		die "the push reported success but origin/$branch is at ${there:0:7}, not ${pushed:0:7} (the commit just pushed), so nothing was published — the remote is not where this publish thinks it is"
+		die "the push reported success but $target has $branch at ${there:0:7}, not ${pushed:0:7} (the commit just pushed), so nothing was published — the remote is not where this publish thinks it is"
 	fi
 	if [ -n "$lease" ]; then
 		note "forced the rewrite of origin/$branch deliberately: $lease_from was the previous head, $pushed is the rewritten one, and ${lease#--force-with-lease=} was the lease"
@@ -954,7 +1005,12 @@ Nothing was pushed. Rebase onto origin/$branch so their commit is carried, or pu
 			[ -n "$line" ] && note "$line"
 		done <<<"$rewrite_notes"
 	fi
-	note "origin/$branch is at ${there:0:7}, the commit just pushed"
+	if [ -n "$push_url" ]; then
+		note "pushed $pushed as vlek-ai-agent ($push_url)"
+	else
+		note "pushed $pushed as the owner (origin)"
+	fi
+	note "$target has $branch at ${there:0:7}, the commit just pushed"
 fi
 
 # An open PR is refreshed, not duplicated: the body is built above by the same path a new PR's is,
