@@ -7,6 +7,10 @@
 # folder no space claims, per-space records, and reading the old record without writing it are all
 # one decision, and a wrong answer files a worker's report in another project's space.
 set -uo pipefail
+# Not a worker's suite: `delegate spawn` and `delegate wait --forever` are refused for a worker
+# (its own `AGENT_SLUG`), and this suite is the boss's side of both. Pinned here, beside $HOME and
+# $PI_SPACE_ROOT, so a run inside a worker tab tests the same thing a CI run does.
+unset AGENT_SLUG
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SPACE="$ROOT/bin/space"

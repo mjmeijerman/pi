@@ -21,6 +21,10 @@
 #   5. two real `bin/delegate` invocations, started together against a stub space: the spawn's new
 #      entry and the close's deletion both land, so neither erases the other.
 set -uo pipefail
+# Not a worker's suite: `delegate spawn` and `delegate wait --forever` are refused for a worker
+# (its own `AGENT_SLUG`), and this suite is the boss's side of both. Pinned here, beside $HOME and
+# $PI_SPACE_ROOT, so a run inside a worker tab tests the same thing a CI run does.
+unset AGENT_SLUG
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 LIB="$ROOT/bin/records-lib.sh"

@@ -7,6 +7,10 @@
 # same work (same slug, same spec, appended not rewritten), it has to stop at three, and it has to
 # say what it saw when it stops. All three are observable offline, so all three are here.
 set -uo pipefail
+# Not a worker's suite: `delegate spawn` and `delegate wait --forever` are refused for a worker
+# (its own `AGENT_SLUG`), and this suite is the boss's side of both. Pinned here, beside $HOME and
+# $PI_SPACE_ROOT, so a run inside a worker tab tests the same thing a CI run does.
+unset AGENT_SLUG
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SPACE="$ROOT/bin/space"
