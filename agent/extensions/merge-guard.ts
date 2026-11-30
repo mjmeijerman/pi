@@ -1,11 +1,20 @@
 /**
  * Merge guard — landing changes is the user's decision, not the agent's.
  *
- * Blocked: `gh pr merge`, the REST merge endpoint via `gh api`, any push whose
- * target is the main branch or the branch HEAD is already on, and any
- * commit or merge made *while on* the main branch. Everything else about
- * git and gh stays available: branching, committing on a feature branch,
- * pushing it, opening a PR.
+ * A merge is gated by the reviews on the pull request, not by a blanket refusal:
+ * `gh pr merge` and the REST merge endpoint run when GitHub reports no
+ * `CHANGES_REQUESTED` and at least one review whose latest state is `APPROVED` —
+ * from someone other than the authenticated `gh` user when the pull request is
+ * that user's own. Unresolved threads and plain comments never block: the review
+ * state is what the person asked to trust. Dismissing a stale changes-requested
+ * review is not a merge and is left alone, and the refusal names that command.
+ * A review state that cannot be read fails closed: the merge is blocked with the
+ * reason, because a merge nobody checked is not an approval.
+ *
+ * Still blocked: any push whose target is the main branch or the branch HEAD is
+ * already on, and any commit or merge made *while on* the main branch. Everything
+ * else about git and gh stays available: branching, committing on a feature
+ * branch, pushing it, opening a PR.
  *
  * A pull is not a landing. `git pull` fetches and fast-forwards; it writes nothing
  * to the remote and merges no reviewed change into main, so it stays open on
@@ -42,7 +51,19 @@ import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 
-const TRUNK = /\b(main|master)\b/;
+/** The names a default branch may have, with no prefix in front of them. */
+const DEFAULT_BRANCHES = new Set(["trunk", "main", "master"]);
+
+/**
+ * True when this branch or ref name *is* a default branch: `main`, `origin/main`,
+ * `refs/heads/trunk`. A name that only mentions one of those words —
+ * `chore/trunk-to-main`, `feat/main-menu` — is a feature branch, and a commit to it
+ * is not a landing. One remote prefix is allowed; a deeper path is not a remote.
+ */
+export function isDefaultBranch(name: string): boolean {
+	const parts = name.replace(/^refs\/heads\//, "").split("/");
+	return parts.length <= 2 && DEFAULT_BRANCHES.has(parts.at(-1) as string);
+}
 
 /** Drop quoted segments so a mention inside `echo "…"` is not a command. */
 function unquoted(command: string): string {
@@ -97,15 +118,35 @@ function gitSubcommand(segment: string): string | null {
 	return null;
 }
 
+/** The refspecs of a `git push` segment, the remote name dropped. */
+function pushRefspecs(segment: string): string[] {
+	const tokens = segment.split(/\s+/);
+	// Positional arguments are the remote first, then the refspecs.
+	return tokens
+		.slice(tokens.indexOf("push") + 1)
+		.filter((token) => !token.startsWith("-"))
+		.slice(1);
+}
+
+/** The branch a refspec writes to: `+main` and `refs/heads/main` both write `main`. */
+function refspecDestination(refspec: string): string {
+	// No colon is a refspec with no destination half: the whole text is the branch.
+	return refspec
+		.slice(refspec.lastIndexOf(":") + 1)
+		.replace(/^\+/, "")
+		.replace(/^refs\/heads\//, "");
+}
+
 /** True when this `git push` leaves the current branch alone. */
 function pushesExplicitBranch(segment: string): boolean {
-	const tokens = segment.split(/\s+/);
-	const at = tokens.indexOf("push");
-	// Positional arguments are the remote first, then the refspecs.
-	const positional = tokens.slice(at + 1).filter((token) => token && !token.startsWith("-"));
-	const refspecs = positional.slice(1);
+	const refspecs = pushRefspecs(segment);
 	if (refspecs.length === 0) return false; // pushes wherever HEAD points
-	return refspecs.every((refspec) => refspec !== "HEAD" && !TRUNK.test(refspec));
+	return refspecs.every((refspec) => refspec !== "HEAD" && !isDefaultBranch(refspecDestination(refspec)));
+}
+
+/** True when a `git push` names a default branch as a destination. */
+function pushesToDefault(segment: string): boolean {
+	return pushRefspecs(segment).some((refspec) => isDefaultBranch(refspecDestination(refspec)));
 }
 
 /** One command segment, paired with the directory its git command runs in. */
@@ -179,7 +220,7 @@ export function mergeReason(command: string): string | null {
 	for (const segment of segments(command)) {
 		if (/\bgh\s+pr\s+merge\b/.test(segment)) return "gh pr merge";
 		if (/\bgh\s+api\b/.test(segment) && /\/(merge|merges)\b/.test(segment)) return "the pull-request merge API";
-		if (gitSubcommand(segment) === "push" && TRUNK.test(segment) && !/--dry-run\b/.test(segment))
+		if (gitSubcommand(segment) === "push" && pushesToDefault(segment) && !/--dry-run\b/.test(segment))
 			return "a push to the main branch";
 	}
 	return null;
@@ -242,7 +283,7 @@ export function trunkCommitReason(
 		const namesDirectory = dir !== null;
 		const target = namesDirectory ? absolutePath(dir, cwd) : cwd ? resolve(cwd) : null;
 		const branch = branchOf(lookup, target, namesDirectory);
-		if (!branch || !TRUNK.test(branch)) continue;
+		if (!branch || !isDefaultBranch(branch)) continue;
 		if (sub === "commit") return `a commit on ${branch}`;
 		if (sub === "merge") return `a merge on ${branch}`;
 		// A bare `git push` on main pushes main, even without the word in it.
@@ -251,9 +292,189 @@ export function trunkCommitReason(
 	return null;
 }
 
-export default function mergeGuard(pi: ExtensionAPI) {
+
+/**
+ * What a merge command would merge: the pull request number it names, if any.
+ * A command with no number means the current branch's own pull request.
+ */
+export interface MergeTarget {
+	number: string | null;
+	/** `owner/name` when the command names one. */
+	repo: string | null;
+}
+
+/**
+ * Every pull request a command would merge: `gh pr merge [<n>]` and a `gh api` write
+ * to `…/pulls/<n>/merge`. Empty for everything else, including dismissing a review.
+ */
+export function mergeTargets(command: string): MergeTarget[] {
+	// `--help` prints usage and exits; it merges nothing.
+	if (/--help\b/.test(unquoted(command))) return [];
+	const targets: MergeTarget[] = [];
+	for (const segment of segments(command)) {
+		const api = /\brepos\/([^/\s]+)\/([^/\s]+)\/pulls\/(\d+)\/merges?\b/.exec(segment);
+		if (api && /\bgh\s+api\b/.test(segment)) {
+			targets.push({ number: api[3] ?? null, repo: `${api[1]}/${api[2]}` });
+			continue;
+		}
+		if (!/\bgh\s+pr\s+merge\b/.test(segment)) continue;
+		// Flags may sit on either side of the number: `gh pr merge --auto 12`.
+		const number = /\bmerge\b\D*?(\d+)(?=\s|$)/.exec(segment)?.[1] ?? null;
+		const repo = /\s(?:-R|--repo)\s+(\S+)/.exec(segment)?.[1] ?? null;
+		targets.push({ number, repo });
+	}
+	return targets;
+}
+
+/** The review facts the merge gate decides on, as GitHub answered them. */
+export interface ReviewState {
+	/** The pull request author's login. */
+	author: string;
+	/** The authenticated `gh` user's login. */
+	viewer: string;
+	/** GitHub's own verdict: `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED` or null. */
+	reviewDecision: string | null;
+	/** Every review, oldest first, the way `gh pr view` lists them. */
+	reviews: { login: string; state: string }[];
+}
+
+/** The latest review each login left, lower-cased login to upper-cased state. */
+function latestReviews(reviews: ReviewState["reviews"]): Map<string, string> {
+	const latest = new Map<string, string>();
+	for (const review of reviews) latest.set(review.login.toLowerCase(), review.state.toUpperCase());
+	return latest;
+}
+
+/** How to take back a review nobody needs any more, spelled out for the refusal. */
+const DISMISS =
+	'gh api -X PUT repos/<owner>/<repo>/pulls/<n>/reviews/<id>/dismissals -f message="<why>"';
+
+/**
+ * Reason the reviews on this pull request do not clear a merge, or null when they do.
+ * Pure: the facts are supplied, so every rule below is decided in a test.
+ *
+ * A requested change outranks any approval, and it is the state that blocks — not an
+ * unresolved thread. On your own pull request your own approval is not a review.
+ */
+export function approvalReason(state: ReviewState): string | null {
+	const approved: string[] = [];
+	let requesting = false;
+	for (const [login, reviewState] of latestReviews(state.reviews)) {
+		if (reviewState === "APPROVED") approved.push(login);
+		if (reviewState === "CHANGES_REQUESTED") requesting = true;
+	}
+	if (state.reviewDecision === "CHANGES_REQUESTED" || requesting) {
+		return (
+			"the pull request has changes requested, and a requested change outranks any approval. " +
+			`If the change was really made, dismiss that review first — ${DISMISS} — then retry the merge.`
+		);
+	}
+	const viewer = state.viewer.toLowerCase();
+	if (state.author.toLowerCase() !== viewer) {
+		return approved.length > 0 ? null : "the pull request has no approving review yet.";
+	}
+	if (approved.some((login) => login !== viewer)) return null;
+	return approved.length > 0
+		? "your own approval is not a review: this pull request is yours, so it needs an approval from someone else."
+		: "this pull request is yours and has no approving review: it needs one from someone else.";
+}
+
+/** The answer of one `gh` call: what it printed, or why it could not be read. */
+export type GhAnswer = { ok: true; stdout: string } | { ok: false; error: string };
+
+/** How the guard asks `gh`. Injected, so the gate is decided without a network in a test. */
+export type GhRun = (args: string[]) => GhAnswer;
+
+/**
+ * `gh`, with a timeout and with stderr captured. A GraphQL refusal is text for the
+ * refusal message, never a line in the pane at every agent start — the bug class
+ * `open-work.ts` fixed when a probe leaked its stderr.
+ */
+export function defaultGhRun(args: string[]): GhAnswer {
+	try {
+		const stdout = execFileSync("gh", args, {
+			// Stryker disable next-line ArrayDeclaration: execFileSync's own default pipes all three,
+			// so the mutant only opens a stdin gh never reads. Stdout and stderr are the same.
+			stdio: ["ignore", "pipe", "pipe"],
+			encoding: "utf8",
+			timeout: 5000,
+		});
+		return { ok: true, stdout };
+	} catch (error) {
+		// Node's own message carries the exit status and whatever gh wrote to stderr.
+		return { ok: false, error: (error as Error).message };
+	}
+}
+
+/**
+ * `gh pr view`'s JSON, reduced to the facts the gate reads, or null for a shape the
+ * guard cannot judge — which the caller treats as unreadable, never as approved.
+ */
+export function toReviewState(view: unknown, viewer: string): ReviewState | null {
+	const record = view as { author?: { login?: unknown }; reviewDecision?: unknown; reviews?: unknown } | null;
+	const login = record?.author?.login;
+	const reviews = record?.reviews;
+	const decision = record?.reviewDecision;
+	if (typeof login !== "string" || !Array.isArray(reviews)) return null;
+	// No reviewDecision at all is GitHub's "not judged yet", which is a null, not a fault.
+	if (decision != null && typeof decision !== "string") return null;
+	const parsed: ReviewState["reviews"] = [];
+	for (const review of reviews) {
+		const one = review as { author?: { login?: unknown }; state?: unknown } | null;
+		const reviewLogin = one?.author?.login;
+		if (typeof reviewLogin !== "string") return null;
+		// Stryker disable next-line OptionalChaining: `one` is non-null here — the guard above
+		// already dereferenced it and returned when it was not a review.
+		if (typeof one?.state !== "string") return null;
+		parsed.push({ login: reviewLogin, state: one.state });
+	}
+	return { author: login, viewer, reviewDecision: (decision as string) ?? null, reviews: parsed };
+}
+
+/** Fail closed: a merge whose reviews could not be read is blocked, with the reason. */
+function unreadable(why: string, target: MergeTarget): string {
+	const which = target.number ? `pull request ${target.number}` : "the current branch's pull request";
+	const number = target.number ? ` ${target.number}` : "";
+	return (
+		`merge-guard: could not read the review state of ${which} — ${why}. ` +
+		"The merge is blocked rather than guessed: check it with " +
+		`gh pr view${number} --json author,reviewDecision,reviews, then /mergeguard allow and retry.`
+	);
+}
+
+/**
+ * Reason merging this pull request is refused, or null when its reviews clear it.
+ * Every `gh` answer that cannot be read — an error, a timeout, junk JSON, a shape
+ * the guard does not know — is a refusal, never a pass.
+ */
+export function reviewRefusal(target: MergeTarget, gh: GhRun): string | null {
+	const view = gh([
+		"pr",
+		"view",
+		...(target.number ? [target.number] : []),
+		...(target.repo ? ["-R", target.repo] : []),
+		"--json",
+		"author,reviewDecision,reviews",
+	]);
+	if (!view.ok) return unreadable(`gh pr view failed: ${view.error}`, target);
+	const viewer = gh(["api", "user", "--jq", ".login"]);
+	if (!viewer.ok) return unreadable(`gh api user failed: ${viewer.error}`, target);
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(view.stdout);
+	} catch {
+		return unreadable("gh's answer was not JSON", target);
+	}
+	const state = toReviewState(parsed, viewer.stdout.trim());
+	if (!state) return unreadable("gh's answer was not the shape the guard reads", target);
+	return approvalReason(state);
+}
+
+export default function mergeGuard(pi: ExtensionAPI, options: { gh?: GhRun } = {}) {
 	/** One-shot permission granted by the user through /mergeguard allow. */
 	let allowedOnce = false;
+	/** How this session asks `gh`; a test supplies its own so no merge check needs a network. */
+	const gh = options.gh ?? defaultGhRun;
 
 	pi.on("session_start", () => {
 		allowedOnce = false;
@@ -286,6 +507,19 @@ export default function mergeGuard(pi: ExtensionAPI) {
 		if (allowedOnce) {
 			allowedOnce = false;
 			ctx.ui.notify("merge-guard: allowed once, as you approved", "info");
+			return;
+		}
+		// A merge is judged by the reviews on the pull request; a commit or push on the
+		// default branch is not a merge at all and keeps the refusal below.
+		const targets = mergeTargets(event.input.command);
+		if (targets.length > 0) {
+			for (const target of targets) {
+				const refusal = reviewRefusal(target, gh);
+				if (!refusal) continue;
+				ctx.ui.notify("merge-guard: blocked a merge — its reviews do not clear it", "warning");
+				return { block: true, reason: refusal };
+			}
+			ctx.ui.notify("merge-guard: merge allowed — an approving review is on the pull request", "info");
 			return;
 		}
 		ctx.ui.notify("merge-guard: blocked a merge — ask the user first", "warning");
