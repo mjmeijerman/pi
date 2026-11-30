@@ -28,6 +28,7 @@ agent/.stryker-tmp/
 agent/deepseek.key
 agent/suggestions.jsonl
 agent/retro/
+secrets
 # eval run state: `make evals` writes these, harness-check.sh reads last-run.txt.
 # Local on purpose — a fresh clone reports "no eval run recorded" instead of
 # inheriting someone else's pass count.
