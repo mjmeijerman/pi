@@ -8,6 +8,10 @@
 # was started under. All three are visible in the argv the stub host records, so all three are
 # checked here: no network, no real herdr-app, nothing written outside $WORK.
 set -uo pipefail
+# Not a worker's suite: `delegate spawn` and `delegate wait --forever` are refused for a worker
+# (its own `AGENT_SLUG`), and this suite is the boss's side of both. Pinned here, beside $HOME and
+# $PI_SPACE_ROOT, so a run inside a worker tab tests the same thing a CI run does.
+unset AGENT_SLUG
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SPACE="$ROOT/bin/space"
@@ -32,7 +36,9 @@ export DELEGATE_POLL_SECONDS=0
 # that herdr no longer lists is a close this side can confirm).
 cat >"$WORK/stub/herdr-app" <<'STUB'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >>"$HERDR_LOG"
+# One line per call, whatever the arguments themselves hold: the task handed to a worker opens with
+# a line of its own (which worker it is), and a log line that wraps would hide the flag a case reads.
+printf '%s\n' "${*//$'\n'/ }" >>"$HERDR_LOG"
 case "$1 $2" in
 "do space.new") printf '{"space":"s-boss","tab":"tb-boss","pane":"p-boss","terminal":"t-boss"}\n' ;;
 "do tab.new") printf '{"space":"s-boss","tab":"tb2","pane":"p2","terminal":"t2"}\n' ;;

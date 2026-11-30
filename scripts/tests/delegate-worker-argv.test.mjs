@@ -203,3 +203,38 @@ test('the spawn and the restart both use the one builder, and nothing spells its
 	assert.doesNotMatch(pane, /\["sh","-lc"/, 'agent-pane.sh still spells the argv by hand');
 	assert.match(pane, /argv=\$\(tab_argv /);
 });
+
+// --- the words the worker is handed -----------------------------------------
+//
+// Why this is pinned here: worker `site-over-mij` was handed only "Read <spec> and do it", read the
+// spec (which names its own slug) as a description of somebody else, and spent a whole turn on
+// `delegate wait site-over-mij --forever` — waiting for the report it was the only one who could
+// write. The sentence that says which worker it is is now the first line of what spawn hands over,
+// and it is built in one function that both call sites use.
+
+test('the task text opens with the line that says which worker it is', () => {
+	const script = [
+		'unset AGENT_SLUG',
+		'. bin/delegate >/dev/null 2>&1',
+		'worker_task_text my-slug /s/my-slug.md /s/my-slug-report.md',
+	].join('\n');
+	const { status, stdout, stderr } = bashOut(script, { bash, env: {} });
+	if (!bash) return; // hostBash's skips above already said why
+	assert.equal(status, 0, stderr);
+	const lines = stdout.split('\n');
+	assert.equal(
+		lines[0],
+		'You ARE the worker my-slug; never wait for it, never spawn a worker: write your report and stop.',
+		'the first line of the task text is not the identity line',
+	);
+	assert.equal(lines[1], 'Read /s/my-slug.md and do it. Report to /s/my-slug-report.md.');
+	assert.equal(lines.length, 2, `the task text grew a line: ${JSON.stringify(stdout)}`);
+});
+
+test('both call sites hand over the builder, and neither spells the sentence itself', () => {
+	// Four sends: `tab.new` and the `hc send` that repeats it, once in `cmd_spawn` and once in
+	// `restart_worker`. A fifth spelling is the drift this pins against.
+	const sends = delegate.match(/\$\(worker_task_text /g) || [];
+	assert.equal(sends.length, 4, `bin/delegate sends a hand-written task text: ${sends.length} builder call(s)`);
+	assert.doesNotMatch(delegate, /Read \$spec and do it/, 'bin/delegate still spells the task text by hand');
+});

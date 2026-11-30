@@ -9,6 +9,11 @@
 #
 # No network, no herdr, no pi: the stubs are the shape scripts/tests/test-delegations-lock.sh builds.
 set -uo pipefail
+# Not a worker's suite: `delegate spawn` and `delegate wait --forever` are refused for a worker by
+# its own `AGENT_SLUG`, and this suite is the boss's side of both. The environment is this suite's
+# to own (see the Makefile's scripts-test note), so the slug is cleared here, beside $HOME and
+# $PI_SPACE_ROOT, and a run inside a worker tab tests what a CI run tests.
+unset AGENT_SLUG
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DELEGATE=${PI_REPORTED_DELEGATE:-$ROOT/bin/delegate}

@@ -2069,9 +2069,28 @@ $last_line
 EOF
 }
 
+# worker_task_text <slug> <spec> <report> — the words a worker is handed, in one place.
+#
+# The first line is the worker's own identity, and it is there because a worker that read only the
+# second line once spent a whole turn on `delegate wait site-over-mij --forever` for itself (space
+# ai-course, 2026-11-30), waiting for the report it was the only one who could write. The guards in
+# `cmd_wait` and `cmd_spawn` make that harmless; this line is what stops it happening at all. Two
+# call sites write it (spawn and restart) and four send it (tab.new and hc send in each), so it is a
+# function and not a string spelled five times.
+worker_task_text() { # <slug> <spec> <report>
+	printf 'You ARE the worker %s; never wait for it, never spawn a worker: write your report and stop.\nRead %s and do it. Report to %s.\n' \
+		"$1" "$2" "$3"
+}
+
 cmd_spawn() {
 	local slug="" cwd="" space_opt="" mode="" thinking="" task="" override_jev=0 allow_matrix=0 reason="" runner="" acceptance=0 patch="" patch_given=0 updates=0
 	[ "$#" -ge 1 ] || die 'usage: delegate spawn <slug> --cwd DIR [--space SLUG] [--mode M] [--thinking LEVEL] [--acceptance] [--patch FILE] [--updates PR] [--allow-matrix --reason TEXT] [--override-jev --reason TEXT] "<task>"'
+	# A worker that spawns a worker is the mistake above wearing a different hat: two workers, one
+	# slug's worth of waiting, and nobody left to write the report. Refused before jev is asked and
+	# before a space is touched, so a worker that tries costs one line and no money.
+	if [ -n "${AGENT_SLUG:-}" ]; then
+		die "worker $AGENT_SLUG cannot spawn workers — ask the boss"
+	fi
 	slug=$1; shift
 	local words=()
 	while [ "$#" -gt 0 ]; do
@@ -2646,7 +2665,7 @@ Open it again, or make a new space and start there:
   $self_bin/space new --name <slug> --project $cwd"
 
 	out=$(herdr-app do tab.new --name "$spawn_slug" --space "$space_id" --folder "$cwd" \
-		--argv "$argv" --task "Read $spec and do it. Report to $report." --focus false 2>&1) \
+		--argv "$argv" --task "$(worker_task_text "$spawn_slug" "$spec" "$report")" --focus false 2>&1) \
 		|| die "tab.new failed for $spawn_slug in space $SPACE ($space_id): $out"
 
 	space=$(printf '%s' "$out" | json_field space)
@@ -2691,7 +2710,7 @@ Open it again, or make a new space and start there:
 		printf '%s: warning: %s did not start in terminal %s (tab %s): %s\n' \
 			"$prog" "$spawn_slug" "${terminal:-?}" "${tab:-?}" "${last_line:-the terminal printed nothing}" >&2
 	fi
-	hc send "$terminal" "Read $spec and do it. Report to $report." >/dev/null 2>&1 \
+	hc send "$terminal" "$(worker_task_text "$spawn_slug" "$spec" "$report")" >/dev/null 2>&1 \
 		|| printf '%s: warning: could not send the task to %s\n' "$prog" "$terminal" >&2
 
 	printf '{"slug":"%s","space":"%s","herdr_space":"%s","mode":"%s","thinking":"%s","thinking_effort":"%s","route":"%s","overridden":%s,"acceptance":%s,"patch":"%s","cwd":"%s","report":"%s","branch":"%s"}\n' \
@@ -2737,7 +2756,7 @@ It is a bash this Windows can spell: install Git for Windows, or set PI_GIT_BASH
 	space_id=$(space_id_ensure "$SPACE")
 	[ -n "$space_id" ] || die "cannot restart $slug: space $SPACE has no herdr id and herdr does not list it by name — $self_bin/space list"
 	out=$(herdr-app do tab.new --name "$slug-r$attempt" --space "$space_id" --folder "$cwd" \
-		--argv "$argv" --task "Read $spec and do it. Report to $report." --focus false 2>&1) ||
+		--argv "$argv" --task "$(worker_task_text "$slug" "$spec" "$report")" --focus false 2>&1) ||
 		die "restart $attempt of $slug failed: herdr-app said: $out"
 	space=$space_id
 	tab=$(printf '%s' "$out" | json_field tab)
@@ -2764,7 +2783,7 @@ It is a bash this Windows can spell: install Git for Windows, or set PI_GIT_BASH
 		|| printf '%s: warning: restart %s of %s could not be recorded in %s\n' "$prog" "$attempt" "$slug" "$DELEGATIONS_WRITE" >&2
 
 	record_decision restart "$spec" "restarted" "the terminal was gone before a report; restart $attempt of 3 as $slug-r$attempt$mode_note" false "$slug"
-	hc send "$terminal" "Read $spec and do it. Report to $report." >/dev/null 2>&1 ||
+	hc send "$terminal" "$(worker_task_text "$slug" "$spec" "$report")" >/dev/null 2>&1 ||
 		printf '%s: warning: could not send the task to restarted worker %s\n' "$prog" "$terminal" >&2
 	return 0
 }
@@ -2782,6 +2801,19 @@ cmd_wait() {
 		esac
 	done
 	[ -n "$slug" ] || die 'usage: delegate wait <slug> [--space SLUG] [--timeout SECONDS] [--forever]'
+	# A worker never waits: the only worker under its slug is the one running this command, and the
+	# report it would wait for is the one it has to write. Both refusals happen here, before a poll
+	# and before a restart, because silence is what made this expensive the first time — the tab sat
+	# there until a person noticed. `AGENT_SLUG` is what a worker carries (`cmd_spawn` exports it into
+	# the tab's argv), so an empty or absent one is the boss, whose loop is below.
+	if [ -n "${AGENT_SLUG:-}" ]; then
+		if [ "$AGENT_SLUG" = "$slug" ]; then
+			die "worker $slug cannot wait on itself — the report is yours to write: state/spaces/<space>/reports/$slug.md"
+		fi
+		if [ "$forever" = 1 ]; then
+			die "worker $AGENT_SLUG cannot wait --forever: that loop is the boss's (it restarts a dead worker, and only the boss publishes). Write your report at state/spaces/<space>/reports/$slug.md and stop."
+		fi
+	fi
 	# The worker's own space, from the record: `wait` is run for a slug, not from a folder.
 	[ -n "$space_opt" ] || space_opt=$(space_of_slug "$slug")
 	if [ -n "$space_opt" ] && space_exists "$space_opt"; then use_space "$space_opt"; fi
