@@ -130,9 +130,11 @@ function pushRefspecs(segment: string): string[] {
 
 /** The branch a refspec writes to: `+main` and `refs/heads/main` both write `main`. */
 function refspecDestination(refspec: string): string {
-	const colon = refspec.lastIndexOf(":");
-	const dest = colon === -1 ? refspec : refspec.slice(colon + 1);
-	return dest.replace(/^\+/, "").replace(/^refs\/heads\//, "");
+	// No colon is a refspec with no destination half: the whole text is the branch.
+	return refspec
+		.slice(refspec.lastIndexOf(":") + 1)
+		.replace(/^\+/, "")
+		.replace(/^refs\/heads\//, "");
 }
 
 /** True when this `git push` leaves the current branch alone. */
@@ -397,9 +399,8 @@ export function defaultGhRun(args: string[]): GhAnswer {
 		});
 		return { ok: true, stdout };
 	} catch (error) {
-		const stderr = (error as { stderr?: string }).stderr ?? "";
-		const detail = stderr.trim() || (error as Error).message;
-		return { ok: false, error: detail };
+		// Node's own message carries the exit status and whatever gh wrote to stderr.
+		return { ok: false, error: (error as Error).message };
 	}
 }
 
@@ -408,19 +409,22 @@ export function defaultGhRun(args: string[]): GhAnswer {
  * guard cannot judge — which the caller treats as unreadable, never as approved.
  */
 export function toReviewState(view: unknown, viewer: string): ReviewState | null {
-	const record = (typeof view === "object" && view !== null ? view : {}) as Record<string, unknown>;
-	const author = record.author as { login?: unknown } | undefined;
-	const reviews = record.reviews;
-	const decision = record.reviewDecision;
-	if (typeof author?.login !== "string" || !Array.isArray(reviews)) return null;
-	if (decision !== null && typeof decision !== "string") return null;
+	const record = view as { author?: { login?: unknown }; reviewDecision?: unknown; reviews?: unknown } | null;
+	const login = record?.author?.login;
+	const reviews = record?.reviews;
+	const decision = record?.reviewDecision;
+	if (typeof login !== "string" || !Array.isArray(reviews)) return null;
+	// No reviewDecision at all is GitHub's "not judged yet", which is a null, not a fault.
+	if (decision != null && typeof decision !== "string") return null;
 	const parsed: ReviewState["reviews"] = [];
 	for (const review of reviews) {
 		const one = review as { author?: { login?: unknown }; state?: unknown } | null;
-		if (typeof one?.author?.login !== "string" || typeof one.state !== "string") return null;
-		parsed.push({ login: one.author.login, state: one.state });
+		const reviewLogin = one?.author?.login;
+		if (typeof reviewLogin !== "string") return null;
+		if (typeof one?.state !== "string") return null;
+		parsed.push({ login: reviewLogin, state: one.state });
 	}
-	return { author: author.login, viewer, reviewDecision: decision ?? null, reviews: parsed };
+	return { author: login, viewer, reviewDecision: (decision as string) ?? null, reviews: parsed };
 }
 
 /** Fail closed: a merge whose reviews could not be read is blocked, with the reason. */

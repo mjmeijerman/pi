@@ -719,6 +719,15 @@ describe("merge-guard: a name that only contains a default branch", () => {
 		});
 	}
 
+	test("a force marker and a refs prefix are stripped, but only at the front", () => {
+		assert.ok(mergeReason("git push origin m:main"), "a colon puts the destination on the right");
+		assert.ok(mergeReason("git push origin +main"), "+main writes main");
+		assert.equal(mergeReason("git push origin +feat/x"), null);
+		// A plus or a refs/heads/ buried inside a name is part of that name, not a prefix.
+		assert.equal(mergeReason("git push origin feat/+main"), null);
+		assert.equal(mergeReason("git push origin feat/refs/heads/main"), null);
+	});
+
 	test("spacing never makes an empty token look like a refspec", () => {
 		// A remote named main carries a feature refspec: nothing lands on main.
 		assert.equal(mergeReason("git  push  main feat/x"), null);
@@ -750,6 +759,9 @@ describe("merge-guard: the pull request a merge command means", () => {
 		assert.deepEqual(mergeTargets("gh api  -X PUT repos/owner/repo/pulls/345/merge"), [
 			{ number: "345", repo: "owner/repo" },
 		]);
+		assert.deepEqual(mergeTargets("gh  api -X PUT repos/owner/repo/pulls/345/merge"), [
+			{ number: "345", repo: "owner/repo" },
+		]);
 		assert.deepEqual(mergeTargets("gh pr merge 12 -R   o/r"), [{ number: "12", repo: "o/r" }]);
 	});
 
@@ -778,6 +790,16 @@ describe("merge-guard: the approval gate", () => {
 		);
 		assert.match(
 			approvalReason({ author: "someone", viewer: "me", reviewDecision: "REVIEW_REQUIRED", reviews: [] }) ?? "",
+			/no approving review/,
+		);
+		// A review that is not an approval is not one, however it is phrased.
+		assert.match(
+			approvalReason({
+				author: "someone",
+				viewer: "me",
+				reviewDecision: "REVIEW_REQUIRED",
+				reviews: rv([["me", "COMMENTED"]]),
+			}) ?? "",
 			/no approving review/,
 		);
 	});
@@ -843,6 +865,13 @@ describe("merge-guard: the approval gate", () => {
 			reviews: [{ login: "me", state: "APPROVED" }],
 		});
 		assert.equal(toReviewState({ ...good, reviewDecision: null }, "me")?.reviewDecision, null);
+		// A pull request GitHub has not judged yet has no reviewDecision at all.
+		assert.deepEqual(toReviewState({ author: { login: "x" }, reviews: [] }, "me"), {
+			author: "x",
+			viewer: "me",
+			reviewDecision: null,
+			reviews: [],
+		});
 		for (const bad of [
 			null,
 			"nope",
@@ -853,6 +882,11 @@ describe("merge-guard: the approval gate", () => {
 			{ author: { login: "x" }, reviews: [], reviewDecision: 7 },
 			{ author: { login: "x" }, reviews: [{ author: { login: "me" } }] },
 			{ author: { login: "x" }, reviews: [{ state: "APPROVED" }] },
+			{ author: { login: "x" }, reviews: [null] },
+			{ author: { login: "x" }, reviews: [{ author: null, state: "APPROVED" }] },
+			{ author: { login: "x" }, reviews: [{ author: { login: 7 }, state: "APPROVED" }] },
+			{ author: { login: "x" }, reviews: [{ author: { login: "me" }, state: 7 }] },
+			{ author: null, reviews: [] },
 		]) {
 			assert.equal(toReviewState(bad, "me"), null, JSON.stringify(bad));
 		}
@@ -976,10 +1010,14 @@ describe("merge-guard: the gh runner", () => {
 		}
 	});
 
-	test("a failure is read from its stderr, trimmed", () => {
-		const restore = fakeGh("printf '  boom  \\n' >&2; exit 1");
+	test("a failure carries its exit status and what gh wrote", () => {
+		const restore = fakeGh("printf 'boom\\n' >&2; exit 1");
 		try {
-			assert.deepEqual(defaultGhRun(["pr", "view"]), { ok: false, error: "boom" });
+			const answer = defaultGhRun(["pr", "view"]);
+			assert.equal(answer.ok, false);
+			const error = answer.ok === false ? answer.error : "";
+			assert.match(error, /Command failed: gh pr view/);
+			assert.match(error, /boom/);
 		} finally {
 			restore();
 		}
