@@ -8,7 +8,7 @@
 import "./helpers/hooks.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -26,6 +26,7 @@ const {
 	mergeTargets,
 	approvalReason,
 	toReviewState,
+	defaultGhRun,
 } = mod;
 
 /** A throwaway repo whose HEAD is on `branch`, for the branch-dependent rules. */
@@ -700,13 +701,28 @@ describe("merge-guard: a name that only contains a default branch", () => {
 		});
 	}
 
-	for (const name of ["chore/trunk-to-main", "feat/main-menu", "fix/master-key", "feat/x/main", "", "mainline"]) {
+	for (const name of [
+		"chore/trunk-to-main",
+		"feat/main-menu",
+		"fix/master-key",
+		"feat/x/main",
+		// Only a leading refs/heads/ is a prefix, not one buried in a branch name.
+		"feat/refs/heads/main",
+		"",
+		"mainline",
+		"main/",
+	]) {
 		test(`\`${name}\` is not the default branch`, () => {
 			assert.equal(isDefaultBranch(name), false, name);
 			assert.equal(trunkCommitReason('git commit -m "x"', name), null, name);
 			assert.equal(trunkCommitReason(`git -C /tmp/${name} commit -m x`, { [`/tmp/${name}`]: name }), null, name);
 		});
 	}
+
+	test("spacing never makes an empty token look like a refspec", () => {
+		// A remote named main carries a feature refspec: nothing lands on main.
+		assert.equal(mergeReason("git  push  main feat/x"), null);
+	});
 
 	test("a push that only mentions a default branch in a feature name is free", () => {
 		assert.equal(mergeReason("git push origin chore/trunk-to-main"), null);
@@ -729,6 +745,12 @@ describe("merge-guard: the pull request a merge command means", () => {
 		assert.deepEqual(mergeTargets("gh pr merge 12 --repo o/r"), [{ number: "12", repo: "o/r" }]);
 		assert.deepEqual(mergeTargets("gh api -X PUT repos/o/r/pulls/7/merge"), [{ number: "7", repo: "o/r" }]);
 		assert.deepEqual(mergeTargets("gh api repos/o/r/pulls/7/merges -X POST"), [{ number: "7", repo: "o/r" }]);
+		// A number and a slug wider than one character are read whole, and spacing never matters.
+		assert.deepEqual(mergeTargets("gh  pr   merge  12  --squash"), [{ number: "12", repo: null }]);
+		assert.deepEqual(mergeTargets("gh api  -X PUT repos/owner/repo/pulls/345/merge"), [
+			{ number: "345", repo: "owner/repo" },
+		]);
+		assert.deepEqual(mergeTargets("gh pr merge 12 -R   o/r"), [{ number: "12", repo: "o/r" }]);
 	});
 
 	test("a command that merges nothing has no targets", () => {
@@ -894,6 +916,29 @@ describe("merge-guard: the approval gate through the handler", () => {
 		}
 	});
 
+	test("the current branch's pull request is asked about by name, and no repo flag is invented", async () => {
+		const asked: string[][] = [];
+		const answer = ghSaying(prView("someone", "APPROVED", [["me", "APPROVED"]]));
+		const gh: GhRun = (args) => {
+			asked.push(args);
+			return answer(args);
+		};
+		const { result } = await merge("gh pr merge --auto", gh);
+		assert.equal(result, undefined);
+		assert.deepEqual(asked[0], ["pr", "view", "--json", "author,reviewDecision,reviews"]);
+		assert.deepEqual(asked[1], ["api", "user", "--jq", ".login"]);
+	});
+
+	test("the refusal names the pull request it could not read", async () => {
+		const numbered = await merge("gh pr merge 4", () => ({ ok: false, error: "timeout" }));
+		assert.match(String(numbered.result?.reason), /review state of pull request 4/);
+		assert.match(String(numbered.result?.reason), /gh pr view 4 --json/);
+		assert.match(String(numbered.result?.reason), /blocked rather than guessed/);
+		const branch = await merge("gh pr merge", () => ({ ok: false, error: "timeout" }));
+		assert.match(String(branch.result?.reason), /review state of the current branch's pull request/);
+		assert.match(String(branch.result?.reason), /gh pr view --json/);
+	});
+
 	test("dismissing a review is untouched", async () => {
 		const { result, notices } = await merge(
 			"gh api -X PUT repos/o/r/pulls/7/reviews/3/dismissals -f message=done",
@@ -901,5 +946,53 @@ describe("merge-guard: the approval gate through the handler", () => {
 		);
 		assert.equal(result, undefined);
 		assert.equal(notices.length, 0);
+	});
+});
+
+/**
+ * `gh` itself: the real runner, with a stand-in `gh` on PATH. It is the one piece the
+ * table above cannot reach, and a probe that leaks its stderr into the pane is the
+ * bug the guard is supposed to prevent.
+ */
+describe("merge-guard: the gh runner", () => {
+	/** A `gh` on PATH that runs `body`; the return value puts PATH back and deletes it. */
+	function fakeGh(body: string): () => void {
+		const dir = mkdtempSync(join(tmpdir(), "pi-merge-guard-gh-"));
+		writeFileSync(join(dir, "gh"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+		const before = process.env.PATH ?? "";
+		process.env.PATH = `${dir}:${before}`;
+		return () => {
+			process.env.PATH = before;
+			rmSync(dir, { recursive: true, force: true });
+		};
+	}
+
+	test("an answer is read as a string", () => {
+		const restore = fakeGh(`printf '{"ok":true}'`);
+		try {
+			assert.deepEqual(defaultGhRun(["pr", "view", "4"]), { ok: true, stdout: '{"ok":true}' });
+		} finally {
+			restore();
+		}
+	});
+
+	test("a failure is read from its stderr, trimmed", () => {
+		const restore = fakeGh("printf '  boom  \\n' >&2; exit 1");
+		try {
+			assert.deepEqual(defaultGhRun(["pr", "view"]), { ok: false, error: "boom" });
+		} finally {
+			restore();
+		}
+	});
+
+	test("a silent failure still says something", () => {
+		const restore = fakeGh("exit 1");
+		try {
+			const answer = defaultGhRun(["api", "user"]);
+			assert.equal(answer.ok, false);
+			assert.match(answer.ok === false ? answer.error : "", /Command failed/);
+		} finally {
+			restore();
+		}
 	});
 });

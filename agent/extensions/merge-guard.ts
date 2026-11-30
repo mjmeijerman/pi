@@ -62,7 +62,7 @@ const DEFAULT_BRANCHES = new Set(["trunk", "main", "master"]);
  */
 export function isDefaultBranch(name: string): boolean {
 	const parts = name.replace(/^refs\/heads\//, "").split("/");
-	return parts.length <= 2 && DEFAULT_BRANCHES.has(parts[parts.length - 1] ?? "");
+	return parts.length <= 2 && DEFAULT_BRANCHES.has(parts.at(-1) as string);
 }
 
 /** Drop quoted segments so a mention inside `echo "…"` is not a command. */
@@ -120,11 +120,12 @@ function gitSubcommand(segment: string): string | null {
 
 /** The refspecs of a `git push` segment, the remote name dropped. */
 function pushRefspecs(segment: string): string[] {
-	const tokens = segment.split(/\s+/).filter(Boolean);
-	const at = tokens.indexOf("push");
+	const tokens = segment.split(/\s+/);
 	// Positional arguments are the remote first, then the refspecs.
-	const positional = tokens.slice(at + 1).filter((token) => !token.startsWith("-"));
-	return positional.slice(1);
+	return tokens
+		.slice(tokens.indexOf("push") + 1)
+		.filter((token) => !token.startsWith("-"))
+		.slice(1);
 }
 
 /** The branch a refspec writes to: `+main` and `refs/heads/main` both write `main`. */
@@ -315,11 +316,10 @@ export function mergeTargets(command: string): MergeTarget[] {
 			continue;
 		}
 		if (!/\bgh\s+pr\s+merge\b/.test(segment)) continue;
-		const tokens = segment.split(/\s+/).filter(Boolean);
-		const after = tokens.slice(tokens.indexOf("merge") + 1);
-		const number = after.find((token) => /^\d+$/.test(token)) ?? null;
-		const at = after.findIndex((token) => token === "-R" || token === "--repo");
-		targets.push({ number, repo: at === -1 ? null : (after[at + 1] ?? null) });
+		// Flags may sit on either side of the number: `gh pr merge --auto 12`.
+		const number = /\bmerge\b\D*?(\d+)(?=\s|$)/.exec(segment)?.[1] ?? null;
+		const repo = /\s(?:-R|--repo)\s+(\S+)/.exec(segment)?.[1] ?? null;
+		targets.push({ number, repo });
 	}
 	return targets;
 }
@@ -355,22 +355,26 @@ const DISMISS =
  * unresolved thread. On your own pull request your own approval is not a review.
  */
 export function approvalReason(state: ReviewState): string | null {
-	const latest = latestReviews(state.reviews);
-	const approving = [...latest].filter(([, reviewState]) => reviewState === "APPROVED");
-	if (state.reviewDecision === "CHANGES_REQUESTED" || [...latest.values()].includes("CHANGES_REQUESTED")) {
+	const approved: string[] = [];
+	let requesting = false;
+	for (const [login, reviewState] of latestReviews(state.reviews)) {
+		if (reviewState === "APPROVED") approved.push(login);
+		if (reviewState === "CHANGES_REQUESTED") requesting = true;
+	}
+	if (state.reviewDecision === "CHANGES_REQUESTED" || requesting) {
 		return (
 			"the pull request has changes requested, and a requested change outranks any approval. " +
 			`If the change was really made, dismiss that review first — ${DISMISS} — then retry the merge.`
 		);
 	}
-	if (state.author.toLowerCase() === state.viewer.toLowerCase()) {
-		const outside = approving.filter(([login]) => login !== state.viewer.toLowerCase());
-		if (outside.length > 0) return null;
-		return approving.length > 0
-			? "your own approval is not a review: this pull request is yours, so it needs an approval from someone else."
-			: "this pull request is yours and has no approving review: it needs one from someone else.";
+	const viewer = state.viewer.toLowerCase();
+	if (state.author.toLowerCase() !== viewer) {
+		return approved.length > 0 ? null : "the pull request has no approving review yet.";
 	}
-	return approving.length > 0 ? null : "the pull request has no approving review yet.";
+	if (approved.some((login) => login !== viewer)) return null;
+	return approved.length > 0
+		? "your own approval is not a review: this pull request is yours, so it needs an approval from someone else."
+		: "this pull request is yours and has no approving review: it needs one from someone else.";
 }
 
 /** The answer of one `gh` call: what it printed, or why it could not be read. */
@@ -404,20 +408,19 @@ export function defaultGhRun(args: string[]): GhAnswer {
  * guard cannot judge — which the caller treats as unreadable, never as approved.
  */
 export function toReviewState(view: unknown, viewer: string): ReviewState | null {
-	if (typeof view !== "object" || view === null) return null;
-	const record = view as Record<string, unknown>;
-	const author = record.author as { login?: unknown } | null | undefined;
-	if (!author || typeof author.login !== "string") return null;
-	if (!Array.isArray(record.reviews)) return null;
+	const record = (typeof view === "object" && view !== null ? view : {}) as Record<string, unknown>;
+	const author = record.author as { login?: unknown } | undefined;
+	const reviews = record.reviews;
 	const decision = record.reviewDecision;
+	if (typeof author?.login !== "string" || !Array.isArray(reviews)) return null;
 	if (decision !== null && typeof decision !== "string") return null;
-	const reviews: ReviewState["reviews"] = [];
-	for (const review of record.reviews) {
+	const parsed: ReviewState["reviews"] = [];
+	for (const review of reviews) {
 		const one = review as { author?: { login?: unknown }; state?: unknown } | null;
-		if (!one || !one.author || typeof one.author.login !== "string" || typeof one.state !== "string") return null;
-		reviews.push({ login: one.author.login, state: one.state });
+		if (typeof one?.author?.login !== "string" || typeof one.state !== "string") return null;
+		parsed.push({ login: one.author.login, state: one.state });
 	}
-	return { author: author.login, viewer, reviewDecision: decision ?? null, reviews };
+	return { author: author.login, viewer, reviewDecision: decision ?? null, reviews: parsed };
 }
 
 /** Fail closed: a merge whose reviews could not be read is blocked, with the reason. */
