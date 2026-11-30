@@ -126,13 +126,19 @@ not keep.
 bin/space new --name myproject --project ~/projects/myproject   # or --clone <url>, --no-git, --kind harness, --tab-name Boss, --argv '["pi"]'
 bin/space list                                                  # slug, kind, project, git, tabs, open|closed
 bin/space show myproject
+bin/space rules                       # the space's rules; a slug unless you are in the project
 ```
 
-`space new` opens the Herdr space, writes `~/.pi/state/spaces/<slug>/space.json`,
-and puts a rules block between `<!-- pi-space:begin -->` and `<!-- pi-space:end -->`
-in the project's `AGENTS.md`: one project per space, one worker at a time, a new
-worker only after the previous pull request is merged, and the boss never edits
-files itself.
+`space new` opens the Herdr space, writes `~/.pi/state/spaces/<slug>/space.json`, and
+renders the space's rules into `~/.pi/state/spaces/<slug>/space-rules.md`: one project
+per space, one worker at a time, a new worker only after the previous pull request is
+merged, and the boss never edits files itself. **Nothing is written into the project** —
+the rules used to arrive as a `<!-- pi-space:begin -->` block in the project's
+`AGENTS.md`, which meant harness rules in somebody's repository, and two projects lost
+their own rules to it. `bin/space rules [<slug>]` prints the file (the slug defaults to
+the space the current folder belongs to), and `agent/extensions/space-rules.ts` puts it
+in the system prompt at every agent start, resolving the space by the longest project
+path that contains the session's cwd.
 
 The record keeps the Boss tab's **name** (`boss`) and the **argv** it was opened
 with (`boss_argv`, `["pi"]` unless `--argv` says otherwise); `uberboss_tab` is
@@ -217,9 +223,9 @@ itself, so a button cannot quietly start a second boss in the wrong project:
 | `3 fix merge conflicts` | merge the base branch in, keep both intents, run the tests, push |
 | `4 fix review comments` | address each comment, reply where it disagrees, push |
 
-The new agent starts in that space's project, where the space's `AGENTS.md`
-makes it hand the job to a worker in the repository's local clone when one can
-be found (a few usual roots are probed for a matching `origin`), and to clone it
+The new agent starts in that space's project, where the project's `AGENTS.md` and the
+space's rules (`bin/space rules`) make it hand the job to a worker in the
+repository's local clone when one can be found (a few usual roots are probed for a matching `origin`), and to clone it
 first when there is none. Every task says: never merge, never push to main. No
 button ever types into an agent that is already running.
 

@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Tests for bin/space new — the one command that makes a durable space, and the project rules it
-# writes into the project's AGENTS.md.
+# Tests for bin/space new — the one command that makes a durable space, and the rules file it renders
+# into the space's own state folder.
 #
 # Why these exist: a space is the thing that makes "one worker per space" and "merged before the
-# next" true, and the rules block in the project is how a later boss learns that. Both are one
-# command's output, so both are checked here against a throwaway state root and a stub herdr-app:
-# no network, no real herdr, nothing written outside $WORK.
+# next" true, and its rules file (state/spaces/<slug>/space-rules.md) is how a later boss learns
+# that. Both are one command's output, so both are checked here against a throwaway state root and a
+# stub herdr-app: no network, no real herdr, nothing written outside $WORK.
+#
+# The rule that made this file necessary is a negative one: `space new` writes NOTHING into the
+# project. It used to append a `<!-- pi-space:begin -->` block to `<project>/AGENTS.md`, which mixed
+# harness rules into somebody's repository; the block is gone, and these cases pin that it stays gone.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -76,6 +80,7 @@ gitproject() {
 		commit -q --allow-empty -m init
 }
 record() { printf '%s' "$PI_SPACE_ROOT/state/spaces/$1/space.json"; }
+rulesfile() { printf '%s' "$PI_SPACE_ROOT/state/spaces/$1/space-rules.md"; }
 
 # --------------------------------------------------- a plain folder, no git --
 P="$WORK/proj"
@@ -87,11 +92,12 @@ if grep -q '"git": false' "$(record demo)"; then pass 'git is false without a .g
 if grep -q '"project": "'"$P"'"' "$(record demo)"; then pass 'the project path is recorded'; else fail 'project path missing'; fi
 # The herdr space id is recorded because `tab.new` needs it: a worker is a tab inside this space.
 if grep -q '"id": "sp1"' "$(record demo)"; then pass "herdr's space id is recorded"; else fail 'the record has no herdr id' "$(cat "$(record demo)")"; fi
-if [ -f "$P/AGENTS.md" ]; then pass 'AGENTS.md is created in the project'; else fail 'AGENTS.md was not created'; fi
-if [ "$(grep -c 'pi-space:begin' "$P/AGENTS.md")" = 1 ]; then pass 'exactly one rules block'; else fail 'the rules block is not exactly one'; fi
-if grep -q 'This space is demo' "$P/AGENTS.md"; then pass 'the block names the space'; else fail 'the block does not name the space'; fi
-if grep -qF "$P" "$P/AGENTS.md"; then pass 'the block names the project'; else fail 'the block does not name the project'; fi
-if [ "$(wc -l <"$P/AGENTS.md")" -lt 40 ]; then pass 'the rules stay under 40 lines'; else fail 'the rules block is 40 lines or more'; fi
+if [ -e "$P/AGENTS.md" ]; then fail 'space new wrote an AGENTS.md into the project'; else pass 'the project gets no AGENTS.md'; fi
+if [ -f "$(rulesfile demo)" ]; then pass 'the rules are at state/spaces/demo/space-rules.md'; else fail 'no rules file in the state'; fi
+if grep -q 'This space is demo' "$(rulesfile demo)"; then pass 'the rules name the space'; else fail 'the rules do not name the space'; fi
+if grep -qF "$P" "$(rulesfile demo)"; then pass 'the rules name the project'; else fail 'the rules do not name the project'; fi
+if grep -q 'pi-space:begin' "$(rulesfile demo)"; then fail 'the rules file still carries a replace-in-place marker'; else pass 'the rules file has no pi-space marker'; fi
+if [ "$(wc -l <"$(rulesfile demo)")" -lt 40 ]; then pass 'the rules stay under 40 lines'; else fail 'the rules are 40 lines or more'; fi
 case $OUT in
 *"bin/delegate spawn"*) pass 'the next line names delegate spawn' ;;
 *) fail 'the next line does not name delegate spawn' "$OUT" ;;
@@ -155,37 +161,75 @@ case $OUT in
 *gitdemo*git*) pass 'list shows it as git' ;;
 *) fail 'list does not show it as git' "$OUT" ;;
 esac
-if grep -qi 'one worker at a time' "$G/AGENTS.md"; then pass 'the rules say one worker at a time'; else fail 'the rules do not say one worker at a time'; fi
-if grep -qF -- "--cwd $G" "$G/AGENTS.md"; then pass 'the rules name the spawn command for this project'; else fail 'the rules do not name the spawn command'; fi
+if grep -qi 'one worker at a time' "$(rulesfile gitdemo)"; then pass 'the rules say one worker at a time'; else fail 'the rules do not say one worker at a time' "$(cat "$(rulesfile gitdemo)" 2>/dev/null)"; fi
+if grep -qF -- "--cwd $G" "$(rulesfile gitdemo)"; then pass 'the rules name the spawn command for this project'; else fail 'the rules do not name the spawn command' "$(cat "$(rulesfile gitdemo)" 2>/dev/null)"; fi
 
 new_case '--no-git on a git project'
 run "$SPACE" new --name nogit --project "$G" --no-git
 if [ "$RC" -eq 0 ]; then pass 'the space is made'; else fail 'space new failed' "$OUT"; fi
 if grep -q '"git": false' "$(record nogit)"; then pass 'git is false anyway'; else fail '--no-git did not win'; fi
+# A second space on the same project: a rules file of its own, and still nothing in the folder.
+if [ -f "$(rulesfile nogit)" ] && grep -q 'This space is nogit' "$(rulesfile nogit)"; then pass 'the second space renders its own rules'; else fail 'the second space has no rules file' "$(cat "$(rulesfile nogit)" 2>/dev/null)"; fi
+if [ -e "$G/AGENTS.md" ]; then fail 'the second space new wrote into the project'; else pass 'the project still has no AGENTS.md'; fi
 
-# --------------------------------------------------- the rules block is edited in place --
-new_case 'a project that already has an AGENTS.md'
+# -------------------------------------------- the project is never written into --
+new_case "a project that already has its own AGENTS.md"
 E="$WORK/existing"
 project "$E"
 printf '# House rules\n\nkeep me\n' >"$E/AGENTS.md"
+E_BEFORE=$(cksum <"$E/AGENTS.md")
 run "$SPACE" new --name existing --project "$E"
 if [ "$RC" -eq 0 ]; then pass 'the space is made'; else fail 'space new failed' "$OUT"; fi
-if head -n 3 "$E/AGENTS.md" | grep -q 'keep me'; then pass 'the existing content survives, first'; else fail 'the existing content moved or went missing'; fi
-if grep -q 'pi-space:begin' "$E/AGENTS.md"; then pass 'the block is appended'; else fail 'the block is missing'; fi
+if [ "$(cksum <"$E/AGENTS.md")" = "$E_BEFORE" ]; then pass 'the project AGENTS.md is byte-identical, before and after'; else fail 'space new changed the project AGENTS.md' "$(cat "$E/AGENTS.md")"; fi
+if grep -q 'pi-space:begin' "$E/AGENTS.md"; then fail 'a rules block was appended to the project'; else pass 'no block in the project file'; fi
+if grep -q 'This space is existing' "$(rulesfile existing)"; then pass 'the rules went to the space folder instead'; else fail 'the rules went nowhere'; fi
 
-new_case 'the block is replaced, never duplicated'
-BEFORE_N=$(grep -c 'pi-space:begin' "$E/AGENTS.md")
+new_case 'rendering twice replaces, never duplicates or blanks'
 (
 	# shellcheck source=/dev/null
 	. "$ROOT/bin/space-lib.sh"
-	space_rules_write second-name "$E"
-	space_rules_write third-name "$E"
+	space_rules_write second-name "$WORK/existing"
 )
-AFTER_N=$(grep -c 'pi-space:begin' "$E/AGENTS.md")
-if [ "$BEFORE_N" = 1 ] && [ "$AFTER_N" = 1 ]; then pass 'still exactly one block'; else fail "blocks: $BEFORE_N then $AFTER_N"; fi
-if grep -q 'This space is third-name' "$E/AGENTS.md"; then pass 'the block carries the newest name'; else fail 'the block was not replaced'; fi
-if head -n 3 "$E/AGENTS.md" | grep -q 'keep me'; then pass 'the surrounding content still survives'; else fail 'the surrounding content was damaged'; fi
-if grep -q 'second-name' "$E/AGENTS.md"; then fail 'the old block is still in the file'; else pass 'the old block is gone'; fi
+SECOND=$(cksum <"$(rulesfile second-name)")
+(
+	# shellcheck source=/dev/null
+	. "$ROOT/bin/space-lib.sh"
+	space_rules_write second-name "$WORK/existing"
+)
+if [ "$(cksum <"$(rulesfile second-name)")" = "$SECOND" ]; then pass 'the second render is byte-identical'; else fail 'the second render changed the file'; fi
+if [ -s "$(rulesfile second-name)" ] && grep -q 'This space is second-name' "$(rulesfile second-name)"; then pass 'the file is not blanked and names the slug'; else fail 'the file is blank or misnamed' "$(cat "$(rulesfile second-name)")"; fi
+if [ "$(grep -c 'This space is' "$(rulesfile second-name)")" = 1 ]; then pass 'exactly one copy of the rules'; else fail 'the rules were appended' "$(cat "$(rulesfile second-name)")"; fi
+(
+	# shellcheck source=/dev/null
+	. "$ROOT/bin/space-lib.sh"
+	space_rules_write second-name "$WORK/elsewhere"
+)
+if grep -qF "$WORK/elsewhere" "$(rulesfile second-name)" && ! grep -qF "$WORK/existing" "$(rulesfile second-name)"; then pass 'a re-render carries the project path it was given'; else fail 'the old project path survived the re-render'; fi
+
+new_case 'bin/space rules prints the file, by slug and by folder'
+run "$SPACE" rules demo
+if [ "$RC" -eq 0 ] && [ "$OUT" = "$(cat "$(rulesfile demo)")" ]; then pass 'the slug prints the file'; else fail 'space rules <slug> is not the file' "$OUT"; fi
+cd "$P" || exit 1
+run "$SPACE" rules
+cd "$WORK" || exit 1
+if [ "$RC" -eq 0 ] && [ "$OUT" = "$(cat "$(rulesfile demo)")" ]; then pass 'with no slug it answers for the folder it runs in'; else fail 'space rules did not resolve the folder' "$OUT"; fi
+run "$SPACE" rules no-such-space
+if [ "$RC" -ne 0 ]; then pass 'an unknown slug is refused'; else fail 'space rules invented a space'; fi
+cd "$WORK" || exit 1
+run "$SPACE" rules
+if [ "$RC" -ne 0 ]; then pass 'a folder in no space is refused, not answered with the rules of some other project'; else fail 'space rules answered outside every space' "$OUT"; fi
+
+new_case 'space move re-renders the rules for the new folder'
+MV1="$WORK/move-from"
+MV2="$WORK/move-to"
+project "$MV1"
+project "$MV2"
+run "$SPACE" new --name movedemo --project "$MV1"
+if grep -qF "$MV1" "$(rulesfile movedemo)"; then pass 'a new space names the folder it was made on'; else fail 'the rules do not name the first folder' "$(cat "$(rulesfile movedemo)" 2>/dev/null)"; fi
+run "$SPACE" move movedemo --project "$MV2"
+if [ "$RC" -eq 0 ]; then pass 'the move succeeds'; else fail 'the move failed' "$OUT"; fi
+if grep -qF "$MV2" "$(rulesfile movedemo)"; then pass 'the rules name the new project'; else fail 'the rules still name the old project' "$(cat "$(rulesfile movedemo)")"; fi
+if grep -qF "$MV1" "$(rulesfile movedemo)"; then fail 'the old project path is still in the rules'; else pass 'the old path is gone'; fi
 
 # ------------------------------------------------------------------ clone --
 new_case '--clone from a local repository'
@@ -311,7 +355,9 @@ else
 	pass 'forget drops it from the list'
 fi
 if grep -q 'space.close' "$HERDR_LOG"; then fail 'forget closed the herdr space'; else pass 'forget leaves the herdr space open'; fi
-if [ -d "$P" ] && [ -f "$P/AGENTS.md" ]; then pass 'the folder and its rules stay'; else fail 'forget touched the project'; fi
+# The rules are the record's rider: forget drops both, and the project folder is untouched either way.
+if [ -e "$(rulesfile demo)" ]; then fail 'forget left the rules file behind'; else pass 'forget drops the rules file with the record'; fi
+if [ -d "$P" ] && [ ! -e "$P/AGENTS.md" ]; then pass 'the folder is untouched and holds no rules'; else fail 'forget touched the project'; fi
 
 new_case 'forget a space that is not there'
 run "$SPACE" forget never-was --yes

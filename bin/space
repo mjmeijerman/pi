@@ -31,9 +31,12 @@
 # `bin/delegate` reads the space from the directory it is run in, and refuses in a folder no
 # space claims — creating one here is the fix that refusal names.
 #
-# The project's AGENTS.md gets one block between two markers (agent/space-rules.md): one project
-# per space, another project's work is answered with the command to run in its space, one worker
-# at a time, merged before the next. Replacing means a re-run never grows a second copy.
+# A space's own rules are `state/spaces/<slug>/space-rules.md`, rendered from agent/space-rules.md:
+# one project per space, another project's work is answered with the command to run in its space,
+# one worker at a time, merged before the next. Nothing is written into the project — the block that
+# used to be appended to `<project>/AGENTS.md` wrote harness rules into a repository, and two
+# projects lost their own rules to it. `agent/extensions/space-rules.ts` puts the file in the system
+# prompt at every start, and `bin/space rules` prints it.
 #
 # `max_open_prs` is how many of the space's pull requests may be open at once: an integer of 1 or
 # more, or `unbounded`. Absent means 1, which is the merged-before-the-next rule every record was
@@ -95,6 +98,7 @@ usage: bin/space new [<slug>] [--project PATH | --here | --clone URL] [--kind ha
        bin/space policy <slug> [--max-open-prs <n|unbounded>] [--json]
        bin/space move <slug> --project PATH [--json]
        bin/space forget <slug> [--yes]
+       bin/space rules [<slug>]
        bin/space tab forget <slug> <name> [--json]
        bin/space tab list <slug> [--json]
 
@@ -102,6 +106,8 @@ bin/space policy prints a space's max_open_prs (1 (default) when the record has 
 integer of 1 or more, or unbounded) and, with --max-open-prs, writes that field and nothing
 else. bin/space forget asks for the space's name typed back before it drops the record; --yes
 answers it up front for a script and prints the same explanation to stderr.
+bin/space rules prints the space's own rules file (state/spaces/<slug>/space-rules.md); the
+slug defaults to the space the current folder belongs to.
 bin/space tab forget removes one entry from the record's tabs list, which is what bin/guard
 rebuilds a space from: a tab closed there stays closed. It edits the record and never talks to
 herdr, refuses the Boss tab (bin/space forget <slug> is the way to drop a whole space), refuses a
@@ -357,8 +363,8 @@ cmd_new() {
 	' "$(space_record "$name")"
 
 	if ! space_rules_write "$name" "$project"; then
-		printf '%s: warning: %s was created, but %s holds no rules block (%s is missing)\n' \
-			"$prog" "$name" "$project/AGENTS.md" "$SPACE_RULES_TEMPLATE" >&2
+		printf '%s: warning: %s was created, but its rules file %s could not be written (%s is missing)\n' \
+			"$prog" "$name" "$(space_rules_file "$name")" "$SPACE_RULES_TEMPLATE" >&2
 	fi
 
 	say "space: $name on $project (${tabname} tab opened)"
@@ -488,6 +494,29 @@ cmd_show() {
 	fi
 	printf 'specs: %s\n' "$(space_specs "$slug")"
 	printf 'reports: %s\n' "$(space_reports "$slug")"
+	printf 'rules: %s\n' "$(space_rules_file "$slug")"
+}
+
+# cmd_rules — the rules this space runs under, one command away.
+#
+# They used to be a block in the project's AGENTS.md, which is where a person read them; now that
+# the file belongs to the space, this is the way to read it. The slug defaults to the space the
+# current folder belongs to, so `bin/space rules` inside a project answers without naming one. A
+# record made before the file existed is rendered here on demand, so an old space is never blank.
+cmd_rules() {
+	local slug=${1:-} file
+	if [ -z "$slug" ]; then
+		slug=$(space_resolve "$PWD")
+		[ -n "$slug" ] ||
+			die "this folder ($PWD) is in no space — bin/space rules <slug>, or bin/space list"
+	fi
+	space_exists "$slug" || die "no such space: $slug — bin/space list"
+	file=$(space_rules_file "$slug")
+	if [ ! -f "$file" ]; then
+		space_rules_write "$slug" "$(space_field "$slug" project)" ||
+			die "no rules at $file, and ${SPACE_RULES_TEMPLATE:-the template} is missing — nothing to render"
+	fi
+	cat "$file"
 }
 
 # cmd_policy — `max_open_prs`, read and written in one place.
@@ -627,6 +656,11 @@ cmd_move() {
 		else delete r.remote;
 		fs.writeFileSync(file, JSON.stringify(r, null, 2) + "\n");
 	' "$(space_record "$slug")" || die "could not rewrite $(space_record "$slug") — nothing changed"
+	# The rules name the project, so a move re-renders them. A missing template is a warning and not
+	# a refusal: the record has already moved, and the file then still names the folder it left.
+	space_rules_write "$slug" "$project" ||
+		printf '%s: warning: %s moved, but %s was not re-rendered (%s is missing)\n' \
+			"$prog" "$slug" "$(space_rules_file "$slug")" "$SPACE_RULES_TEMPLATE" >&2
 	if [ "$json" = 1 ]; then
 		cat "$(space_record "$slug")"
 		return 0
@@ -697,7 +731,8 @@ cmd_forget() {
 	project=$(space_field "$slug" project)
 	[ -n "$project" ] || project="(no project folder recorded)"
 	explanation="$slug is a durable space: $project
-  dropped: its record ($(space_record "$slug")), its tabs, and the guard reopening it at login
+  dropped: its record ($(space_record "$slug")), its rules ($(space_rules_file "$slug")), its tabs,
+           and the guard reopening it at login
   kept:    reports/, specs/, delegations.json and cache/ in $(space_dir "$slug") on this disk"
 	printf '%s\n' "$explanation" >&2
 	if [ "$yes" = 0 ]; then
@@ -714,7 +749,9 @@ cmd_forget() {
 	# The record is dropped; the space itself is not closed, and the folder it was is said out
 	# loud rather than deleted. Forgetting is about the list, not about the person's work.
 	rm -f "$(space_record "$slug")"
-	say "forgot $slug: dropped $(space_record "$slug") (its herdr space is still open, and $(space_dir "$slug") is still on disk)"
+	# The rules are the record's rider: rendered from it, naming it, useless without it.
+	rm -f "$(space_rules_file "$slug")"
+	say "forgot $slug: dropped $(space_record "$slug") and $(space_rules_file "$slug") (its herdr space is still open, and $(space_dir "$slug") is still on disk)"
 }
 
 # cmd_tab — one tab of a space's record: the list, and the verb that removes an entry.
@@ -844,6 +881,7 @@ show) shift; cmd_show "$@" ;;
 policy) shift; cmd_policy "$@" ;;
 move) shift; cmd_move "$@" ;;
 forget) shift; cmd_forget "$@" ;;
+rules) shift; cmd_rules "$@" ;;
 tab) shift; cmd_tab "$@" ;;
 -h | --help | help) usage ;;
 *) usage ;;
