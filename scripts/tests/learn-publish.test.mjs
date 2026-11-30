@@ -34,7 +34,7 @@ const GIT_ENV = {
 let caseId = 0;
 
 /**
- * A repo with one commit on trunk and one branch `learn/test-slug`, plus stubs.
+ * A repo with one commit on main and one branch `learn/test-slug`, plus stubs.
  *
  * `prState` decides what the stub `gh` answers:
  *   "always"      — a PR exists before anything runs
@@ -54,7 +54,7 @@ function fixture(prState) {
 		assert.equal(r.status, 0, `git ${args.join(" ")}: ${r.stderr}`);
 		return r.stdout;
 	};
-	git("init", "-q", "-b", "trunk", ".");
+	git("init", "-q", "-b", "main", ".");
 	git("remote", "add", "origin", "git@github.com:example/pi.git");
 	writeFileSync(join(dir, "README.md"), "fixture\n");
 	git("add", "-A");
@@ -64,7 +64,7 @@ function fixture(prState) {
 	git("add", "-A");
 	git("commit", "-q", "-m", "fix: the thing");
 	const sha = git("rev-parse", "--short=12", "HEAD").trim();
-	git("checkout", "-q", "trunk");
+	git("checkout", "-q", "main");
 
 	const marker = join(dir, "spawned-marker");
 
@@ -359,7 +359,7 @@ const PR_BODY = (f) => join(f.dir, "agent", "proposals", "publish", "test-slug-p
 /** The paths the fixture branch changes, as the gate would list them. */
 function pathsFile(f) {
 	const p = join(f.dir, "changed.txt");
-	const diff = spawnSync("git", ["diff", "--name-only", "origin/trunk...learn/test-slug"], {
+	const diff = spawnSync("git", ["diff", "--name-only", "origin/main...learn/test-slug"], {
 		cwd: f.dir,
 		encoding: "utf8",
 	});
@@ -379,14 +379,14 @@ test("the body the spec hands to gh passes the repo's own pr-gate", () => {
 	const proposal = join(f.dir, "agent", "proposals", "p.md");
 	writeFileSync(
 		proposal,
-		"# Publish the fix a dead learner wrote, so the same FAIL stops being re-learned\n\n**Verdict:** change\n**Risk tier:** Medium (`scripts/`)\n**Radar:** blip 11 — the diagnosed failure reaches trunk as a reviewed pull request, checked by the learner's own test\n",
+		"# Publish the fix a dead learner wrote, so the same FAIL stops being re-learned\n\n**Verdict:** change\n**Risk tier:** Medium (`scripts/`)\n**Radar:** blip 11 — the diagnosed failure reaches main as a reviewed pull request, checked by the learner's own test\n",
 	);
 	// A learner's branch moves a script and its test together, and a learner's
-	// checkout has the origin/trunk ref the diff is read against. That pair is
+	// checkout has the origin/main ref the diff is read against. That pair is
 	// exactly what pr-tier asked for a `Test change:` reason on, and what the
 	// old body did not carry.
-	const trunk = spawnSync("git", ["rev-parse", "trunk"], { cwd: f.dir, encoding: "utf8" }).stdout.trim();
-	spawnSync("git", ["update-ref", "refs/remotes/origin/trunk", trunk], { cwd: f.dir, encoding: "utf8" });
+	const main = spawnSync("git", ["rev-parse", "main"], { cwd: f.dir, encoding: "utf8" }).stdout.trim();
+	spawnSync("git", ["update-ref", "refs/remotes/origin/main", main], { cwd: f.dir, encoding: "utf8" });
 	spawnSync("git", ["checkout", "-q", "learn/test-slug"], { cwd: f.dir, env: GIT_ENV, encoding: "utf8" });
 	mkdirSync(join(f.dir, "scripts", "tests"), { recursive: true });
 	writeFileSync(join(f.dir, "scripts", "learn-publish.sh"), "#!/usr/bin/env bash\n# the fix\n");
@@ -401,7 +401,7 @@ test("the body the spec hands to gh passes the repo's own pr-gate", () => {
 		env: GIT_ENV,
 		encoding: "utf8",
 	});
-	spawnSync("git", ["checkout", "-q", "trunk"], { cwd: f.dir, env: GIT_ENV, encoding: "utf8" });
+	spawnSync("git", ["checkout", "-q", "main"], { cwd: f.dir, env: GIT_ENV, encoding: "utf8" });
 	const r = run(f, ["test-slug", "--proposal", proposal]);
 	assert.equal(r.status, 0, r.stderr);
 
@@ -440,15 +440,15 @@ test("a body the gate calls red stops the publication instead of opening a PR", 
 	// pane when the body is red.
 	mkdirSync(join(f.dir, "scripts"), { recursive: true });
 	copyFileSync(join(ROOT, "scripts", "pr-gate.sh"), join(f.dir, "scripts", "pr-gate.sh"));
-	const trunk = spawnSync("git", ["rev-parse", "trunk"], { cwd: f.dir, encoding: "utf8" }).stdout.trim();
-	spawnSync("git", ["update-ref", "refs/remotes/origin/trunk", trunk], { cwd: f.dir, encoding: "utf8" });
+	const main = spawnSync("git", ["rev-parse", "main"], { cwd: f.dir, encoding: "utf8" }).stdout.trim();
+	spawnSync("git", ["update-ref", "refs/remotes/origin/main", main], { cwd: f.dir, encoding: "utf8" });
 	// A harness path in the diff: High is the only tier the gate accepts.
 	spawnSync("git", ["checkout", "-q", "learn/test-slug"], { cwd: f.dir, env: GIT_ENV, encoding: "utf8" });
 	mkdirSync(join(f.dir, "agent", "extensions"), { recursive: true });
 	writeFileSync(join(f.dir, "agent", "extensions", "x.ts"), "// harness\n");
 	spawnSync("git", ["add", "agent/extensions/x.ts"], { cwd: f.dir, env: GIT_ENV, encoding: "utf8" });
 	spawnSync("git", ["commit", "-q", "-m", "feat: harness change"], { cwd: f.dir, env: GIT_ENV, encoding: "utf8" });
-	spawnSync("git", ["checkout", "-q", "trunk"], { cwd: f.dir, env: GIT_ENV, encoding: "utf8" });
+	spawnSync("git", ["checkout", "-q", "main"], { cwd: f.dir, env: GIT_ENV, encoding: "utf8" });
 
 	const proposal = join(f.dir, "agent", "proposals", "p.md");
 	writeFileSync(
@@ -493,14 +493,14 @@ test("a sandboxed caller is refused and told to write the broker's queue file", 
 // handed to a reviewer. The prompt asks for the test; this refuses the publish
 // so the learner pays for it, instead of a second worker after the fact.
 
-/** Commit files onto the fixture's branch, with origin/trunk set so a base exists. */
+/** Commit files onto the fixture's branch, with origin/main set so a base exists. */
 function commitOnBranch(f, files, message = "fix: the thing") {
 	const git = (...args) => {
 		const r = spawnSync("git", args, { cwd: f.dir, env: GIT_ENV, encoding: "utf8" });
 		assert.equal(r.status, 0, `git ${args.join(" ")}: ${r.stderr}`);
 		return r.stdout;
 	};
-	git("update-ref", "refs/remotes/origin/trunk", git("rev-parse", "trunk").trim());
+	git("update-ref", "refs/remotes/origin/main", git("rev-parse", "main").trim());
 	git("checkout", "-q", "learn/test-slug");
 	for (const [path, body] of Object.entries(files)) {
 		mkdirSync(dirname(join(f.dir, path)), { recursive: true });
@@ -508,7 +508,7 @@ function commitOnBranch(f, files, message = "fix: the thing") {
 	}
 	git("add", "--", ...Object.keys(files));
 	git("commit", "-q", "-m", message);
-	git("checkout", "-q", "trunk");
+	git("checkout", "-q", "main");
 }
 
 const PROPOSAL = (extra = "") =>

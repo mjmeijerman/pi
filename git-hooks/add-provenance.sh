@@ -7,7 +7,7 @@
 #
 # Why at commit time: `delegate close` refuses a report whose commit has no
 # Agent-Slug trailer, and that check is correct but late — by then the branch is
-# usually merged, and amending a merged commit means rewriting trunk, which the
+# usually merged, and amending a merged commit means rewriting main, which the
 # harness forbids. The hook sees every message its worker writes, so the trailer
 # is there long before the check could fail.
 #

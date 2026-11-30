@@ -478,7 +478,7 @@ export function proposalAliases(path: string): string[] {
  * One publish hand-off, as a learner may write it.
  *
  * Deliberately small and strict. The slug names the branch (`learn/<slug>`), so a
- * learner cannot ask the broker to publish trunk or someone else's branch. The
+ * learner cannot ask the broker to publish main or someone else's branch. The
  * reason is one line for `runs.jsonl`. `proposal` is optional: the proposal file
  * is what carries the review tier and the mission line, so the prompt asks for
  * it, and the newest proposal is the fallback when it is absent.
@@ -523,7 +523,7 @@ export function parsePublishRequest(raw: string): PublishParse {
 		return { ok: false, why: `slug is not 1-32 of a-z 0-9 - _: ${JSON.stringify(object.slug ?? null)}` };
 	}
 	const branch = typeof object.branch === "string" ? object.branch.trim() : `learn/${slug}`;
-	// The broker publishes the learner's own branch and nothing else: `trunk`, a
+	// The broker publishes the learner's own branch and nothing else: `main`, a
 	// borrowed `learn/…` name, a tag — all refused here, not in the script.
 	if (branch !== `learn/${slug}`) {
 		return { ok: false, why: `branch must be learn/${slug}, not ${JSON.stringify(branch)}` };
@@ -1697,7 +1697,7 @@ export function supersededOut(failures: CiRun[], settled: CiRun[]): { runs: CiRu
  * A run whose failure judged no code: every job that reported a verdict did so
  * without executing a single step.
  *
- * On 2026-11-15 every check on trunk and on nine branches was red within two
+ * On 2026-11-15 every check on main and on nine branches was red within two
  * seconds with zero steps, because GitHub refused to start the jobs
  * ("recent account payments have failed or your spending limit needs to be
  * increased"). The runs still read `conclusion: failure`, so the gate counted

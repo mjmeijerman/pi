@@ -26,7 +26,7 @@ are expected to publish your own branch, and a sandbox cannot reach the host.
   refused here: *that belongs to a project space*.
 - **You publish it yourself:** push `learn/<slug>` and open your own PR with
   `gh pr create`. Say in the body what repeated and what you changed. Do not
-  merge it, and do not touch trunk.
+  merge it, and do not touch main.
 - Still write the proposal file. The PR is how the change lands; the proposal is
   how the next reader learns why.
 
@@ -106,7 +106,7 @@ do not guess.
 
    **Harness** — you run bare, so publish it yourself: `git push -u origin
    learn/<slug>` and `gh pr create --fill`, then one line in the body on what
-   repeated and what you changed. Never merge it and never push trunk. Say the PR
+   repeated and what you changed. Never merge it and never push main. Say the PR
    number in your proposal; that is the evidence it exists.
 
    **Project** — you cannot publish from where you run. The sandbox has no `gh`
@@ -134,7 +134,7 @@ do not guess.
    branch and sha belong in the proposal, and the row is on the host.
 
    If you wrote the wrong thing in the file, the broker records a `publish:
-   "refused"` row with the reason and moves on. It never publishes trunk, and it
+   "refused"` row with the reason and moves on. It never publishes main, and it
    never publishes a branch that is not `learn/<slug>`.
 4. **Close nothing.** Your space is the person's, and a sandboxed learner cannot
    reach `herdr-app` anyway: running `agent-pane.sh close` from here closes the
@@ -228,9 +228,9 @@ and one paragraph naming what would change your mind.
   the reason in the publish queue file; the broker does the rest.
 - **A branch with no PR is an unfinished run.** The broker's `publish` row says
   `failed` when gh answered and there is none, `unverified` when gh could not be
-  asked. Three `learn/*` branches reached trunk's history with zero PRs before
+  asked. Three `learn/*` branches reached main's history with zero PRs before
   2026-11-15: a fix nobody can review is a fix nobody has.
-- **Never merge**, never commit on trunk, never upload onto trunk.
+- **Never merge**, never commit on main, never upload onto main.
 - **No secrets.** Never read or copy `.env*`, keys, tokens, credential files. The
   queue file is already redacted; do not go looking for the raw text.
 - **No new agents** except the one agent space that opens a project learner's PR,

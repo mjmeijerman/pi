@@ -8,7 +8,7 @@
 # status that decides whether the target is red.
 #
 # PR_SCRIPTS_TEST=<path> points the suite at another scripts-test.sh, which is how a new case is
-# proved red on an older one — on trunk there is no such file, so every case here is red by
+# proved red on an older one — on main there is no such file, so every case here is red by
 # construction.
 #
 # Run it directly, or through scripts/ci-offline.sh, which globs scripts/tests/test-*.sh.
@@ -17,7 +17,7 @@ set -uo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 RUNNER="${PR_SCRIPTS_TEST:-$REPO/scripts/scripts-test.sh}"
 [ -f "$RUNNER" ] || {
-	printf 'FATAL: %s is missing (trunk ran the loop inside the Makefile)\n' "$RUNNER" >&2
+	printf 'FATAL: %s is missing (main ran the loop inside the Makefile)\n' "$RUNNER" >&2
 	exit 1
 }
 

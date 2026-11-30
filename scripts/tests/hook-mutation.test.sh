@@ -56,7 +56,7 @@ case_start() {
 	CASE_N=$((CASE_N + 1))
 	CASE=$1
 	REPO="$WORK/case$CASE_N"
-	git init -q -b trunk "$REPO" || {
+	git init -q -b main "$REPO" || {
 		printf 'FATAL: git init failed in %s\n' "$REPO" >&2
 		exit 1
 	}

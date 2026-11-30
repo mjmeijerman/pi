@@ -1408,9 +1408,9 @@ check_review_freshness() {
 #   spec-delta-area    the delta's `Area:` line has to name an area spec that exists.
 #                      A delta amending nothing is the failure worth catching, and what
 #                      the delta *says* stays a review question.
-#   spec-delta-folded  a delta that reached trunk is a merged change, and merging folds
+#   spec-delta-folded  a delta that reached main is a merged change, and merging folds
 #                      the delta into its area spec and deletes the file (README there).
-#                      So a delta still in trunk's tree is an unfolded one.
+#                      So a delta still in main's tree is an unfolded one.
 #
 # The fold itself is a human step on purpose, and the row only makes it unmissable: with one
 # `git rm specs/changes/<file>` done without the paste, the row goes quiet while the area spec
@@ -1418,11 +1418,11 @@ check_review_freshness() {
 # that would bury the body at the end of it. Appending English to English mechanically is how
 # a spec ends up with two paragraphs that disagree, and no check can tell which one is true.
 
-# The ref a delta is measured against, empty when this tree has no trunk to measure against
+# The ref a delta is measured against, empty when this tree has no main to measure against
 # (a checkout with no history at all, or a fixture from the tests).
 spec_trunk_ref() {
 	local ref
-	for ref in trunk origin/trunk main origin/main master origin/master; do
+	for ref in main origin/main master origin/master; do
 		git -C "$ROOT" rev-parse --verify --quiet "$ref^{commit}" >/dev/null 2>&1 || continue
 		printf '%s' "$ref"
 		return 0
@@ -1431,8 +1431,8 @@ spec_trunk_ref() {
 }
 
 check_spec_deltas() {
-	local dir="$ROOT/specs/changes" files=() file rel area spec seen=0 trunk
-	trunk=$(spec_trunk_ref) || trunk=""
+	local dir="$ROOT/specs/changes" files=() file rel area spec seen=0 main
+	main=$(spec_trunk_ref) || main=""
 	shopt -s nullglob
 	files=("$dir"/*.md)
 	shopt -u nullglob
@@ -1464,15 +1464,15 @@ check_spec_deltas() {
 			continue
 		fi
 		verdict spec-delta-area "$rel" 1 "amends $spec"
-		if [ -z "$trunk" ]; then
+		if [ -z "$main" ]; then
 			record WARN spec-delta-folded "$rel" \
-				"no trunk ref to compare with — cannot tell a landed delta from one still on its branch"
-		elif git -C "$ROOT" cat-file -e "$trunk:$rel" 2>/dev/null; then
+				"no main ref to compare with — cannot tell a landed delta from one still on its branch"
+		elif git -C "$ROOT" cat-file -e "$main:$rel" 2>/dev/null; then
 			verdict spec-delta-folded "$rel" 0 \
-				"landed on $trunk and still here — fold its body into $spec and git rm it"
+				"landed on $main and still here — fold its body into $spec and git rm it"
 		else
 			verdict spec-delta-folded "$rel" 1 \
-				"not on $trunk yet — fold into $spec and delete it as part of the merge"
+				"not on $main yet — fold into $spec and delete it as part of the merge"
 		fi
 	done
 	if [ "$seen" -eq 0 ]; then
@@ -1719,21 +1719,21 @@ check_self_learn() {
 
 # -------------------------------------------------- learn branch published --
 # landed_by_patch <branch> — true when every commit the branch adds is already in
-# trunk under another sha, which is what a rebased or cherry-picked publish
+# main under another sha, which is what a rebased or cherry-picked publish
 # produces. The ancestor test below cannot see that: a publish rebases the
-# learner's branch before it pushes, so the same lesson reaches trunk as a new
+# learner's branch before it pushes, so the same lesson reaches main as a new
 # sha and the old ref stops being an ancestor of it. Measured on 2026-11-20:
 # learn/learn-cap (ae827ae, the docs(learn) lesson that landed as f9d3618) read
 # as an unfinished run for three hours and failed harness-check in every checkout
-# that shares this repo's refs — a red on trunk that no branch can fix and no
+# that shares this repo's refs — a red on main that no branch can fix and no
 # worker owns. `git cherry` compares patch-ids, which is the question here ("is
-# this change in trunk?"), while the age, the proposal path and the publish log
-# stay the answer for a commit trunk does not carry. Exit 1 when `git cherry`
-# cannot answer (no trunk ref, an old git): an unanswerable question is judged
+# this change in main?"), while the age, the proposal path and the publish log
+# stay the answer for a commit main does not carry. Exit 1 when `git cherry`
+# cannot answer (no main ref, an old git): an unanswerable question is judged
 # the old way, never as a pass.
 landed_by_patch() {
 	local branch=$1 out
-	out=$(git -C "$ROOT" cherry trunk "refs/heads/$branch" 2>/dev/null) || return 1
+	out=$(git -C "$ROOT" cherry main "refs/heads/$branch" 2>/dev/null) || return 1
 	[ -n "$out" ] || return 1
 	! printf '%s\n' "$out" | grep -q '^+'
 }
@@ -1759,8 +1759,8 @@ check_learn_branch_published() {
 	while IFS= read -r branch; do
 		[ -n "$branch" ] || continue
 		seen=$((seen + 1))
-		# Already trunk's history: the lesson landed, the leftover branch is litter.
-		git -C "$ROOT" merge-base --is-ancestor "refs/heads/$branch" trunk 2>/dev/null && continue
+		# Already main's history: the lesson landed, the leftover branch is litter.
+		git -C "$ROOT" merge-base --is-ancestor "refs/heads/$branch" main 2>/dev/null && continue
 		# Landed under another sha (a rebase before the push): the same lesson, so the
 		# same verdict — landed, and the leftover ref is litter.
 		landed_by_patch "$branch" && continue

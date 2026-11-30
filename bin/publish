@@ -26,7 +26,7 @@ fi
 # and the boss's next step after that is this one, so removing the entry would otherwise make the
 # report unpublishable exactly when it is due. For such a slug the repo is `--cwd DIR` (default:
 # the git repository containing the current directory) and the branch is found there by its
-# `Agent-Slug: <slug>` trailer — the same one-match rule as a recorded trunk branch. The report is
+# `Agent-Slug: <slug>` trailer — the same one-match rule as a recorded main branch. The report is
 # still reports/<slug>.md in the space, so the tier and evidence checks never depend on the
 # delegation entry existing.
 #
@@ -68,7 +68,7 @@ fi
 # publish before anything leaves the machine; then the branch's existing pull requests, asked once
 # across all states, so a branch that is already merged or already open never becomes a second PR;
 # then the branch is pushed to origin, the remote head is read back and has to be the commit that
-# was just pushed, and the PR is opened against trunk.
+# was just pushed, and the PR is opened against main.
 #
 # An OPEN PR for the branch is the destination, not a stop sign. A second worker on a branch that
 # already has one used to be stranded here: the guard stopped before the push, the new commit sat
@@ -76,7 +76,7 @@ fi
 # described the first worker (mjmeijerman/pi#183, where the body kept the first worker's
 # `Review tier: Medium` over a `sandbox/` diff). So an open PR gets the push and a body refresh
 # from this worker's report, and the line it prints says what happened — `updated #N (pushed <sha>,
-# body from reports/<slug>.md)` — never `published`. A merged PR with no work outside trunk, or one
+# body from reports/<slug>.md)` — never `published`. A merged PR with no work outside main, or one
 # the guard cannot read, keeps the old answer: it prints what origin holds for the branch and
 # refuses when that is not the branch, because nothing was pushed there and a URL on its own would
 # read as a publish.
@@ -105,8 +105,8 @@ fi
 # older report still publishes exactly as it did.
 #
 # The branch: the gate reads the changed files from the checkout it runs in, and most publishes are
-# from a tree that is not on the branch — the boss's tree sits on trunk while the worker committed
-# in its own worktree, so a gate diffing the checkout alone sees trunk against trunk and answers
+# from a tree that is not on the branch — the boss's tree sits on main while the worker committed
+# in its own worktree, so a gate diffing the checkout alone sees main against main and answers
 # `unverifiable: no changed files`, refusing every publish. So the branch is named to the gate when
 # the checkout is not on it: `make pr-check BRANCH=<branch>`, or `scripts/pr-gate.sh --body
 # <file> --branch <branch>`. Whether the target takes it is detected once, before it is called: a
@@ -116,11 +116,11 @@ fi
 # called exactly as before, so a gate that would choke on it keeps working. Naming the branch is
 # another way to see the diff, never a way to skip it: an empty diff still refuses.
 #
-# What it never does: merge, push trunk, force-push without proof, or touch the worker's files.
+# What it never does: merge, push main, force-push without proof, or touch the worker's files.
 # Pushing a branch is not landing it — the merge stays the person's.
 #
 # A rewritten branch is the shape the `behind` check creates: preflight tells a worker to rebase onto
-# origin/trunk, the rebase gives every commit a new sha, and origin still holds the branch's old tip.
+# origin/main, the rebase gives every commit a new sha, and origin still holds the branch's old tip.
 # A plain push then fails `non-fast-forward` and the work is stranded behind a command that refuses
 # to move (mjmeijerman/pi#69: rebased, 5/5 preflight green, publish refused, a person force-pushed by
 # hand). So a push git rejects `non-fast-forward` is decided rather than reported, and the decision
@@ -132,7 +132,7 @@ fi
 # branch has a commit with the same subject). Anything else is a refusal that names the commits a
 # push would delete. Neither `--force` nor a blanket `--force-with-lease` is ever passed.
 #
-# Trunk is read the way `delegate close` reads it: origin's HEAD, else origin/trunk|main|master.
+# Main is read the way `delegate close` reads it: origin's HEAD, else origin/main|master.
 # A tree with none of those falls back to `main` with a printed note, so a fresh clone with no
 # fetched refs still publishes instead of guessing silently.
 set -euo pipefail
@@ -264,33 +264,33 @@ own_tip() {
 	return 1
 }
 
-# have_ref <cwd> <ref> — does this repo know that ref? A tree that never fetched trunk still has
+# have_ref <cwd> <ref> — does this repo know that ref? A tree that never fetched main still has
 # to publish, so a missing ref means "ask the other way", never a refusal on its own.
 have_ref() {
 	git -C "$1" rev-parse --verify --quiet "$2" >/dev/null 2>&1
 }
 
-# rebase_base <cwd> <local> <remote> — this branch's merge-base with trunk: the base a rebase rebuilt
-# the branch on. Origin's trunk is the answer when it is fetched; a tree without it falls back to the
-# merge-base with the remote tip, which is the same commit for a branch rebased onto that trunk.
+# rebase_base <cwd> <local> <remote> — this branch's merge-base with main: the base a rebase rebuilt
+# the branch on. Origin's main is the answer when it is fetched; a tree without it falls back to the
+# merge-base with the remote tip, which is the same commit for a branch rebased onto that main.
 rebase_base() {
 	local cwd=$1 local_sha=$2 remote_sha=$3 base=""
-	if [ -n "$trunk" ] && have_ref "$cwd" "refs/remotes/origin/$trunk"; then
-		base=$(git -C "$cwd" merge-base "$local_sha" "refs/remotes/origin/$trunk" 2>/dev/null || true)
+	if [ -n "$main" ] && have_ref "$cwd" "refs/remotes/origin/$main"; then
+		base=$(git -C "$cwd" merge-base "$local_sha" "refs/remotes/origin/$main" 2>/dev/null || true)
 	fi
 	[ -n "$base" ] || base=$(git -C "$cwd" merge-base "$local_sha" "$remote_sha" 2>/dev/null || true)
 	printf '%s' "$base"
 }
 
 # on_own_base <cwd> <base> <sha> — is <sha> part of this branch's own divergence, built on this
-# branch's base, rather than trunk's work or a commit from somewhere else? That is the difference
+# branch's base, rather than main's work or a commit from somewhere else? That is the difference
 # between "the commit I rewrote" and "a commit that happens to read the same".
 on_own_base() {
 	local cwd=$1 base=$2 sha=$3
 	[ -n "$base" ] || return 1
 	git -C "$cwd" merge-base --is-ancestor "$base" "$sha" 2>/dev/null || return 1
-	if [ -n "$trunk" ] && have_ref "$cwd" "refs/remotes/origin/$trunk"; then
-		if git -C "$cwd" merge-base --is-ancestor "$sha" "refs/remotes/origin/$trunk" 2>/dev/null; then
+	if [ -n "$main" ] && have_ref "$cwd" "refs/remotes/origin/$main"; then
+		if git -C "$cwd" merge-base --is-ancestor "$sha" "refs/remotes/origin/$main" 2>/dev/null; then
 			return 1
 		fi
 	fi
@@ -304,9 +304,9 @@ on_own_base() {
 #     under another sha, which is a clean rebase or amend;
 #   * subject + author + base, the second path — a rebase that resolved a conflict changes the patch,
 #     so its patch-id cannot match and `git cherry` says `+` (mjmeijerman/pi#69: rebasing onto a
-#     moved trunk resolved a conflict, and the publish then refused its own rewrite forever). The
+#     moved main resolved a conflict, and the publish then refused its own rewrite forever). The
 #     local commit with the same subject and the same author, on this branch and above this branch's
-#     merge-base with trunk, is that commit rewritten; nothing else can produce it.
+#     merge-base with main, is that commit rewritten; nothing else can produce it.
 #
 # A merge commit on the remote tip is nobody's rewrite — a rebase does not create one — and a commit
 # whose subject or author appears nowhere locally is work a push would delete. Both refuse, and
@@ -367,7 +367,7 @@ forced $branch: rewrote ${sha:0:7} → ${won:0:7} \"$subject\" (subject+author m
 # rejection means one of two things, and only these proofs tell them apart:
 #
 #   * this tree rewrote the branch — the shape `bin/preflight`'s `behind` check creates when it asks
-#     for `git rebase origin/trunk`: every local commit is new, origin still holds the old tip
+#     for `git rebase origin/main`: every local commit is new, origin still holds the old tip
 #     (mjmeijerman/pi#69: rebased, 5/5 preflight green, publish refused, a person force-pushed by
 #     hand). The retry is `--force-with-lease=<branch>:<origin's sha>`, never a bare force;
 #   * somebody else pushed a commit this branch does not carry, and a force would delete it.
@@ -445,7 +445,7 @@ stopped_unpushed() {
 usage() {
 	printf 'usage: %s <slug> [--cwd DIR] [--space SLUG] [--body-out FILE]\n' "$prog"
 	printf '  --body-out FILE: write the body this publish would send and stop — no body gate, no push. bin/preflight gates that file.\n' 
-	printf '  body gate: make pr-check BODY=<report body> [BRANCH=<worker branch>] — BRANCH is passed only when a dry run shows the recipe expands it, because a gate that diffs a named branch cannot verify a checkout sitting on trunk otherwise.\n'
+	printf '  body gate: make pr-check BODY=<report body> [BRANCH=<worker branch>] — BRANCH is passed only when a dry run shows the recipe expands it, because a gate that diffs a named branch cannot verify a checkout sitting on main otherwise.\n'
 	printf '  duplicate guard: gh pr list --state all for the branch before anything is pushed — an open PR gets the push and its body refreshed from the report, an already-merged one stops the publish, closed is named.\n'
 }
 slug=""
@@ -597,17 +597,17 @@ if [ -z "$no_entry" ] && [ -z "$branch" ]; then
 	die "state/delegations.json records no branch for this worker (branch '$branch')"
 fi
 
-trunk=$(fresh_trunk_branch "$cwd")
-if [ -z "$trunk" ]; then
-	trunk=main
-	note "no origin/HEAD, origin/trunk, origin/main or origin/master in $cwd; publishing against main"
+main=$(fresh_trunk_branch "$cwd")
+if [ -z "$main" ]; then
+	main=main
+	note "no origin/HEAD, origin/main or origin/master in $cwd; publishing against main"
 fi
 # The recorded branch is the boss checkout's branch, and a worker cuts its own: delegations.json
-# therefore says `trunk`/`main` for most workers. A trunk branch is never published, so the
+# therefore says `main`/`master` for most workers. A main branch is never published, so the
 # branch is looked up by the thing that identifies it — a commit carrying `Agent-Slug: <slug>`.
 # One match is the worker's branch; none or several are refused rather than guessed.
 # A slug with no delegation entry has no recorded branch to fall back on, so the lookup does not
-# wait for a trunk value here: the trailer is the only thing that identifies its branch.
+# wait for a main value here: the trailer is the only thing that identifies its branch.
 lookup=""
 recorded=$branch
 trailer_found=""
@@ -615,7 +615,7 @@ if [ -n "$no_entry" ]; then
 	lookup=1
 else
 	case $branch in
-	"$trunk" | trunk | main | master) lookup=1 ;;
+	"$main" | main | master) lookup=1 ;;
 	*)
 		# A recorded branch that is not in this tree is not a reason to refuse: the worker's commit
 		# may have been moved onto a sibling branch (that is what a rebase onto another base leaves
@@ -631,7 +631,7 @@ fi
 if [ -n "$lookup" ]; then
 	found=""
 	for candidate in $(git -C "$cwd" for-each-ref --format='%(refname:short)' refs/heads/); do
-		if git -C "$cwd" log --format=%B "refs/remotes/origin/$trunk..$candidate" 2>/dev/null |
+		if git -C "$cwd" log --format=%B "refs/remotes/origin/$main..$candidate" 2>/dev/null |
 			grep -qE "^Agent-Slug:[[:space:]]*${slug}[[:space:]]*$"; then
 			found="$found$candidate"$'\n'
 		fi
@@ -650,16 +650,16 @@ if [ -n "$lookup" ]; then
 	0)
 		# A worker with no branch is not necessarily a worker that did nothing. prune-refs deletes a
 		# branch whose pull request merged, and a close deletes the delegation entry, so the second
-		# `delegate finish` on a merged worker finds neither — only the report, and trunk itself. The
+		# `delegate finish` on a merged worker finds neither — only the report, and main itself. The
 		# report's own `Commit:` line is then the only thing naming the work, and when that change is
-		# already in origin/<trunk> the question is answered: there is nothing left to publish. The
+		# already in origin/<main> the question is answered: there is nothing left to publish. The
 		# verdict is commit_in_trunk's, the same one the merged-PR guard above trusts, so this cannot
 		# call a commit landed that the close would refuse — and it needs no `gh`, so an offline tree
 		# still answers it.
 		worker_sha=$(report_commit_sha "$report")
-		if [ -n "$worker_sha" ] && commit_in_trunk "$cwd" "$trunk" "$worker_sha" >/dev/null; then
+		if [ -n "$worker_sha" ] && commit_in_trunk "$cwd" "$main" "$worker_sha" >/dev/null; then
 			note "no local branch in $cwd carries 'Agent-Slug: $slug' any more; prune-refs deletes a merged worker's branch and a close drops its delegation entry"
-			note "$report names commit $worker_sha, and that change is already in origin/$trunk — nothing to publish"
+			note "$report names commit $worker_sha, and that change is already in origin/$main — nothing to publish"
 			exit 0
 		fi
 		die "$(if [ -n "$no_entry" ]; then printf 'no branch in %s carries' "$cwd"; else printf 'state/delegations.json names %s for %s, and no branch in %s carries' "$recorded" "$slug" "$cwd"; fi) a commit with 'Agent-Slug: $slug', so nothing ties this worker to a branch — nothing was pushed. Local branches: $(git -C "$cwd" for-each-ref --format='%(refname:short)' refs/heads/ | tr '\n' ' ')"
@@ -684,7 +684,7 @@ fi
 if [ -z "$no_entry" ] && [ -n "$recorded" ] && [ "$branch" != "$recorded" ] && [ -z "$trailer_found" ]; then
 	die "state/delegations.json names $recorded for $slug, and $branch is not it and carries no commit with 'Agent-Slug: $slug', so $branch is not this worker's branch — nothing was pushed"
 fi
-slugs=$(git -C "$cwd" log --format=%B "refs/remotes/origin/$trunk..$branch" 2>/dev/null || true)
+slugs=$(git -C "$cwd" log --format=%B "refs/remotes/origin/$main..$branch" 2>/dev/null || true)
 if [ -z "$slugs" ]; then
 	slugs=$(git -C "$cwd" log --format=%B "$branch" -n 50 2>/dev/null || true)
 fi
@@ -808,22 +808,22 @@ if ! run_body_gate "$cwd" "$branch" "$body"; then
 	die "the body gate (${BODY_GATE:-make pr-check}) failed, so nothing was pushed"
 fi
 
-# How many of the branch's commits are not already in trunk. The answer is `commit_in_trunk`'s, per
+# How many of the branch's commits are not already in main. The answer is `commit_in_trunk`'s, per
 # commit — the one implementation of that question, shared with `delegate close`'s merged check,
 # which used to answer it separately and disagree. It is ancestry first, then `git cherry`, which
 # marks a commit `-` when its patch is already upstream under another sha. That second half is not
 # decoration — this repo squash-merges, so a merged branch's own commit is never an ancestor of
-# trunk and a plain commit count reads every merged branch as new work. `unknown` when git cannot
+# main and a plain commit count reads every merged branch as new work. `unknown` when git cannot
 # say, and the caller then publishes exactly as it did before.
-new_commits() { # <cwd> <trunk> <branch>
-	local cwd=$1 trunk=$2 branch=$3 sha n=0 set verdict
-	set=$(git -C "$cwd" rev-list "refs/remotes/origin/$trunk..$branch" 2>/dev/null) || {
+new_commits() { # <cwd> <main> <branch>
+	local cwd=$1 main=$2 branch=$3 sha n=0 set verdict
+	set=$(git -C "$cwd" rev-list "refs/remotes/origin/$main..$branch" 2>/dev/null) || {
 		printf 'unknown'
 		return 0
 	}
 	while read -r sha; do
 		[ -n "$sha" ] || continue
-		if verdict=$(commit_in_trunk "$cwd" "$trunk" "$sha"); then
+		if verdict=$(commit_in_trunk "$cwd" "$main" "$sha"); then
 			continue
 		fi
 		case $verdict in
@@ -841,7 +841,7 @@ new_commits() { # <cwd> <trunk> <branch>
 # whatever state it is in: a proof run on a branch that was already merged opened a second PR that
 # a person had to close, so the branch is now asked about across all states.
 #   open            → print it, stop, nothing pushed;
-#   merged          → stop, unless the branch has commits the trunk does not: then this is a
+#   merged          → stop, unless the branch has commits the main does not: then this is a
 #                     re-publish of further work and it says so and carries on;
 #   closed unmerged → carry on, naming the old number so nobody reads the new PR as the first.
 # gh failing to answer is not "no PR exists": it is usually a missing login, and pushing first
@@ -875,7 +875,7 @@ if [ -n "$pr_line" ]; then
 		open_pr=$pr_number
 		;;
 	MERGED)
-		ahead=$(new_commits "$cwd" "$trunk" "$branch")
+		ahead=$(new_commits "$cwd" "$main" "$branch")
 		case $ahead in
 		0)
 			note "$branch is already merged as #$pr_number — nothing to publish"
@@ -883,10 +883,10 @@ if [ -n "$pr_line" ]; then
 			exit 0
 			;;
 		unknown)
-			note "$branch was merged as #$pr_number, and git cannot tell whether it carries work that is not in origin/$trunk; publishing it as a new pull request"
+			note "$branch was merged as #$pr_number, and git cannot tell whether it carries work that is not in origin/$main; publishing it as a new pull request"
 			;;
 		*)
-			note "$branch was merged as #$pr_number; it carries $ahead commit(s) whose change is not in origin/$trunk, so they are published as a new pull request"
+			note "$branch was merged as #$pr_number; it carries $ahead commit(s) whose change is not in origin/$main, so they are published as a new pull request"
 			;;
 		esac
 		;;
@@ -896,7 +896,7 @@ if [ -n "$pr_line" ]; then
 	esac
 fi
 
-# 8. Push the branch only. Never trunk, never a blind force — and never on the push's own word: the
+# 8. Push the branch only. Never main, never a blind force — and never on the push's own word: the
 # sha being pushed is read first, origin is asked for the branch's head afterwards, and a mismatch is
 # a refusal, not a warning. A push that cannot be confirmed must not end in a PR URL.
 # A branch origin already holds at exactly the commit the tree is at has nothing to send, in either
@@ -980,8 +980,8 @@ fi
 
 title=$(git -C "$cwd" log -1 --format=%s "$branch" 2>/dev/null || true)
 [ -n "$title" ] || title="Worker $slug"
-note "opening a pull request against $trunk"
-out=$(cd "$cwd" && gh pr create --base "$trunk" --head "$branch" --title "$title" --body-file "$body" 2>&1) || {
+note "opening a pull request against $main"
+out=$(cd "$cwd" && gh pr create --base "$main" --head "$branch" --title "$title" --body-file "$body" 2>&1) || {
 	printf '%s\n' "$out" >&2
 	die "gh pr create failed"
 }

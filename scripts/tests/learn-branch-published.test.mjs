@@ -35,7 +35,7 @@ const GIT_ENV = {
 
 let caseId = 0;
 
-/** A git repo on `trunk`, plus a `learn/<slug>` branch committed `ageMin` ago. */
+/** A git repo on `main`, plus a `learn/<slug>` branch committed `ageMin` ago. */
 function fixture({ slug = "learn-13-22", ageMin = 180, body = "learn: a lesson" } = {}) {
 	const dir = mkdtempSync(join(tmpdir(), `learn-branch-${++caseId}-`));
 	mkdirSync(join(dir, "agent", "proposals"), { recursive: true });
@@ -54,14 +54,14 @@ function fixture({ slug = "learn-13-22", ageMin = 180, body = "learn: a lesson" 
 		});
 		assert.equal(r.status, 0, `git commit: ${r.stderr}`);
 	};
-	git("init", "-q", "-b", "trunk", ".");
+	git("init", "-q", "-b", "main", ".");
 	writeFileSync(join(dir, "README.md"), "fixture\n");
 	commitAt(600, "init");
 	if (slug) {
 		git("checkout", "-q", "-b", `learn/${slug}`);
 		writeFileSync(join(dir, "change.txt"), "the fix\n");
 		commitAt(ageMin, body);
-		git("checkout", "-q", "trunk");
+		git("checkout", "-q", "main");
 	}
 	return { dir, git, commitAt };
 }
@@ -116,30 +116,30 @@ test("a branch the learner committed minutes ago is not an unfinished run", () =
 	assert.equal(items.at(-1).status, "PASS");
 });
 
-test("a learn branch already merged into trunk is litter, not an unfinished run", () => {
+test("a learn branch already merged into main is litter, not an unfinished run", () => {
 	const { dir, git } = fixture({ ageMin: 300 });
 	git("merge", "-q", "--no-ff", "-m", "merge the lesson", "learn/learn-13-22");
 	const items = check(dir);
 	assert.deepEqual(items.filter((item) => item.status === "FAIL"), [], "a landed lesson needs no pull request");
 });
 
-test("a lesson that landed on trunk under another sha is litter, not an unfinished run", () => {
+test("a lesson that landed on main under another sha is litter, not an unfinished run", () => {
 	const { dir, git } = fixture({ ageMin: 300 });
 	// A publish rebases the learner's branch before it pushes, so the commit that
-	// reaches trunk carries another sha and the learner's ref is no longer an
-	// ancestor of trunk. A cherry-pick reproduces exactly that: new sha, same patch.
+	// reaches main carries another sha and the learner's ref is no longer an
+	// ancestor of main. A cherry-pick reproduces exactly that: new sha, same patch.
 	git("cherry-pick", "learn/learn-13-22");
 	const items = check(dir);
 	assert.deepEqual(items.filter((item) => item.status === "FAIL"), [], "a landed lesson needs no pull request");
 	assert.equal(items.at(-1).status, "PASS");
 });
 
-test("a learn branch trunk does not carry is still an unfinished run, even when trunk moved on", () => {
+test("a learn branch main does not carry is still an unfinished run, even when main moved on", () => {
 	const { dir, commitAt } = fixture({ ageMin: 300 });
-	// The negative control for the case above: trunk gaining a commit of its own
+	// The negative control for the case above: main gaining a commit of its own
 	// must not turn an unlanded lesson into a pass.
-	writeFileSync(join(dir, "trunk-only.txt"), "unrelated work\n");
-	commitAt(200, "trunk: unrelated work");
+	writeFileSync(join(dir, "main-only.txt"), "unrelated work\n");
+	commitAt(200, "main: unrelated work");
 	const items = check(dir);
 	assert.equal(items.length, 1);
 	assert.equal(items[0].status, "FAIL");

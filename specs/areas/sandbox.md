@@ -5,7 +5,7 @@ Review: 2027-05-18 — half-yearly, or whenever `sandbox/pi-sandbox.sh` or `inst
 
 **What this file is.** What a sandboxed session can and cannot reach today, checked against
 `sandbox/pi-sandbox.sh`, `sandbox/README.md`, `scripts/pisandbox`, `scripts/pi-bare` and
-`install.sh` at trunk `d825563`. A policy change is a delta in `specs/changes/`, not an edit to the
+`install.sh` at main `d825563`. A policy change is a delta in `specs/changes/`, not an edit to the
 sentence it contradicts.
 
 ## Plain `pi` is the sandboxed one

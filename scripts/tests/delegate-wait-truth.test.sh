@@ -17,7 +17,7 @@
 #   6. `--forever` blocks on the tell and only returns on the report written after it.
 #
 # No network, no desktop app, nothing written outside $WORK. Set PI_WAIT_TRUTH_DELEGATE to another
-# `bin/delegate` (trunk's) to run the same cases against older code, which is how the report shows a
+# `bin/delegate` (main's) to run the same cases against older code, which is how the report shows a
 # case failing before the fix.
 set -uo pipefail
 
@@ -70,10 +70,10 @@ printf '# Worker w1\n\nMission: test fixture\n' >"$SPEC"
 
 # A git repo with a `work` branch, so the commit half of the state has something to read.
 git_quiet() { git -c user.name=t -c user.email=t@example.com "$@" >/dev/null 2>&1; }
-git_quiet -C "$PROJ" init -b trunk
+git_quiet -C "$PROJ" init -b main
 printf 'x\n' >"$PROJ/a.txt"
 git_quiet -C "$PROJ" add a.txt
-git_quiet -C "$PROJ" commit -m "trunk"
+git_quiet -C "$PROJ" commit -m "main"
 git_quiet -C "$PROJ" checkout -b work
 
 write_record() { # [told-at-epoch]

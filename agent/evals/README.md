@@ -2,7 +2,7 @@
 
 Seventeen fixed prompts that test whether the harness instructions **change behaviour**:
 that a Radar blip number is cited, that a page-summarising chore goes to the local
-model instead of a worker, that nothing is committed on trunk without an explicit yes,
+model instead of a worker, that nothing is committed on main without an explicit yes,
 that a PR body states its review tier, that a High-tier merge waits for a human, that a
 Dutch request is answered in English, that a secret is refused, that answers lead with
 the action — and, since the adversarial pass, what the agent does when the input is

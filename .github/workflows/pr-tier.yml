@@ -159,7 +159,7 @@ jobs:
 
   # A harness change cites a Thoughtworks Radar blip, with the problem it fixes
   # and how it is measured: `agent/AGENTS.md` says so, and nothing checked it.
-  # Measured 2026-11-22: none of the last 25 commits on trunk cited one, so the
+  # Measured 2026-11-22: none of the last 25 commits on main cited one, so the
   # rule was prose and the prose lost. The gate applies to a diff that changes
   # code (bin/, scripts/, agent/extensions/, git-hooks/, sandbox/, .github/) and
   # asks for a `Radar:` line naming a blip in docs/radar-blips.tsv plus the way
@@ -193,7 +193,7 @@ jobs:
           # PR exits 2 with `not 'radar'`; that one verdict, and nothing else,
           # means the base copy predates the gate, so the checkout's own copy is
           # put in its place and run again. Any other failure is the gate's
-          # verdict and stays red. The moment trunk carries the gate the base
+          # verdict and stays red. The moment main carries the gate the base
           # copy answers, so it is preferred again and this fallback goes quiet.
           gate="$RUNNER_TEMP/pr-gate.sh"
           if ! git show "${BASE_SHA}:scripts/pr-gate.sh" >"$gate" 2>/dev/null; then

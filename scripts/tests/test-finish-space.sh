@@ -7,7 +7,7 @@
 # state/spaces/<slug>/reports/<slug>.md — "does not exist, so there is no report to publish" — and
 # `finish` found them through PATH rather than the tree it lives in. #205 and #206 were published by
 # hand because of it, which is exactly what this tooling is meant to remove. The merged branch is
-# the other half: a branch origin/trunk already carries is finished, not behind, and failing it made
+# the other half: a branch origin/main already carries is finished, not behind, and failing it made
 # a legitimately finished worker unfinishable.
 set -uo pipefail
 
@@ -87,8 +87,8 @@ has() { case $OUT in *"$1"*) return 0 ;; esac; return 1; }
 
 # --- fixtures ---------------------------------------------------------------------------------
 
-# A repository with: trunk (main), a branch origin/trunk already carries (w1, squash-merged), and a
-# branch that collides with trunk (w2: both sides moved c.txt after w2's cut point).
+# A repository with: main (main), a branch origin/main already carries (w1, squash-merged), and a
+# branch that collides with main (w2: both sides moved c.txt after w2's cut point).
 ORIGIN="$WORK/origin.git"
 PRJ="$WORK/proj"
 git init -q --bare --initial-branch=main "$ORIGIN"
@@ -207,12 +207,12 @@ if [ "$RC" -eq 2 ]; then pass 'preflight refuses it (exit 2)'; else fail "prefli
 if has 'no such space: nosuch — bin/space list'; then pass 'the refusal names bin/space list'; else fail 'the refusal does not say how to list spaces' "$OUT"; fi
 
 # ------------------------------------------- a merged branch is not behind --
-new_case 'a branch origin/trunk already carries passes behind'
+new_case 'a branch origin/main already carries passes behind'
 run "$PREFLIGHT" --only behind --space sp --cwd "$PRJ" w1
 if [ "$RC" -eq 0 ]; then pass 'behind passes'; else fail 'behind failed on a merged branch' "$OUT"; fi
 if has 'already merged'; then pass 'the pass says it is merged'; else fail 'the pass does not say why' "$OUT"; fi
 
-new_case 'a branch that collides with trunk still fails behind'
+new_case 'a branch that collides with main still fails behind'
 run "$PREFLIGHT" --only behind --space sp --cwd "$PRJ" w2
 if [ "$RC" -ne 0 ]; then pass 'behind fails'; else fail 'behind passed on a colliding branch' "$OUT"; fi
 if has 'c.txt'; then pass 'the failure names the colliding path'; else fail 'the failure does not name the path' "$OUT"; fi

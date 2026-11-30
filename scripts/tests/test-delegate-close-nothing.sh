@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests for `delegate close <slug> --nothing` on a worker that never committed.
 #
-# Why these exist: measured 2026-11-26 on trunk 90c7573, a real probe worker (`tab-probe`: spawned,
+# Why these exist: measured 2026-11-26 on main 90c7573, a real probe worker (`tab-probe`: spawned,
 # reported "probe ok", committed nothing) could not be closed at all.
 #
 #   $ bin/delegate close tab-probe --nothing "the live probe, no code intended"
@@ -28,20 +28,20 @@
 #   5. `finish` on a committed worker still runs the gate, publishes and closes: the guard is keyed
 #      to the trailer, not to "finish always refuses";
 #   6. the report that defeated the old skip closes: a real probe report that says "No commit, no
-#      branch, no worktree" in prose and quotes the trunk sha in its Evidence block closes with
+#      branch, no worktree" in prose and quotes the main sha in its Evidence block closes with
 #      `--nothing`, because prose is not evidence a commit exists — the labeled `Commit:` field and
 #      a branch carrying the trailer are, and this report has neither;
 #   7. a `Commit:` field puts the gate back on that same prose report: the label is the other half
 #      of the skip's key, so a sha on a `Commit:` line is a commit the gate must check.
 #
 # Case 6 copies its report verbatim from `scripts/tests/fixtures/probe-report-no-commit.md`, which is
-# the probe report measured on trunk `db6dece` (kept at
-# `state/spaces/harness/specs/probe-report-defeating-the-skip.md`). Run this suite against trunk's
-# delegate — `PI_CLOSE_DELEGATE=<trunk>/bin/delegate bash scripts/tests/test-delegate-close-nothing.sh`
+# the probe report measured on main `db6dece` (kept at
+# `state/spaces/harness/specs/probe-report-defeating-the-skip.md`). Run this suite against main's
+# delegate — `PI_CLOSE_DELEGATE=<main>/bin/delegate bash scripts/tests/test-delegate-close-nothing.sh`
 # — and cases 6 is red there while the rest are green.
 #
 # No network, no real herdr, nothing written outside $WORK. Set PI_CLOSE_DELEGATE to another
-# `bin/delegate` (trunk's) to run the same suite against older code, which is how the report shows
+# `bin/delegate` (main's) to run the same suite against older code, which is how the report shows
 # these cases failing before the fix.
 #
 # The live half is unrun here on purpose: a sandbox has no herdr-app, so the tab list cannot be
@@ -448,8 +448,8 @@ new_case 'a prose "no commit" report that quotes a sha still closes'
 FIXTURE="$ROOT/scripts/tests/fixtures/probe-report-no-commit.md"
 if [ -f "$FIXTURE" ]; then pass 'the probe report fixture is in the tree'; else fail 'the fixture is missing' "$FIXTURE"; fi
 cp "$FIXTURE" "$SPACEDIR/reports/w6.md"
-# The fixture quotes the sha of the trunk it ran on (`db6dece`, /home/mark/.pi's). This throwaway
-# repo's trunk is $BASE, so that one token is re-pointed at it: the shape being reproduced is a sha
+# The fixture quotes the sha of the main it ran on (`db6dece`, /home/mark/.pi's). This throwaway
+# repo's main is $BASE, so that one token is re-pointed at it: the shape being reproduced is a sha
 # that resolves here and carries no `Agent-Slug:` trailer — what the probe quoted. Everything else
 # in the report is byte-for-byte what the probe wrote.
 sed -i "s/db6dece/$BASE/g" "$SPACEDIR/reports/w6.md"

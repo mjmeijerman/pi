@@ -14,7 +14,7 @@ name: zizmor
 on:
   pull_request:
   push:
-    branches: [trunk]
+    branches: [main]
   schedule:
     - cron: "23 6 * * 1"  # Mondays 06:23 UTC, after harness-check
   workflow_dispatch:

@@ -3,7 +3,7 @@
 Owner: Mark Meijerman (`mjmeijerman`)
 Review: 2027-05-15
 Radar: Thoughtworks Technology Radar, Vol. 35 (`werken-met-ai.pdf`, the same file the audit
-reads). Baseline measured 2026-11-18 in `/home/mark/.pi` at `trunk` `7012b0f`; every number
+reads). Baseline measured 2026-11-18 in `/home/mark/.pi` at `main` `7012b0f`; every number
 below was produced by the command next to it, in the `## Evidence` block.
 Decision this brief supports: **pick one of four** — not implement one.
 
@@ -140,7 +140,7 @@ blip 68 exists to consolidate; adopting 68's manager is what would make 73's ins
 reproducible at all.
 
 **4. The measurable signal.** Today: 41 `.ts` files, **0** structural rules, 0 findings.
-After: 1 config + N rules, and the number that matters is findings-on-a-clean-trunk, which
+After: 1 config + N rules, and the number that matters is findings-on-a-clean-main, which
 must be 0 or the rules are noise. Cost side: `harness-check` is 9 s today and would gain a
 tool invocation; `npm test` (958/98, 9 s) is unchanged either way, which is the honest
 measure of how little 73 buys *here*.

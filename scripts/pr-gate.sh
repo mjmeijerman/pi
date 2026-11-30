@@ -15,14 +15,14 @@
 # Usage:
 #   scripts/pr-gate.sh --body FILE
 #       all gates. With no file list, the changed files come from the merge base
-#       of origin/trunk and HEAD — a diff that cannot be resolved is an error
+#       of origin/main and HEAD — a diff that cannot be resolved is an error
 #       naming why, never an empty list that passes.
 #   scripts/pr-gate.sh --body FILE --base REV --head REV
 #       all gates; changed paths come from `git diff --name-only REV...REV`.
 #       BASE_SHA/HEAD_SHA in the environment, as CI sets them, do the same.
 #   scripts/pr-gate.sh --body FILE --branch REV [--base REV]
 #       all gates for another branch without switching this checkout: changed
-#       paths come from the merge base of --base (default origin/trunk) and REV.
+#       paths come from the merge base of --base (default origin/main) and REV.
 #   scripts/pr-gate.sh --body FILE --paths FILE
 #       all gates; changed paths are read from FILE, one per line. An empty
 #       FILE is a gate handed nothing, so the diff gates fail, not pass.
@@ -30,13 +30,13 @@
 #       one gate only, the way each CI job runs it. Mission needs no diff;
 #       tier, test-change and radar fail when they cannot see one.
 #
-#   make pr-check BODY=pr.md [BRANCH=my-branch] [BASE=origin/trunk] [HEAD=HEAD]
+#   make pr-check BODY=pr.md [BRANCH=my-branch] [BASE=origin/main] [HEAD=HEAD]
 #                  [PATHS=paths.txt]
 #
 # An empty diff is never a pass: when BASE and HEAD (or the merge base and HEAD)
 # resolve to the same commit, the run says `unverifiable: no changed files` and
 # names the command that shows the real diff. That is the gap PR 88 fell
-# through - a checkout sitting on trunk diffed trunk against trunk, the rules
+# through - a checkout sitting on main diffed main against main, the rules
 # saw nothing, and a green local verdict hid the red CI one.
 #
 # Exit codes: 0 every gate that ran passed, 1 a gate failed or was handed no
@@ -63,7 +63,7 @@ GATES="all"
 # handed zero files, called that "nothing to justify", and printed green for a
 # body the same CI run rejected).
 CHANGED=()
-TRUNK_HINT="origin/trunk"
+TRUNK_HINT="origin/main"
 DIFF_CHECKED=0
 DIFF_WHY="no changed-file list and no diff range were given"
 FAILED=0
@@ -138,14 +138,14 @@ BODY="$(cat -- "$BODY_FILE")"
 # ---------------------------------------------------------------- changed paths --
 # One place decides what "the diff" means, in this order: an explicit --paths
 # file, an explicit --base/--head pair (flags, or the BASE_SHA/HEAD_SHA CI puts
-# in the environment), then the merge base of origin/trunk and HEAD. Deriving
+# in the environment), then the merge base of origin/main and HEAD. Deriving
 # is what makes `make pr-check BODY=pr.md` alone honest: handed nothing, the old
 # version diffed nothing, found no test file, and printed green.
 
-# origin/trunk, or a local trunk when the remote-tracking ref is absent.
+# origin/main, or a local main when the remote-tracking ref is absent.
 resolve_trunk() {
 	local ref
-	for ref in origin/trunk trunk; do
+	for ref in origin/main main; do
 		if git rev-parse --verify --quiet "${ref}^{commit}" >/dev/null 2>&1; then
 			printf '%s\n' "$ref"
 			return 0
@@ -155,7 +155,7 @@ resolve_trunk() {
 }
 
 # Read REV...REV into CHANGED. Failure is loud and names the fix: a ref that
-# does not resolve (no origin/trunk, a shallow clone, a detached head with no
+# does not resolve (no origin/main, a shallow clone, a detached head with no
 # merge base) used to become an empty list — a green verdict for a diff nobody
 # looked at.
 diff_range() {
@@ -164,12 +164,12 @@ diff_range() {
 		die "cannot diff ${base_rev}...${head_rev}: ${out}
   The harness-path and test-change rules need the changed files, and guessing
   'nothing changed' is how a local green hid a red CI (PR 67). Fix one of:
-  'git fetch origin trunk' (a merge base is required), '--paths FILE' with
+  'git fetch origin main' (a merge base is required), '--paths FILE' with
   'git diff --name-only BASE..HEAD', or '--base REV --head REV'."
 	fi
 	mapfile -t CHANGED < <(printf '%s\n' "$out" | awk 'NF')
 	# A diff that resolves to no commits is the PR 88 gap: a checkout sitting on
-	# trunk diffs trunk against itself, every rule sees nothing, and the old
+	# main diffs main against itself, every rule sees nothing, and the old
 	# version printed green over it. Zero files is 'unverifiable', never a pass.
 	if ((${#CHANGED[@]} == 0)); then
 		die "unverifiable: no changed files between ${base_rev} and ${head_rev} (git diff --name-only ${base_rev}...${head_rev} is empty)
@@ -185,30 +185,30 @@ diff_range() {
 }
 
 # Another branch, from a checkout that stays where it is: the boss's tree sits
-# on trunk and keeps being read, so checking a worker's branch must not mean
-# switching to it (PR 88: the switch never happened, so trunk was diffed
-# against trunk and the gate blessed a body CI rejected).
+# on main and keeps being read, so checking a worker's branch must not mean
+# switching to it (PR 88: the switch never happened, so main was diffed
+# against main and the gate blessed a body CI rejected).
 branch_diff() {
-	local branch="$1" trunk base
+	local branch="$1" main base
 	git rev-parse --verify --quiet "${branch}^{commit}" >/dev/null 2>&1 ||
 		die "no such branch or commit to check: '${branch}' (git rev-parse --verify ${branch}^{commit} failed)"
 	if [ -n "$BASE_REV" ]; then
-		trunk="$BASE_REV"
+		main="$BASE_REV"
 	else
-		trunk="$(resolve_trunk)" || die "no origin/trunk to diff '${branch}' against (and no --base)
-  Run 'git fetch origin trunk', or pass '--base REV --branch ${branch}'."
+		main="$(resolve_trunk)" || die "no origin/main to diff '${branch}' against (and no --base)
+  Run 'git fetch origin main', or pass '--base REV --branch ${branch}'."
 	fi
-	if ! base="$(git merge-base "$trunk" "$branch" 2>&1)"; then
-		die "no merge base between ${trunk} and ${branch}: ${base}
-  Fetch the history ('git fetch origin trunk'), or diff explicit commits with
+	if ! base="$(git merge-base "$main" "$branch" 2>&1)"; then
+		die "no merge base between ${main} and ${branch}: ${base}
+  Fetch the history ('git fetch origin main'), or diff explicit commits with
   '--base REV --head REV'."
 	fi
 	diff_range "$base" "$branch"
-	DIFF_WHY="merge base of ${trunk} and ${branch} (${base}), ${#CHANGED[@]} changed files"
+	DIFF_WHY="merge base of ${main} and ${branch} (${base}), ${#CHANGED[@]} changed files"
 }
 
 load_changed() {
-	local trunk base
+	local main base
 	if [ -n "$PATHS_FILE" ]; then
 		[ -f "$PATHS_FILE" ] || die "no such paths file: $PATHS_FILE"
 		mapfile -t CHANGED < <(awk 'NF' "$PATHS_FILE")
@@ -234,18 +234,18 @@ load_changed() {
 		# CI's form: both shas arrive in the environment and no flags are passed.
 		diff_range "$BASE_SHA" "$HEAD_SHA"
 	else
-		trunk="$(resolve_trunk)" || die "no origin/trunk to diff HEAD against (and no --base/--head or --paths)
+		main="$(resolve_trunk)" || die "no origin/main to diff HEAD against (and no --base/--head or --paths)
   A gate with no file list cannot check its rule, so it does not pass. Run
-  'git fetch origin trunk', or pass '--paths FILE' / '--base REV --head REV'."
-		TRUNK_HINT="$trunk"
-		if ! base="$(git merge-base "$trunk" HEAD 2>&1)"; then
-			die "no merge base between ${trunk} and HEAD: ${base}
+  'git fetch origin main', or pass '--paths FILE' / '--base REV --head REV'."
+		TRUNK_HINT="$main"
+		if ! base="$(git merge-base "$main" HEAD 2>&1)"; then
+			die "no merge base between ${main} and HEAD: ${base}
   A shallow clone or an unrelated HEAD has nothing to diff; fetch the history
-  ('git fetch --unshallow origin' or 'git fetch origin trunk'), or pass
+  ('git fetch --unshallow origin' or 'git fetch origin main'), or pass
   '--paths FILE' / '--base REV --head REV'."
 		fi
 		diff_range "$base" HEAD
-		DIFF_WHY="merge base of ${trunk} and HEAD (${base}), ${#CHANGED[@]} changed files"
+		DIFF_WHY="merge base of ${main} and HEAD (${base}), ${#CHANGED[@]} changed files"
 	fi
 	# Which diff was checked belongs in the output: "green" over the wrong diff
 	# is the failure this file exists to stop.
@@ -258,7 +258,7 @@ load_changed() {
 require_diff() {
 	local gate="$1"
 	((DIFF_CHECKED == 1)) && return 0
-	fail "the ${gate} gate was given no changed-file list (${DIFF_WHY}), so the rule was never applied — a gate that checked nothing is not green. Pass --paths FILE, --base REV --head REV, or run where 'git merge-base origin/trunk HEAD' resolves"
+	fail "the ${gate} gate was given no changed-file list (${DIFF_WHY}), so the rule was never applied — a gate that checked nothing is not green. Pass --paths FILE, --base REV --head REV, or run where 'git merge-base origin/main HEAD' resolves"
 	{
 		echo "## ${gate}: not checked"
 		echo ""
@@ -268,7 +268,7 @@ require_diff() {
 		echo ""
 		echo "The rule was not applied, so the verdict is red rather than green."
 		echo "Pass \`--paths FILE\` (\`git diff --name-only BASE..HEAD\`),"
-		echo "\`--base REV --head REV\`, or run from a checkout with \`origin/trunk\`."
+		echo "\`--base REV --head REV\`, or run from a checkout with \`origin/main\`."
 	} | summary
 	return 1
 }
@@ -497,7 +497,7 @@ gate_test_change() {
 # --------------------------------------------------------------------- radar --
 # agent/AGENTS.md: "Harness changes cite a Thoughtworks Radar blip (Vol. 35,
 # Adopt preferred): the problem it fixes and how it is measured." Nothing
-# checked it — measured 2026-11-22, none of the last 25 commits on trunk cited a
+# checked it — measured 2026-11-22, none of the last 25 commits on main cited a
 # blip. This gate is that check for a diff that changes code. The code-path list
 # below is `scripts/` and `bin/` on top of exactly the paths gate_tier calls
 # harness paths: move one list and move the other, or the two answers drift.

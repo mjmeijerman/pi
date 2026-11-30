@@ -8,7 +8,7 @@
 # fixtures: the real gh is never called, so this test needs no network and no repository.
 #
 # PR_READY=<path> points the suite at another pr-ready, which is how a new rule is proved red on an
-# older one: PR_READY=/tmp/trunk-pr-ready bash scripts/tests/test-pr-ready.sh
+# older one: PR_READY=/tmp/main-pr-ready bash scripts/tests/test-pr-ready.sh
 #
 # Run it directly, or through scripts/ci-offline.sh, which globs scripts/tests/test-*.sh.
 set -uo pipefail
@@ -474,7 +474,7 @@ else fail "it waited $elapsed s on a finding no poll can answer"; fi
 # ---------------------------------------------------------------------------
 # A finding a person can answer. AGENTS.md states the rule as "answer every finding in the diff or in
 # a reply", and the review comment is posted by a workflow, so a reply is the only way a person can
-# answer one. Measured on trunk: `bin/pr-ready 229 --sha d5ce1e4` refused with "the prose review has
+# answer one. Measured on main: `bin/pr-ready 229 --sha d5ce1e4` refused with "the prose review has
 # 2 answer(s) to write into the diff" while a comment answering both findings sat on the PR two
 # minutes later — the gate took the first marked comment and only that one, and refused on any
 # finding at all, so a PR whose review found something could never be handed over.

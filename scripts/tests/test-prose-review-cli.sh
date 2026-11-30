@@ -5,7 +5,7 @@
 # things a person actually does with it — read the request, read the answers, and be told there is
 # no key — were untested here. Each case drives the real wrapper against a stub root: a stub
 # `prose-review.mjs` and a stub `gh` on PATH, so no network, no model and no repository is needed.
-# Each case is red with no bin/prose-review at all (trunk).
+# Each case is red with no bin/prose-review at all (main).
 #
 # Run it directly, or through scripts/ci-offline.sh, which globs scripts/tests/test-*.sh.
 set -uo pipefail

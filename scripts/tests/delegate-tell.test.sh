@@ -20,7 +20,7 @@
 #   5. a record with no terminal is refused, naming that, rather than sending into nothing.
 #
 # No network, no desktop app, nothing written outside $WORK. Set PI_TELL_DELEGATE to another
-# `bin/delegate` (trunk's) to run the same cases against older code, which is how the report shows a
+# `bin/delegate` (main's) to run the same cases against older code, which is how the report shows a
 # case failing before the fix.
 set -uo pipefail
 

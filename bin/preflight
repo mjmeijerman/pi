@@ -16,14 +16,14 @@
 # stale `Review tier:` in the PR body (the body gate refuses it), a host-dependent assertion. CI
 # found them; this finds them first. `delegate finish` runs it before it publishes.
 #
-# It decides which checks apply from the diff against the merge base with trunk, so a docs-only
+# It decides which checks apply from the diff against the merge base with main, so a docs-only
 # change is seconds and an engine change is thorough. A check that does not apply is printed as
 # `skip` with the reason — never as a pass:
 #
-#   behind    the branch's base against a just-fetched origin/<trunk>: a branch cut before a pull
+#   behind    the branch's base against a just-fetched origin/<main>: a branch cut before a pull
 #             request merged publishes a CONFLICTING one (#68 was spawned at 19:27:52Z, #67 merged at
 #             19:32:04Z, AGENTS.md and README.md colliding) — but only when a path the branch touched
-#             also moved on trunk. That is the FAIL: it names how far behind, which paths collided,
+#             also moved on main. That is the FAIL: it names how far behind, which paths collided,
 #             and the rebase. Behind with no touched path moved is a named PASS ("merges without a
 #             rebase"): GitHub merges it, the extra commits are history. It never rebases for you,
 #             and an unreachable origin is a named pass, because a gate that blocks on a flaky
@@ -66,7 +66,7 @@
 #             `bin/publish` would actually send, so a wrong tier cannot reach GitHub. The gate runs
 #             in the checkout that holds the branch being gated, never the one the caller stands in:
 #             a repo whose `pr-check` refuses a checkout that is not on the branch (pi's does) is
-#             right to refuse, and pointing it at trunk's checkout made every worker publish fail.
+#             right to refuse, and pointing it at main's checkout made every worker publish fail.
 #             Shape-aware: a checkout with no root AGENTS.md has no budget to measure, so that half
 #             is skipped by name (a pi checkout keeps its instructions at agent/AGENTS.md, which is
 #             not one) and the gate half still runs and still blocks; no pr-check target is a named
@@ -136,7 +136,7 @@ self_root=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && 
 BIN=$self_root/bin
 ROOT=${PI_BOSS_ROOT:-${PI_MASTER_ROOT:-$self_root}}
 
-# bin/delegate gives fresh_trunk_branch (which ref is trunk, in this tree) and the report functions
+# bin/delegate gives fresh_trunk_branch (which ref is main, in this tree) and the report functions
 # the body check reads its report through. Sourcing only defines functions and variables, so
 # nothing here starts a worker. Its `set -e` is put back: this script reports every check, and one
 # check failing must not abort the run before the next one says what it found.
@@ -278,7 +278,7 @@ pf_report_path() {
 }
 
 # pf_fresh_always <id> — a check whose answer the tree hash cannot see is never reused. The tree
-# hash holds HEAD and the working tree; origin/trunk is not in it, and a branch that was level ten
+# hash holds HEAD and the working tree; origin/main is not in it, and a branch that was level ten
 # minutes ago can be behind now — the one failure the behind check exists for. A remembered pass
 # would be a pass by staleness, which is the thing a cache must never produce.
 pf_fresh_always() {
@@ -353,7 +353,7 @@ pf_receipt_write() {
 
 preflight_ids=(behind syntax suites harness offline semgrep scrub body mutation ci)
 preflight_names=(
-	"behind (did a touched path also move on trunk?)"
+	"behind (did a touched path also move on main?)"
 	"syntax (bash -n, node --check, shellcheck)"
 	"suites (the repo's own tests)"
 	"harness (scripts/harness-check.sh, as the harness-check job runs it)"
@@ -380,7 +380,7 @@ name_of() {
 
 # --- what changed, and which checks that makes apply -------------------------------------------
 
-# pf_trunk <cwd> — the trunk this branch is compared against, read the way publish reads it.
+# pf_trunk <cwd> — the main this branch is compared against, read the way publish reads it.
 pf_trunk() {
 	local t
 	t=$(fresh_trunk_branch "$1" 2>/dev/null || true)
@@ -390,7 +390,7 @@ pf_trunk() {
 
 # pf_collect <cwd> <branch> — fill PF_CHANGED (every changed path), PF_CODE (the ones a linter or a
 # compiler reads) and PF_TESTS (the ones that are test files), and set PF_BASE/PF_TRUNK/PF_NOTE.
-# A branch with no merge base against trunk is compared against the trunk itself, so a fresh
+# A branch with no merge base against main is compared against main itself, so a fresh
 # branch still diffs its own work instead of refusing.
 pf_collect() {
 	local cwd=$1 branch=$2 f mb base
@@ -575,14 +575,14 @@ pf_repo_shape() {
 # --- check: behind -----------------------------------------------------------------------------
 
 # The one check no local test can find: a branch that started before a pull request merged. A
-# worker cuts its branch from trunk and works; the trunk moves while it works; the branch arrives
+# worker cuts its branch from main and works; main moves while it works; the branch arrives
 # `CONFLICTING`, or worse, green against a diff nobody reviewed. Nothing else here can see it —
 # syntax, semgrep, scrub and the body gate all pass on a stale base.
 #
-# One question, asked after a quiet bounded fetch: is origin/<trunk> already an ancestor of HEAD?
+# One question, asked after a quiet bounded fetch: is origin/<main> already an ancestor of HEAD?
 # When it is not, the branch is behind or diverged. Being behind is not itself the problem — GitHub
-# merges a branch behind trunk, and those extra commits are history, not conflict. The problem is a
-# path this branch touched that also moved on trunk: that is a merge to resolve, and the person's
+# merges a branch behind main, and those extra commits are history, not conflict. The problem is a
+# path this branch touched that also moved on main: that is a merge to resolve, and the person's
 # minutes. So the verdict is the intersection. Collisions fail, naming how far behind, the colliding
 # paths, and the exact remedy in that worktree. No collision passes, with a line that says so by
 # name: an unconditional fail here refuses a branch GitHub would merge, and five branches in one day
@@ -592,11 +592,11 @@ pf_repo_shape() {
 # one that refuses: an automatic rebase turns a visible refusal into a half-resolved tree. And an
 # unreachable origin is a named PASS, because a gate that blocks on a flaky network is a gate
 # people learn to skip — the line says what was not checked, so "pass" never reads as "level".
-# pf_branch_merged <cwd> <trunk-ref> <branch> — true when origin/trunk already carries this
-# branch's work: the branch's own diff against trunk is empty (three dots: from the merge base to
-# the branch, so trunk's newer commits are not counted against it), or every commit the branch has
-# that trunk does not is a patch trunk already holds — the squash and the rebase a merge button
-# produces, which `git cherry` marks `-`. A `+` is work trunk has not got.
+# pf_branch_merged <cwd> <main-ref> <branch> — true when origin/main already carries this
+# branch's work: the branch's own diff against main is empty (three dots: from the merge base to
+# the branch, so main's newer commits are not counted against it), or every commit the branch has
+# that main does not is a patch main already holds — the squash and the rebase a merge button
+# produces, which `git cherry` marks `-`. A `+` is work main has not got.
 #
 # This is the shape a worker is in after the boss merged it: #205 and #206 merged while their
 # workers sat in the gate, and the collision list below then failed a finished worker over paths
@@ -610,9 +610,9 @@ pf_branch_merged() {
 }
 
 pf_check_behind() {
-	local cwd=$PF_CWD trunk=$PF_TRUNK ref fetch_out n p f mb cmd=()
+	local cwd=$PF_CWD main=$PF_TRUNK ref fetch_out n p f mb cmd=()
 	local moved=() touched=() collide=()
-	ref="refs/remotes/origin/$trunk"
+	ref="refs/remotes/origin/$main"
 	if want_cmd timeout; then cmd=(timeout 25 git -C "$cwd" fetch --quiet origin); else cmd=(git -C "$cwd" fetch --quiet origin); fi
 	if ! fetch_out=$(env GIT_TERMINAL_PROMPT=0 "${cmd[@]}" 2>&1); then
 		printf 'could not reach origin; behind-ness unchecked (%s)\n' "$(printf '%s\n' "$fetch_out" | head -n 1 | cut -c1-120)"
@@ -623,18 +623,18 @@ pf_check_behind() {
 		return 0
 	fi
 	if git -C "$cwd" merge-base --is-ancestor "$ref" "$PF_BRANCH" 2>/dev/null; then
-		printf 'origin/%s is in %s: level with trunk or ahead of it\n' "$trunk" "$PF_BRANCH"
+		printf 'origin/%s is in %s: level with main or ahead of it\n' "$main" "$PF_BRANCH"
 		return 0
 	fi
 	if pf_branch_merged "$cwd" "$ref" "$PF_BRANCH"; then
-		printf '%s is already merged: origin/%s carries its work (an empty diff against trunk), so there is nothing to rebase\n' \
-			"$PF_BRANCH" "$trunk"
+		printf '%s is already merged: origin/%s carries its work (an empty diff against main), so there is nothing to rebase\n' \
+			"$PF_BRANCH" "$main"
 		return 0
 	fi
 	n=$(git -C "$cwd" rev-list --count "$PF_BRANCH..$ref" 2>/dev/null) || n=?
-	# Both sides of the merge base, read after the fetch so the base is the trunk as it is now: the
-	# branch's own paths, trunk's paths, and the intersection is the collision list. A path this
-	# branch never touched cannot conflict, and listing trunk's whole diff would bury the ones that
+	# Both sides of the merge base, read after the fetch so the base is the main as it is now: the
+	# branch's own paths, main's paths, and the intersection is the collision list. A path this
+	# branch never touched cannot conflict, and listing main's whole diff would bury the ones that
 	# can. PF_CHANGED is not reused because it was collected before this fetch.
 	mb=$(git -C "$cwd" merge-base "$ref" "$PF_BRANCH" 2>/dev/null) || mb=""
 	[ -n "$mb" ] || mb=$ref
@@ -650,18 +650,18 @@ pf_check_behind() {
 		done
 	done
 	if [ "${#collide[@]}" -eq 0 ]; then
-		# Behind, and not one path this branch touched moved on trunk: a clean merge on GitHub,
+		# Behind, and not one path this branch touched moved on main: a clean merge on GitHub,
 		# with the extra commits as history. Passed by name, because this line is the whole answer
-		# and "pass" alone would read as "level with trunk".
+		# and "pass" alone would read as "level with main".
 		printf '%s is %s commit(s) behind origin/%s, no touched path moved: this branch merges without a rebase\n' \
-			"$PF_BRANCH" "$n" "$trunk"
+			"$PF_BRANCH" "$n" "$main"
 		return 0
 	fi
-	printf '%s is %s commit(s) behind origin/%s; %d of the %d touched path(s) also moved on trunk\n' \
-		"$PF_BRANCH" "$n" "$trunk" "${#collide[@]}" "${#touched[@]}"
+	printf '%s is %s commit(s) behind origin/%s; %d of the %d touched path(s) also moved on main\n' \
+		"$PF_BRANCH" "$n" "$main" "${#collide[@]}" "${#touched[@]}"
 	printf 'the collisions, by path:\n'
 	printf '  %s\n' "${collide[@]}"
-	printf 'Fix: git -C %s rebase origin/%s\n' "$cwd" "$trunk"
+	printf 'Fix: git -C %s rebase origin/%s\n' "$cwd" "$main"
 	return 1
 }
 
@@ -1427,7 +1427,7 @@ pf_has_body_gate() {
 #
 # The file it measures is the BRANCH's, never the checkout the caller stands in. Measured on PR #217:
 # the report said `AGENTS.md 5225 B / 8192 B` while the branch's own file was 5530 B, because the
-# budget read --cwd (trunk) — a branch could break the budget and the gate stayed green. So the tree
+# budget read --cwd (main) — a branch could break the budget and the gate stayed green. So the tree
 # is the checkout that holds <branch> (a worktree of it, `pf_branch_checkout`), the branch's blob when
 # only a ref exists, and --cwd only when there is neither. The line names the tree it read.
 pf_docs_budget() {
@@ -1447,7 +1447,7 @@ pf_docs_budget() {
 	elif [ -z "$dir" ] && [ -n "$branch" ] &&
 		git -C "$repo" cat-file -e "$branch:AGENTS.md" 2>/dev/null; then
 		# No checkout holds the branch: read its own tree out of the object store, so a branch-only
-		# ref is measured on the branch too and not on trunk.
+		# ref is measured on the branch too and not on main.
 		bytes=$(git -C "$repo" cat-file blob "$branch:AGENTS.md" | wc -c | tr -d '[:space:]')
 		where="$branch:AGENTS.md"
 	fi
@@ -1493,7 +1493,7 @@ pf_branch_checkout() {
 # pf_read_tree <cwd> <branch> <slug> — the checkout the changed files are read from.
 #
 # A worker's branch usually lives in its own worktree (`.worktrees/<slug>`), while `--cwd` is the
-# project the space names — the trunk checkout. Reading `--cwd` there lints trunk's copy of a file the
+# project the space names — the main checkout. Reading `--cwd` there lints main's copy of a file the
 # branch rewrote, so a syntax error the worker introduced passes the gate and a good file FAILs for
 # something the branch already fixed. With a slug, the branch's own checkout wins; every
 # file-reading check prints `tree: <path>`, so a report says which tree its verdict came from.
@@ -1587,7 +1587,7 @@ pf_gate_checkout_cleanup() {
 # holds the branch, when one does; a throwaway detached worktree of that commit when none does; the
 # caller's own checkout only when there is no branch to look for. Nothing else is honest: a repo
 # whose `pr-check` refuses a checkout that is not on the branch it gates is right to refuse, and
-# running it in trunk's checkout is a gate pointed at the wrong tree (three publishes in a row).
+# running it in main's checkout is a gate pointed at the wrong tree (three publishes in a row).
 pf_gate_checkout() {
 	local repo=$1 branch=$2 dir
 	PF_GATE_SELECTED=$repo
@@ -1612,7 +1612,7 @@ pf_gate_checkout() {
 # checkout that holds <branch> (pf_gate_checkout), and every line it prints names that directory, so
 # a reader can see the gate was pointed at the right tree. There the checkout is on the branch, so
 # no BRANCH= is needed; in the throwaway detached checkout the branch is named to the gate exactly
-# when the target is shown to expand it: a gate that diffs trunk against trunk sees no changed files
+# when the target is shown to expand it: a gate that diffs main against main sees no changed files
 # and refuses every publish. Sets BODY_GATE to the gate that ran (empty when none did) and returns
 # nonzero when it refused. publish has its own note (it prefixes "publish:"); standalone there is
 # nobody to ask.
@@ -1693,7 +1693,7 @@ pf_check_body() {
 	# ...then the budget, which is a rule of the checkouts that have one. It can fail on its own (an
 	# AGENTS.md over budget) and that failure stands; a checkout with no root AGENTS.md says so by
 	# name instead of reading as a failure the branch is supposed to fix. It reads the branch's tree,
-	# never the trunk checkout the caller stands in.
+	# never the main checkout the caller stands in.
 	pf_docs_budget "$PF_CWD" "$PF_BRANCH" || rc=1
 	return "$rc"
 }
@@ -1756,10 +1756,10 @@ resolve() {
 }
 
 # pf_branch_for_slug <cwd> <slug> — the branch a worker's commits are on. A recorded branch that is
-# not trunk is the answer; a trunk branch is what the boss checkout sits on, so the branch is found
+# not main is the answer; a main branch is what the boss checkout sits on, so the branch is found
 # by its `Agent-Slug:` trailer, one match, exactly as bin/publish finds it.
 pf_branch_for_slug() {
-	local cwd=$1 slug=$2 recorded trunk found candidate
+	local cwd=$1 slug=$2 recorded main found candidate
 	recorded=""
 	if [ -f "$DELEGATIONS" ]; then
 		recorded=$(node -e '
@@ -1767,14 +1767,14 @@ pf_branch_for_slug() {
 			try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}
 			process.stdout.write(String((j[process.argv[2]]||{}).branch||""))' "$DELEGATIONS" "$slug")
 	fi
-	trunk=$(pf_trunk "$cwd")
+	main=$(pf_trunk "$cwd")
 	case $recorded in
-	"" | "$trunk" | trunk | main | master) ;;
+	"" | "$main" | main | master) ;;
 	*) printf '%s' "$recorded"; return 0 ;;
 	esac
 	found=""
 	for candidate in $(git -C "$cwd" for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null); do
-		if git -C "$cwd" log --format=%B "refs/remotes/origin/$trunk..$candidate" 2>/dev/null |
+		if git -C "$cwd" log --format=%B "refs/remotes/origin/$main..$candidate" 2>/dev/null |
 			grep -qE "^Agent-Slug:[[:space:]]*${slug}[[:space:]]*$"; then
 			found="$found$candidate"$'\n'
 		fi
@@ -1929,7 +1929,7 @@ preflight_main() {
 	esac
 	pf_collect "$cwd" "$branch"
 	# The tree the changed files are read from. With a slug whose branch lives in a worktree, that is
-	# the worktree: the files this gate reads are the branch's, not the trunk checkout's copies.
+	# the worktree: the files this gate reads are the branch's, not the main checkout's copies.
 	PF_READ=$(pf_read_tree "$cwd" "$branch" "$slug")
 	# The ledger's handle is already exported above: receipt_init keeps it and takes the tree hash
 	# from the checkout being checked, not from the tree this program sits in.
@@ -1982,7 +1982,7 @@ preflight_main() {
 	PF_RAN_FP=$(pf_sha "$(printf '%s\n' "${run_ids[@]}")")
 	PF_TREE=$(pf_tree_hash "$cwd")
 	# The receipt's tree is the one the files were read from: a key that ignored the read tree would
-	# serve trunk's verdict for a worktree the branch has since changed.
+	# serve main's verdict for a worktree the branch has since changed.
 	[ -z "$PF_READ" ] || [ "$PF_READ" = "$cwd" ] || PF_TREE=$(pf_tree_hash "$PF_READ")
 	local ttl now_i age stamp crc cms cts cached=0 ran_now=0 now_list=" "
 	local -a run_now=()

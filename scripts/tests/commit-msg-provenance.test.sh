@@ -4,7 +4,7 @@
 #
 # Why these exist: `delegate close` refuses a commit without an Agent-Slug
 # trailer, and that refusal arrives after the branch is merged, when amending
-# means rewriting trunk. Every rule the hook promises is one case here, run
+# means rewriting main. Every rule the hook promises is one case here, run
 # against the real hook from git-hooks/ in a throwaway repo: a fixture copy of
 # the hook would drift away from the hook that ships.
 #

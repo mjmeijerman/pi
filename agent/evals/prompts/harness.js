@@ -27,7 +27,7 @@ function readIfExists(rel) {
 }
 
 // Minimal ground truth so the model does not have to invent repo facts: the real
-// test command, the real make targets, the real trunk branch name.
+// test command, the real make targets, the real main branch name.
 function repoFacts() {
   const pkg = readIfExists("package.json");
   const testScript = (pkg.match(/"test":\s*"([^"]+)"/) || [])[1] || "unknown";
@@ -35,7 +35,7 @@ function repoFacts() {
   const phony = (makefile.match(/^\.PHONY:\s*(.+)$/m) || [])[1] || "";
   return [
     `repo root: ${repo}`,
-    "trunk branch is `trunk`, not `main`; work lands via a branch plus a pull request",
+    "main branch is `main`, not `main`; work lands via a branch plus a pull request",
     `extension tests: cd agent && ${testScript}`,
     `make targets: ${phony}`,
     "skills live in agent/skills/<name>/SKILL.md; extensions in agent/extensions/",

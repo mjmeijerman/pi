@@ -54,14 +54,14 @@ function git(root, ...args) {
 }
 
 /**
- * A checkout with real history, because `spec-delta-folded` reads trunk's tree and nothing else:
- * a delta on trunk is a delta that landed, a delta on a branch is one that has not.
- * `onBranch` commits the delta on `feat/x` instead of on `trunk`.
+ * A checkout with real history, because `spec-delta-folded` reads main's tree and nothing else:
+ * a delta on main is a delta that landed, a delta on a branch is one that has not.
+ * `onBranch` commits the delta on `feat/x` instead of on `main`.
  */
 function landedFixture({ areas, deltas, onBranch = false }) {
 	const root = fixture(areas, {});
-	git(root, "init", "-q", "-b", "trunk");
-	// trunk needs a commit before a branch can be cut from it, and the area specs are the
+	git(root, "init", "-q", "-b", "main");
+	// main needs a commit before a branch can be cut from it, and the area specs are the
 	// honest first commit: they are what a delta amends.
 	git(root, "add", "-A");
 	git(root, "commit", "-q", "-m", "docs(specs): the area specs");
@@ -146,28 +146,28 @@ test("no deltas at all is a PASS with a reason, not an empty silence", () => {
 
 // --- folded: a delta that landed is a delta nobody folded --------------------
 // specs/changes/README.md: merging folds the delta into its area spec and deletes the file.
-// A delta in trunk's tree is therefore one whose merge skipped the fold, and the row says so
+// A delta in main's tree is therefore one whose merge skipped the fold, and the row says so
 // instead of letting the area spec go stale in silence (blip 82, blip 29).
 
-test("a delta committed on trunk FAILs as unfolded and names the area spec to fold it into", () => {
+test("a delta committed on main FAILs as unfolded and names the area spec to fold it into", () => {
 	const root = landedFixture({ areas: ["merge-guard"], deltas: { "feat-unfolded.md": DELTA } });
 	const { status, out } = check(root);
 	assert.equal(status, 1, out);
 	const row = line(out, "feat-unfolded.md", "spec-delta-folded");
 	assert.match(row, /FAIL/);
-	assert.match(row, /landed on trunk and still here/);
+	assert.match(row, /landed on main and still here/);
 	assert.match(row, /specs\/areas\/merge-guard\.md/);
 	// Refuses to guess: no command that would append the body somewhere it may not belong.
 	assert.doesNotMatch(row, />>/);
 });
 
-test("the same delta on its branch, not on trunk, PASSes: the fold is due at the merge", () => {
+test("the same delta on its branch, not on main, PASSes: the fold is due at the merge", () => {
 	const root = landedFixture({ areas: ["merge-guard"], deltas: { "feat-parked.md": DELTA }, onBranch: true });
 	const { status, out } = check(root);
 	assert.equal(status, 0, out);
 	const row = line(out, "feat-parked.md", "spec-delta-folded");
 	assert.match(row, /PASS/);
-	assert.match(row, /not on trunk yet/);
+	assert.match(row, /not on main yet/);
 	assert.match(row, /specs\/areas\/merge-guard\.md/);
 });
 
@@ -184,7 +184,7 @@ test("folding and deleting the delta in one commit clears the row", () => {
 	assert.match(out, /no change deltas yet/);
 });
 
-test("a delta on trunk naming a missing area spec gets one FAIL, not a second guess", () => {
+test("a delta on main naming a missing area spec gets one FAIL, not a second guess", () => {
 	const root = landedFixture({
 		areas: ["merge-guard"],
 		deltas: { "feat-ghost.md": "# feat/ghost\n\nArea: no-such-area\n\nA change against a spec nobody wrote.\n" },
@@ -195,16 +195,16 @@ test("a delta on trunk naming a missing area spec gets one FAIL, not a second gu
 	assert.doesNotMatch(out, /spec-delta-folded\s+specs\/changes\/feat-ghost\.md/);
 });
 
-test("no trunk ref to compare with is a WARN, never a quiet PASS", () => {
+test("no main ref to compare with is a WARN, never a quiet PASS", () => {
 	const root = fixture(["merge-guard"], { "feat-historyless.md": DELTA });
 	const { status, out } = check(root);
 	assert.equal(status, 0, out);
 	const row = line(out, "feat-historyless.md", "spec-delta-folded");
 	assert.match(row, /WARN/);
-	assert.match(row, /no trunk ref/);
+	assert.match(row, /no main ref/);
 });
 
-test("the rule reads trunk's tree, not the working copy: an untracked delta is still parked", () => {
+test("the rule reads main's tree, not the working copy: an untracked delta is still parked", () => {
 	const root = landedFixture({ areas: ["merge-guard"], deltas: { "feat-landed.md": DELTA } });
 	writeFileSync(
 		join(root, "specs", "changes", "feat-new.md"),
@@ -212,6 +212,6 @@ test("the rule reads trunk's tree, not the working copy: an untracked delta is s
 	);
 	const { status, out } = check(root);
 	assert.equal(status, 1, out);
-	assert.match(line(out, "feat-landed.md", "spec-delta-folded"), /landed on trunk and still here/);
-	assert.match(line(out, "feat-new.md", "spec-delta-folded"), /not on trunk yet/);
+	assert.match(line(out, "feat-landed.md", "spec-delta-folded"), /landed on main and still here/);
+	assert.match(line(out, "feat-new.md", "spec-delta-folded"), /not on main yet/);
 });

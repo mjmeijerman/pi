@@ -2,20 +2,20 @@
  * Merge guard — landing changes is the user's decision, not the agent's.
  *
  * Blocked: `gh pr merge`, the REST merge endpoint via `gh api`, any push whose
- * target is the trunk/main branch or the branch HEAD is already on, and any
- * commit or merge made *while on* the trunk/main branch. Everything else about
+ * target is the main branch or the branch HEAD is already on, and any
+ * commit or merge made *while on* the main branch. Everything else about
  * git and gh stays available: branching, committing on a feature branch,
  * pushing it, opening a PR.
  *
  * A pull is not a landing. `git pull` fetches and fast-forwards; it writes nothing
- * to the remote and merges no reviewed change into trunk, so it stays open on
- * trunk — and the merge refusal says so, because pulling the remote is exactly
+ * to the remote and merges no reviewed change into main, so it stays open on
+ * main — and the merge refusal says so, because pulling the remote is exactly
  * what a boss waiting on a merge should do instead.
  *
  * Also blocked: `git stash` in its saving and deleting forms. A stash empties a
  * tree another session is still working in, and `delegate` tells the agent to
- * run exactly that when it refuses a spawn on a dirty trunk — the clean trunk it
- * wants is one `git worktree add … origin/trunk` away. `stash list`, `show`,
+ * run exactly that when it refuses a spawn on a dirty main — the clean main it
+ * wants is one `git worktree add … origin/main` away. `stash list`, `show`,
  * `pop`, `apply` and `branch` stay open, because restoring work must never be
  * blocked.
  *
@@ -23,10 +23,10 @@
  * session's cwd: `git -C /path commit` and `cd /path && git commit` are decided
  * by the branch `/path` is on. A command that names no directory falls back to
  * the session cwd, and a path that is not a repository or sits on a detached
- * HEAD is never reported as a trunk commit.
+ * HEAD is never reported as a main commit.
  *
  * Matching is per command segment, after heredoc bodies are dropped: a commit
- * message or a PR body that happens to mention `gh pr merge` or `--base trunk`
+ * message or a PR body that happens to mention `gh pr merge` or `--base main`
  * is text, not a landing.
  *
  * Unlock for one merge command with `/mergeguard allow` after the user has said
@@ -42,7 +42,7 @@ import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 
-const TRUNK = /\b(trunk|main|master)\b/;
+const TRUNK = /\b(main|master)\b/;
 
 /** Drop quoted segments so a mention inside `echo "…"` is not a command. */
 function unquoted(command: string): string {
@@ -51,7 +51,7 @@ function unquoted(command: string): string {
 
 /**
  * Drop heredoc bodies. A commit message or PR body is stdin, not a command, and
- * scanning it made an ordinary `git push` look like a trunk push.
+ * scanning it made an ordinary `git push` look like a main push.
  */
 function stripHeredocs(command: string): string {
 	return command.replace(/<<-?\s*(['"]?)(\w+)\1[\s\S]*?\n\s*\2\s*(?=\n|$)/g, " ");
@@ -180,7 +180,7 @@ export function mergeReason(command: string): string | null {
 		if (/\bgh\s+pr\s+merge\b/.test(segment)) return "gh pr merge";
 		if (/\bgh\s+api\b/.test(segment) && /\/(merge|merges)\b/.test(segment)) return "the pull-request merge API";
 		if (gitSubcommand(segment) === "push" && TRUNK.test(segment) && !/--dry-run\b/.test(segment))
-			return "a push to the trunk branch";
+			return "a push to the main branch";
 	}
 	return null;
 }
@@ -223,7 +223,7 @@ export function currentBranch(cwd: string): string | null {
 }
 
 /**
- * Reason this command would put a commit straight onto trunk/main, or null.
+ * Reason this command would put a commit straight onto main, or null.
  * `lookup` supplies the branch of the repository each git segment targets — the
  * command text cannot say, and the session cwd is only the fallback. `cwd` is the
  * session's own directory, used when the command names none.
@@ -245,7 +245,7 @@ export function trunkCommitReason(
 		if (!branch || !TRUNK.test(branch)) continue;
 		if (sub === "commit") return `a commit on ${branch}`;
 		if (sub === "merge") return `a merge on ${branch}`;
-		// A bare `git push` on trunk pushes trunk, even without the word in it.
+		// A bare `git push` on main pushes main, even without the word in it.
 		if (!/--dry-run\b/.test(segment) && !pushesExplicitBranch(segment)) return `a push from ${branch}`;
 	}
 	return null;
@@ -274,8 +274,8 @@ export default function mergeGuard(pi: ExtensionAPI) {
 				block: true,
 				reason:
 					`merge-guard: ${park} parks uncommitted work in a checkout another session is still using. ` +
-					"For a clean trunk, cut a worktree from origin/trunk instead: " +
-					"git -C <repo> worktree add ../<slug>-worktree -b <branch> origin/trunk. " +
+					"For a clean main, cut a worktree from origin/main instead: " +
+					"git -C <repo> worktree add ../<slug>-worktree -b <branch> origin/main. " +
 					"If the user asked for this stash, run /mergeguard allow and retry.",
 			};
 		}
@@ -298,12 +298,12 @@ export default function mergeGuard(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("mergeguard", {
-		description: "Show merge-guard state, or allow the next merge/trunk commit: /mergeguard allow",
+		description: "Show merge-guard state, or allow the next merge/main commit: /mergeguard allow",
 		handler: async (args, ctx) => {
 			const arg = args.trim().toLowerCase();
 			if (arg === "allow") {
 				allowedOnce = true;
-				ctx.ui.notify("merge-guard: the next merge, trunk push or trunk commit will run once", "info");
+				ctx.ui.notify("merge-guard: the next merge, main push or main commit will run once", "info");
 				return;
 			}
 			if (arg === "" || arg === "status") {
