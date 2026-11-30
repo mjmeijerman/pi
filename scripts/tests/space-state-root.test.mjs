@@ -170,7 +170,7 @@ test('a copied entry and a symlinked entry list the same record from the same st
 	assert.match(workers.stdout, /^w1\b/m, `the copied delegate read an empty state root:\n${workers.stdout}`);
 });
 
-test('a copied space new writes the rules block into the project', (t) => {
+test('a copied space new renders the rules into the space folder, not the project', (t) => {
 	const home = tempDir(t);
 	const co = fakeCheckout(t, home);
 	const bin = copyInstall(home, co);
@@ -182,12 +182,13 @@ test('a copied space new writes the rules block into the project', (t) => {
 
 	// The template came from the checkout the copy was stamped with: before this,
 	// a copy resolved it to `~/.local/agent/space-rules.md` and warned that the
-	// project holds no rules block.
-	const agents = fs.readFileSync(path.join(project, 'AGENTS.md'), 'utf8');
-	assert.equal(agents.match(/<!-- pi-space:begin -->/g)?.length, 1, `no rules block:\n${agents.slice(0, 400)}`);
-	assert.match(agents, /<!-- pi-space:end -->/);
-	assert.match(agents, /## This space is ruled/);
+	// project holds no rules.
+	const rules = fs.readFileSync(path.join(SPACES_IN(co), 'ruled', 'space-rules.md'), 'utf8');
+	assert.equal(rules.match(/<!-- pi-space:begin -->/g)?.length ?? 0, 0, `a marker survived:\n${rules.slice(0, 400)}`);
+	assert.match(rules, /## This space is ruled/);
+	assert.match(rules, /## This space is ruled[\s\S]*project/, 'the rules do not name the project');
 	assert.ok(fs.existsSync(path.join(SPACES_IN(co), 'ruled', 'space.json')), 'the record landed outside the checkout');
+	assert.equal(fs.existsSync(path.join(project, 'AGENTS.md')), false, 'space new wrote into the project it was made for');
 });
 
 test('an unstamped copy names the directory it read instead of an empty list', (t) => {

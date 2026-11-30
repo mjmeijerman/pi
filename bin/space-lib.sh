@@ -322,52 +322,31 @@ space_merge_delegations() {
 	' "${1:?space_merge_delegations needs an output file}"
 }
 
-# space_rules_block <slug> <project> — the rules a space writes into the project's AGENTS.md,
-# generated from agent/space-rules.md. Two markers, so a second run replaces its own block and a
-# file that already has one never grows a second copy.
-space_rules_block() {
-	local slug=$1 project=$2 tpl
-	tpl=${SPACE_RULES_TEMPLATE:-}
-	[ -n "$tpl" ] && [ -f "$tpl" ] || return 1
-	printf '<!-- pi-space:begin -->\n'
-	sed -e "s|{{SPACE}}|$slug|g" -e "s|{{PROJECT}}|$project|g" "$tpl"
-	printf '<!-- pi-space:end -->\n'
-}
+# space_rules_file <slug> — where this space keeps its own rules.
+#
+# A space's rules are one document in the space's own state folder, never a block appended to
+# <project>/AGENTS.md: that wrote harness rules into somebody's repository, and two projects on
+# this machine lost their own AGENTS.md to it — one deleted the file, one renamed it to CLAUDE.md.
+# The block was space-specific and a space lives on one machine, so it lives with the record.
+space_rules_file() { printf '%s/%s/space-rules.md' "$SPACES_DIR" "${1:-}"; }
 
-# space_rules_write <slug> <project> — write or replace the block in <project>/AGENTS.md.
-# Replace-only: the file's other content is untouched, and the block appears exactly once.
+# space_rules_write <slug> <project> — render agent/space-rules.md into the space's own folder,
+# with {{SPACE}} and {{PROJECT}} substituted.
+#
+# The file is replaced whole (temp file, then rename), so a second run never appends a copy, never
+# leaves the previous project path behind, and a reader never sees half a document. No markers: they
+# existed to make replacement inside a foreign file safe, and a file of its own needs none.
 space_rules_write() {
-	local slug=$1 project=$2 file block tmp
-	file=$project/AGENTS.md
-	block=$(space_rules_block "$slug" "$project") || return 1
-	if [ ! -f "$file" ]; then
-		printf '%s\n' "$block" >"$file"
-		return 0
-	fi
-	tmp=$(mktemp)
-	BLOCK=$block node -e '
-		const fs = require("fs");
-		const [file, tmp] = process.argv.slice(1);
-		const block = process.env.BLOCK;
-		const text = fs.readFileSync(file, "utf8");
-		const begin = "<!-- pi-space:begin -->", end = "<!-- pi-space:end -->";
-		const b = text.indexOf(begin), e = text.indexOf(end);
-		let out;
-		if (b >= 0 && e > b) {
-			// Replace the first block in place; drop any later copy.
-			let head = text.slice(0, b), tail = text.slice(e + end.length);
-			tail = tail.split(begin).map((part, i) => {
-				if (i === 0) return part;
-				const cut = part.indexOf(end);
-				return cut < 0 ? "" : part.slice(cut + end.length);
-			}).join("");
-			out = head + block + "\n" + tail.replace(/^\n+/, "\n");
-		} else {
-			out = text.replace(/\s*$/, "\n\n") + block + "\n";
-		}
-		fs.writeFileSync(tmp, out);
-	' "$file" "$tmp"
-	mv "$tmp" "$file"
+	local slug=$1 project=$2 out tmp
+	out=$(space_rules_file "$slug")
+	[ -n "${SPACE_RULES_TEMPLATE:-}" ] && [ -f "$SPACE_RULES_TEMPLATE" ] || return 1
+	mkdir -p "$(space_dir "$slug")" || return 1
+	tmp=$out.tmp.$$
+	sed -e "s|{{SPACE}}|$slug|g" -e "s|{{PROJECT}}|$project|g" "$SPACE_RULES_TEMPLATE" >"$tmp" || {
+		rm -f "$tmp"
+		return 1
+	}
+	mv "$tmp" "$out"
 }
 
 # space_writable <dir> — a project this person can actually work in.
