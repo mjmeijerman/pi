@@ -336,7 +336,7 @@ if [ "$RC" -eq 0 ]; then pass 'land exits 0'; else fail 'land failed' "$OUT"; fi
 if grep -q '^worktree-pr-ready ' "$PR_READY_LOG"; then
 	pass 'the branch own pr-ready judged it'
 else
-	fail 'the trunk copy judged a branch that changes pr-ready' "$(cat "$PR_READY_LOG" 2>/dev/null)"
+	fail 'the main copy judged a branch that changes pr-ready' "$(cat "$PR_READY_LOG" 2>/dev/null)"
 fi
 if grep -q '^pr-ready ' "$PR_READY_LOG"; then
 	fail 'the copy on PATH was run as well' "$(cat "$PR_READY_LOG")"

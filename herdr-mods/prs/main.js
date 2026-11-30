@@ -196,7 +196,7 @@ function task(kind, pr, quote, folder, space) {
 	// The space's own AGENTS.md makes handing work to a worker that agent's job, and
 	// makes publishing that agent's job too: the worker commits and stops.
 	const rules = space ? space.project : `the space for ${repo}`;
-	const common = `\n\nDelegate it to a worker: the AGENTS.md in ${rules} is binding, so do NOT do this work yourself — do not check the branch out, do not edit files, do not commit. Ask Jev which route it is (\`jev route "<the job in one line>"\`) when that is not obvious, then hand the whole job to a worker: \`delegate spawn --cwd ${clone}\`, so a worker agent runs it in another Herdr space with the clone as its cwd.${missing} The worker cuts its own worktree from the PR branch, commits there and stops — it never pushes and never opens a pull request; publishing is yours. So when it reports: upload its branch, open or update the PR with the review tier in the body, and post the review or the comment replies it drafted under its name — nothing to publish when it only reviewed. Then relay what changed, what is still open and what the worker could not do. Never merge — report and let the human merge — and never push to the trunk branch. Do not stop before the worker has reported.`;
+	const common = `\n\nDelegate it to a worker: the AGENTS.md in ${rules} is binding, so do NOT do this work yourself — do not check the branch out, do not edit files, do not commit. Ask Jev which route it is (\`jev route "<the job in one line>"\`) when that is not obvious, then hand the whole job to a worker: \`delegate spawn --cwd ${clone}\`, so a worker agent runs it in another Herdr space with the clone as its cwd.${missing} The worker cuts its own worktree from the PR branch, commits there and stops — it never pushes and never opens a pull request; publishing is yours. So when it reports: upload its branch, open or update the PR with the review tier in the body, and post the review or the comment replies it drafted under its name — nothing to publish when it only reviewed. Then relay what changed, what is still open and what the worker could not do. Never merge — report and let the human merge — and never push to the main branch. Do not stop before the worker has reported.`;
 	if (kind === "review")
 		return `${head}\n\nHave it reviewed. The worker reads \`gh pr view ${n} -R ${repo}\` and \`gh pr diff ${n} -R ${repo}\`, reads the code around the change, and returns one verdict — approve, request changes or comment — with the body text and the files and lines it is unsure about. Do not touch the code; you post that verdict as \`gh pr review ${n} -R ${repo} --comment --body-file -\` (use --request-changes if something must change before it lands).${common}`;
 	if (kind === "checks")
@@ -639,18 +639,18 @@ export default class PullRequests extends View {
 	}
 
 	/**
-	 * After a merge: bring the local clone's trunk up to date and drop the merged
+	 * After a merge: bring the local clone's main up to date and drop the merged
 	 * branch. Nothing is forced — a dirty tree, a branch with local commits and a
-	 * trunk that is not a fast-forward all change the sentence and nothing else.
+	 * main that is not a fast-forward all change the sentence and nothing else.
 	 */
 	async syncLocal(pr) {
 		const folder = await this.folderFor(pr.repo);
 		if (!folder) return "no local clone to update";
 		const git = async (...args) => (await exec("git", ["-C", folder, ...args], { timeout: 90000 }).catch(() => null)) ?? { code: 1, stdout: "", stderr: "" };
-		const base = pr.base || "trunk";
+		const base = pr.base || "main";
 		const branch = pr.branch || "";
 		const said = [];
-		// Read before the prune: a squash merge leaves the branch unreachable from trunk,
+		// Read before the prune: a squash merge leaves the branch unreachable from main,
 		// so "was anything of mine still only here" = where it pointed upstream.
 		const remoteTip = (await git("rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`)).stdout.trim();
 		const localTip = (await git("rev-parse", "--verify", "--quiet", `refs/heads/${branch}`)).stdout.trim();
@@ -659,7 +659,7 @@ export default class PullRequests extends View {
 		let current = (await git("rev-parse", "--abbrev-ref", "HEAD")).stdout.trim();
 		await git("fetch", "--prune", "origin");
 
-		/** Bring the trunk branch up to date, checked out or not, and say what happened. */
+		/** Bring the main branch up to date, checked out or not, and say what happened. */
 		const updateBase = async () => {
 			current = (await git("rev-parse", "--abbrev-ref", "HEAD")).stdout.trim();
 			if (current === base) {

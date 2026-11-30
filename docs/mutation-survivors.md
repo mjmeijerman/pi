@@ -17,7 +17,7 @@ the file it replaces, which covered `secret-guard.ts` only). Widened because eve
 quotes is the full run: a ledger that reconciles 80 sweep rows against a 84-mutant run has to name
 every file in the glob or the arithmetic cannot close.
 
-Measured on `test/guard-survivors` (trunk `8dba206` + this ledger's branch), 2026-11-18:
+Measured on `test/guard-survivors` (main `8dba206` + this ledger's branch), 2026-11-18:
 
 ```
 cd agent && rm -f reports/stryker/stryker-incremental.json
@@ -54,9 +54,9 @@ Both stale numbers were measured on sources this tree no longer has, and the ari
 
 | where | tree | mutants | survived | what changed after it |
 | --- | --- | --- | --- | --- |
-| `reports/mutation-survivors-2.md` | trunk `2034027` | 1475 | 80 | #156 changed the redirect test in `secret-guard.ts` and added two mutants |
+| `reports/mutation-survivors-2.md` | main `2034027` | 1475 | 80 | #156 changed the redirect test in `secret-guard.ts` and added two mutants |
 | `reports/mutation-determinism.md` | `173000b` (flake fix) | 1475 | 84 | #156: +5 killed, −3 survivors, +2 mutants (both killed) |
-| this file | trunk `8dba206` | 1477 | **81** | — |
+| this file | main `8dba206` | 1477 | **81** | — |
 
 84 − 3 = 81, and 1477 = 1475 + 2 with 1396 = 1391 + 5: the two new mutants #156 introduced are
 killed, and three mutants that survived the flake-fixed tree are now dead. The four mutants the

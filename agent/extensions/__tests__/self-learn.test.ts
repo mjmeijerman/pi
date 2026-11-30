@@ -145,7 +145,7 @@ const NOW = 1_700_000_000_000;
  *
  * `agedOut` compares every `createdAt` it is handed against `Date.now()`, so a literal
  * calendar day in a fixture is a sleeper: it passes the day it is written and turns red
- * exactly seven days later, on trunk and on every branch. One base, read once per run,
+ * exactly seven days later, on main and on every branch. One base, read once per run,
  * keeps the window pinned without a date that expires.
  */
 const ciBase = Date.now();
@@ -2513,27 +2513,27 @@ describe("repeated failing CI checks", () => {
 			'Case 9 ("leads with the runnable command when asked how to run the tests") failed on 2026-11-14',
 		);
 		assert.equal(namesCheckAsFailed(prose.text, "tests"), false);
-		assert.equal(ciFailuresFrom([run("tests", "trunk")], [prose]).length, 0);
+		assert.equal(ciFailuresFrom([run("tests", "main")], [prose]).length, 0);
 		assert.equal(
-			ciFailuresFrom([run("tests", "trunk")], [prose, report("other.md", prose.text)]).length,
+			ciFailuresFrom([run("tests", "main")], [prose, report("other.md", prose.text)]).length,
 			0,
 			"two mentions are still not two workers",
 		);
 		assert.equal(
-			ciFailuresFrom([run("tests", "trunk")], [report("a.md", "FAIL tests-extra: one case red")]).length,
+			ciFailuresFrom([run("tests", "main")], [report("a.md", "FAIL tests-extra: one case red")]).length,
 			0,
 			"a longer name is a different check",
 		);
 		assert.equal(
-			ciFailuresFrom([run("tests", "trunk")], [report("a.md", "mytests failed, said the log")]).length,
+			ciFailuresFrom([run("tests", "main")], [report("a.md", "mytests failed, said the log")]).length,
 			0,
 			"the name has to start where the word starts",
 		);
 	});
 
 	test("a report naming the check and its verdict is the second occurrence", () => {
-		for (const line of ["FAIL tests", "fail tests", "`tests` failed: 3 red", "tests: failure in the shell job", "tests red on trunk"]) {
-			const fired = ciFailuresFrom([run("tests", "trunk")], [report("w1.md", line)]);
+		for (const line of ["FAIL tests", "fail tests", "`tests` failed: 3 red", "tests: failure in the shell job", "tests red on main"]) {
+			const fired = ciFailuresFrom([run("tests", "main")], [report("w1.md", line)]);
 			assert.equal(fired.length, 1, line);
 			assert.equal(fired[0].reports.length, 1, line);
 			assert.equal(fired[0].sample, line, line);
@@ -2551,21 +2551,21 @@ describe("repeated failing CI checks", () => {
 		}
 	});
 
-	// 2026-11-15: every check on trunk and nine branches was red in two seconds with
+	// 2026-11-15: every check on main and nine branches was red in two seconds with
 	// zero steps, because GitHub would not start the jobs (account payments failed).
 	// Three of the newest failures are inspected for a step, because a billing block
 	// is account-wide and a run that ran nothing judged nothing.
 	const FAILED_RUNS = JSON.stringify([
-		{ name: "tests", headBranch: "trunk", conclusion: "failure", databaseId: 1 },
-		{ name: "pr-tier", headBranch: "trunk", conclusion: "failure", databaseId: 2 },
-		{ name: "harness-check", headBranch: "trunk", conclusion: "failure", databaseId: 3 },
+		{ name: "tests", headBranch: "main", conclusion: "failure", databaseId: 1 },
+		{ name: "pr-tier", headBranch: "main", conclusion: "failure", databaseId: 2 },
+		{ name: "harness-check", headBranch: "main", conclusion: "failure", databaseId: 3 },
 	]);
 
 	async function fakeGh(dir: string, view: string): Promise<string> {
 		const path = join(dir, "gh");
 		await writeFile(
 			path,
-			`#!/usr/bin/env bash\ncase "$2" in\n  list) printf '%s' '${FAILED_RUNS}' ;;\n  --paginate) printf '%s\\n' trunk ;;\n  view) ${view} ;;\nesac\n`,
+			`#!/usr/bin/env bash\ncase "$2" in\n  list) printf '%s' '${FAILED_RUNS}' ;;\n  --paginate) printf '%s\\n' main ;;\n  view) ${view} ;;\nesac\n`,
 			"utf8",
 		);
 		await chmod(path, 0o755);
@@ -2813,7 +2813,7 @@ describe("repeated failing CI checks", () => {
 			const bin = await fakeGh(dir, "exit 1");
 			await writeFile(
 				bin,
-				`#!/usr/bin/env bash\ncase "$2" in\n  list) printf '%s' '[]' ;;\n  --paginate) printf '%s\\n' trunk ;;\n  view) exit 1 ;;\nesac\n`,
+				`#!/usr/bin/env bash\ncase "$2" in\n  list) printf '%s' '[]' ;;\n  --paginate) printf '%s\\n' main ;;\n  view) exit 1 ;;\nesac\n`,
 				"utf8",
 			);
 			const result = await ghCiRuns(dir, bin);
@@ -2832,7 +2832,7 @@ describe("repeated failing CI checks", () => {
 		const days = (n: number) => ciAgo(n * 24);
 		const runs = [
 			{ name: "pr-tier", headBranch: "merged-long-ago", conclusion: "failure", createdAt: days(30) },
-			{ name: "tests", headBranch: "trunk", conclusion: "failure", createdAt: days(1) },
+			{ name: "tests", headBranch: "main", conclusion: "failure", createdAt: days(1) },
 			{ name: "harness-check", headBranch: "no-date", conclusion: "failure" },
 			{ name: "zizmor", headBranch: "garbage", conclusion: "failure", createdAt: "not a date" },
 			{ name: "secret scan", headBranch: "boundary", conclusion: "failure", createdAt: days(7) },
@@ -2843,7 +2843,7 @@ describe("repeated failing CI checks", () => {
 		assert.equal(aged.aged, 2, "the 30-day-old and the minute-past-a-week runs are the ones past the window");
 		assert.deepEqual(
 			aged.runs.map((run) => run.headBranch),
-			["trunk", "no-date", "garbage", "boundary", "just-inside"],
+			["main", "no-date", "garbage", "boundary", "just-inside"],
 			"an unreadable or absent date is not an old one, a week old is still inside, and a minute past it is not",
 		);
 		assert.deepEqual(agedOut([], now), { runs: [], aged: 0 }, "nothing to age is no window");
@@ -2974,7 +2974,7 @@ describe("repeated failing CI checks", () => {
 			{ runs: failures, gone: 0 },
 			"an unreadable branch list drops nothing: doubt counts normally",
 		);
-		assert.deepEqual(goneBranchOut([], ["trunk"]), { runs: [], gone: 0 }, "no failures is nothing to drop");
+		assert.deepEqual(goneBranchOut([], ["main"]), { runs: [], gone: 0 }, "no failures is nothing to drop");
 	});
 
 	test("a branch whose pull request was closed after the run is not evidence either", () => {
@@ -3140,13 +3140,13 @@ describe("repeated failing CI checks", () => {
 			const log = join(dir, "args.txt");
 			await writeFile(
 				bin,
-				`#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${log}"\nprintf 'trunk\\n\\n feature-a \\n'\n`,
+				`#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${log}"\nprintf 'main\\n\\n feature-a \\n'\n`,
 				"utf8",
 			);
 			await chmod(bin, 0o755);
 			assert.deepEqual(
 				await ghLiveBranches(dir, bin),
-				{ names: ["trunk", "feature-a"], warning: null },
+				{ names: ["main", "feature-a"], warning: null },
 				"one name per line, a blank line is not a branch, and a padded name is trimmed",
 			);
 			assert.equal(
@@ -3252,7 +3252,7 @@ esac\n`,
 				const bin = join(dir, "gh");
 				await writeFile(
 					bin,
-					`#!/usr/bin/env bash\ncase "$2$4" in\n  listsuccess) ${green} ;;\n  listfailure) printf '%s' '${FAILED_RUNS}' ;;\n  --paginate--jq) printf '%s\\n' trunk ;;\n  view) printf '%s' '{"jobs":[{"conclusion":"failure","steps":[{"name":"Set up job"}]}]}' ;;\nesac\n`,
+					`#!/usr/bin/env bash\ncase "$2$4" in\n  listsuccess) ${green} ;;\n  listfailure) printf '%s' '${FAILED_RUNS}' ;;\n  --paginate--jq) printf '%s\\n' main ;;\n  view) printf '%s' '{"jobs":[{"conclusion":"failure","steps":[{"name":"Set up job"}]}]}' ;;\nesac\n`,
 					"utf8",
 				);
 				await chmod(bin, 0o755);
@@ -3944,8 +3944,8 @@ describe("the publish request a learner writes", () => {
 		assert.equal(parsed.request.reason, "the publish hand-off died at the sandbox wall");
 	});
 
-	test("a learner cannot ask for trunk, or for a branch that is not its own", () => {
-		for (const branch of ["trunk", "learn/someone-else", "main"]) {
+	test("a learner cannot ask for main, or for a branch that is not its own", () => {
+		for (const branch of ["main", "learn/someone-else", "main"]) {
 			const parsed = parsePublishRequest(JSON.stringify(request({ branch })));
 			assert.equal(parsed.ok, false, branch);
 			if (parsed.ok) continue;
@@ -4153,7 +4153,7 @@ describe("the publish broker", () => {
 
 	test("a refused request is recorded and publishes nothing", async () => {
 		const f = await publishFixture();
-		await f.write("learn-1200.publish.json", request({ branch: "trunk", proposal: f.proposal }));
+		await f.write("learn-1200.publish.json", request({ branch: "main", proposal: f.proposal }));
 		const row = await publishOnce(f.deps);
 		assert.equal(row?.publish, "refused");
 		assert.match(String(row?.stderr), /branch must be learn\/learn-1200/);
@@ -5063,7 +5063,7 @@ describe("a launch handed to the host session", () => {
 		const trimmed = parse({ slug: "  LEARN-12-00  " });
 		assert.equal(trimmed.ok, true);
 		if (trimmed.ok) assert.equal(trimmed.request.slug, "learn-12-00", "a slug is case-folded and trimmed");
-		assert.equal(parse({ slug: "../trunk" }).ok, false, "a slug names a learner, not a branch");
+		assert.equal(parse({ slug: "../main" }).ok, false, "a slug names a learner, not a branch");
 		assert.equal(parse({ slug: 42 }).ok, false);
 		assert.equal(parse({ trigger: "resume" }).ok, false);
 		assert.equal(parse({ trigger: "manual" }).ok, true);

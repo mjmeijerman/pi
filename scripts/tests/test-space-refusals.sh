@@ -287,7 +287,7 @@ else
 	fail 'the spec does not say which PR and branch this worker continues' "$SPEC"
 fi
 if grep -q 'Agent-Slug' "$SPEC"; then pass 'the ordinary rules are still there'; else fail 'the spec lost its trailers rule'; fi
-# The rule the worker follows, run here: the worktree goes on PR #7's head branch, not off trunk.
+# The rule the worker follows, run here: the worktree goes on PR #7's head branch, not off main.
 git -C "$GITPROJ" worktree add -q .worktrees/gx4 -b feat/updates origin/feat/updates 2>/dev/null
 if [ "$(git -C "$GITPROJ/.worktrees/gx4" rev-parse --abbrev-ref HEAD 2>/dev/null)" = feat/updates ]; then
 	pass 'the worktree is on PR #7 head branch'

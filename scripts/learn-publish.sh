@@ -242,7 +242,7 @@ ORIGIN=$(printf '%s' "$ORIGIN" | awk -F'[/:]' 'NF >= 2 { print $(NF-1)"/"$NF }')
 # history cannot answer: "cannot tell which files changed" must not become "the
 # diff is empty" (pr-gate treats an empty list as red for the same reason).
 BASE_REV=""
-for base in origin/trunk trunk; do
+for base in origin/main main; do
 	base_try=$(git -C "$REPO" merge-base "$base" "$BRANCH" 2>/dev/null) || continue
 	[ -n "$base_try" ] || continue
 	BASE_REV="$base_try"
@@ -254,7 +254,7 @@ done
 # writes; when it is missing or too short to mean anything, the sentence below is
 # true of every learner branch. The gate still reads whichever line lands, and
 # can still go red — this fills the line, it does not bless it.
-FALLBACK_MISSION="a repeated failure a learner diagnosed reaches trunk as a reviewed fix, instead of dying on a branch nobody opens"
+FALLBACK_MISSION="a repeated failure a learner diagnosed reaches main as a reviewed fix, instead of dying on a branch nobody opens"
 mission_line() {
 	local title=""
 	if [ -n "$PROPOSAL" ] && [ -r "$PROPOSAL" ]; then
@@ -313,7 +313,7 @@ radar_line() {
 			| sed -E 's/^[*[:space:]]*[Rr]adar[*[:space:]]*:[[:space:]]*[*[:space:]]*//; s/[*`]//g; s/[[:space:]]*$//')
 	fi
 	if [ -z "$claim" ]; then
-		claim="blip $RADAR_BLIP — the failure a learner diagnosed reaches trunk as a reviewed pull request, checked by the learner's own test"
+		claim="blip $RADAR_BLIP — the failure a learner diagnosed reaches main as a reviewed pull request, checked by the learner's own test"
 	fi
 	printf '%s' "$claim"
 }
@@ -336,7 +336,7 @@ pr_body_body() {
 # Run the repo's own gate over the body before anything is spawned. Exit 1 is a
 # red body: CI would fail on a check that already answered, so publishing stops
 # here with the line that names the defect. Exit 2 is "could not check" (no
-# origin/trunk, no diff): that is unverified, and it does not block — it is said
+# origin/main, no diff): that is unverified, and it does not block — it is said
 # in the spec so the agent and the reviewer know nobody read the body.
 GATE_VERDICT="not checked"
 preflight_gate() {
@@ -396,7 +396,7 @@ spec_body() {
 		"" \
 		"    git -C $REPO push -u origin $BRANCH" \
 		"" \
-		"2. Open the pull request for $BRANCH against trunk. The body is already" \
+		"2. Open the pull request for $BRANCH against main. The body is already" \
 		"   written and already read by scripts/pr-gate.sh ($GATE_VERDICT): pass the" \
 		"   file, so the Mission, Review tier and Test change lines stay as checked:" \
 		"" \
@@ -410,7 +410,7 @@ spec_body() {
 		"" \
 		"    $PANE close $SPACE || true" \
 		"" \
-		"Never merge. Never push onto trunk."
+		"Never merge. Never push onto main."
 }
 
 # The test a source change owes, read off the diff. A branch that changes a

@@ -112,9 +112,9 @@ test("the current text of the changed instruction files is in the request", () =
 		diff: DIFF,
 		commands: [],
 		files: ["agent/AGENTS.md"],
-		contents: "### agent/AGENTS.md\n\n```\nNever merge on trunk.\n```",
+		contents: "### agent/AGENTS.md\n\n```\nNever merge on main.\n```",
 	});
-	assert.match(request.messages[1].content, /Never merge on trunk/);
+	assert.match(request.messages[1].content, /Never merge on main/);
 });
 
 test(`a diff of exactly ${MAX_CHANGED_LINES} changed lines is reviewed`, () => {

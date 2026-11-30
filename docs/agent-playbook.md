@@ -17,7 +17,7 @@ When a rule and reality part ways, delete the rule — instruction bloat is blip
 5. Implement in one branch, in a sandbox if the repo is unfamiliar.
 6. Let CI and the harness check the mechanical things.
 7. Review the diff at the tier the change deserves.
-8. Land through a PR, never by pushing to trunk.
+8. Land through a PR, never by pushing to main.
 9. Run `/suggest` and `/retro` before closing the loop.
 
 Steps 1–4 cost minutes and save hours. Steps 5–8 are the part agents are good at. Step 9 is
@@ -153,9 +153,9 @@ Practical review habits:
 
 Non-negotiable, enforced by `merge-guard.ts`:
 
-1. Never commit on trunk. Branch first: `git switch -c <type>/<kebab-name>`.
+1. Never commit on main. Branch first: `git switch -c <type>/<kebab-name>`.
 2. Conventional commit, subject ≤ 72 chars, body explains *why*.
-3. Push the branch, open a PR against `trunk` with What / Why / How / Testing, and the
+3. Push the branch, open a PR against `main` with What / Why / How / Testing, and the
    three lines the body gates read: `Mission:`, `Review tier:`, and `Test change:` when a
    test moved beside its source (`specs/areas/pr-gates.md`).
 4. Merging is the user's decision. Say yes out loud, then `/mergeguard allow` and run the
@@ -170,7 +170,7 @@ git push -u origin fix/date-parser-tz
 # The body is a file, not a `--fill` summary of the commits: the gates read
 # `Mission:`, `Review tier:` and `Test change:`, and a filled body never has them.
 make pr-check BODY=/tmp/pr-body.md      # the same script pr-tier runs, in seconds
-gh pr create --base trunk --body-file /tmp/pr-body.md
+gh pr create --base main --body-file /tmp/pr-body.md
 gh pr checks <n>          # then, and only then, ask for the merge
 ```
 
@@ -245,7 +245,7 @@ pisandbox -- pi                        # same, sandboxed
 
 # git / GitHub
 git switch -c feat/short-name
-gh pr create --base trunk --body-file /tmp/pr-body.md
+gh pr create --base main --body-file /tmp/pr-body.md
 gh pr checks <n>
 
 # harness maintenance

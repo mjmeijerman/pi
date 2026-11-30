@@ -220,7 +220,7 @@ itself, so a button cannot quietly start a second boss in the wrong project:
 The new agent starts in that space's project, where the space's `AGENTS.md`
 makes it hand the job to a worker in the repository's local clone when one can
 be found (a few usual roots are probed for a matching `origin`), and to clone it
-first when there is none. Every task says: never merge, never push to trunk. No
+first when there is none. Every task says: never merge, never push to main. No
 button ever types into an agent that is already running.
 
 | key | does |
@@ -230,7 +230,7 @@ button ever types into an agent that is already running.
 | `[` `]` | move the line cursor without the mouse |
 | `post comment` in that box | posts the text as a review comment on that line and starts an agent that fixes it; the line stays picked |
 | `a` `x` `c` | approve · request changes · comment (note required for the last two; `x` and `c` also start an agent on the comments) |
-| `m` | merge, squash — press twice. The row leaves the list the moment GitHub confirms it, then the local clone's trunk is fast-forwarded and the merged branch is deleted there |
+| `m` | merge, squash — press twice. The row leaves the list the moment GitHub confirms it, then the local clone's main is fast-forwarded and the merged branch is deleted there |
 | `1` `2` `3` `4` | the four agent actions |
 | `o` | open the PR in the browser |
 | `r` | refresh (it also repolls every two minutes) |
@@ -266,7 +266,7 @@ herdr-app do tab.new --space <space-id> --name "Pull requests" --mod prs
 What the merge does locally, in the repository's clone (found by name in `$HOME`,
 `$HOME/code`, … and matched on its `origin` URL): `git fetch --prune`, then the
 default branch is brought up to date — `merge --ff-only` when it is checked out,
-`branch -f` when it is not, so trunk follows the merge either way. Before that it
+`branch -f` when it is not, so main follows the merge either way. Before that it
 switches off the merged branch when that branch is checked out and its tracked
 files are clean (untracked files do not count, they never block a checkout).
 Then the merged branch is deleted — `<code>-D` because a squash merge never makes

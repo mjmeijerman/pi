@@ -19,7 +19,7 @@
 # No network: `semgrep` is a stub that records the directory it ran in and its argv, then exits 0.
 #
 # PREFLIGHT=<path> points the suite at another preflight, which is how a new check is proved red on
-# an older one: PREFLIGHT=/tmp/trunk-preflight bash scripts/tests/test-preflight-tree.sh
+# an older one: PREFLIGHT=/tmp/main-preflight bash scripts/tests/test-preflight-tree.sh
 #
 # Run it directly, or through scripts/ci-offline.sh, which globs scripts/tests/test-*.sh.
 set -uo pipefail
@@ -76,11 +76,11 @@ chmod +x "$WORK/stub/semgrep"
 
 # A real repository with a real worktree: pf_read_tree reads `git worktree list --porcelain`, so a
 # fixture that is not a checkout would test nothing.
-git -C "$WORK/repo" init -q -b trunk
+git -C "$WORK/repo" init -q -b main
 git -C "$WORK/repo" -c user.email=t@example.invalid -c user.name=t commit -q --allow-empty -m one
 git -C "$WORK/repo" worktree add -q -b feat "$WORK/wt"
-# On trunk only, and after the branch was cut: a file the read tree genuinely does not hold.
-printf 'echo trunk\n' >"$WORK/repo/onlyrepo.sh"
+# On main only, and after the branch was cut: a file the read tree genuinely does not hold.
+printf 'echo main\n' >"$WORK/repo/onlyrepo.sh"
 git -C "$WORK/repo" add onlyrepo.sh
 git -C "$WORK/repo" -c user.email=t@example.invalid -c user.name=t commit -q -m two
 printf 'echo feat\n' >"$WORK/wt/changed.sh"

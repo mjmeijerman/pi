@@ -57,7 +57,7 @@
 #                                 [--cap N] [--mutants-file FILE]
 #   --list-only        print the derived --mutate values, one per line, and stop
 #                      (exit 0 even when there are none — the caller decides)
-#   --base REF         diff against REF...HEAD (default origin/trunk)
+#   --base REF         diff against REF...HEAD (default origin/main)
 #   --patch-file FILE  read `git diff -U0` output from FILE instead of running
 #                      git; the test seam, not for daily use
 #   --cap N            test at most N mutants, first by file then line, and
@@ -79,7 +79,7 @@ MUTABLE_PREFIX='agent/extensions/'
 # derived list keeps the `extensions/` segment and drops only `agent/`.
 STRIP_PREFIX='agent/'
 
-BASE="origin/trunk"
+BASE="origin/main"
 PATCH_FILE=""
 LIST_ONLY=0
 CAP=0

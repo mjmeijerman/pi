@@ -6,7 +6,7 @@ It amends one area spec and says which on its `Area:` line — `Area: merge-guar
 that does not exist.
 Merging folds the delta into that area spec and deletes the delta file; nothing here accumulates.
 `scripts/harness-check.sh` says so in two rows: `spec-delta-area` for the link above, and
-`spec-delta-folded` while a delta is still in trunk's tree after the change landed.
+`spec-delta-folded` while a delta is still in main's tree after the change landed.
 
 Template — five lines, then the delta:
 
@@ -21,10 +21,10 @@ Test change: <why the tests had to change, or delete this line>
 
 ## Folding, which is a person's job
 
-`spec-delta-folded` FAILs when a delta in `specs/changes/` is also in trunk's tree: it reached
-trunk, so it was merged, so the fold was due. The row names the delta and the area spec and stops
+`spec-delta-folded` FAILs when a delta in `specs/changes/` is also in main's tree: it reached
+main, so it was merged, so the fold was due. The row names the delta and the area spec and stops
 there, because appending English to English automatically is how one file ends up saying two
-different things, and no check can tell which half is true. A tree with no trunk ref to compare
+different things, and no check can tell which half is true. A tree with no main ref to compare
 against (a tarball checkout) gets a WARN rather than a quiet PASS.
 
 The fold is three steps, in one commit:

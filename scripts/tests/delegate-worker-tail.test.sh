@@ -7,8 +7,8 @@
 #   1. `spawn --patch` copied nothing and named nothing, so a worker sent to land a written patch had
 #      no way to say which bytes it applied. The missing-file refusal is here too: it must come
 #      before a space is made, or the boss cleans up a space for a patch that never existed.
-#   2. `preflight --slug` read the changed paths out of `--cwd` — the trunk checkout — so a file the
-#      branch added or broke in its own worktree was linted from trunk's copy. Now the branch's
+#   2. `preflight --slug` read the changed paths out of `--cwd` — the main checkout — so a file the
+#      branch added or broke in its own worktree was linted from main's copy. Now the branch's
 #      checkout is the tree, and every file-reading check says `tree: <path>`.
 #   3. `close --nothing` asked for a preflight run on a worker that landed nothing (no branch to
 #      gate), and refused a report whose `Commit:` line named somebody else's commit — a sha that
@@ -48,7 +48,7 @@ printf '#!/usr/bin/env bash\nexit 1\n' >"$WORK/stub/hc"
 chmod +x "$WORK/stub/hc"
 export PATH="$WORK/stub:$PATH"
 
-git_quiet() { git -c user.email=test@example.com -c user.name=test -c init.defaultBranch=trunk "$@" >/dev/null 2>&1; }
+git_quiet() { git -c user.email=test@example.com -c user.name=test -c init.defaultBranch=main "$@" >/dev/null 2>&1; }
 
 PASS_N=0
 FAIL_N=0
@@ -103,11 +103,11 @@ git_quiet -C "$REPO" remote add origin "$REMOTE"
 printf '#!/usr/bin/env bash\nexit 0\n' >"$REPO/bin/good.sh"
 git_quiet -C "$REPO" add -A
 git_quiet -C "$REPO" commit -m 'base'
-# trunk is trunk only when origin says so: preflight reads the trunk name from origin's HEAD or its
-# own trunk/main/master refs, and a repo with no remote has no trunk to diff a branch against.
-git_quiet -C "$REPO" push origin trunk
+# main is main only when origin says so: preflight reads the main name from origin's HEAD or its
+# own main/master refs, and a repo with no remote has no main to diff a branch against.
+git_quiet -C "$REPO" push origin main
 git_quiet -C "$REPO" worktree add -b work "$REPO/.worktrees/w1"
-# The branch adds a shell file with a syntax error. Trunk never has it, so a gate that reads --cwd
+# The branch adds a shell file with a syntax error. Main never has it, so a gate that reads --cwd
 # skips the path and passes; a gate that reads the branch's worktree fails on it.
 printf '#!/usr/bin/env bash\nif [ 1 = 1; then\n\techo hi\n' >"$REPO/.worktrees/w1/bin/broken.sh"
 git_quiet -C "$REPO/.worktrees/w1" add -A
@@ -120,7 +120,7 @@ case $OUT in
 esac
 case $OUT in
 *FAIL*syntax*) pass 'syntax FAILs on the file the branch broke' ;;
-*) fail 'syntax passed: the gate read trunk, where the broken file does not exist' "$OUT" ;;
+*) fail 'syntax passed: the gate read main, where the broken file does not exist' "$OUT" ;;
 esac
 case $OUT in
 *"broken.sh"*) pass 'the failing file is named' ;;
@@ -171,9 +171,9 @@ esac
 
 new_case 'close --nothing, a Commit line naming a commit with no trailer'
 write_record work
-TRUNK_SHA=$(git -C "$REPO" rev-parse --short=12 trunk)
+TRUNK_SHA=$(git -C "$REPO" rev-parse --short=12 main)
 write_report "Commit: $TRUNK_SHA"
-run "$DELEGATE" close w1 --nothing "the patch was already in trunk, so nothing was committed here"
+run "$DELEGATE" close w1 --nothing "the patch was already in main, so nothing was committed here"
 case $OUT in
 *"no Agent-Slug: w1 trailer"*) pass 'it accepts a sha that carries no trailer for this worker' ;;
 *) fail 'it refused a commit that ties nothing to this worker' "$OUT" ;;
@@ -192,7 +192,7 @@ Agent-Slug: w1"
 OWN_SHA=$(git -C "$REPO/.worktrees/w1" rev-parse --short=12 work)
 write_record work
 write_report "Commit: $OWN_SHA"
-run "$DELEGATE" close w1 --nothing "the patch was already in trunk, so nothing was committed here"
+run "$DELEGATE" close w1 --nothing "the patch was already in main, so nothing was committed here"
 case $OUT in
 *"carries Agent-Slug: w1"*) pass 'it refuses a commit that is this worker own work' ;;
 *) fail 'it let a worker close as nothing over its own commit' "$OUT" ;;

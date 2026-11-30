@@ -4,7 +4,7 @@ Owner: Mark Meijerman (`mjmeijerman`)
 Review: 2027-05-18 — half-yearly, or whenever `agent/extensions/secret-guard.ts` changes.
 
 **What this file is.** The behaviour the guard has today, checked against
-`agent/extensions/secret-guard.ts` at trunk `d825563`; that file is byte-identical to `4e40c9a`,
+`agent/extensions/secret-guard.ts` at main `d825563`; that file is byte-identical to `4e40c9a`,
 where these line numbers were first taken. A change to this behaviour is a delta in
 `specs/changes/`, not an edit to the sentence it contradicts — see `specs/changes/README.md`.
 

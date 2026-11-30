@@ -194,7 +194,7 @@ The body is a file, so `--body-file` is what to pass.
 
 ```bash
 git push -u origin fix/date-parser-tz
-gh pr create --base trunk --fill
+gh pr create --base main --fill
 gh pr checks <n>
 ```
 DOC
@@ -206,7 +206,7 @@ table 'gh pr create' '--body-file' '--fill' 'docs/agent-playbook.md' ''
 doc docs/agent-playbook.md <<'DOC'
 ```bash
 make pr-check BODY=/tmp/pr-body.md
-gh pr create --base trunk --body-file /tmp/pr-body.md
+gh pr create --base main --body-file /tmp/pr-body.md
 ```
 DOC
 check

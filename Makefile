@@ -26,7 +26,7 @@ hooks:
 # Two purposes, two targets. `mutate` is the incremental run over the whole configured
 # scope (agent/stryker.conf.json) — the score of the harness itself, for an audit or a
 # full first pass. `mutate-changed` is the branch check: it derives the mutant ranges from
-# `git diff -U0 origin/trunk...HEAD`, keeps only the lines the branch added in files the
+# `git diff -U0 origin/main...HEAD`, keeps only the lines the branch added in files the
 # config can mutate (agent/extensions/**/*.ts, tests excluded) and passes them as
 # `path:start-end` --mutate values, so a branch that adds a hunk costs a hunk's worth of
 # time and the score it prints is the score of what the branch wrote. A whole file was
@@ -80,22 +80,22 @@ retro:
 # The PR body gates, before the push instead of after the red check. This is
 # the same scripts/pr-gate.sh CI runs, so a local verdict and the CI verdict
 # cannot disagree. Give it the body file and nothing else: the script diffs the
-# merge base of origin/trunk and HEAD itself, and fails loudly when it cannot,
+# merge base of origin/main and HEAD itself, and fails loudly when it cannot,
 # rather than checking a diff nobody supplied. PATHS=<file> checks an explicit
 # changed-path list instead (a branch you have not pushed yet).
 #
 #   make pr-check BODY=pr.md
 #   make pr-check BODY=pr.md PATHS=changed.txt
-#   make pr-check BODY=pr.md BASE=origin/trunk HEAD=HEAD
+#   make pr-check BODY=pr.md BASE=origin/main HEAD=HEAD
 #   make pr-check BODY=pr.md BRANCH=my-branch   # a branch, from this checkout
 #
-# BRANCH diffs the merge base of origin/trunk (or BASE) and that branch, so a
-# worker's branch is checkable from a tree that stays on trunk. An empty diff is
+# BRANCH diffs the merge base of origin/main (or BASE) and that branch, so a
+# worker's branch is checkable from a tree that stays on main. An empty diff is
 # never green: it says `unverifiable: no changed files` and exits nonzero, so a
-# checkout sitting on trunk cannot bless a body the real branch would fail.
+# checkout sitting on main cannot bless a body the real branch would fail.
 pr-check:
 	@bash $(CURDIR)/scripts/pr-gate.sh --body "$(BODY)" \
-		$(if $(BRANCH),--branch "$(BRANCH)" $(if $(BASE),--base "$(BASE)"),$(if $(or $(BASE),$(HEAD)),--base "$(or $(BASE),origin/trunk)" --head "$(or $(HEAD),HEAD)")) \
+		$(if $(BRANCH),--branch "$(BRANCH)" $(if $(BASE),--base "$(BASE)"),$(if $(or $(BASE),$(HEAD)),--base "$(or $(BASE),origin/main)" --head "$(or $(HEAD),HEAD)")) \
 		$(if $(PATHS),--paths "$(PATHS)")
 
 # The gates' own tests, next to the scripts they test (blip 29 harness quality

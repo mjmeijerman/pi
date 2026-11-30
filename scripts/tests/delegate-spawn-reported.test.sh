@@ -92,7 +92,7 @@ mkdir -p "$SD/reports" "$SD/state"
 # A worker that wrote its report and nothing else happened: the word `delegate list` already prints
 # for it is `reported` (report_written, no toldAt, so nothing newer than the file).
 write_record() {
-	printf '{"w1":{"slug":"w1","kind":"tab","space":"sp1","spaceName":"reports","tab":"tb1","pane":"p1","terminal":"t1","cwd":"%s","mode":"bare","thinking":"low","spec":"%s/specs/w1.md","report":"%s","branch":"trunk"}}\n' \
+	printf '{"w1":{"slug":"w1","kind":"tab","space":"sp1","spaceName":"reports","tab":"tb1","pane":"p1","terminal":"t1","cwd":"%s","mode":"bare","thinking":"low","spec":"%s/specs/w1.md","report":"%s","branch":"main"}}\n' \
 		"$PRJ" "$SD" "$REPORT" >"$REC"
 }
 

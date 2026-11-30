@@ -16,7 +16,7 @@
 # opened, never the entry's, or the next resume reads the stale one back out of the record.
 #
 # No network, no desktop app, nothing written outside $WORK. Set PI_IDENTITY_BIN to another `bin/`
-# (trunk's `guard`, `space` and `space-lib.sh`) to run the same cases against older code, which is
+# (main's `guard`, `space` and `space-lib.sh`) to run the same cases against older code, which is
 # how the report shows a case failing before the fix.
 set -uo pipefail
 

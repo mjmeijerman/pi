@@ -127,7 +127,7 @@ fi
 # report, and nothing else does. While a reported worker in a --cwd still has no marker, the boss
 # has not looked at what already landed there. The block is by area, not by directory: each unread
 # worker's paths come from its own branch (`git diff --name-only` against the merge base with the
-# origin trunk) and the new task's paths come from the paths the task text names, so only an
+# origin main) and the new task's paths come from the paths the task text names, so only an
 # overlapping unread report refuses — with the queue and both path lists — while a task that
 # touches different files, or names no path at all, goes through with a note saying why.
 # --override-jev --reason '<why the queue can wait>' goes through and lands as a command
@@ -180,15 +180,15 @@ fi
 # sha carries this worker's trailer, then any sha the report names that carries it, then the
 # earliest one; and when none of them carries it, the refusal lists every sha it looked at with
 # what each one is, so the next reader sees at once that the report is quoting someone else. A
-# commit that is already in trunk cannot be amended — that is a rewrite of
-# trunk — so `delegate close <slug> --merged <pr-url-or-number>` is the documented escape, and
+# commit that is already in main cannot be amended — that is a rewrite of
+# main — so `delegate close <slug> --merged <pr-url-or-number>` is the documented escape, and
 # it closes on one of two verdicts, each with a warning and a row in state/decisions.jsonl
 # carrying slug, sha, pr and the reason. Provenance recorded after the fact is visible
 # provenance; a silent pass is not. Four outcomes, and no others: without the flag nothing
-# changes; a commit that is an ancestor of origin/<trunk> closes exactly as before; a commit
+# changes; a commit that is an ancestor of origin/<main> closes exactly as before; a commit
 # that is not an ancestor but whose patch git marks as already upstream closes as the *same
 # change under another sha*, because this repo squash-merges and the landed squash is never the
-# worker's own commit — `git cherry origin/<trunk> <sha>` prints `-`, which is what `git
+# worker's own commit — `git cherry origin/<main> <sha>` prints `-`, which is what `git
 # patch-id --stable` says; and anything git marks `+`, or cannot compute at all, refuses, with
 # the refusal saying which of the two it was. Nothing else is evidence: no commit count, no
 # similarity, no "close enough".
@@ -198,7 +198,7 @@ fi
 # neighbouring lines reads `+` although the content is in; that case is refused with its own
 # message and its own two fixes, since amendment and a manual record are different moves. And a
 # landing that was later reverted still reads `-`, because the landing commit is still reachable
-# from trunk — so a `-` is not taken on its own: the change must also still be in origin/<trunk>'s
+# from main — so a `-` is not taken on its own: the change must also still be in origin/<main>'s
 # tree, or the close is refused as a reverted landing with the landing commit named. That check
 # reads content by un-making the commit's patch in a throwaway index, which is also what tells
 # the two `+` cases apart. It can read a squash whose neighbouring lines moved as "not there",
@@ -208,10 +208,10 @@ fi
 # never read as `+`.
 #
 # The third exit, `--rewritten <sha> "<why>"`, is for a worker whose work *is* a rebase: it
-# rewrote another worker's branch onto trunk, so the tip carries that worker's Agent-Slug trailer
+# rewrote another worker's branch onto main, so the tip carries that worker's Agent-Slug trailer
 # and nothing else — a rebase rewrites a commit without changing whose trailer it is. Both other
 # paths refuse it, and the space stays open for something that is not the worker's fault. It is
-# accepted only when the sha resolves in the worker's tree, is not in origin/<trunk>, carries an
+# accepted only when the sha resolves in the worker's tree, is not in origin/<main>, carries an
 # Agent-Slug that is not this slug, is the tip of the branch that trailer names, and replaces a
 # commit on that branch's reflog with the same subject and author — a rewrite of somebody's
 # commit, never an invented one. One row in state/decisions.jsonl carries the sha, the branch and
@@ -262,17 +262,17 @@ fi
 # answerable only by inference.
 #
 # The base a worker cuts from is fetched and brought up to date here, before the space exists:
-# a sandboxed worker cannot fetch, so a stale trunk would put a PR on an old base. Trunk is
+# a sandboxed worker cannot fetch, so a stale main would put a PR on an old base. Main is
 # fast-forwarded only when it is a clean, strictly-behind ancestor; dirty, ahead or diverged
-# trunk refuses the spawn with the state named, and nothing is ever reset, rebased or forced.
+# main refuses the spawn with the state named, and nothing is ever reset, rebased or forced.
 #
 # Radar Vol. 35: blip 1 (agent sandboxing, Adopt), blip 21 (subagents, Trial — capped at 4),
 # blip 17 (risk-tiered human oversight — the mode decides how much rope a worker gets).
 #
 # The base a worker cuts from is fetched and brought up to date here, before the space exists:
-# a sandboxed worker cannot fetch, so a stale trunk would put a PR on an old base. Trunk is
+# a sandboxed worker cannot fetch, so a stale main would put a PR on an old base. Main is
 # fast-forwarded only when it is a clean, strictly-behind ancestor; dirty, ahead or diverged
-# trunk refuses the spawn with the state named, and nothing is ever reset, rebased or forced.
+# main refuses the spawn with the state named, and nothing is ever reset, rebased or forced.
 set -euo pipefail
 
 # ROOT: PI_BOSS_ROOT wins, PI_MASTER_ROOT is the deprecated fallback, then this script's tree.
@@ -980,16 +980,16 @@ unread_reports_in() {
 }
 
 # worker_paths <cwd> <branch> -- the paths a worker's branch actually changes, one per line, and
-# nothing when that cannot be read (no branch recorded, no origin trunk, no merge base). A report
+# nothing when that cannot be read (no branch recorded, no origin main, no merge base). A report
 # says what the worker believes it did; this says what the tree says, which is the side the next
-# worker would collide with. The diff is against the merge base with the origin trunk, so a
-# branch that has fallen behind does not read as touching every file trunk touched since.
+# worker would collide with. The diff is against the merge base with the origin main, so a
+# branch that has fallen behind does not read as touching every file main touched since.
 worker_paths() {
-	local cwd=$1 branch=$2 trunk base
+	local cwd=$1 branch=$2 main base
 	[ -n "$branch" ] || return 0
-	trunk=$(fresh_trunk_branch "$cwd")
-	[ -n "$trunk" ] || return 0
-	base=$(git -C "$cwd" merge-base "refs/remotes/origin/$trunk" "$branch" 2>/dev/null) || return 0
+	main=$(fresh_trunk_branch "$cwd")
+	[ -n "$main" ] || return 0
+	base=$(git -C "$cwd" merge-base "refs/remotes/origin/$main" "$branch" 2>/dev/null) || return 0
 	[ -n "$base" ] || return 0
 	git -C "$cwd" diff --name-only "$base" "$branch" 2>/dev/null || true
 }
@@ -1271,28 +1271,28 @@ commit_carries_slug() {
 # branches_carrying_slug <cwd> <slug> -- the local branches that hold at least one commit carrying
 # `Agent-Slug: <slug>`, one per line, nothing when there is none (or when <cwd> is not a git tree).
 #
-# It is the lookup bin/publish and bin/preflight make — the trailer, over origin/<trunk>..<branch>,
+# It is the lookup bin/publish and bin/preflight make — the trailer, over origin/<main>..<branch>,
 # written once here so `close` and `finish` cannot disagree with the gate about whether a branch
 # carries this worker's work. A worker that cut its branch and committed nothing is the case this
 # answers: its branch exists, so "the branch is there" is not the question, and preflight finds a
 # branch by this trailer alone — asked about a never-committed worker it can only die "nothing to
 # check", which is not a red check the worker can fix.
 branches_carrying_slug() {
-	local cwd=${1:-} slug=${2:-} trunk candidate range found=""
+	local cwd=${1:-} slug=${2:-} main candidate range found=""
 	[ -n "$cwd" ] && [ -d "$cwd" ] || return 0
 	[ -n "$slug" ] || return 0
 	git -C "$cwd" rev-parse --git-dir >/dev/null 2>&1 || return 0
-	trunk=$(fresh_trunk_branch "$cwd")
+	main=$(fresh_trunk_branch "$cwd")
 	for candidate in $(git -C "$cwd" for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null); do
-		[ "$candidate" = "$trunk" ] && continue
-		if [ -n "$trunk" ]; then
-			range="refs/remotes/origin/$trunk..$candidate"
+		[ "$candidate" = "$main" ] && continue
+		if [ -n "$main" ]; then
+			range="refs/remotes/origin/$main..$candidate"
 		else
-			# No trunk to compare against: the branch's own history, bounded the way publish bounds
+			# No main to compare against: the branch's own history, bounded the way publish bounds
 			# its fallback, so a large repository is not walked to answer one question.
 			range="-n 200 $candidate"
 		fi
-		# $range is unquoted on purpose: with no trunk it is two arguments ("-n 200 <branch>").
+		# $range is unquoted on purpose: with no main it is two arguments ("-n 200 <branch>").
 		git -C "$cwd" log --format=%B $range 2>/dev/null | awk -v slug="$slug" '
 			# match() and not a bare pattern rule, for the reason commit_carries_slug gives.
 			match($0, /^Agent-Slug:[ \t]*/) {
@@ -1422,34 +1422,34 @@ merged_pr_ref() {
 		| head -n 1
 }
 
-# commit_in_trunk <cwd> <trunk> <sha> [name-landed] — is that commit's change in origin/<trunk>?
+# commit_in_trunk <cwd> <main> <sha> [name-landed] — is that commit's change in origin/<main>?
 #
-# The ONE implementation of "these commits are already in trunk", asked by the two commands that
+# The ONE implementation of "these commits are already in main", asked by the two commands that
 # used to answer it separately and disagreed about the same commit: publish's new_commits (how much
-# of a branch is not in trunk) and this file's merged_escape (a report's commit with no Agent-Slug
+# of a branch is not in main) and this file's merged_escape (a report's commit with no Agent-Slug
 # trailer). Both call it, so the answer cannot be one thing on the publish side and another on the
 # close side. It is git only — no `gh`, no network, no login — because a close has to answer
 # offline, and the publish side keeps the better message (a merged PR has a number to name).
 #
-# Prints one line, and returns 0 when the change is in trunk:
-#   in                       the commit itself is an ancestor of origin/<trunk>
+# Prints one line, and returns 0 when the change is in main:
+#   in                       the commit itself is an ancestor of origin/<main>
 #   in <landed-sha>          not an ancestor, but its patch is upstream under that sha (a squash)
-#   notin                    git compared the patch and it is not in trunk
-#   reverted [<landed-sha>]  the patch is in trunk's history but the change is not in its tree
+#   notin                    git compared the patch and it is not in main
+#   reverted [<landed-sha>]  the patch is in main's history but the change is not in its tree
 #   fetch                    the commit's parent is not readable here, so there is no patch to compare
 #   unknown <why>            git could not compare it at all
 #
 # [name-landed] asks for the landed sha, which is what a close records: a row that says "trust me,
-# it is in" is what that record exists to avoid. It costs a walk over the commits trunk has that the
+# it is in" is what that record exists to avoid. It costs a walk over the commits main has that the
 # commit's branch point does not, so it runs only for the caller that writes the row.
 #
 # A `-` from git cherry is not the end of the answer: a landing that was later reverted is still
-# reachable from trunk's history, so the content is checked too (patch_already_in_trunk), and a
+# reachable from main's history, so the content is checked too (patch_already_in_trunk), and a
 # reverted change has not landed.
 commit_in_trunk() {
-	local cwd=$1 trunk=$2 sha=$3 want_landed=${4:-} full out rc flag wantid base landed c patch
+	local cwd=$1 main=$2 sha=$3 want_landed=${4:-} full out rc flag wantid base landed c patch
 	full=$(git -C "$cwd" rev-parse --verify --quiet "$sha^{commit}" 2>/dev/null) || full=$sha
-	if git -C "$cwd" merge-base --is-ancestor "$full" "refs/remotes/origin/$trunk" 2>/dev/null; then
+	if git -C "$cwd" merge-base --is-ancestor "$full" "refs/remotes/origin/$main" 2>/dev/null; then
 		printf 'in'
 		return 0
 	fi
@@ -1457,7 +1457,7 @@ commit_in_trunk() {
 		printf 'fetch'
 		return 1
 	fi
-	out=$(git -C "$cwd" cherry "refs/remotes/origin/$trunk" "$full" 2>&1) && rc=0 || rc=$?
+	out=$(git -C "$cwd" cherry "refs/remotes/origin/$main" "$full" 2>&1) && rc=0 || rc=$?
 	if [ "$rc" -ne 0 ]; then
 		printf 'unknown %s' "$(printf '%s\n' "$out" | tail -n 1)"
 		return 1
@@ -1468,9 +1468,9 @@ commit_in_trunk() {
 		landed=""
 		if [ -n "$want_landed" ]; then
 			wantid=$(git -C "$cwd" show --format= "$full" 2>/dev/null | git -C "$cwd" patch-id --stable 2>/dev/null | awk 'NR == 1 { print $1 }')
-			base=$(git -C "$cwd" merge-base "$full" "refs/remotes/origin/$trunk" 2>/dev/null) || base=""
+			base=$(git -C "$cwd" merge-base "$full" "refs/remotes/origin/$main" 2>/dev/null) || base=""
 			if [ -n "$wantid" ] && [ -n "$base" ]; then
-				for c in $(git -C "$cwd" rev-list "refs/remotes/origin/$trunk" "^$base" 2>/dev/null); do
+				for c in $(git -C "$cwd" rev-list "refs/remotes/origin/$main" "^$base" 2>/dev/null); do
 					patch=$(git -C "$cwd" show --format= "$c" 2>/dev/null | git -C "$cwd" patch-id --stable 2>/dev/null | awk 'NR == 1 { print $1 }')
 					if [ -n "$patch" ] && [ "$patch" = "$wantid" ]; then
 						landed=$c
@@ -1480,11 +1480,11 @@ commit_in_trunk() {
 			fi
 			if [ -z "$landed" ]; then
 				printf 'unknown git reports the patch as already applied upstream, but no commit in origin/%s since %s carries it, so the landed sha cannot be named' \
-					"$trunk" "${base:-the branch point}"
+					"$main" "${base:-the branch point}"
 				return 1
 			fi
 		fi
-		if ! patch_already_in_trunk "$cwd" "$trunk" "$full"; then
+		if ! patch_already_in_trunk "$cwd" "$main" "$full"; then
 			printf 'reverted%s' "${landed:+ $(git -C "$cwd" rev-parse --short "$landed" 2>/dev/null || printf '%s' "$landed")}"
 			return 1
 		fi
@@ -1496,18 +1496,18 @@ commit_in_trunk() {
 		return 1
 		;;
 	*)
-		printf 'unknown git cherry named no patch for %s against origin/%s' "$full" "$trunk"
+		printf 'unknown git cherry named no patch for %s against origin/%s' "$full" "$main"
 		return 1
 		;;
 	esac
 }
 
-# merged_escape <slug> <sha> <cwd> <pr-arg> — the close path for a commit that is already in trunk,
-# where the Agent-Slug trailer can no longer be added without rewriting trunk.
+# merged_escape <slug> <sha> <cwd> <pr-arg> — the close path for a commit that is already in main,
+# where the Agent-Slug trailer can no longer be added without rewriting main.
 #
 # Four outcomes, in this order, and the third is the only new permission in the whole command:
 #   - no --merged given: today's refusal, verbatim (the caller prints it, this returns 1);
-#   - --merged given and the commit is in origin/<trunk>: close, with a warning naming the short
+#   - --merged given and the commit is in origin/<main>: close, with a warning naming the short
 #     sha and the PR, and one state/decisions.jsonl row (command "provenance", decision "merged")
 #     carrying slug, sha, pr and the reason. Unchanged from before patch-equivalence: the cheap,
 #     exact test runs first and nothing else is computed when it answers;
@@ -1516,16 +1516,16 @@ commit_in_trunk() {
 #     shas and the PR, and a row carrying slug, sha, pr, the landed sha and the reason — the
 #     record says "these are the same change" instead of hiding one of them;
 #   - anything else: refuse. `+` says the patch is not upstream, and it is refused as such, with
-#     two messages because the fixes differ: plain not-in-trunk (amend the branch commit with its
+#     two messages because the fixes differ: plain not-in-main (amend the branch commit with its
 #     trailers), and a squash that touched neighbouring lines so the patch-id moved although the
 #     content is in (amend, or name the landed commit in the report). A commit whose parent is not
 #     fetched, or a `git cherry` that cannot run, is refused as "fetch first" — never read as `+`,
 #     because "git could not look" and "the change is not upstream" are different findings.
 #
-# The trunk side is read from origin/, never from the local branch: a local trunk can be behind or
-# ahead of what was actually merged, and "is this in trunk" has one meaning — the remote's.
+# The main side is read from origin/, never from the local branch: a local main can be behind or
+# ahead of what was actually merged, and "is this in main" has one meaning — the remote's.
 merged_escape() {
-	local slug=$1 sha=$2 cwd=$3 prarg=$4 full trunk short pr reason verdict landed landed_short
+	local slug=$1 sha=$2 cwd=$3 prarg=$4 full main short pr reason verdict landed landed_short
 	full=$(git -C "$cwd" rev-parse --verify --quiet "$sha^{commit}" 2>/dev/null) || full=$sha
 	short=$(git -C "$cwd" rev-parse --short "$full" 2>/dev/null) || short=$full
 	if [ -z "$prarg" ]; then
@@ -1539,25 +1539,25 @@ merged_escape() {
 	if [ -z "$pr" ]; then
 		die "--merged needs a PR number or a pull-request URL (63, #63, https://<host>/<owner>/<repo>/pull/63): '$prarg'"
 	fi
-	trunk=$(fresh_trunk_branch "$cwd")
-	if [ -z "$trunk" ]; then
-		printf '%s: refusing to close %s: %s records commit %s with no Agent-Slug trailer, and --merged does not apply: %s has no origin/trunk, origin/main or origin/master, so there is no trunk to check that commit against.\n' \
+	main=$(fresh_trunk_branch "$cwd")
+	if [ -z "$main" ]; then
+		printf '%s: refusing to close %s: %s records commit %s with no Agent-Slug trailer, and --merged does not apply: %s has no origin/main or origin/master, so there is no main to check that commit against.\n' \
 			"$prog" "$slug" "$REPORTS/$slug.md" "$sha" "$cwd" >&2
 		printf 'Fix: fetch the remote first (%s), or amend the commit with its trailers and close again.\n' "git -C $cwd fetch origin" >&2
 		return 1
 	fi
-	# One answer to "is this change already in trunk", shared with publish's new_commits: this
+	# One answer to "is this change already in main", shared with publish's new_commits: this
 	# command used to run its own ancestry-then-`git cherry` check, and the two disagreed about the
 	# same commit. The last argument asks commit_in_trunk to name the landed sha, because the record
 	# written below has to say which two commits are the same change.
-	verdict=$(commit_in_trunk "$cwd" "$trunk" "$full" 1) || true
+	verdict=$(commit_in_trunk "$cwd" "$main" "$full" 1) || true
 	case $verdict in
 	in)
-		reason="commit $short carries no Agent-Slug trailer and is already in origin/$trunk, so the trailer cannot be added without rewriting trunk; provenance recorded after the fact from PR $pr"
-		printf '%s: warning: %s records commit %s, which has no Agent-Slug trailer. That commit is already in origin/%s (PR %s), so it cannot be amended without rewriting trunk; closing anyway and recording the exception in state/decisions.jsonl.\n' \
-			"$prog" "$slug" "$short" "$trunk" "$pr" >&2
+		reason="commit $short carries no Agent-Slug trailer and is already in origin/$main, so the trailer cannot be added without rewriting main; provenance recorded after the fact from PR $pr"
+		printf '%s: warning: %s records commit %s, which has no Agent-Slug trailer. That commit is already in origin/%s (PR %s), so it cannot be amended without rewriting main; closing anyway and recording the exception in state/decisions.jsonl.\n' \
+			"$prog" "$slug" "$short" "$main" "$pr" >&2
 		record_decision provenance "$slug" merged "$reason" false "$slug" "" \
-			"$(printf '{"sha":"%s","pr":"%s","trunk":"origin/%s"}' "$full" "$pr" "$trunk")"
+			"$(printf '{"sha":"%s","pr":"%s","main":"origin/%s"}' "$full" "$pr" "$main")"
 		return 0
 		;;
 	in\ *)
@@ -1566,23 +1566,23 @@ merged_escape() {
 		# to say which two commits are the same change.
 		landed=${verdict#in }
 		landed_short=$(git -C "$cwd" rev-parse --short "$landed" 2>/dev/null) || landed_short=$landed
-		reason="commit $short carries no Agent-Slug trailer and is not itself in origin/$trunk; the same change landed there as $landed_short from PR $pr, which git cherry marks as an applied patch (git patch-id --stable), so provenance is recorded after the fact against both shas"
+		reason="commit $short carries no Agent-Slug trailer and is not itself in origin/$main; the same change landed there as $landed_short from PR $pr, which git cherry marks as an applied patch (git patch-id --stable), so provenance is recorded after the fact against both shas"
 		printf '%s: warning: %s records commit %s, which has no Agent-Slug trailer. That commit is not in origin/%s itself, but the same change is, as %s (PR %s): git cherry reports its patch as already applied upstream. Closing anyway; state/decisions.jsonl records both shas, so the exception can be checked rather than trusted.\n' \
-			"$prog" "$slug" "$short" "$trunk" "$landed_short" "$pr" >&2
+			"$prog" "$slug" "$short" "$main" "$landed_short" "$pr" >&2
 		record_decision provenance "$slug" merged "$reason" false "$slug" "" \
-			"$(printf '{"sha":"%s","landed":"%s","pr":"%s","trunk":"origin/%s","how":"patch-id"}' "$full" "$landed" "$pr" "$trunk")"
+			"$(printf '{"sha":"%s","landed":"%s","pr":"%s","main":"origin/%s","how":"patch-id"}' "$full" "$landed" "$pr" "$main")"
 		return 0
 		;;
 	reverted\ *)
-		# The patch is reachable from trunk's history but the change is not in trunk's tree any
+		# The patch is reachable from main's history but the change is not in main's tree any
 		# more: a landing that was later reverted, or a squash whose neighbouring lines moved so far
 		# that the patch no longer un-makes cleanly. Either way git cannot certify it as landed, and
 		# a reverted change has not landed.
 		landed_short=${verdict#reverted }
 		printf '%s: refusing to close %s: %s records commit %s with no Agent-Slug trailer, and --merged does not apply: git reports its patch as applied upstream%s, but the change is not in origin/%s'"'"'s tree any more — the shape of a landing that was later reverted, or of a squash whose neighbouring lines moved so far that the patch no longer un-makes cleanly. Either way git cannot certify it as landed, and a reverted change has not landed.\n' \
-			"$prog" "$slug" "$REPORTS/$slug.md" "$sha" "${landed_short:+ as $landed_short}" "$trunk" >&2
-		printf 'Fix: check the revert in origin/%s first. If the landing does stand, name the landed commit on the report'"'"'s Commit: line and close again:\n' "$trunk" >&2
-		printf '  git -C %q log --oneline origin/%s -- %s\n' "$cwd" "$trunk" "$(git -C "$cwd" diff-tree --no-commit-id --name-only -r "$full" 2>/dev/null | head -n 1)" >&2
+			"$prog" "$slug" "$REPORTS/$slug.md" "$sha" "${landed_short:+ as $landed_short}" "$main" >&2
+		printf 'Fix: check the revert in origin/%s first. If the landing does stand, name the landed commit on the report'"'"'s Commit: line and close again:\n' "$main" >&2
+		printf '  git -C %q log --oneline origin/%s -- %s\n' "$cwd" "$main" "$(git -C "$cwd" diff-tree --no-commit-id --name-only -r "$full" 2>/dev/null | head -n 1)" >&2
 		printf '  %s close %s\n' "$BIN/delegate" "$slug" >&2
 		return 1
 		;;
@@ -1590,18 +1590,18 @@ merged_escape() {
 		# git says the patch is not upstream. Two findings hide behind that, and the fixes differ,
 		# so say which one this is: a squash that also touched neighbouring lines moved the
 		# patch-id while the content went in, where a plain unlanded commit is one amendment away.
-		if patch_already_in_trunk "$cwd" "$trunk" "$full"; then
+		if patch_already_in_trunk "$cwd" "$main" "$full"; then
 			printf '%s: refusing to close %s: %s records commit %s with no Agent-Slug trailer, and --merged does not apply: git will not certify it as landed. Its change is already in origin/%s, but under a different patch-id — a squash that also touched neighbouring lines reads as not upstream in git cherry, so the content is in and git cannot prove it.\n' \
-				"$prog" "$slug" "$REPORTS/$slug.md" "$sha" "$trunk" >&2
-			printf 'Fix, either way: amend the branch commit with its trailers and close again (no rewrite of trunk involved):\n' >&2
+				"$prog" "$slug" "$REPORTS/$slug.md" "$sha" "$main" >&2
+			printf 'Fix, either way: amend the branch commit with its trailers and close again (no rewrite of main involved):\n' >&2
 			printf "  git -C %%q commit --amend --no-edit --trailer 'Agent-Slug: %s' --trailer 'Spec: specs/%s.md'\n" "$slug" "$slug" >&2
 			printf '  %s close %s\n' "$BIN/delegate" "$slug" >&2
-			printf '  — or, if the change really is in, put the sha of the commit that carries it in origin/%s on the report'"'"'s Commit: line and close again.\n' "$trunk" >&2
+			printf '  — or, if the change really is in, put the sha of the commit that carries it in origin/%s on the report'"'"'s Commit: line and close again.\n' "$main" >&2
 			return 1
 		fi
 		printf '%s: refusing to close %s: %s records commit %s with no Agent-Slug trailer, and --merged does not apply: %s is not an ancestor of origin/%s, so it has not landed and can still be amended.\n' \
-			"$prog" "$slug" "$REPORTS/$slug.md" "$sha" "$full" "$trunk" >&2
-		printf 'Fix: amend that commit with its trailers and close again (no rewrite of trunk involved):\n' >&2
+			"$prog" "$slug" "$REPORTS/$slug.md" "$sha" "$full" "$main" >&2
+		printf 'Fix: amend that commit with its trailers and close again (no rewrite of main involved):\n' >&2
 		printf "  git -C %%q commit --amend --no-edit --trailer 'Agent-Slug: %s' --trailer 'Spec: specs/%s.md'\n" "$slug" "$slug" >&2
 		printf '  %s close %s\n' "$BIN/delegate" "$slug" >&2
 		return 1
@@ -1612,17 +1612,17 @@ merged_escape() {
 		# parent here and no answer to compare. Say fetch instead of reading the silence as "not
 		# upstream".
 		printf '%s: refusing to close %s: %s records commit %s with no Agent-Slug trailer, and --merged does not apply yet: %s cannot read that commit'"'"'s parent, so its patch cannot be compared with origin/%s — a commit whose history was never fetched looks exactly like this.\n' \
-			"$prog" "$slug" "$REPORTS/$slug.md" "$sha" "$cwd" "$trunk" >&2
+			"$prog" "$slug" "$REPORTS/$slug.md" "$sha" "$cwd" "$main" >&2
 		printf 'Fix: fetch the remote first, then close again:\n' >&2
 		printf '  git -C %q fetch origin\n' "$cwd" >&2
 		printf '  %s close %s --merged %s\n' "$BIN/delegate" "$slug" "$prarg" >&2
 		return 1
 		;;
 	*)
-		# Neither answer: git could not read the patch at all, which is not a finding about trunk.
+		# Neither answer: git could not read the patch at all, which is not a finding about main.
 		# Refuse and say what git said rather than let an unread answer pass as an answer.
 		printf '%s: refusing to close %s: %s records commit %s with no Agent-Slug trailer, and --merged does not apply yet: git could not compare its patch with origin/%s (%s), so "not upstream" has not been established.\n' \
-			"$prog" "$slug" "$REPORTS/$slug.md" "$sha" "$trunk" "${verdict#unknown }" >&2
+			"$prog" "$slug" "$REPORTS/$slug.md" "$sha" "$main" "${verdict#unknown }" >&2
 		printf 'Fix: fetch the remote first, then close again:\n' >&2
 		printf '  git -C %q fetch origin\n' "$cwd" >&2
 		printf '  %s close %s --merged %s\n' "$BIN/delegate" "$slug" "$prarg" >&2
@@ -1631,24 +1631,24 @@ merged_escape() {
 	esac
 }
 
-# patch_already_in_trunk <cwd> <trunk> <sha> — true when that commit's change cannot be un-made in
-# origin/<trunk>'s tree because it is already there. Read as: the content is in trunk now.
+# patch_already_in_trunk <cwd> <main> <sha> — true when that commit's change cannot be un-made in
+# origin/<main>'s tree because it is already there. Read as: the content is in main now.
 #
 # Two jobs, both of them refusals when it says no. On a `-` it is the guard against a landing that
-# was later reverted: git cherry still sees the landing commit in trunk's history, the content is
+# was later reverted: git cherry still sees the landing commit in main's history, the content is
 # gone, and an accredited revert is not a landed change. On a `+` it separates a squash that also
 # touched neighbouring lines (content in, patch-id moved) from a commit that never landed, which
 # are refused with different fixes.
 #
-# Asked of a throwaway index seeded from the trunk tree, so the worker's working tree and its own
+# Asked of a throwaway index seeded from the main tree, so the worker's working tree and its own
 # index are never read or written. It can be wrong in the strict direction only: neighbouring
 # lines that moved make it read "not there" for a change that is, and the caller then refuses and
 # offers the manual path. It can never turn a `+` into a close.
 patch_already_in_trunk() {
-	local cwd=$1 trunk=$2 sha=$3 idx
-	idx=$(mktemp "${TMPDIR:-/tmp}/delegate-trunk-index.XXXXXX") || return 1
+	local cwd=$1 main=$2 sha=$3 idx
+	idx=$(mktemp "${TMPDIR:-/tmp}/delegate-main-index.XXXXXX") || return 1
 	rm -f "$idx"
-	if ! GIT_INDEX_FILE=$idx git -C "$cwd" read-tree "refs/remotes/origin/$trunk" 2>/dev/null; then
+	if ! GIT_INDEX_FILE=$idx git -C "$cwd" read-tree "refs/remotes/origin/$main" 2>/dev/null; then
 		rm -f "$idx"
 		return 1
 	fi
@@ -1900,7 +1900,7 @@ worker_thinking_level() {
 }
 
 # fresh_trunk_branch <cwd> — the branch origin's HEAD points at, else the first of
-# trunk/main/master the remote actually has; empty when the remote has none of them.
+# main/master the remote actually has; empty when the remote has none of them.
 #
 # origin/HEAD is only written by a clone or `git remote set-head --auto`, so plenty of local
 # checkouts have none: the fallback list is a normal path, not the exception.
@@ -1908,7 +1908,7 @@ fresh_trunk_branch() {
 	local cwd=$1 ref b
 	ref=$(git -C "$cwd" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null) || ref=""
 	if [ -n "$ref" ]; then printf '%s' "${ref#origin/}"; return 0; fi
-	for b in trunk main master; do
+	for b in main master; do
 		if git -C "$cwd" show-ref --verify --quiet "refs/remotes/origin/$b"; then
 			printf '%s' "$b"
 			return 0
@@ -1918,16 +1918,16 @@ fresh_trunk_branch() {
 }
 
 # ensure_fresh_trunk <cwd> — a worker cuts its branch from a base the boss just fetched, never
-# from a stale local trunk. Called in the spawn path, before the space exists.
+# from a stale local main. Called in the spawn path, before the space exists.
 #
 # Why here: a sandboxed worker cannot git fetch (the sandbox refuses the ownership of the ssh
-# config), so its origin/<trunk> is whatever was last fetched on the host, and a worker cut
-# from that stale base ships a PR against an old trunk. The boss can fetch, so the boss
+# config), so its origin/<main> is whatever was last fetched on the host, and a worker cut
+# from that stale base ships a PR against an old main. The boss can fetch, so the boss
 # guarantees the base before the worker starts.
 #
-# Fetching is always safe; moving trunk is not, so the update is limited to one case: the local
-# trunk is a clean, strictly-behind ancestor of origin/<trunk>. A dirty working tree, an ahead
-# trunk, or a diverged trunk all refuse the spawn, naming the exact state and the command that
+# Fetching is always safe; moving main is not, so the update is limited to one case: the local
+# main is a clean, strictly-behind ancestor of origin/<main>. A dirty working tree, an ahead
+# main, or a diverged main all refuse the spawn, naming the exact state and the command that
 # fixes it. Nothing here resets, rebases, stashes, checks out or forces: that is the owner's
 # work to move.
 #
@@ -1936,43 +1936,43 @@ fresh_trunk_branch() {
 ensure_fresh_trunk() {
 	local cwd=$1 branch current ahead behind counts url
 	if ! git -C "$cwd" rev-parse --git-dir >/dev/null 2>&1; then
-		say "trunk: $cwd is not a git repo, skipping the freshness check" >&2
+		say "main: $cwd is not a git repo, skipping the freshness check" >&2
 		return 0
 	fi
 	url=$(git -C "$cwd" remote get-url origin 2>/dev/null) || url=""
 	if [ -z "$url" ]; then
-		say "trunk: $cwd has no origin, skipping the freshness check" >&2
+		say "main: $cwd has no origin, skipping the freshness check" >&2
 		return 0
 	fi
 	branch=$(fresh_trunk_branch "$cwd")
 	if [ -z "$branch" ]; then
-		say "trunk: $cwd has no origin/trunk, origin/main or origin/master, skipping the freshness check" >&2
+		say "main: $cwd has no origin/main or origin/master, skipping the freshness check" >&2
 		return 0
 	fi
 	git -C "$cwd" fetch --prune --quiet origin || die "refusing to spawn: git fetch origin failed in $cwd, so the base cannot be trusted.
 Fix remote access there first (ssh -T $url), then spawn again."
 
-	# Trunk is not checked out: move the ref, never the working tree. A fetch into a local branch
-	# refuses a non-fast-forward update by itself, so this cannot rewind anyone's trunk.
+	# Main is not checked out: move the ref, never the working tree. A fetch into a local branch
+	# refuses a non-fast-forward update by itself, so this cannot rewind anyone's main.
 	current=$(git -C "$cwd" symbolic-ref --quiet --short HEAD 2>/dev/null) || current=""
 	if [ "$current" != "$branch" ]; then
 		git -C "$cwd" fetch --quiet origin "$branch:$branch" || die "refusing to spawn: local $branch in $cwd is not a fast-forward of origin/$branch, and it is not checked out, so the base cannot be updated safely.
 Look before moving it:  git -C $cwd log --oneline --left-right $branch...origin/$branch"
-		say "trunk: $branch in $cwd updated to origin/$branch (not checked out; no working tree touched)" >&2
+		say "main: $branch in $cwd updated to origin/$branch (not checked out; no working tree touched)" >&2
 		return 0
 	fi
 
-	# On trunk. Dirty first: a fast-forward is a checkout, so it would either fail halfway or
+	# On main. Dirty first: a fast-forward is a checkout, so it would either fail halfway or
 	# carry somebody's uncommitted work onto the new base.
 	if [ -n "$(git -C "$cwd" status --porcelain 2>/dev/null)" ]; then
-		die "refusing to spawn: $cwd is on $branch with a dirty working tree, so trunk cannot be fast-forwarded to origin/$branch.
+		die "refusing to spawn: $cwd is on $branch with a dirty working tree, so main cannot be fast-forwarded to origin/$branch.
 Commit, stash or discard it first:  git -C $cwd stash -u"
 	fi
 	counts=$(git -C "$cwd" rev-list --left-right --count "HEAD...origin/$branch" 2>/dev/null | tr '\t' ' ') || counts="0 0"
 	ahead=${counts%% *}
 	behind=${counts##* }
 	if [ "$ahead" = 0 ] && [ "$behind" = 0 ]; then
-		say "trunk: $branch in $cwd is up to date with origin/$branch" >&2
+		say "main: $branch in $cwd is up to date with origin/$branch" >&2
 		return 0
 	fi
 	if [ "$ahead" != 0 ] && [ "$behind" != 0 ]; then
@@ -1980,11 +1980,11 @@ Commit, stash or discard it first:  git -C $cwd stash -u"
 Move it yourself — rebase or merge origin/$branch, or move the work onto a branch — then spawn again:  git -C $cwd pull --rebase origin $branch"
 	fi
 	if [ "$ahead" != 0 ]; then
-		die "refusing to spawn: $branch in $cwd is $ahead commit(s) ahead of origin/$branch and nothing behind. Unpushed trunk is not a base to cut a worker's branch from.
+		die "refusing to spawn: $branch in $cwd is $ahead commit(s) ahead of origin/$branch and nothing behind. Unpushed main is not a base to cut a worker's branch from.
 Push it, or move it onto a branch, then spawn again:  git -C $cwd log --oneline origin/$branch..$branch"
 	fi
 	git -C "$cwd" merge --ff-only --quiet "origin/$branch" || die "refusing to spawn: could not fast-forward $branch in $cwd to origin/$branch; the git merge --ff-only error above says why."
-	say "trunk: fast-forwarded $branch in $cwd by $behind commit(s) to origin/$branch" >&2
+	say "main: fast-forwarded $branch in $cwd by $behind commit(s) to origin/$branch" >&2
 }
 
 # acceptance_source_spec <task> <cwd> — the spec file an acceptance-test worker reads.
@@ -2402,8 +2402,8 @@ Forcing a second worker in the same area needs --override-jev --reason '<why the
 	local is_git
 	is_git=$(space_field "$SPACE" git)
 	# 5. Guarantee the base before anything is created, on a git project only. The fetch works here
-	#    and not inside a sandboxed worker, so the worker's trunk is fresh by construction, not by
-	#    hope. A folder with no .git has no trunk to be behind: no branch is recorded for it, and
+	#    and not inside a sandboxed worker, so the worker's main is fresh by construction, not by
+	#    hope. A folder with no .git has no main to be behind: no branch is recorded for it, and
 	#    its worker is told to leave the change where it is.
 	local base_branch=""
 	if [ "$is_git" = true ]; then
@@ -2522,7 +2522,7 @@ PATCH
    \`git worktree add .worktrees/SLUG -b BRANCH\` from its root: the sandbox binds the repo, not
    its parent. No \`git checkout\`, \`switch\`, \`stash\` or \`reset\` in it."
 		fi
-		rule5="5. Commit on your branch and stop: no push, no PR, no merge, never on trunk — the boss publishes.
+		rule5="5. Commit on your branch and stop: no push, no PR, no merge, never on main — the boss publishes.
    You stay sandboxed: publishing is the boss's
    job, so it never needs host access from you."
 		rule7="7. End every commit message with two trailers: \`Agent-Slug: $spawn_slug\` and \`Spec: $record_spec\`.
@@ -3402,7 +3402,7 @@ cmd_close() {
 			die "--rewritten and --nothing cannot be combined: --rewritten names the commit that landed, rewritten, and --nothing says none did"
 		fi
 		if [ -n "$merged" ]; then
-			die "--rewritten and --merged cannot be combined: --merged says the change landed in trunk, and --rewritten says it is a local rewrite of another worker's branch"
+			die "--rewritten and --merged cannot be combined: --merged says the change landed in main, and --rewritten says it is a local rewrite of another worker's branch"
 		fi
 	fi
 	if [ -n "$nothing_given" ] && [ -z "$nothing" ]; then
@@ -3484,7 +3484,7 @@ cmd_close() {
 	# carry this worker's `Agent-Slug:` trailer, and the `Commit:` field the spawn template asks for.
 	# Prose is not a third way. `report_commit_sha` falls back to "the longest hex on any line holding
 	# the word commit", and the report that defeats it is the honest one: _"No commit, no branch, no
-	# worktree"_ beside the trunk sha it quoted as its evidence — measured on `db6dece`, where the
+	# worktree"_ beside the main sha it quoted as its evidence — measured on `db6dece`, where the
 	# skip was refused for exactly that report. So the skip asks `report_commit_labeled`, the field
 	# reader, and never the sha reader; that reader keeps its legacy fallback for the reports written
 	# before the label and for publish, which is not this question.
@@ -3565,7 +3565,7 @@ cmd_close() {
 				# A commit carrying THIS worker's trailer is this worker's work, however the report
 				# shrugs: it closes on the normal path, where the trailer and the branch are checked. A
 				# commit carrying no `Agent-Slug: <slug>` — no trailer at all, or another worker's —
-				# ties nothing to this worker: it is a sha the report quoted (a trunk commit, a sibling
+				# ties nothing to this worker: it is a sha the report quoted (a main commit, a sibling
 				# branch tip), and refusing the no-op over it refuses it forever. Accepted, and the
 				# reason says which commit was waved through and why.
 				if commit_carries_slug "$cwd" "$nosha" "$slug"; then
@@ -3603,10 +3603,10 @@ cmd_close() {
 			printf '%s: refusing to close %s with --rewritten: the reason is %d characters, and a rewrite close needs 20 or more — "%s" does not tell the next reader what was rewritten.\n' \
 				"$prog" "$slug" "${#rewritten_reason}" "$rewritten_reason" >&2
 			printf 'Fix: say whose branch was rebased and onto what, in one sentence:\n' >&2
-			printf '  %s close %s --rewritten %s "rebased <other-worker> onto trunk; the tip is that worker commit, rewritten"\n' "$BIN/delegate" "$slug" "$rewritten" >&2
+			printf '  %s close %s --rewritten %s "rebased <other-worker> onto main; the tip is that worker commit, rewritten"\n' "$BIN/delegate" "$slug" "$rewritten" >&2
 			return 1
 		fi
-		local full trunk trailer tipbranch pred why
+		local full main trailer tipbranch pred why
 		if [ -z "$cwd" ] || [ ! -d "$cwd" ] || ! git -C "$cwd" rev-parse --git-dir >/dev/null 2>&1; then
 			printf '%s: refusing to close %s with --rewritten: %s is not a git repository, so %s cannot be checked.\n' "$prog" "$slug" "${cwd:-$slug}" "$rewritten" >&2
 			return 1
@@ -3618,15 +3618,15 @@ cmd_close() {
 			printf '  git -C %q log -1 --format=%%H\n' "$cwd" >&2
 			return 1
 		fi
-		trunk=$(fresh_trunk_branch "$cwd")
-		if [ -z "$trunk" ]; then
-			printf '%s: refusing to close %s with --rewritten: %s has no origin/trunk, origin/main or origin/master, so there is no trunk to check %s against.\n' "$prog" "$slug" "$cwd" "$full" >&2
+		main=$(fresh_trunk_branch "$cwd")
+		if [ -z "$main" ]; then
+			printf '%s: refusing to close %s with --rewritten: %s has no origin/main or origin/master, so there is no main to check %s against.\n' "$prog" "$slug" "$cwd" "$full" >&2
 			printf 'Fix: fetch the remote first, then close again:\n' >&2
 			printf '  git -C %q fetch origin\n' "$cwd" >&2
 			return 1
 		fi
-		if git -C "$cwd" merge-base --is-ancestor "$full" "refs/remotes/origin/$trunk" 2>/dev/null; then
-			printf '%s: refusing to close %s with --rewritten: %s is in origin/%s, so it landed rather than being rewritten here — close it on the usual path, or with --merged when its trailer is missing only because trunk already holds it.\n' "$prog" "$slug" "$full" "$trunk" >&2
+		if git -C "$cwd" merge-base --is-ancestor "$full" "refs/remotes/origin/$main" 2>/dev/null; then
+			printf '%s: refusing to close %s with --rewritten: %s is in origin/%s, so it landed rather than being rewritten here — close it on the usual path, or with --merged when its trailer is missing only because main already holds it.\n' "$prog" "$slug" "$full" "$main" >&2
 			return 1
 		fi
 		trailer=$(commit_message "$cwd" "$full" 2>/dev/null | awk -F':[ \t]*' '/^Agent-Slug:/ { v = $2; sub(/[ \t\r]+$/, "", v); print v; exit }')
@@ -3660,8 +3660,8 @@ cmd_close() {
 		rewritten_full=$full
 		rewritten_branch=$trailer
 		rewritten_pred=$pred
-		rewritten_trunk=$trunk
-		rewritten_why="commit $full is the tip of $trailer, carries Agent-Slug: $trailer (not this worker), is not in origin/$trunk, and replaces $(git -C "$cwd" rev-parse --short "$pred" 2>/dev/null || printf '%s' "$pred") on that branch with the same subject and author: this worker rewrote that branch rather than inventing a commit. Why: $rewritten_reason"
+		rewritten_trunk=$main
+		rewritten_why="commit $full is the tip of $trailer, carries Agent-Slug: $trailer (not this worker), is not in origin/$main, and replaces $(git -C "$cwd" rev-parse --short "$pred" 2>/dev/null || printf '%s' "$pred") on that branch with the same subject and author: this worker rewrote that branch rather than inventing a commit. Why: $rewritten_reason"
 	fi
 
 	# Provenance (Radar blip 79): a report names the commit it stands for, and that commit names the
@@ -3734,7 +3734,7 @@ fi
 	if [ -n "$rewritten_given" ]; then
 		printf '%s: closing %s with --rewritten: %s\n' "$prog" "$slug" "$rewritten_why" >&2
 		record_decision provenance "$slug" rewritten "$rewritten_why" false "$slug" "" \
-			"$(printf '{"sha":"%s","branch":"%s","replaces":"%s","trunk":"origin/%s"}' "$rewritten_full" "$rewritten_branch" "$rewritten_pred" "$rewritten_trunk")"
+			"$(printf '{"sha":"%s","branch":"%s","replaces":"%s","main":"origin/%s"}' "$rewritten_full" "$rewritten_branch" "$rewritten_pred" "$rewritten_trunk")"
 	fi
 
 	# A close that cannot confirm the thing it closed is gone is not a close: the delegation entry
@@ -3959,7 +3959,7 @@ cmd_finish() {
 			return 1
 		fi
 		say "finish: $slug — 1/4 preflight"
-		# A folder with no .git has no trunk to be behind and no PR body to build: the checks that
+		# A folder with no .git has no main to be behind and no PR body to build: the checks that
 		# are about a branch (behind) and about a pull request (body) are dropped, and the four
 		# that are about the code stay. Named one by one, so the gate is the same gate.
 		local pf_args=( --slug "$slug" )
@@ -4008,7 +4008,7 @@ cmd_finish() {
 			say "finish: $slug — kept open: $SPACE has no git, so there is no pull request to wait for; nothing wiped, nothing closed"
 			return 0
 		fi
-		say "finish: $slug — 3/4 wipe: none, nothing to consolidate without a trunk"
+		say "finish: $slug — 3/4 wipe: none, nothing to consolidate without a main"
 		record_decision wipe "$slug" skipped "non-git space $SPACE: no branch to consolidate" false "$slug"
 		say "finish: $slug — 4/4 close"
 		if ! ( SPACE=$SPACE REPORTS=$REPORTS DELEGATIONS=$DELEGATIONS DECISIONS=$DECISIONS cmd_close "$slug" --nothing "non-git space: the change is in $(space_field "$SPACE" project), not in a commit" ); then

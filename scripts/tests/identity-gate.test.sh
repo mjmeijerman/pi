@@ -16,7 +16,7 @@
 #   6. the agent alias, a non-github url, and a human session are allowed as before.
 #
 # No network, no real repo: the hook is fed a ref line on stdin, the way git feeds it. Point
-# PI_IDENTITY_HOOKS at another `git-hooks/` (trunk's, before this change) to run the same cases
+# PI_IDENTITY_HOOKS at another `git-hooks/` (main's, before this change) to run the same cases
 # against older code, which is how the report shows the first case failing before the fix.
 set -uo pipefail
 

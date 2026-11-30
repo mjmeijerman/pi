@@ -119,12 +119,12 @@ fi
 export STRYKER_BIN
 
 # The pushed range and the range mutate-changed.sh derives are not the same
-# question: it diffs against origin/trunk. A branch whose extension commits are
-# already on trunk adds no line there, and a bare run refuses loudly on an empty
+# question: it diffs against origin/main. A branch whose extension commits are
+# already on main adds no line there, and a bare run refuses loudly on an empty
 # range. That refusal is not a survivor, so ask first and skip by name instead.
 RANGES="$( cd "$ROOT" && bash scripts/mutate-changed.sh --list-only 2>/dev/null )" || RANGES=""
 [ -n "$RANGES" ] ||
-	skip "the pushed range adds no extension line against origin/trunk, so there is no mutant to run"
+	skip "the pushed range adds no extension line against origin/main, so there is no mutant to run"
 
 LOG="$(mktemp)" || skip "could not make a temp file to capture the run"
 trap 'rm -f -- "$LOG"' EXIT

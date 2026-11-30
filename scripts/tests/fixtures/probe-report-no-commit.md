@@ -1,6 +1,6 @@
 # sweep-probe
 
-Mission: a spawned sandboxed worker runs end to end on the current trunk (`db6dece`) and can report back, which is the live half of #265/#266 measured by this report existing.
+Mission: a spawned sandboxed worker runs end to end on the current main (`db6dece`) and can report back, which is the live half of #265/#266 measured by this report existing.
 
 Review tier: High — probe only, no diff; tier recorded because the spec says so.
 
@@ -10,7 +10,7 @@ Radar: not applicable — no code diff; nothing in `bin/`, `scripts/`, `agent/ex
 
 Now possible: a person can spawn a sandboxed worker, get "probe ok" back from it, and see its report file written — proving spawn → run → report without a commit.
 
-What now works: `cd /home/mark/.pi && echo "probe ok" && git rev-parse --short HEAD` runs inside the sandbox (`pi-sandbox`) on trunk `db6dece`.
+What now works: `cd /home/mark/.pi && echo "probe ok" && git rev-parse --short HEAD` runs inside the sandbox (`pi-sandbox`) on main `db6dece`.
 
 What changed: nothing. No commit, no branch, no worktree. Only this report file.
 

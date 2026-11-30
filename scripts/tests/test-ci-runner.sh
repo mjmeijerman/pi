@@ -6,7 +6,7 @@
 # a red job fails the run and names its log, that a skip is never counted green, that `--timeout`
 # actually kills what it started, and that a job the ledger already answered is not started again.
 # Each case drives a job table of its own (`--table`), so the timing is the runner's and not the
-# checkout's, and each case is red with no `bin/ci` at all (trunk).
+# checkout's, and each case is red with no `bin/ci` at all (main).
 #
 # CI_BIN=<path> points the suite at another runner, which is how a new rule is proved red on an
 # older one. PI_RECEIPT_DIR is pinned to a scratch directory, so no case writes a receipt into the

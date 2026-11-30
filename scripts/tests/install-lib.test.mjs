@@ -117,7 +117,7 @@ test('a recorded answer survives a rule inserted above it', () => {
 });
 
 test('ruleSlug is derived from the rule text, not its position', () => {
-	assert.equal(ruleSlug('- Never merge, push to trunk'), ruleSlug('Never merge, push to trunk'));
+	assert.equal(ruleSlug('- Never merge, push to main'), ruleSlug('Never merge, push to main'));
 	assert.match(ruleSlug('Always respond in English, regardless of the language'), /^always-respond-in-english-regardless-of$/);
 });
 

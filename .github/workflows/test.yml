@@ -2,7 +2,7 @@ name: tests
 
 on:
   push:
-    branches: [trunk]
+    branches: [main]
   pull_request:
   # Mutation testing is slow (minutes, not seconds), so it never gates a PR.
   # Weekly schedule plus a manual button; Radar Vol. 35, blip 2 (Adopt).
@@ -149,7 +149,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-          # Full history: origin/trunk has to exist for the diff, and both
+          # Full history: origin/main has to exist for the diff, and both
           # endpoints are then already in the clone, so no token and no fetch.
           fetch-depth: 0
 
@@ -165,9 +165,9 @@ jobs:
         id: changed
         run: |
           set -euo pipefail
-          base=origin/trunk
+          base=origin/main
           if ! git rev-parse --verify --quiet "$base" >/dev/null; then
-            echo "::error::$base is missing; this job needs fetch-depth: 0 to diff against trunk"
+            echo "::error::$base is missing; this job needs fetch-depth: 0 to diff against main"
             exit 1
           fi
 
@@ -267,7 +267,7 @@ jobs:
         if: steps.changed.outputs.skip != 'true'
         run: |
           set -euo pipefail
-          capped="$(bash ../scripts/mutate-changed.sh --base origin/trunk --cap 200 --list-only 2>budget.txt)"
+          capped="$(bash ../scripts/mutate-changed.sh --base origin/main --cap 200 --list-only 2>budget.txt)"
           cat budget.txt
           cat budget.txt >>"$GITHUB_STEP_SUMMARY"
 

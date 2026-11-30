@@ -50,9 +50,9 @@ describe("merge-guard: decision", () => {
 		["gh pr merge 4 --squash --delete-branch", "gh pr merge"],
 		["gh pr merge --admin", "gh pr merge"],
 		["gh  pr   merge 4", "gh pr merge"],
-		["git push origin trunk", "trunk"],
-		["git push -u origin HEAD:main", "trunk"],
-		["git push --force-with-lease origin master", "trunk"],
+		["git push origin main", "main"],
+		["git push -u origin HEAD:main", "main"],
+		["git push --force-with-lease origin master", "main"],
 		["gh api -X PUT repos/o/r/pulls/4/merge", "merge API"],
 		["gh api repos/o/r/pulls/4/merges -X POST", "merge API"],
 		["gh  api -X PUT repos/o/r/pulls/4/merge", "merge API, however spaced"],
@@ -67,7 +67,7 @@ describe("merge-guard: decision", () => {
 	}
 
 	const allowed = [
-		"gh pr create --base trunk --title t",
+		"gh pr create --base main --title t",
 		"gh pr view 4",
 		"gh pr checks 4",
 		"gh pr diff 4",
@@ -76,34 +76,34 @@ describe("merge-guard: decision", () => {
 		"git commit -m 'feat: x'",
 		"git push -u origin feat/x",
 		"git push origin HEAD:feat/x",
-		"git log --oneline trunk..HEAD",
-		"git fetch origin trunk",
+		"git log --oneline main..HEAD",
+		"git fetch origin main",
 		// A pull writes nothing and merges no reviewed change: it is not a landing.
 		"git pull",
 		"git pull --ff-only",
-		"git pull origin trunk",
-		"git push --dry-run origin trunk",
+		"git pull origin main",
+		"git push --dry-run origin main",
 		"gh pr merge --help",
 		`echo "gh pr merge 4"`,
-		`git commit -m 'never git push origin trunk'`,
+		`git commit -m 'never git push origin main'`,
 		"npm test",
 		// A quoted mention is text, in either quote style and however many spaces
 		// the segment splitter has to look past.
 		`echo 'gh pr merge 4'`,
-		`echo 'a && git push origin trunk'`,
-		"git push origin 'trunk'",
+		`echo 'a && git push origin main'`,
+		"git push origin 'main'",
 		"gh api repos/o/r/pulls/4",
 		// The regression that blocked a real push: the PR body below is stdin.
-		["git push -u origin feat/x && gh pr create --base trunk --body-file - <<'EOF'",
+		["git push -u origin feat/x && gh pr create --base main --body-file - <<'EOF'",
 			"## What",
-			"merges with `gh pr merge` once approved, base trunk",
+			"merges with `gh pr merge` once approved, base main",
 			"EOF"].join("\n"),
-		["git commit -F - <<'EOF'", "feat(x): y", "", "gh pr merge 3", "trunk", "EOF"].join("\n"),
-		["cat <<EOF", "git push origin trunk", "EOF"].join("\n"),
+		["git commit -F - <<'EOF'", "feat(x): y", "", "gh pr merge 3", "main", "EOF"].join("\n"),
+		["cat <<EOF", "git push origin main", "EOF"].join("\n"),
 		// An indented closing delimiter with trailing spaces still ends the body.
-		["cat <<EOF", "git push origin trunk", "  EOF  "].join("\n"),
+		["cat <<EOF", "git push origin main", "  EOF  "].join("\n"),
 		// A space between << and the delimiter is allowed.
-		["cat << EOF", "git push origin trunk", "EOF"].join("\n"),
+		["cat << EOF", "git push origin main", "EOF"].join("\n"),
 	];
 
 	for (const command of allowed) {
@@ -112,8 +112,8 @@ describe("merge-guard: decision", () => {
 		});
 	}
 	const blockedCommands = [
-		["git status && git push origin trunk", "trunk"],
-		[["git status", "git push origin main"].join("\n"), "trunk"],
+		["git status && git push origin main", "main"],
+		[["git status", "git push origin main"].join("\n"), "main"],
 		["gh pr view 4 ; gh pr merge 4", "gh pr merge"],
 	];
 
@@ -125,18 +125,18 @@ describe("merge-guard: decision", () => {
 });
 
 describe("merge-guard: branch rules", () => {
-	const dirs = ["trunk", "main", "master", "feat/x"].map(repoOn);
+	const dirs = ["main", "feat/x"].map(repoOn);
 	after(() => {
 		for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 	});
 
 	test("currentBranch reads the real repository", () => {
-		assert.equal(currentBranch(dirs[0]), "trunk");
-		assert.equal(currentBranch(dirs[3]), "feat/x");
+		assert.equal(currentBranch(dirs[0]), "main");
+		assert.equal(currentBranch(dirs[1]), "feat/x");
 		assert.equal(currentBranch(tmpdir()), null, "outside a repo there is no branch");
 	});
 
-	for (const branch of ["trunk", "main", "master"]) {
+	for (const branch of ["main", "master"]) {
 		test(`a commit on ${branch} needs permission`, () => {
 			assert.match(trunkCommitReason('git commit -m "x"', branch), new RegExp(branch));
 		});
@@ -156,53 +156,53 @@ describe("merge-guard: branch rules", () => {
 			"git --no-pager commit -m y",
 			"git  commit -m y",
 		]) {
-			assert.match(trunkCommitReason(command, "trunk") ?? "", /a commit on trunk/, command);
+			assert.match(trunkCommitReason(command, "main") ?? "", /a commit on main/, command);
 		}
 	});
 
-	test("a pull on trunk is free, and its reason never says merge", () => {
-		// The false positive this pins: `git pull --ff-only` was refused as a trunk merge,
-		// so a boss told to pull the merged trunk was stuck behind its own guard.
-		for (const command of ["git pull", "git pull --ff-only", "git pull origin trunk", "git pull --rebase"]) {
-			assert.equal(trunkCommitReason(command, "trunk"), null, command);
+	test("a pull on main is free, and its reason never says merge", () => {
+		// The false positive this pins: `git pull --ff-only` was refused as a main merge,
+		// so a boss told to pull the merged main was stuck behind its own guard.
+		for (const command of ["git pull", "git pull --ff-only", "git pull origin main", "git pull --rebase"]) {
+			assert.equal(trunkCommitReason(command, "main"), null, command);
 			assert.equal(mergeReason(command), null, command);
 		}
 		// The verbs that do land a change stay blocked on the same branch.
-		assert.ok(trunkCommitReason("git merge origin/trunk", "trunk"));
-		assert.ok(trunkCommitReason("git push", "trunk"));
-		assert.ok(trunkCommitReason('git commit -m "x"', "trunk"));
+		assert.ok(trunkCommitReason("git merge origin/main", "main"));
+		assert.ok(trunkCommitReason("git push", "main"));
+		assert.ok(trunkCommitReason('git commit -m "x"', "main"));
 	});
 
 	test("a git command with no subcommand is not a commit", () => {
 		assert.equal(mergeReason("git -c user.name=x"), null);
-		assert.equal(trunkCommitReason("git -c user.name=x", "trunk"), null);
+		assert.equal(trunkCommitReason("git -c user.name=x", "main"), null);
 	});
 
 	test("a commit on a feature branch is free", () => {
 		assert.equal(trunkCommitReason('git commit -m "x"', "feat/x"), null);
-		assert.equal(trunkCommitReason("git merge trunk", "feat/x"), null);
+		assert.equal(trunkCommitReason("git merge main", "feat/x"), null);
 	});
 
-	test("a push with no refspec on trunk pushes trunk", () => {
-		assert.match(trunkCommitReason("git push", "trunk"), /push from trunk/);
+	test("a push with no refspec on main pushes main", () => {
+		assert.match(trunkCommitReason("git push", "main"), /push from main/);
 		assert.match(trunkCommitReason("git push -u origin", "main"), /push from main/);
 		assert.match(trunkCommitReason("git push origin HEAD", "master"), /push from master/);
 	});
 
-	test("a refspec list that includes trunk is not a branch push", () => {
-		assert.match(trunkCommitReason("git push origin trunk feat/x", "trunk") ?? "", /push from trunk/);
-		assert.match(trunkCommitReason("git push origin feat/x trunk", "main") ?? "", /push from main/);
+	test("a refspec list that includes main is not a branch push", () => {
+		assert.match(trunkCommitReason("git push origin main feat/x", "main") ?? "", /push from main/);
+		assert.match(trunkCommitReason("git push origin feat/x main", "main") ?? "", /push from main/);
 	});
 
-	test("pushing another branch while on trunk is free", () => {
-		assert.equal(trunkCommitReason("git push -u origin feat/x", "trunk"), null);
+	test("pushing another branch while on main is free", () => {
+		assert.equal(trunkCommitReason("git push -u origin feat/x", "main"), null);
 		assert.equal(trunkCommitReason("git push origin HEAD:refs/heads/feat/x", "main"), null);
-		assert.equal(trunkCommitReason("git push --dry-run origin trunk", "trunk"), null);
+		assert.equal(trunkCommitReason("git push --dry-run origin main", "main"), null);
 	});
 
-	test("a heredoc body cannot smuggle a commit onto trunk", () => {
+	test("a heredoc body cannot smuggle a commit onto main", () => {
 		const command = ["git status", "cat <<'EOF'", 'git commit -m "x"', "EOF"].join("\n");
-		assert.equal(trunkCommitReason(command, "trunk"), null);
+		assert.equal(trunkCommitReason(command, "main"), null);
 	});
 
 	test("outside a repository nothing is blocked by the branch rule", () => {
@@ -210,8 +210,8 @@ describe("merge-guard: branch rules", () => {
 	});
 
 	test("--help and quoted mentions are not commits", () => {
-		assert.equal(trunkCommitReason("git commit --help", "trunk"), null);
-		assert.equal(trunkCommitReason('echo "git commit -m x"', "trunk"), null);
+		assert.equal(trunkCommitReason("git commit --help", "main"), null);
+		assert.equal(trunkCommitReason('echo "git commit -m x"', "main"), null);
 	});
 });
 
@@ -268,7 +268,7 @@ describe("merge-guard: handler", () => {
 		assert.equal(notices.at(-1)?.level, "warning");
 		const reason = String(result?.reason);
 		assert.match(reason, /parks uncommitted work in a checkout/);
-		assert.match(reason, /cut a worktree from origin\/trunk instead/);
+		assert.match(reason, /cut a worktree from origin\/main instead/);
 		assert.match(reason, /worktree add/);
 		assert.match(reason, /\/mergeguard allow and retry/);
 	});
@@ -318,10 +318,10 @@ describe("merge-guard: handler", () => {
 		const command = commands.get("mergeguard");
 		assert.equal(
 			command.description,
-			"Show merge-guard state, or allow the next merge/trunk commit: /mergeguard allow",
+			"Show merge-guard state, or allow the next merge/main commit: /mergeguard allow",
 		);
 		await command.handler("allow", ctx);
-		assert.equal(notices.at(-1)?.message, "merge-guard: the next merge, trunk push or trunk commit will run once");
+		assert.equal(notices.at(-1)?.message, "merge-guard: the next merge, main push or main commit will run once");
 		await command.handler("banana", ctx);
 		assert.equal(notices.at(-1)?.message, "usage: /mergeguard [status|allow]");
 		assert.equal(notices.at(-1)?.level, "warning");
@@ -330,7 +330,7 @@ describe("merge-guard: handler", () => {
 	test("the command argument is trimmed and case-folded", async () => {
 		const { ctx, commands, notices } = setup();
 		await commands.get("mergeguard").handler("  ALLOW  ", ctx);
-		assert.equal(notices.at(-1)?.message, "merge-guard: the next merge, trunk push or trunk commit will run once");
+		assert.equal(notices.at(-1)?.message, "merge-guard: the next merge, main push or main commit will run once");
 		await commands.get("mergeguard").handler(" STATUS ", ctx);
 		assert.equal(notices.at(-1)?.message, "merge-guard: one landing allowed");
 	});
@@ -359,7 +359,7 @@ describe("merge-guard: handler", () => {
 		await emit("tool_call", { toolName: "bash", input: { command: "git status" } }, ctx);
 		await emit("tool_call", { toolName: "bash", input: { command: "git push -u origin feat/x" } }, ctx);
 		// still allowed: the approval was for the merge, not for these
-		assert.equal((await emit("tool_call", { toolName: "bash", input: { command: "git push origin trunk" } }, ctx))[0], undefined);
+		assert.equal((await emit("tool_call", { toolName: "bash", input: { command: "git push origin main" } }, ctx))[0], undefined);
 		// and now it is gone
 		assert.equal((await emit("tool_call", { toolName: "bash", input: { command: "gh pr merge 1" } }, ctx))[0]?.block, true);
 	});
@@ -382,14 +382,14 @@ describe("merge-guard: handler", () => {
 		assert.equal(notices.at(-1)?.level, "info");
 	});
 
-	test("a commit on trunk is blocked through the handler", async () => {
-		const dir = repoOn("trunk");
+	test("a commit on main is blocked through the handler", async () => {
+		const dir = repoOn("main");
 		try {
 			const { emit } = setup();
 			const { ctx } = createFakeCtx({ cwd: dir });
 			const [result] = await emit("tool_call", { toolName: "bash", input: { command: 'git commit -m "x"' } }, ctx);
 			assert.equal(result?.block, true);
-			assert.match(result.reason, /on trunk/);
+			assert.match(result.reason, /on main/);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -420,10 +420,10 @@ describe("merge-guard: handler", () => {
  * `main`. The rule now judges the repository the command targets.
  */
 describe("merge-guard: the repository the command targets", () => {
-	const trunkDir = repoOn("trunk");
+	const trunkDir = repoOn("main");
 	const featureDir = repoOn("feat/x");
 	const detachedDir = (() => {
-		const dir = repoOn("trunk");
+		const dir = repoOn("main");
 		execFileSync("git", ["-C", dir, "switch", "-q", "--detach"]);
 		return dir;
 	})();
@@ -443,7 +443,7 @@ describe("merge-guard: the repository the command targets", () => {
 		assert.equal(trunkCommitReason(`git -C ${featureDir} commit -m "x"`, resolver, session), null);
 		assert.match(
 			trunkCommitReason(`git -C ${trunkDir} commit -m "x"`, resolver, session) ?? "",
-			/a commit on trunk/,
+			/a commit on main/,
 		);
 	});
 
@@ -451,7 +451,7 @@ describe("merge-guard: the repository the command targets", () => {
 		assert.equal(trunkCommitReason(`cd ${featureDir} && git commit -m "x"`, resolver, session), null);
 		assert.match(
 			trunkCommitReason(`cd ${trunkDir} && git commit -m "x"`, resolver, session) ?? "",
-			/a commit on trunk/,
+			/a commit on main/,
 		);
 	});
 
@@ -462,19 +462,19 @@ describe("merge-guard: the repository the command targets", () => {
 		assert.equal(trunkCommitReason('git commit -m "x"', null), null);
 	});
 
-	test("a detached HEAD is not a trunk commit", () => {
+	test("a detached HEAD is not a main commit", () => {
 		assert.equal(trunkCommitReason(`git -C ${detachedDir} commit -m "x"`, resolver, session), null);
 	});
 
-	test("a path that is not a repository is not a trunk commit", () => {
+	test("a path that is not a repository is not a main commit", () => {
 		assert.equal(trunkCommitReason(`git -C ${plainDir} commit -m "x"`, resolver, session), null);
 		assert.equal(trunkCommitReason("git -C /nonexistent/repo commit -m x", resolver, session), null);
 	});
 
 	test("a bare branch name cannot describe a directory the command names", () => {
 		// The old shape: a string only ever described the session's own repository.
-		assert.equal(trunkCommitReason(`git -C ${trunkDir} commit -m "x"`, "trunk", session), null);
-		assert.match(trunkCommitReason('git commit -m "x"', "trunk", session) ?? "", /a commit on trunk/);
+		assert.equal(trunkCommitReason(`git -C ${trunkDir} commit -m "x"`, "main", session), null);
+		assert.match(trunkCommitReason('git commit -m "x"', "main", session) ?? "", /a commit on main/);
 	});
 
 	test("the segments say which directory they target", () => {
@@ -490,40 +490,40 @@ describe("merge-guard: the repository the command targets", () => {
 	test("cd takes its path however it is spaced, and after --", () => {
 		assert.match(
 			trunkCommitReason(`cd  ${trunkDir} && git commit -m x`, resolver, session) ?? "",
-			/a commit on trunk/,
+			/a commit on main/,
 		);
 		assert.match(
 			trunkCommitReason(`cd -- ${trunkDir} && git commit -m x`, resolver, session) ?? "",
-			/a commit on trunk/,
+			/a commit on main/,
 		);
 		assert.match(
 			trunkCommitReason(`cd --  ${trunkDir} && git commit -m x`, resolver, session) ?? "",
-			/a commit on trunk/,
+			/a commit on main/,
 		);
 	});
 
 	test("an indented cd on its own line still carries over", () => {
 		const command = ["git status", `  cd ${trunkDir} && git commit -m x`].join("\n");
-		assert.match(trunkCommitReason(command, { [trunkDir]: "trunk", [session]: "feat/x" }, session) ?? "", /a commit on trunk/);
+		assert.match(trunkCommitReason(command, { [trunkDir]: "main", [session]: "feat/x" }, session) ?? "", /a commit on main/);
 	});
 
 	test("a relative path is resolved against the session cwd", () => {
-		assert.match(trunkCommitReason("git -C sub commit -m x", { [`${session}/sub`]: "trunk" }, session) ?? "", /a commit on trunk/);
+		assert.match(trunkCommitReason("git -C sub commit -m x", { [`${session}/sub`]: "main" }, session) ?? "", /a commit on main/);
 		// With no cwd to resolve against, the token is used as written.
-		assert.match(trunkCommitReason("git -C relative commit -m x", { relative: "trunk" }) ?? "", /a commit on trunk/);
+		assert.match(trunkCommitReason("git -C relative commit -m x", { relative: "main" }) ?? "", /a commit on main/);
 	});
 
 	test("a ~ path is expanded before the lookup", () => {
 		assert.match(
-			trunkCommitReason("git -C ~/repo commit -m x", { [`${homedir()}/repo`]: "trunk" }) ?? "",
-			/a commit on trunk/,
+			trunkCommitReason("git -C ~/repo commit -m x", { [`${homedir()}/repo`]: "main" }) ?? "",
+			/a commit on main/,
 		);
 	});
 
 	test("a bare branch name is only consulted for the session cwd", () => {
 		// The map with no directory named falls back to the empty key.
 		assert.equal(trunkCommitReason("git commit -m x", { "": "feat/x" }), null);
-		assert.match(trunkCommitReason("git commit -m x", { "": "trunk" }) ?? "", /a commit on trunk/);
+		assert.match(trunkCommitReason("git commit -m x", { "": "main" }) ?? "", /a commit on main/);
 	});
 
 	test("currentBranch reports null on a detached HEAD", () => {
@@ -532,7 +532,7 @@ describe("merge-guard: the repository the command targets", () => {
 
 	test("through the handler: a commit in another repo on a feature branch runs", async () => {
 		const { emit } = setup();
-		const { ctx } = createFakeCtx({ cwd: trunkDir }); // the session sits on trunk
+		const { ctx } = createFakeCtx({ cwd: trunkDir }); // the session sits on main
 		const [result] = await emit(
 			"tool_call",
 			{ toolName: "bash", input: { command: `git -C ${featureDir} commit -m "x"` } },
@@ -541,7 +541,7 @@ describe("merge-guard: the repository the command targets", () => {
 		assert.equal(result, undefined);
 	});
 
-	test("through the handler: -C into a trunk repo is blocked", async () => {
+	test("through the handler: -C into a main repo is blocked", async () => {
 		const { emit } = setup();
 		const { ctx } = createFakeCtx({ cwd: featureDir });
 		const [result] = await emit(
@@ -550,10 +550,10 @@ describe("merge-guard: the repository the command targets", () => {
 			ctx,
 		);
 		assert.equal(result?.block, true);
-		assert.match(result.reason, /on trunk/);
+		assert.match(result.reason, /on main/);
 	});
 
-	test("through the handler: cd into a trunk repo is blocked", async () => {
+	test("through the handler: cd into a main repo is blocked", async () => {
 		const { emit } = setup();
 		const { ctx } = createFakeCtx({ cwd: featureDir });
 		const [result] = await emit(
@@ -562,7 +562,7 @@ describe("merge-guard: the repository the command targets", () => {
 			ctx,
 		);
 		assert.equal(result?.block, true);
-		assert.match(result.reason, /on trunk/);
+		assert.match(result.reason, /on main/);
 	});
 });
 
@@ -597,24 +597,24 @@ describe("merge-guard: command shapes the parser has to survive", () => {
 
 	test("-C is read after a global flag that takes its own argument", () => {
 		assert.match(
-			trunkCommitReason("git -c user.name=x -C /p commit -m y", { "/p": "trunk" }) ?? "",
-			/a commit on trunk/,
+			trunkCommitReason("git -c user.name=x -C /p commit -m y", { "/p": "main" }) ?? "",
+			/a commit on main/,
 		);
 		assert.match(
-			trunkCommitReason("git --git-dir=/r/.git -C /p commit -m x", { "/p": "trunk" }) ?? "",
-			/a commit on trunk/,
+			trunkCommitReason("git --git-dir=/r/.git -C /p commit -m x", { "/p": "main" }) ?? "",
+			/a commit on main/,
 		);
 	});
 
 	test("only a leading ~ is an expansion", () => {
 		// A directory whose name contains a tilde is a directory, not a home.
 		assert.match(
-			trunkCommitReason("git -C /tmp/a~b commit -m x", { "/tmp/a~b": "trunk" }) ?? "",
-			/a commit on trunk/,
+			trunkCommitReason("git -C /tmp/a~b commit -m x", { "/tmp/a~b": "main" }) ?? "",
+			/a commit on main/,
 		);
 		assert.match(
-			trunkCommitReason("git -C ~/repo commit -m x", { [`${homedir()}/repo`]: "trunk" }) ?? "",
-			/a commit on trunk/,
+			trunkCommitReason("git -C ~/repo commit -m x", { [`${homedir()}/repo`]: "main" }) ?? "",
+			/a commit on main/,
 		);
 	});
 
@@ -622,8 +622,8 @@ describe("merge-guard: command shapes the parser has to survive", () => {
 		const session = mkdtempSync(join(tmpdir(), "pi-merge-guard-session-"));
 		try {
 			assert.match(
-				trunkCommitReason("git -C sub/ commit -m x", { [`${session}/sub`]: "trunk" }, session) ?? "",
-				/a commit on trunk/,
+				trunkCommitReason("git -C sub/ commit -m x", { [`${session}/sub`]: "main" }, session) ?? "",
+				/a commit on main/,
 			);
 		} finally {
 			rmSync(session, { recursive: true, force: true });
@@ -634,8 +634,8 @@ describe("merge-guard: command shapes the parser has to survive", () => {
 		// `..` in a directory the command names is the same repository as the
 		// normalised path, and the lookup has to agree.
 		assert.match(
-			trunkCommitReason("git -C /tmp/a/../trunk commit -m x", { "/tmp/trunk": "trunk" }) ?? "",
-			/a commit on trunk/,
+			trunkCommitReason("git -C /tmp/a/../main commit -m x", { "/tmp/main": "main" }) ?? "",
+			/a commit on main/,
 		);
 	});
 

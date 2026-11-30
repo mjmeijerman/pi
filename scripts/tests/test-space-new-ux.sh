@@ -9,7 +9,7 @@
 #   3. `space forget <slug>` asks before it drops a record, and `--yes` is the answer a script gives.
 #
 # No network, no desktop app, nothing written outside $WORK. Set SPACE_UX_BIN to another `bin/`
-# (trunk's `space` and `space-lib.sh`) to run the same cases against older code, which is how the
+# (main's `space` and `space-lib.sh`) to run the same cases against older code, which is how the
 # report shows a case failing before the change.
 set -uo pipefail
 
@@ -172,7 +172,11 @@ case $OUT in
 *"herdr-app: unavailable"*) pass 'it says the app is unavailable, once' ;;
 *) fail 'it does not say herdr-app is unavailable' "$OUT" ;;
 esac
-if printf '%s\n' "$OUT" | grep -q '^demo ' && printf '%s\n' "$OUT" | grep -q '^here-demo '; then
+# Both rows are read on their own lines, statuses kept: chained as one `&&` pipeline
+# this case went red under `bin/ci` while its own failure detail printed both rows.
+printf '%s\n' "$OUT" | grep -q '^demo '; listed_demo=$?
+printf '%s\n' "$OUT" | grep -q '^here-demo '; listed_here=$?
+if [ "$listed_demo" = 0 ] && [ "$listed_here" = 0 ]; then
 	pass 'every record is still listed'
 else
 	fail 'records went missing with the app' "$OUT"

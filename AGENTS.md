@@ -57,10 +57,10 @@ A harness path in the diff is high whatever the body says.
 
 ## A merged PR is not the last step
 
-The turn that sees a PR merged pulls trunk (`git pull --ff-only`) and cleans what the worker left:
+The turn that sees a PR merged pulls main (`git pull --ff-only`) and cleans what the worker left:
 `git worktree remove`, `git worktree prune`, delete its branch, then `bin/delegate list` is empty.
 The same cleanup applies to work that was decided against: the worktree, the branch and the tab are
-removed when the decision is made, not kept as a reminder. Nothing is spawned on a trunk that is
+removed when the decision is made, not kept as a reminder. Nothing is spawned on a main that is
 behind: pull first, then spawn.
 
 ## Red CI is the boss's
@@ -117,7 +117,7 @@ progress: no line counts, no PR counts, no "N agents".
 
 ## The person merges
 
-Never merge, push to trunk, or commit on trunk without the person's explicit permission
+Never merge, push to main, or commit on main without the person's explicit permission
 in this session. Ask, wait for a yes, then `/mergeguard allow` and run that one command.
 `merge-guard` blocks all of that; green CI is not permission.
 

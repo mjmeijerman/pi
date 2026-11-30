@@ -42,9 +42,9 @@ function git(cwd, ...args) {
 	return run.stdout.trim();
 }
 
-// `main`, not `trunk`: a local trunk would make the derivation resolve, and the
+// `topic`, not `main`: a local main would make the derivation resolve, and the
 // unresolvable case has to be unresolvable.
-function makeRepo(name, branch = "main") {
+function makeRepo(name, branch = "topic") {
 	const dir = join(tmp, name);
 	mkdirSync(dir, { recursive: true });
 	git(dir, "init", "-q", "-b", branch);
@@ -204,7 +204,7 @@ test("tier: without a diff the run is red, never green (PR 67)", () => {
 	// changed, so it must not claim the harness-path rule held.
 	const r = gate({ body: `${MISSION}\n\nReview tier: Medium\n`, gateName: "tier" });
 	assert.notEqual(r.status, 0, r.out);
-	assert.match(r.out, /origin\/trunk/);
+	assert.match(r.out, /origin\/main/);
 	assert.doesNotMatch(r.out, /pr-gate: green/);
 });
 
@@ -252,8 +252,8 @@ test("test change: a test beside its source needs a reason in the body", () => {
 test("no PATHS: the changed files come from git, so a test beside source is red", () => {
 	const dir = makeRepo("derive-resolvable");
 	const base = commit(dir, { "install.sh": "#!/bin/sh\necho base\n", "agent/prompts/x.test.ts": "export {};\n" }, "base");
-	// What a clone has: a remote-tracking trunk to diff the branch against.
-	git(dir, "update-ref", "refs/remotes/origin/trunk", base);
+	// What a clone has: a remote-tracking main to diff the branch against.
+	git(dir, "update-ref", "refs/remotes/origin/main", base);
 	git(dir, "switch", "-q", "-c", "feature");
 	commit(dir, { "install.sh": "#!/bin/sh\necho branch\n", "agent/prompts/x.test.ts": "export const x = 1;\n" }, "source and its test move together");
 
@@ -261,7 +261,7 @@ test("no PATHS: the changed files come from git, so a test beside source is red"
 	const red = gate({ body: `${MISSION}\n\nReview tier: High\n`, cwd: dir });
 	assert.equal(red.status, 1, red.out);
 	assert.match(red.out, /tests changed: 1; source changed: 1/, red.out);
-	assert.match(red.out, /merge base of origin\/trunk and HEAD/, red.out);
+	assert.match(red.out, /merge base of origin\/main and HEAD/, red.out);
 	assert.match(red.out, /Test change: <reason>/, red.out);
 	assert.doesNotMatch(red.out, /pr-gate: green/);
 
@@ -276,13 +276,13 @@ test("no PATHS: the changed files come from git, so a test beside source is red"
 });
 
 test("no PATHS: a diff that cannot be resolved is a loud error, not a green verdict", () => {
-	// No origin/trunk and no local trunk: nothing to diff HEAD against.
+	// No origin/main and no local main: nothing to diff HEAD against.
 	const dir = makeRepo("derive-unresolvable");
 	commit(dir, { "install.sh": "#!/bin/sh\necho alone\n" }, "base");
 
 	const r = gate({ body: `${MISSION}\n\nReview tier: High\n\nTest change: a reason that would pass.\n`, cwd: dir });
 	assert.notEqual(r.status, 0, r.out);
-	assert.match(r.out, /no origin\/trunk/, r.out);
+	assert.match(r.out, /no origin\/main/, r.out);
 	assert.doesNotMatch(r.out, /pr-gate: green/, r.out);
 });
 
@@ -299,7 +299,7 @@ test("an explicit PATHS list still decides the diff, whatever git would say", ()
 	// The repo's own diff touches a harness path; the caller says it does not.
 	const dir = makeRepo("explicit-wins");
 	const base = commit(dir, { "install.sh": "#!/bin/sh\necho base\n" }, "base");
-	git(dir, "update-ref", "refs/remotes/origin/trunk", base);
+	git(dir, "update-ref", "refs/remotes/origin/main", base);
 	commit(dir, { "agent/extensions/secret-guard.ts": "export const x = 2;\n" }, "harness path");
 
 	const r = gate({ body: `${MISSION}\n\nReview tier: Medium\n`, paths: [DOC], cwd: dir, gateName: "tier" });
@@ -347,13 +347,13 @@ test("test change: a bash gate test beside its script needs a reason too", () =>
 });
 
 test("an empty diff is unverifiable, never green (PR 88)", () => {
-	// The exact shape: the checkout sits on trunk, so the merge base of
-	// origin/trunk and HEAD is HEAD itself and `git diff` is empty. Nothing was
+	// The exact shape: the checkout sits on main, so the merge base of
+	// origin/main and HEAD is HEAD itself and `git diff` is empty. Nothing was
 	// checked, so the run must not print green — it must name the command that
 	// shows the real diff of the branch someone meant to check.
-	const dir = makeRepo("empty-diff", "trunk");
+	const dir = makeRepo("empty-diff", "main");
 	const base = commit(dir, { "install.sh": "#!/bin/sh\necho base\n" }, "base");
-	git(dir, "update-ref", "refs/remotes/origin/trunk", base);
+	git(dir, "update-ref", "refs/remotes/origin/main", base);
 
 	const r = gate({ body: `${MISSION}\n\nReview tier: High\n`, cwd: dir });
 	assert.notEqual(r.status, 0, r.out);
@@ -371,27 +371,27 @@ test("an empty diff is unverifiable, never green (PR 88)", () => {
 });
 
 test("--branch checks another branch without switching this checkout", () => {
-	// The boss's tree stays on trunk; a worker's branch is checked from it. The
+	// The boss's tree stays on main; a worker's branch is checked from it. The
 	// case PR 88 needed: the diff CI sees, computed for a branch nobody switched
 	// to, and a red verdict the local run would previously have called green.
-	const dir = makeRepo("branch-arg", "trunk");
+	const dir = makeRepo("branch-arg", "main");
 	const base = commit(dir, {
 		"install.sh": "#!/bin/sh\necho base\n",
 		"agent/prompts/x.test.ts": "export {};\n",
 	}, "base");
-	git(dir, "update-ref", "refs/remotes/origin/trunk", base);
+	git(dir, "update-ref", "refs/remotes/origin/main", base);
 	git(dir, "switch", "-q", "-c", "worker");
 	commit(dir, {
 		"install.sh": "#!/bin/sh\necho worker\n",
 		"agent/prompts/x.test.ts": "export const x = 1;\n",
 	}, "source and its test move together on the worker branch");
-	git(dir, "switch", "-q", "trunk");
-	assert.equal(git(dir, "rev-parse", "--abbrev-ref", "HEAD"), "trunk");
-	assert.equal(git(dir, "rev-parse", "HEAD"), base, "the checkout moved off trunk");
+	git(dir, "switch", "-q", "main");
+	assert.equal(git(dir, "rev-parse", "--abbrev-ref", "HEAD"), "main");
+	assert.equal(git(dir, "rev-parse", "HEAD"), base, "the checkout moved off main");
 
 	const red = gate({ body: `${MISSION}\n\nReview tier: High\n`, cwd: dir, branch: "worker" });
 	assert.equal(red.status, 1, red.out);
-	assert.match(red.out, /merge base of origin\/trunk and worker/, red.out);
+	assert.match(red.out, /merge base of origin\/main and worker/, red.out);
 	assert.match(red.out, /tests changed: 1; source changed: 1/, red.out);
 	assert.match(red.out, /Test change: <reason>/, red.out);
 
@@ -405,7 +405,7 @@ test("--branch checks another branch without switching this checkout", () => {
 	assert.match(ok.out, /pr-gate: green/, ok.out);
 
 	// The checkout never moved: checking a branch is read-only.
-	assert.equal(git(dir, "rev-parse", "--abbrev-ref", "HEAD"), "trunk");
+	assert.equal(git(dir, "rev-parse", "--abbrev-ref", "HEAD"), "main");
 
 	// A branch that does not exist is a loud usage error, not an empty diff.
 	const missing = gate({ body: `${MISSION}\n\nReview tier: High\n`, cwd: dir, branch: "nope" });
@@ -446,7 +446,7 @@ test("make pr-check is the documented local caller of the same script", () => {
 // --------------------------------------------------------------------- radar --
 // agent/AGENTS.md says a harness change cites a Thoughtworks Radar blip, with
 // the problem it fixes and how it is measured. Measured 2026-11-22: none of the
-// last 25 commits on trunk cited one — prose that nothing checks is gone. This
+// last 25 commits on main cited one — prose that nothing checks is gone. This
 // gate is the check: red on a code diff with no citation, red on a citation
 // whose number is not in docs/radar-blips.tsv, red on a number with no
 // measurement after it (blip 20: the guard fails loudly).

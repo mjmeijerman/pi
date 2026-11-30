@@ -13,7 +13,7 @@
 # count is exactly "how many times did the job run".
 #
 # CI_UNDER_TEST=<path> points the suite at another bin/ci, which is how a new case is proved red on
-# an older one: CI_UNDER_TEST=/tmp/trunk/bin/ci bash scripts/tests/test-ci-cache.sh
+# an older one: CI_UNDER_TEST=/tmp/main/bin/ci bash scripts/tests/test-ci-cache.sh
 #
 # Run it directly, or through scripts/ci-offline.sh, which globs scripts/tests/test-*.sh.
 set -uo pipefail

@@ -4,7 +4,7 @@ Owner: Mark Meijerman (`mjmeijerman`)
 Review: 2027-05-18 — half-yearly, or whenever `scripts/pr-gate.sh` or `.github/workflows/pr-tier.yml` changes.
 
 **What this file is.** The gates a pull-request body has to pass today, checked against
-`scripts/pr-gate.sh` and `.github/workflows/pr-tier.yml` at trunk `d825563`. A gate change is a
+`scripts/pr-gate.sh` and `.github/workflows/pr-tier.yml` at main `d825563`. A gate change is a
 delta in `specs/changes/`, not an edit to the rule below.
 
 ## One implementation, two callers
@@ -18,7 +18,7 @@ check minutes after the push (`pr-gate.sh:9-13`). CI runs the copy of the script
 request.
 
 Usage (`pr-gate.sh:15-46`): `--body FILE` with the changed paths derived from the merge base of
-`origin/trunk` and `HEAD`; `--base REV --head REV`; `--branch REV [--base REV]`; `--paths FILE`;
+`origin/main` and `HEAD`; `--base REV --head REV`; `--branch REV [--base REV]`; `--paths FILE`;
 `--gate mission|tier|test-change` for one gate, the way each CI job runs it.
 
 Exit codes (`:42-46`): `0` every gate that ran passed; `1` a gate failed or was handed no file list
@@ -47,7 +47,7 @@ a line, and the template placeholder is refused rather than counted as a reason 
 A gate that needs the changed files and did not get them is red (`require_diff`, `:258-273`), and a
 diff that resolves to zero changed files is `unverifiable: no changed files between BASE and HEAD`,
 exit 2, naming `git diff --name-only <base>...<head>` and `make pr-check BRANCH=...` (`:175-183`).
-That case is not hypothetical: a checkout sitting on trunk diffed trunk against trunk, the rules saw
+That case is not hypothetical: a checkout sitting on main diffed main against main, the rules saw
 nothing, `make pr-check` printed green, and CI went red on the real branch (PR 88, fixed in
 `edd52a5`).
 
