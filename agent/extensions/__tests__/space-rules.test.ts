@@ -9,15 +9,16 @@
  */
 import "./helpers/hooks.ts";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { after, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { createFakePi } from "./helpers/fake-pi.ts";
 
 const mod = await import("../space-rules.ts");
 const spaceRules = mod.default;
-const { rulesFor, spaceForCwd, spacesDir } = mod;
+const { canonical, rulesFor, spaceForCwd, spacesDir } = mod;
 
 const dirs: string[] = [];
 function tmp(name: string): string {
@@ -59,6 +60,20 @@ function project(name: string): string {
 	return dir;
 }
 
+describe("canonical", () => {
+	test("the missing tail is kept as written under the folder that does exist", () => {
+		const proj = project("canonical");
+		const link = join(tmp("canonical-link"), "proj");
+		symlinkSync(proj, link);
+		// `ghost` and `deeper` do not exist, so each one is carried, whole, past the symlink.
+		assert.equal(
+			canonical(join(link, "ghost", "deeper")),
+			join(realpathSync(proj), "ghost", "deeper"),
+		);
+		assert.equal(canonical(proj), realpathSync(proj));
+	});
+});
+
 describe("spaceForCwd", () => {
 	test("a subdirectory belongs to the space whose project holds it", () => {
 		const proj = project("nested");
@@ -76,17 +91,27 @@ describe("spaceForCwd", () => {
 		assert.equal(spaceForCwd(`${link}/sub`, spaces), "demo");
 	});
 
-	test("the longer project path wins", () => {
+	test("the longer project path wins, even when it is read second", () => {
 		const outer = project("two");
 		const inner = join(outer, "sub");
 		mkdirSync(inner, { recursive: true });
+		// `aa-` sorts before `zz-`, so the longer project is the later record.
 		const spaces = fixture("two", [
-			{ slug: "outer", project: outer },
-			{ slug: "inner", project: inner },
+			{ slug: "aa-outer", project: outer },
+			{ slug: "zz-inner", project: inner },
 		]);
-		assert.equal(spaceForCwd(inner, spaces), "inner");
-		assert.equal(spaceForCwd(join(inner, "x"), spaces), "inner");
-		assert.equal(spaceForCwd(join(outer, "other"), spaces), "outer");
+		assert.equal(spaceForCwd(inner, spaces), "zz-inner");
+		assert.equal(spaceForCwd(join(inner, "x"), spaces), "zz-inner");
+		assert.equal(spaceForCwd(join(outer, "other"), spaces), "aa-outer");
+	});
+
+	test("two spaces on the same folder resolve to the first name, every time", () => {
+		const proj = project("tie");
+		const spaces = fixture("tie", [
+			{ slug: "zz-demo", project: proj },
+			{ slug: "aa-demo", project: proj },
+		]);
+		assert.equal(spaceForCwd(proj, spaces), "aa-demo");
 	});
 
 	test("a sibling with the same prefix is not inside it", () => {
@@ -111,8 +136,12 @@ describe("spaceForCwd", () => {
 			{ slug: "bad", project: proj, record: "{not json" },
 			{ slug: "empty", project: proj, record: JSON.stringify({ name: "empty" }) },
 		]);
+		// The session stands in the project, where an empty project field read as a path
+		// (`canonical("")`) would answer the project itself and name `empty`.
+		process.chdir(proj);
 		// `bad` sorts before `good`, so a reader that guessed at a broken record would answer `bad`.
 		assert.equal(spaceForCwd(proj, spaces), "good");
+		process.chdir(cwd0);
 		assert.equal(
 			JSON.parse(readFileSync(join(spaces, "good", "space.json"), "utf8")).project,
 			proj,
@@ -168,7 +197,12 @@ describe("the handler", () => {
 		assert.equal(out[0], undefined);
 	});
 
-	test("the checkout's own spaces directory is state/spaces", () => {
-		assert.ok(spacesDir().endsWith(join("state", "spaces")));
+	test("the checkout's own spaces directory is this checkout's state/spaces", () => {
+		const root = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+		// The extension sits two levels below the checkout root; the test file three.
+		process.env.PI_BOSS_ROOT = "";
+		process.env.PI_MASTER_ROOT = "";
+		process.env.PI_HOME = "";
+		assert.equal(spacesDir(), join(root, "state", "spaces"));
 	});
 });

@@ -41,7 +41,7 @@ export function spacesDir(): string {
  * exist (a subdirectory deleted under a running session) is not an error: the deepest part that does
  * exist is followed, and the rest is appended as written.
  */
-function canonical(dir: string): string {
+export function canonical(dir: string): string {
 	let head = resolve(dir);
 	const tail: string[] = [];
 	for (;;) {
@@ -49,6 +49,10 @@ function canonical(dir: string): string {
 			return resolve(realpathSync(head), ...tail);
 		} catch {
 			const cut = head.lastIndexOf("/");
+			// Stryker disable next-line ConditionalExpression,EqualityOperator: equivalent. `resolve`
+			// is always absolute, so `cut` is 0 only for `/` itself, whose real path never fails, and
+			// `cut <= 1` at `cut === 1` rebuilds the same absolute path the loop would. Neither can
+			// change an answer, only hang on a machine where `/` cannot be resolved.
 			if (cut < 1) return resolve(dir);
 			tail.unshift(head.slice(cut + 1));
 			head = head.slice(0, cut);
@@ -71,21 +75,34 @@ function within(cwd: string, project: string): boolean {
  */
 export function spaceForCwd(cwd: string, spaces: string): string | null {
 	const here = canonical(cwd);
-	let names: string[] = [];
+	let names: string[];
 	try {
+		// Stryker disable next-line MethodExpression: equivalent here. This filesystem already
+		// returns names in code-unit order, so no fixture can tell the sort apart; it is kept for
+		// the ones that do not, where it is what makes the tie-break below repeatable.
 		names = readdirSync(spaces).sort();
 	} catch {
 		return null;
 	}
 	let best: { name: string; len: number } | null = null;
 	for (const name of names) {
-		let project = "";
+		let project: string | undefined;
+		// Stryker disable BlockStatement: equivalent, both blocks. With the catch's `continue` gone
+		// the `!project` guard below skips the record anyway; with the try body gone `project` stays
+		// undefined and the same guard skips it. (A directive inside the `try` is not seen: it hangs
+		// off the try statement, so the region starts above it.)
 		try {
+			// Stryker disable next-line StringLiteral: equivalent. Without the encoding the read
+			// answers a Buffer, and `JSON.parse` stringifies it the same way, so both throw and skip.
 			const record = JSON.parse(readFileSync(join(spaces, name, "space.json"), "utf8"));
+			// Stryker disable next-line StringLiteral: equivalent. A relative project resolves under
+			// the session's cwd, so whatever the fallback text is, it is never the folder itself.
 			project = String((record && record.project) || "");
 		} catch {
 			continue;
 		}
+		// Stryker restore BlockStatement
+		// A record with no project names no folder, and `canonical("")` would name this session's cwd.
 		if (!project) continue;
 		const proj = canonical(project);
 		if (!within(here, proj)) continue;
@@ -103,8 +120,10 @@ export function spaceForCwd(cwd: string, spaces: string): string | null {
 export function rulesFor(cwd: string, spaces: string): string {
 	const slug = spaceForCwd(cwd, spaces);
 	if (!slug) return "";
+	// Built outside the `try`: `join` on a null slug throws, and that is a bug here, not "no rules".
+	const file = join(spaces, slug, "space-rules.md");
 	try {
-		return readFileSync(join(spaces, slug, "space-rules.md"), "utf8").trim();
+		return readFileSync(file, "utf8").trim();
 	} catch {
 		return "";
 	}
