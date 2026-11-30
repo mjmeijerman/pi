@@ -16,7 +16,17 @@ import { createFakeCtx, createFakePi } from "./helpers/fake-pi.ts";
 
 const mod = await import("../merge-guard.ts");
 const mergeGuard = mod.default;
-const { mergeReason, trunkCommitReason, currentBranch, gitSegments, parkReason } = mod;
+const {
+	mergeReason,
+	trunkCommitReason,
+	currentBranch,
+	gitSegments,
+	parkReason,
+	isDefaultBranch,
+	mergeTargets,
+	approvalReason,
+	toReviewState,
+} = mod;
 
 /** A throwaway repo whose HEAD is on `branch`, for the branch-dependent rules. */
 function repoOn(branch: string): string {
@@ -32,9 +42,39 @@ function repoOn(branch: string): string {
 	return dir;
 }
 
-function setup() {
+/** One `gh` answer: the text it printed, or why it could not answer. */
+type GhRun = (args: string[]) => { ok: true; stdout: string } | { ok: false; error: string };
+
+/** `gh` that cannot answer at all: no test reaches the network, and the gate must fail closed. */
+const noGh: GhRun = () => ({ ok: false, error: "gh: not available in this test" });
+
+/** `gh` whose review answer a test sets, so the gate is decided offline. */
+function ghSaying(view: unknown, user: string | { error: string } = "me"): GhRun {
+	return (args) =>
+		args[0] === "api"
+			? typeof user === "string"
+				? { ok: true as const, stdout: `${user}\n` }
+				: { ok: false as const, error: user.error }
+			: { ok: true as const, stdout: JSON.stringify(view) };
+}
+
+/** What `gh pr view --json author,reviewDecision,reviews` prints, as a test writes it. */
+/** Review pairs as the gate reads them: one latest review per login. */
+function rv(pairs: [string, string][]): { login: string; state: string }[] {
+	return pairs.map(([login, state]) => ({ login, state }));
+}
+
+function prView(author: string, reviewDecision: string | null, reviews: [string, string][]) {
+	return {
+		author: { login: author },
+		reviewDecision,
+		reviews: reviews.map(([login, state]) => ({ author: { login }, state })),
+	};
+}
+
+function setup(gh: GhRun = noGh) {
 	const fake = createFakePi();
-	mergeGuard(fake.pi);
+	mergeGuard(fake.pi, { gh });
 	const { ctx, notices } = createFakeCtx();
 	return { ...fake, ctx, notices };
 }
@@ -292,15 +332,14 @@ describe("merge-guard: handler", () => {
 		const [popped] = await emit("tool_call", { toolName: "bash", input: { command: "git stash pop" } }, ctx);
 		assert.equal(popped, undefined);
 	});
-	test("a merge command is blocked, not run", async () => {
+	test("a merge whose reviews cannot be read is blocked, not guessed", async () => {
 		const { emit, ctx, notices } = setup();
 		const [result] = await emit("tool_call", { toolName: "bash", input: { command: "gh pr merge 1 --squash" } }, ctx);
 		assert.equal(result?.block, true);
-		assert.match(result.reason, /user's explicit go-ahead/);
-		assert.match(result.reason, /protected branch/);
-		// The refusal offers the way forward a blocked pull used to deny.
-		assert.match(result.reason, /pull the remote instead: git pull --ff-only/);
-		assert.equal(notices.at(-1)?.message, "merge-guard: blocked a merge — ask the user first");
+		assert.match(result.reason, /could not read the review state/);
+		assert.match(result.reason, /gh: not available in this test/);
+		assert.match(result.reason, /\/mergeguard allow and retry/);
+		assert.equal(notices.at(-1)?.message, "merge-guard: blocked a merge — its reviews do not clear it");
 		assert.equal(notices.at(-1)?.level, "warning");
 	});
 
@@ -645,5 +684,222 @@ describe("merge-guard: command shapes the parser has to survive", () => {
 		assert.equal(parkReason("git stash  list"), null);
 		assert.equal(parkReason("git stash   show"), null);
 		assert.equal(parkReason("git stash  pop"), null);
+	});
+});
+
+/**
+ * The branch-name false positive: `\b(trunk|main|master)\b` read `chore/trunk-to-main`
+ * as the default branch and refused a plain feature commit. A branch is the default
+ * only when its name *is* one of them, optionally behind one remote prefix.
+ */
+describe("merge-guard: a name that only contains a default branch", () => {
+	for (const name of ["trunk", "main", "master", "origin/main", "origin/trunk", "refs/heads/master"]) {
+		test(`\`${name}\` is the default branch`, () => {
+			assert.equal(isDefaultBranch(name), true, name);
+			assert.match(trunkCommitReason('git commit -m "x"', name) ?? "", /a commit on/, name);
+		});
+	}
+
+	for (const name of ["chore/trunk-to-main", "feat/main-menu", "fix/master-key", "feat/x/main", "", "mainline"]) {
+		test(`\`${name}\` is not the default branch`, () => {
+			assert.equal(isDefaultBranch(name), false, name);
+			assert.equal(trunkCommitReason('git commit -m "x"', name), null, name);
+			assert.equal(trunkCommitReason(`git -C /tmp/${name} commit -m x`, { [`/tmp/${name}`]: name }), null, name);
+		});
+	}
+
+	test("a push that only mentions a default branch in a feature name is free", () => {
+		assert.equal(mergeReason("git push origin chore/trunk-to-main"), null);
+		assert.equal(mergeReason("git push origin feat/main-menu"), null);
+		assert.ok(mergeReason("git push origin trunk"));
+		assert.ok(mergeReason("git push origin refs/heads/main"));
+		// A refspec's destination is what lands: main into a feature branch writes the feature.
+		assert.equal(mergeReason("git push origin main:feat/x"), null);
+		assert.ok(mergeReason("git push origin feat/x:main"));
+	});
+});
+
+/** Which pull request a merge command means, so the gate asks about the right one. */
+describe("merge-guard: the pull request a merge command means", () => {
+	test("the target names the number and the repo it knows", () => {
+		assert.deepEqual(mergeTargets("gh pr merge 4 --squash --delete-branch"), [{ number: "4", repo: null }]);
+		assert.deepEqual(mergeTargets("gh pr merge"), [{ number: null, repo: null }]);
+		assert.deepEqual(mergeTargets("gh pr merge --auto 12"), [{ number: "12", repo: null }]);
+		assert.deepEqual(mergeTargets("gh pr merge 12 -R o/r"), [{ number: "12", repo: "o/r" }]);
+		assert.deepEqual(mergeTargets("gh pr merge 12 --repo o/r"), [{ number: "12", repo: "o/r" }]);
+		assert.deepEqual(mergeTargets("gh api -X PUT repos/o/r/pulls/7/merge"), [{ number: "7", repo: "o/r" }]);
+		assert.deepEqual(mergeTargets("gh api repos/o/r/pulls/7/merges -X POST"), [{ number: "7", repo: "o/r" }]);
+	});
+
+	test("a command that merges nothing has no targets", () => {
+		for (const command of [
+			"gh pr merge --help",
+			"gh pr view 4 --json reviews",
+			"gh pr checks 4",
+			"gh pr comment 4 --body ok",
+			"git push origin feat/x",
+			`echo "gh pr merge 4"`,
+			// Dismissing a stale changes-requested review is the way out, not a merge.
+			"gh api -X PUT repos/o/r/pulls/7/reviews/3/dismissals -f message=done",
+		]) {
+			assert.deepEqual(mergeTargets(command), [], command);
+		}
+	});
+});
+
+/** The approval rule itself, decided offline from the facts GitHub returned. */
+describe("merge-guard: the approval gate", () => {
+	test("someone else's pull request needs any approving review", () => {
+		assert.equal(
+			approvalReason({ author: "someone", viewer: "me", reviewDecision: "APPROVED", reviews: rv([["me", "APPROVED"]]) }),
+			null,
+		);
+		assert.match(
+			approvalReason({ author: "someone", viewer: "me", reviewDecision: "REVIEW_REQUIRED", reviews: [] }) ?? "",
+			/no approving review/,
+		);
+	});
+
+	test("your own pull request needs an approval that is not yours", () => {
+		const own = (reviews: [string, string][]) => ({
+			author: "me",
+			viewer: "me",
+			reviewDecision: "APPROVED",
+			reviews: rv(reviews),
+		});
+		assert.equal(approvalReason(own([["someone", "APPROVED"]])), null);
+		// So does an approval from a different login, whatever its case.
+		assert.equal(approvalReason(own([["ME", "APPROVED"], ["Someone", "APPROVED"]])), null);
+		assert.match(approvalReason(own([["me", "APPROVED"]])) ?? "", /your own approval is not a review/);
+		assert.match(approvalReason(own([])) ?? "", /needs one from someone else/);
+	});
+
+	test("changes requested outranks an approval, and names the dismissal", () => {
+		const reason =
+			approvalReason({
+				author: "someone",
+				viewer: "me",
+				reviewDecision: "CHANGES_REQUESTED",
+				reviews: rv([["me", "APPROVED"], ["other", "CHANGES_REQUESTED"]]),
+			}) ?? "";
+		assert.match(reason, /changes requested/);
+		assert.match(reason, /dismissals/);
+		// GitHub's own verdict is enough: the review list can be empty and still block.
+		assert.match(
+			approvalReason({ author: "someone", viewer: "me", reviewDecision: "CHANGES_REQUESTED", reviews: [] }) ?? "",
+			/dismissals/,
+		);
+	});
+
+	test("the latest review from a login is the one that counts", () => {
+		assert.equal(
+			approvalReason({
+				author: "someone",
+				viewer: "me",
+				reviewDecision: "APPROVED",
+				reviews: rv([["other", "CHANGES_REQUESTED"], ["other", "APPROVED"]]),
+			}),
+			null,
+		);
+		assert.match(
+			approvalReason({
+				author: "someone",
+				viewer: "me",
+				reviewDecision: null,
+				reviews: rv([["other", "APPROVED"], ["other", "CHANGES_REQUESTED"]]),
+			}) ?? "",
+			/changes requested/,
+		);
+	});
+
+	test("an answer the gate cannot read is null, so the merge can fail closed", () => {
+		const good = prView("someone", "APPROVED", [["me", "APPROVED"]]);
+		assert.deepEqual(toReviewState(good, "me"), {
+			author: "someone",
+			viewer: "me",
+			reviewDecision: "APPROVED",
+			reviews: [{ login: "me", state: "APPROVED" }],
+		});
+		assert.equal(toReviewState({ ...good, reviewDecision: null }, "me")?.reviewDecision, null);
+		for (const bad of [
+			null,
+			"nope",
+			{ reviews: [] },
+			{ author: {}, reviews: [] },
+			{ author: { login: "x" } },
+			{ author: { login: "x" }, reviews: "nope" },
+			{ author: { login: "x" }, reviews: [], reviewDecision: 7 },
+			{ author: { login: "x" }, reviews: [{ author: { login: "me" } }] },
+			{ author: { login: "x" }, reviews: [{ state: "APPROVED" }] },
+		]) {
+			assert.equal(toReviewState(bad, "me"), null, JSON.stringify(bad));
+		}
+	});
+});
+
+/** The gate through the handler: blocked, allowed, and never a guess. */
+describe("merge-guard: the approval gate through the handler", () => {
+	async function merge(command: string, gh: GhRun) {
+		const { emit, ctx, notices } = setup(gh);
+		const [result] = await emit("tool_call", { toolName: "bash", input: { command } }, ctx);
+		return { result, notices };
+	}
+
+	test("a pull request with an outside approval is merged", async () => {
+		const { result, notices } = await merge("gh pr merge 4", ghSaying(prView("me", "APPROVED", [["someone", "APPROVED"]])));
+		assert.equal(result, undefined);
+		assert.equal(notices.at(-1)?.message, "merge-guard: merge allowed — an approving review is on the pull request");
+		assert.equal(notices.at(-1)?.level, "info");
+	});
+
+	test("your own approval on your own pull request is not enough", async () => {
+		const { result, notices } = await merge("gh pr merge 4 --auto", ghSaying(prView("me", "APPROVED", [["me", "APPROVED"]])));
+		assert.equal(result?.block, true);
+		assert.match(String(result?.reason), /your own approval is not a review/);
+		assert.equal(notices.at(-1)?.level, "warning");
+	});
+
+	test("changes requested blocks, and the refusal names the dismissal command", async () => {
+		const { result } = await merge(
+			"gh pr merge 4 --admin",
+			ghSaying(prView("me", "CHANGES_REQUESTED", [["someone", "CHANGES_REQUESTED"]])),
+		);
+		assert.equal(result?.block, true);
+		assert.match(String(result?.reason), /dismissals/);
+	});
+
+	test("the merge API endpoint is gated the same way, and asked about the right repo", async () => {
+		const asked: string[][] = [];
+		const answer = ghSaying(prView("someone", "APPROVED", [["me", "APPROVED"]]));
+		const { result } = await merge("gh api -X PUT repos/o/r/pulls/7/merge", (args) => {
+			asked.push(args);
+			return answer(args);
+		});
+		assert.equal(result, undefined);
+		assert.deepEqual(asked[0], ["pr", "view", "7", "-R", "o/r", "--json", "author,reviewDecision,reviews"]);
+	});
+
+	test("each way gh can fail is blocked with its reason", async () => {
+		const failures: [string, GhRun][] = [
+			["gh pr view failed", () => ({ ok: false, error: "HTTP 502" })],
+			["gh api user failed", (args) => (args[0] === "api" ? { ok: false, error: "no auth" } : { ok: true, stdout: "{}" })],
+			["was not JSON", () => ({ ok: true, stdout: "not json" })],
+			["was not the shape the guard reads", () => ({ ok: true, stdout: '{"author":{"login":"x"},"reviews":"nope"}' })],
+		];
+		for (const [why, gh] of failures) {
+			const { result } = await merge("gh pr merge 4", gh);
+			assert.equal(result?.block, true, why);
+			assert.match(String(result?.reason), /could not read the review state/, why);
+			assert.match(String(result?.reason), new RegExp(why), why);
+		}
+	});
+
+	test("dismissing a review is untouched", async () => {
+		const { result, notices } = await merge(
+			"gh api -X PUT repos/o/r/pulls/7/reviews/3/dismissals -f message=done",
+			noGh,
+		);
+		assert.equal(result, undefined);
+		assert.equal(notices.length, 0);
 	});
 });
