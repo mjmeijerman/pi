@@ -181,6 +181,13 @@ export interface Evidence {
 	 * answer "someone pressed a key".
 	 */
 	aborts?: Map<string, Failure>;
+	/**
+	 * Commands an outside signal killed with no output (exit 143/137) → occurrences.
+	 * Shown in the evidence and deliberately absent from `firedSignals`: the kill
+	 * says nothing about the command, so a learner started on five of them can only
+	 * answer "something stopped it".
+	 */
+	kills?: Map<string, Failure>;
 	/** `/suggest` notes the user wrote since the last compaction. */
 	notes: number;
 	/** Failing CI checks, from gh and from the workers' own reports. */
@@ -270,6 +277,28 @@ export interface FrustrationQuote {
  */
 export function abortedByPerson(message: string): boolean {
 	return /\bCommand aborted\b/.test(message);
+}
+
+/**
+ * Did something outside the shell kill the command before it printed anything?
+ *
+ * Exit 143 is `128 + 15` (SIGTERM) and 137 is `128 + 9` (SIGKILL): the shell tool
+ * reports both when the child was stopped by a signal instead of exiting itself, and
+ * its own timeout speaks a different sentence (`Command timed out after N seconds`).
+ * With no output at all, the pair says the command was stopped before it could
+ * answer — nothing about the command's arguments, path or code is learnable from it.
+ *
+ * It was a failed-tool signature like any other, and `17a2eab53fac` gated seven
+ * queue files between 2026-11-17 and 2026-12-01 (2×, 2×, 1×, 3×, 2× and 2× again):
+ * two learners named it and declined, one started a learner with it and a third
+ * (this one) was the fourth turn spent on the same unanswerable line. Same rule as
+ * an abort, same place: listed, never counted as a gate signal. A kill that left
+ * output behind still counts — the output is what a learner can read.
+ */
+export function killedWithoutOutput(message: string): boolean {
+	// No leading `\b`: the tool result's text arrives JSON-encoded, so the line ends up
+	// glued to the `n` of a literal `\n` (`...143"}]`, `...output)\n\nCommand...`).
+	return /\(no output\)/.test(message) && /Command exited with code (?:137|143)(?!\d)/.test(message);
 }
 
 /** The repeated failure with the highest count, if any reached the threshold. */
@@ -3025,6 +3054,8 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 	let errors = new Map<string, Failure>();
 	/** Commands the person aborted: same shape, kept out of the gate. */
 	let aborts = new Map<string, Failure>();
+	/** Commands a signal killed with no output: same shape, also out of the gate. */
+	let kills = new Map<string, Failure>();
 	let lastCompactIso: string | null = null;
 	let spawns = 0;
 	let lastSpawnAt: number | null = null;
@@ -3041,6 +3072,7 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 	const reset = () => {
 		errors = new Map();
 		aborts = new Map();
+		kills = new Map();
 		lastCompactIso = null;
 		spawns = 0;
 		lastSpawnAt = null;
@@ -3117,8 +3149,10 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 		const message = typeof event.content === "string" ? event.content : JSON.stringify(event.content ?? "");
 		const signature = signatureOf(tool, message);
 		// A person's Escape is not a failure of this harness: it goes into its own map,
-		// stays visible in the evidence file, and never trips the gate.
-		const bucket = abortedByPerson(message) ? aborts : errors;
+		// stays visible in the evidence file, and never trips the gate. The same for a
+		// command an outside signal killed before it printed anything: no output means
+		// no evidence a learner could act on.
+		const bucket = abortedByPerson(message) ? aborts : killedWithoutOutput(message) ? kills : errors;
 		const seen = bucket.get(signature);
 		if (seen) seen.count += 1;
 		else bucket.set(signature, { count: 1, tool, sample: clipSample(redact(message)) });
@@ -3434,6 +3468,7 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 				decision,
 				errors,
 				aborts,
+				kills,
 				notes,
 				at,
 				proposalPath,
@@ -3724,6 +3759,8 @@ export function evidenceMarkdown(input: {
 	errors: Map<string, Failure>;
 	/** Commands the person aborted: listed here, never counted as a gate signal. */
 	aborts?: Map<string, Failure>;
+	/** Commands a signal killed with no output: listed here, never counted either. */
+	kills?: Map<string, Failure>;
 	notes: number;
 	at: number;
 	proposalPath: string;
@@ -3734,6 +3771,7 @@ export function evidenceMarkdown(input: {
 }): string {
 	const { trigger, decision, errors, notes, at, proposalPath, slug, external, space } = input;
 	const aborts = input.aborts ?? new Map<string, Failure>();
+	const kills = input.kills ?? new Map<string, Failure>();
 	const lines: string[] = [
 		`# Self-learn evidence ${new Date(at).toISOString()}`,
 		"",
@@ -3774,6 +3812,22 @@ export function evidenceMarkdown(input: {
 		lines.push(
 			"",
 			"`Command aborted` means the person stopped the command: listed here, never counted as a gate signal.",
+		);
+	}
+	// A kill with no output is not a failure either, and the section says so where the
+	// learner reads it: the sentence is the only thing that keeps the next run from
+	// re-judging the same signature a fifth time.
+	lines.push("", "## Commands killed with no output", "");
+	if (kills.size === 0) lines.push("None.");
+	else {
+		lines.push("| signature | tool | count | what it said (redacted) |", "| --- | --- | --- | --- |");
+		for (const [signature, stopped] of [...kills].sort((a, b) => b[1].count - a[1].count)) {
+			const sample = stopped.sample.replace(/\|/g, "\\|").replace(/\n/g, " ");
+			lines.push(`| \`${shortSignature(signature)}\` | ${stopped.tool} | ${stopped.count} | ${sample} |`);
+		}
+		lines.push(
+			"",
+			"`Command exited with code 143` (SIGTERM) or `137` (SIGKILL) with `(no output)` means a signal outside the shell stopped the command before it printed anything: listed here, never counted as a gate signal. A kill that left output behind stays in the failed-tool table above.",
 		);
 	}
 	lines.push("", `## /suggest notes since the last compaction`, "", notes === 0 ? "None." : `${notes} note(s) — see \`${SUGGESTIONS}\` (already redacted).`, "");

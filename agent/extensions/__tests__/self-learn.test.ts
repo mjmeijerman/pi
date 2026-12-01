@@ -118,6 +118,7 @@ const {
 	PUBLISH_POLL_MS,
 	runOnce,
 	abortedByPerson,
+	killedWithoutOutput,
 	evidenceMarkdown,
 	shortSignature,
 } = mod;
@@ -222,6 +223,37 @@ describe("decideLearner", () => {
 		assert.equal(abortedByPerson("command not found: zizmor"), false);
 		assert.equal(abortedByPerson("Command timed out after 60 seconds"), false);
 		assert.equal(abortedByPerson("npm ERR! build aborted by the user"), false);
+	});
+
+	test("a repeated signal kill with no output is not a pattern to learn from", () => {
+		// `17a2eab53fac` gated seven queue files between 2026-11-17 and 2026-12-01 and no
+		// learner could do anything with it: the command was killed before it printed a
+		// byte, so its arguments, path and code are all invisible.
+		const decision = decideLearner(evidence({ kills: failures({ kill: 5 }) }));
+		assert.equal(decision.spawn, false);
+		assert.match(decision.reason, /no repeated failure/);
+		// A real failure next to five kills still fires, on the failure alone.
+		const mixed = decideLearner(evidence({ errors: failures({ a: 2 }), kills: failures({ kill: 5 }) }));
+		assert.equal(mixed.spawn, true);
+		assert.match(mixed.reason, /2× a/);
+	});
+
+	test("only a kill that printed nothing counts as unlearnable", () => {
+		// Exactly the pair the shell tool writes: `(no output)` then the exit line, wrapped in
+		// the tool result's JSON.
+		assert.equal(
+			killedWithoutOutput('[{"type":"text","text":"(no output)\\n\\nCommand exited with code 143"}]'),
+			true,
+		);
+		assert.equal(killedWithoutOutput("(no output)\n\nCommand exited with code 137"), true, "SIGKILL is the same class as SIGTERM");
+		assert.equal(
+			killedWithoutOutput('[{"type":"text","text":"gezondheid=200\\n\\nCommand exited with code 143"}]'),
+			false,
+			"a kill that left output behind is evidence a learner can read",
+		);
+		assert.equal(killedWithoutOutput("(no output)\n\nCommand exited with code 1"), false, "an ordinary failure stays a failure");
+		assert.equal(killedWithoutOutput("(no output)\n\nCommand exited with code 1430"), false, "the code is matched whole");
+		assert.equal(killedWithoutOutput("Command timed out after 900 seconds"), false, "the tool's own timeout is a different sentence");
 	});
 
 	test("one /suggest note is enough: the user wrote it on purpose", () => {
@@ -338,6 +370,30 @@ describe("evidenceMarkdown: a stopped command is listed, never a gate signal", (
 
 	test("no abort: the section says None rather than vanishing", () => {
 		assert.match(render(), /## Commands the person aborted\n\nNone\./);
+	});
+
+	test("no kill: the killed section says None, and stays after the aborts", () => {
+		const md = render();
+		assert.match(md, /## Commands killed with no output\n\nNone\./);
+		assert.ok(
+			md.indexOf("## Commands the person aborted") < md.indexOf("## Commands killed with no output"),
+			"the killed section sits under the aborts, above /suggest",
+		);
+	});
+
+	test("a kill is listed with its count and the sentence that keeps it out of the gate", () => {
+		const sample = "(no output) | Command exited with code 143";
+		const md = render({ kills: abortsOf({ [sample]: 4 }) });
+		const cell = "(no output) \\| Command exited with code 143";
+		assert.ok(
+			md.includes(`| \`${shortSignature(signatureOf("bash", sample))}\` | bash | 4 | ${cell} |`),
+			"the count the gate ignored is still readable, and a pipe stays in the cell",
+		);
+		assert.ok(
+			md.includes("`Command exited with code 143` (SIGTERM) or `137` (SIGKILL) with `(no output)`"),
+			"the sentence names both signals",
+		);
+		assert.match(md, /## Failed tool calls since the last compaction\n\nNone\./, "a kill is not a failed tool call");
 	});
 
 	test("an abort is never in the failed-tool table it sits under", () => {
@@ -1147,6 +1203,20 @@ describe("wiring", () => {
 		for (let i = 0; i < 5; i += 1) await emit("tool_result", aborted, ctx);
 		await emit("session_compact", { reason: "threshold" }, ctx);
 		assert.equal(started.length, 0, "a person's Escape is not a repeated failure");
+	});
+
+	test("five signal-killed commands start nothing, however often they repeat", async () => {
+		// The 2026-12-01 shape: `2× 17a2eab53fac`, the same line that gated six queue files
+		// before it and never gave a learner anything to read.
+		const killed = {
+			isError: true,
+			toolName: "bash",
+			content: [{ type: "text", text: "(no output)\n\nCommand exited with code 143" }],
+		};
+		const { emit, ctx, started } = setup();
+		for (let i = 0; i < 5; i += 1) await emit("tool_result", killed, ctx);
+		await emit("session_compact", { reason: "threshold" }, ctx);
+		assert.equal(started.length, 0, "a kill with no output is not a repeated failure");
 	});
 
 	test("the cwd handed to the launch is the space's project, not the queue directory", async () => {
