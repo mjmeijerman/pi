@@ -1038,6 +1038,22 @@ title=$(git -C "$cwd" log -1 --format=%s "$branch" 2>/dev/null || true)
 [ -n "$title" ] || title="Worker $slug"
 note "opening a pull request against $main"
 out=$(cd "$cwd" && gh pr create --base "$main" --head "$branch" --title "$title" --body-file "$body" 2>&1) || {
+	# gh refusing with `No commits between <main> and <branch>` is not a failure to report: it is
+	# GitHub's own answer that no commit on this branch is missing from main, which is the verdict
+	# the merged-PR guard above gives. It is reached without a PR row by that head — a worker whose
+	# change merged under another ref, or whose branch was deleted and re-pushed — and dying on it
+	# stopped `delegate finish` at step 2 with the worker still open, so the step was recorded by
+	# hand (`wipe --skip "…"`, then `close`) twice before this was written. Read as merged: said,
+	# checked against origin the same way the guard checks it, and exited 0 so finish carries on.
+	case $out in
+	*[Nn]o\ commits\ between*)
+		note "gh answers that there is nothing between $main and $branch: ${out//$'\n'/ }"
+		note "$branch is already in $main — nothing to publish"
+		# No second push check here: the push above (or its `nothing to push` branch) already read
+		# $target back and refused unless it held $pushed, so the branch is where this says it is.
+		exit 0
+		;;
+	esac
 	printf '%s\n' "$out" >&2
 	die "gh pr create failed"
 }
