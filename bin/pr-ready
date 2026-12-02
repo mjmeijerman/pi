@@ -13,7 +13,9 @@
 #      workflow that has not registered the rest yet, not a green PR
 #   2. nothing is pending: no empty conclusion, no status PENDING/IN_PROGRESS/QUEUED (a status
 #      context's EXPECTED/PENDING state counts the same)
-#   3. nothing failed: no conclusion or state FAILURE
+#   3. nothing failed: every check that is not pending has a conclusion of SUCCESS, SKIPPED or
+#      NEUTRAL. A cancelled, timed-out, action_required or stale check is a failure too — somebody
+#      has to look at it — and its name is printed with that conclusion
 #   4. the head is the commit that was asked about, when --sha is given — short or full, both match.
 #      CI green on an older commit is not a verdict on this one.
 #   5. the prose review has nothing left to answer. `prose-review` posts one comment on a PR that
@@ -83,15 +85,26 @@ EOF
 # could only see the word `pending`. `has("status")` is what keeps a StatusContext — which has a
 # `state` and no conclusion at all — from reading as "conclusion is empty, so pending".
 JQ_FILTER='def checks: (.statusCheckRollup // []);
+# A check is PASSED only when it says so: SUCCESS, SKIPPED or NEUTRAL. Every other completed
+# conclusion — FAILURE, CANCELLED, TIMED_OUT, ACTION_REQUIRED, STALE, STARTUP_FAILURE, and an
+# empty one — is a check whose work did not happen, so it is a failure and not a pass. Counting
+# only FAILURE is how PR #281 was called mergeable at `checks 21, pending 0, fail 0` while
+# `install (macos-latest)` was cancelled after 15m1s.
+def verdict: if (.conclusion // null) != null then .conclusion elif (.state // null) != null then .state else "" end;
+def passed: (verdict | ascii_upcase | test("^(SUCCESS|SKIPPED|NEUTRAL)$"));
 def pending: ((.status // "") | test("^(PENDING|IN_PROGRESS|QUEUED|WAITING|REQUESTED)$"))
   or ((.state // "") | test("^(PENDING|EXPECTED|IN_PROGRESS|QUEUED)$"))
-  or (has("status") and ((.conclusion // "") == ""));
-def failed: ((.conclusion // "") == "FAILURE") or ((.state // "") == "FAILURE");
+  or (has("status") and ((.status // "") != "COMPLETED"))
+  or (has("status") and ((.conclusion // "") == ""))
+  or ((has("status") | not) and ((.state // "") == ""));
+def failed: (pending | not) and (passed | not);
+def fname: (.name // .context // "unnamed");
 [ (.headRefOid // ""),
   (checks | length),
   (checks | map(select(pending)) | length),
   (checks | map(select(failed)) | length),
-  (checks | map(select(failed)) | map(.name // .context // "unnamed") | join("\u0001")) ] | @tsv'
+  (checks | map(select(failed)) | map(fname) | join("\u0001")),
+  (checks | map(select(failed)) | map(fname + " " + (verdict | ascii_downcase)) | join("\u0001")) ] | @tsv'
 
 # read_rollup — one gh call, the four fields on stdout. Returns 1 with the reason on stdout when gh
 # could not answer or its JSON did not parse: an unreadable PR is not a green one.
@@ -284,17 +297,19 @@ head_matches() {
 	return 1
 }
 
-# rollup_fields <line> — the five tab-separated fields of one rollup line, in F_HEAD, F_TOTAL,
-# F_PEND, F_FAIL and F_NAMES (names joined on \x01). `read -d` splits on one byte and assigns no IFS:
-# a global `IFS=` assignment is what `bash.lang.security.ifs-tampering` flags, and it is also how a
-# later expansion splits on the wrong character.
+# rollup_fields <line> — the six tab-separated fields of one rollup line, in F_HEAD, F_TOTAL,
+# F_PEND, F_FAIL, F_NAMES and F_DETAIL (names joined on \x01, and `name conclusion` joined on \x01).
+# `read -d` splits on one byte and assigns no IFS: a global `IFS=` assignment is what
+# `bash.lang.security.ifs-tampering` flags, and it is also how a later expansion splits on the wrong
+# character.
 rollup_fields() {
 	{
 		read -r -d $'\t' F_HEAD
 		read -r -d $'\t' F_TOTAL
 		read -r -d $'\t' F_PEND
 		read -r -d $'\t' F_FAIL
-		read -r -d '' F_NAMES || true
+		read -r -d $'\t' F_NAMES
+		read -r -d '' F_DETAIL || true
 	} <<<"$1"
 }
 
@@ -316,9 +331,9 @@ judge() {
 # it read is complete (`, finished`); the `checks N, pending N, fail N` shape is never changed, so a
 # caller that reads those numbers keeps working.
 report() {
-	local head total pend flr
+	local head total pend flr detail entry
 	rollup_fields "$1"
-	head=$F_HEAD total=$F_TOTAL pend=$F_PEND flr=$F_FAIL
+	head=$F_HEAD total=$F_TOTAL pend=$F_PEND flr=$F_FAIL detail=$F_DETAIL
 	printf 'pr %s: head %s, checks %d, pending %d, fail %d%s\n' "$pr" "${head:0:7}" "$total" "$pend" "$flr" "${2:-}"
 	if [ "$total" -eq 0 ]; then
 		if [ "$wait_for" = 1 ]; then
@@ -332,7 +347,18 @@ report() {
 	fi
 	[ "$pend" -eq 0 ] ||
 		printf '  not ready: %d check(s) pending or without a conclusion yet (IN_PROGRESS, QUEUED, EXPECTED)\n' "$pend"
-	[ "$flr" -eq 0 ] || printf '  not ready: %d check(s) FAILED\n' "$flr"
+	[ "$flr" -eq 0 ] || {
+		printf '  not ready: %d check(s) FAILED — SUCCESS, SKIPPED and NEUTRAL are the only passes\n' "$flr"
+		# One line per failing check with the conclusion that failed it, so a reader can tell a
+		# cancelled job (nobody picked it up) from a real failure (the code broke) without
+		# opening the pull request. Walked one \x01-separated entry at a time: no IFS assignment.
+		while [ -n "$detail" ]; do
+			entry=${detail%%$'\x01'*}
+			if [ "$entry" = "$detail" ]; then detail=""; else detail=${detail#*$'\x01'}; fi
+			[ -n "$entry" ] || continue
+			printf '    failed: %s\n' "$entry"
+		done
+	}
 	if ! head_matches "$head"; then
 		printf '  not ready: head is %s, asked about %s — green on another commit is not green on this one\n' \
 			"${head:0:12}" "$sha"
