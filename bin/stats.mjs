@@ -12,8 +12,8 @@
  * The futures panel is the newest block and the reason it sits at the top: the three numbers
  * that make the futures the harness buys back visible — how many finished reports name what they
  * threw away, how many say they ran two or more cycles, and how many carry a checkable Evidence
- * block. All three are credit. They are read from reports/ alone, so a report that exists and is
- * not empty is a finished one, and a missing reports/ directory is zero, not an error.
+ * block. All three are credit. They are read from every space's reports/ alone, so a report that
+ * exists and is not empty is a finished one, and no reports/ directory at all is zero, not an error.
  *
  * The jev scorecard is the gap Radar blip 62 names: the decision log records what jev answered and
  * nothing scores it against what the human did. Per kind it splits the rows into answered / unknown /
@@ -33,8 +33,11 @@
  *
  * The review queue is the other number worth having: how many workers have reported and nobody has
  * read the report, and how old the oldest one is. It is current state, not a windowed count — an
- * unread report from three days ago is exactly the problem — so it reads state/delegations.json and
- * state/read/ directly and ignores --since. Age is the report file's mtime: when the worker wrote
+ * unread report from three days ago is exactly the problem — so it reads every
+ * state/spaces/<slug>/delegations.json plus state/read/ and ignores --since. Reports live per space
+ * since workers did, so the legacy single state/delegations.json and reports/ are read as a fallback
+ * and never written back; reading only them made the queue print 0 over a screen of unread reports.
+ * Age is the report file's mtime: when the worker wrote
  * it. That is the queue the in-flight cap in `delegate spawn` protects, made visible without gh and
  * without the network.
  *
@@ -56,9 +59,12 @@ const ROOT =
 	path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DECISIONS = path.join(ROOT, "state", "decisions.jsonl");
 const USAGE = path.join(ROOT, "state", "usage.jsonl");
-const DELEGATIONS = path.join(ROOT, "state", "delegations.json");
+const SPACES = path.join(ROOT, "state", "spaces");
 const READ_MARKS = path.join(ROOT, "state", "read");
-const REPORTS = path.join(ROOT, "reports");
+// The single-document paths, read for an install that predates the per-space split and never
+// written back. `bin/space-lib.sh`'s space_merge_delegations does the same for the shell side.
+const LEGACY_DELEGATIONS = path.join(ROOT, "state", "delegations.json");
+const LEGACY_REPORTS = path.join(ROOT, "reports");
 
 const UNITS = { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
 const DEFAULT_WINDOW = "7d";
@@ -98,6 +104,74 @@ function readJsonl(file) {
 		}
 	}
 	return { rows, unreadable };
+}
+
+/**
+ * spaceNames — every space folder under state/spaces, sorted. A space keeps its own record.
+ */
+function spaceNames() {
+	try {
+		return fs
+			.readdirSync(SPACES, { withFileTypes: true })
+			.filter((e) => e.isDirectory())
+			.map((e) => e.name)
+			.sort();
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * readDelegations — every space's workers as one map, plus the legacy document for a slug no space
+ * claims. Workers are recorded per space since the split, so the old single file this file used to
+ * read no longer exists on a migrated install: the review queue then counted nothing and printed
+ * "0 unread reports" over unread ones sitting on disk. Reading the spaces makes the number real.
+ */
+function readDelegations() {
+	const out = {};
+	for (const name of spaceNames()) {
+		let doc = {};
+		try {
+			doc = JSON.parse(fs.readFileSync(path.join(SPACES, name, "delegations.json"), "utf8")) || {};
+		} catch {
+			continue;
+		}
+		for (const [slug, entry] of Object.entries(doc)) {
+			out[slug] = Object.assign({}, entry || {}, { spaceName: name });
+		}
+	}
+	let legacy = {};
+	try {
+		legacy = JSON.parse(fs.readFileSync(LEGACY_DELEGATIONS, "utf8")) || {};
+	} catch {}
+	for (const [slug, entry] of Object.entries(legacy)) {
+		if (!out[slug]) out[slug] = Object.assign({}, entry || {}, { legacy: true });
+	}
+	return out;
+}
+
+/**
+ * reportFiles — every space's reports/ plus the legacy reports/ dir, as {space, slug, label, file}.
+ * The same split moved reports under their space, so a reader that only looked at reports/ saw an
+ * empty directory and printed "0 of 0 finished reports" on a machine with hundreds. A slug two
+ * spaces both used keeps one line each, labelled by its space, so neither report hides the other.
+ */
+function reportFiles() {
+	const files = [];
+	const addDir = (dir, space) => {
+		let names = [];
+		try {
+			names = fs.readdirSync(dir).filter((f) => f.endsWith(".md")).sort();
+		} catch {
+			return;
+		}
+		for (const file of names) files.push({ space, slug: file.replace(/\.md$/, ""), file: path.join(dir, file) });
+	};
+	for (const name of spaceNames()) addDir(path.join(SPACES, name, "reports"), name);
+	addDir(LEGACY_REPORTS, "legacy");
+	const counts = new Map();
+	for (const f of files) counts.set(f.slug, (counts.get(f.slug) || 0) + 1);
+	return files.map((f) => ({ ...f, label: counts.get(f.slug) > 1 ? `${f.space}/${f.slug}` : f.slug }));
 }
 
 /** ts — milliseconds for a row's timestamp, or NaN when it has none. */
@@ -184,28 +258,21 @@ function statedCycles(text) {
  * input; a report present and non-empty is a finished one, and a missing directory is zero.
  */
 function collectFutures() {
-	let files = [];
-	try {
-		files = fs.readdirSync(REPORTS).filter((f) => f.endsWith(".md")).sort();
-	} catch {
-		files = [];
-	}
 	let finished = 0;
 	const allSlugs = [];
 	const thrownAway = [];
 	const twoCycles = [];
 	const withEvidence = [];
 	const byCycles = [];
-	for (const file of files) {
+	for (const { label: slug, file } of reportFiles()) {
 		let text = "";
 		try {
-			text = fs.readFileSync(path.join(REPORTS, file), "utf8");
+			text = fs.readFileSync(file, "utf8");
 		} catch {
 			continue;
 		}
 		if (!text.trim()) continue;
 		finished += 1;
-		const slug = file.replace(/\.md$/, "");
 		allSlugs.push(slug);
 		if (filled(section(text, "thrown away"))) thrownAway.push(slug);
 		if (filled(section(text, "evidence"))) withEvidence.push(slug);
@@ -311,12 +378,17 @@ function collectScorecard(rows) {
 		if (row.reason && !entry.reasons.includes(row.reason)) entry.reasons.push(row.reason);
 		if (answered(row)) entry.jev_known = true;
 	}
+	const reportBy = new Map();
+	for (const f of reportFiles()) if (!reportBy.has(f.slug)) reportBy.set(f.slug, f.file);
 	const entries = [...bySlug.values()]
 		.map((entry) => {
+			const file = reportBy.get(entry.slug);
 			let size = 0;
-			try {
-				size = fs.statSync(path.join(REPORTS, `${entry.slug}.md`)).size;
-			} catch {}
+			if (file) {
+				try {
+					size = fs.statSync(file).size;
+				} catch {}
+			}
 			return { ...entry, reason: entry.reasons[0] || null, reasons: undefined, report_exists: size > 0 };
 		})
 		.sort((a, b) => Number(a.report_exists) - Number(b.report_exists) || a.slug.localeCompare(b.slug));
@@ -415,12 +487,7 @@ function collect(sinceMs, windowLabel) {
 
 	// The review queue: reported workers whose report no read marker covers. See the header.
 	const unread = [];
-	let delegations = {};
-	try {
-		delegations = JSON.parse(fs.readFileSync(DELEGATIONS, "utf8")) || {};
-	} catch {
-		delegations = {};
-	}
+	const delegations = readDelegations();
 	for (const [slug, entry] of Object.entries(delegations)) {
 		const report = entry && entry.report;
 		if (!slug || !report) continue;
