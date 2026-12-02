@@ -45,5 +45,6 @@
 ## Machine / screens
 
 - X11, DISPLAY `:1`, root window 9840x3840 (multi-monitor, scaled); never grab the whole root.
+- The browser is **Brave**, not Firefox. Open pages with `brave-browser <url>` (or `brave-browser --new-tab <url>`); never launch Firefox.
 - Shotcut (Linux/X11): right-hand screen. No hardcoded coordinates: run `xwininfo -root -tree`, pick the largest `Shotcut` window.
 - Screenshot helper: `~/projects/bakmark/scripts/shotcut-window.py [out.png] [width]` — `%USERPROFILE%\projects\bakmark\scripts\shotcut-window.py` on native Windows.
