@@ -105,6 +105,15 @@ export const PUBLISH_POLL_MS = 5_000;
 /** How long it waits for one, after the proposal appeared. */
 export const PUBLISH_WINDOW_MS = 15 * 60 * 1000;
 /**
+ * Where a publish attempt that did not publish says so: one JSON line per attempt.
+ *
+ * A drain that fails silently is the defect this file answers: 79 learner launch evidence
+ * files sat in `agent/proposals/queue/` while the person read `runs.jsonl` and concluded the
+ * queue was blocked, because the only record of a failed hand-off was a row nobody greps
+ * for. One append-only file, next to the other state, is the bug report.
+ */
+export const PUBLISH_FAIL_LOG = process.env.PI_LEARN_FAIL_LOG || join(REPO, "state", "learn-publish.log");
+/**
  * How a sandboxed session asks the host to start the learner it cannot start.
  *
  * `herdr-app` is deliberately outside every sandbox mount, so a space can only be
@@ -553,6 +562,108 @@ export function parsePublishRequest(raw: string): PublishParse {
 	return { ok: true, request: proposal ? { slug, branch, reason, proposal } : { slug, branch, reason } };
 }
 
+/** One failed attempt: the file it tried, when, and what the run said. */
+export interface PublishFailure {
+	file: string;
+	/** Milliseconds since the epoch. */
+	ts: number;
+}
+
+/**
+ * The failure log, as the skip window reads it: a missing file is an empty one and a line
+ * that is not JSON is skipped. Only `file` and `ts` are read; the rest is for the person.
+ */
+export async function readPublishFailures(file: string = PUBLISH_FAIL_LOG): Promise<PublishFailure[]> {
+	const raw = await readFile(file, "utf8").catch(() => "");
+	const out: PublishFailure[] = [];
+	for (const line of raw.split("\n")) {
+		if (!line.trim()) continue;
+		let row: any;
+		try {
+			row = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		const at = Date.parse(String(row?.ts ?? ""));
+		if (typeof row?.file !== "string" || !row.file || Number.isNaN(at)) continue;
+		out.push({ file: row.file, ts: at });
+	}
+	return out;
+}
+
+/**
+ * The file worth trying now: the oldest one that is not still inside its skip window.
+ *
+ * This is the resolution of head-of-line blocking. A request that failed its own last
+ * attempt is not retried ahead of every newer file — it waits out one window, and the files
+ * behind it get their turn. The newest entry per file wins, so a file that failed twice is
+ * skipped from its last attempt, not its first, and returned once the window closes.
+ */
+export function nextToPublish(
+	files: readonly string[],
+	failures: readonly PublishFailure[],
+	now: number,
+	windowMs: number = PUBLISH_WINDOW_MS,
+): string | null {
+	const failedAt = new Map<string, number>();
+	for (const failure of failures) {
+		const seen = failedAt.get(failure.file);
+		if (seen === undefined || failure.ts > seen) failedAt.set(failure.file, failure.ts);
+	}
+	for (const file of files) {
+		const at = failedAt.get(file);
+		if (at !== undefined && now - at < windowMs) continue;
+		return file;
+	}
+	return null;
+}
+
+/**
+ * Write one failed attempt: a line in the log, and a line on stderr so a session that is
+ * being watched says it out loud. Neither write is allowed to break the caller.
+ */
+export async function logPublishFailure(
+	row: PublishFailure & { exit?: number | null; stderr?: string },
+	file: string = PUBLISH_FAIL_LOG,
+): Promise<void> {
+	// One clipped line: the log is a bug report, not a transcript. The row's own `stderr` is
+	// already folded to a single line by `clipDetail`, so a multi-line message arrives flat.
+	const first = clipSample(String(row.stderr ?? ""));
+	const line = JSON.stringify({ ts: new Date(row.ts).toISOString(), file: row.file, exit: row.exit ?? null, stderr: first });
+	await mkdir(dirname(file), { recursive: true }).catch(() => undefined);
+	await appendFile(file, `${line}\n`, "utf8").catch(() => undefined);
+	process.stderr.write(`self-learn: publish failed for ${basename(row.file)}: ${first || "no detail"}\n`);
+}
+
+/**
+ * A claim whose broker died is nobody's. After one window it is put back, so a crashed
+ * drain cannot block the file behind it forever — which is exactly how a queue file used to
+ * disappear from every future drain without a word.
+ */
+export async function reclaimStaleClaims(
+	dir: string = QUEUE_DIR,
+	now: number = Date.now(),
+	windowMs: number = PUBLISH_WINDOW_MS,
+): Promise<string[]> {
+	let entries;
+	try {
+		entries = await readdir(dir, { withFileTypes: true });
+	} catch {
+		return [];
+	}
+	const back: string[] = [];
+	for (const entry of entries) {
+		if (!entry.isFile() || !entry.name.endsWith(`${PUBLISH_SUFFIX}.claimed`)) continue;
+		const claimed = join(dir, entry.name);
+		const info = await stat(claimed).catch(() => null);
+		if (!info || now - info.mtimeMs < windowMs) continue;
+		const file = claimed.slice(0, -".claimed".length);
+		await rename(claimed, file).catch(() => undefined);
+		back.push(file);
+	}
+	return back;
+}
+
 /** Queue files waiting for the broker, by name. A `.claimed` file is nobody's. */
 export async function publishQueue(dir: string = QUEUE_DIR): Promise<string[]> {
 	let entries;
@@ -699,6 +810,10 @@ export interface PublishBrokerDeps {
 	/** Where the row goes; the extension passes its runs.jsonl appender. */
 	record?: (row: Record<string, unknown>) => Promise<void> | void;
 	now?: () => number;
+	/** Where a failed attempt is written; tests point it at a scratch file. */
+	failLog?: string;
+	/** How long a file that failed its own last attempt is skipped. */
+	windowMs?: number;
 }
 
 /**
@@ -717,17 +832,24 @@ export interface PublishBrokerDeps {
  */
 export async function publishOnce(deps: PublishBrokerDeps = {}): Promise<Record<string, unknown> | null> {
 	const dir = deps.dir ?? QUEUE_DIR;
-	const [file] = await publishQueue(dir);
+	const failLog = deps.failLog ?? PUBLISH_FAIL_LOG;
+	const windowMs = deps.windowMs ?? PUBLISH_WINDOW_MS;
+	const at = deps.now ? deps.now() : Date.now();
+	// A claim left behind by a broker that died is put back once its window is out. Without
+	// this the request is invisible to every future drain, which is the one way a single file
+	// really did block the queue forever — with no row and no log line saying why.
+	await reclaimStaleClaims(dir, at, windowMs);
+	const file = nextToPublish(await publishQueue(dir), await readPublishFailures(failLog), at, windowMs);
 	if (!file) return null;
 	const claimed = `${file}.claimed`;
 	try {
 		await rename(file, claimed);
 	} catch {
-		return null; // Another broker won the claim.
+		return null; // Another broker won the claim, or it is not there any more.
 	}
 	const name = basename(file).slice(0, -PUBLISH_SUFFIX.length);
 	const row: Record<string, unknown> = {
-		ts: new Date(deps.now ? deps.now() : Date.now()).toISOString(),
+		ts: new Date(at).toISOString(),
 		kind: "publish",
 		queue: file,
 	};
@@ -772,7 +894,20 @@ export async function publishOnce(deps: PublishBrokerDeps = {}): Promise<Record<
 			// The row is evidence; a log that cannot be written must not keep the claim.
 		}
 	}
-	await unlink(claimed).catch(() => undefined);
+	// The claim is decided, not dropped. A request that published is consumed; one that was
+	// refused can never succeed, so it is parked out of the queue and kept; one that failed,
+	// or that could not be verified, goes back where the next drain finds it — after its skip
+	// window — and the log says it was tried. Deleting a failed request, which is what this
+	// did, made a hand-off that never published indistinguishable from one that did.
+	if (row.publish === "published") {
+		await unlink(claimed).catch(() => undefined);
+	} else if (row.publish === "refused") {
+		await rename(claimed, `${file}.rejected`).catch(() => undefined);
+		await logPublishFailure({ ts: at, file, exit: null, stderr: String(row.stderr ?? "") }, failLog);
+	} else {
+		await rename(claimed, file).catch(() => undefined);
+		await logPublishFailure({ ts: at, file, exit: row.status as number | null, stderr: String(row.stderr ?? "") }, failLog);
+	}
 	return row;
 }
 
@@ -3082,6 +3217,16 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 		}
 	};
 
+	/**
+	 * A drain that threw says so, in the log and on stderr. `.catch(() => {})` was the whole
+	 * of the old answer here, so a broker that could not read its own queue looked exactly
+	 * like a queue with nothing in it — and the person concluded the queue was blocked.
+	 */
+	const drainFailed = (what: string) => (error: unknown) => {
+		const message = error instanceof Error ? error.message : String(error);
+		void logPublishFailure({ ts: now(), file: what, exit: null, stderr: message }, deps.failLog);
+	};
+
 	pi.on("session_start", (_event: any, ctx: any) => {
 		reset();
 		seenCompactionsOnBranch(ctx);
@@ -3091,9 +3236,9 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 		// over. Never from a learner's own session: a sandboxed broker would claim the
 		// file and fail, and the host would never see it.
 		if (disabled) return;
-		void drainPublishQueue({ record, run: deps.publishRun }).catch(() => {
-			// A queue that cannot be drained is not worth a broken session.
-		});
+		void drainPublishQueue({ record, run: deps.publishRun, failLog: deps.failLog }).catch(
+			drainFailed("the publish queue drain on session start"),
+		);
 		// The same hand-off for the launch: a sandboxed session wrote the evidence and
 		// asked here, and this session is the one that can make a visible space.
 		void drainSpawnQueue(ctx).catch(() => {});
@@ -3107,7 +3252,9 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 		const at = Date.now();
 		if (at - lastPublishScanAt < 60_000) return;
 		lastPublishScanAt = at;
-		void drainPublishQueue({ record, run: deps.publishRun }).catch(() => {});
+		void drainPublishQueue({ record, run: deps.publishRun, failLog: deps.failLog }).catch(
+			drainFailed("the publish queue drain before a turn"),
+		);
 		void drainSpawnQueue(ctx).catch(() => {});
 	});
 

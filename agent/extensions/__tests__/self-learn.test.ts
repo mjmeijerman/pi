@@ -8,7 +8,7 @@
  * so it cannot spawn a learner of its own.
  */
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, utimes, writeFile, chmod, appendFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, utimes, writeFile, chmod, appendFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
@@ -31,6 +31,10 @@ const learnerCtx = (options: Record<string, any> = {}): ReturnType<typeof create
 // scratch directory so a test run never writes into ~/.pi/agent/proposals.
 const scratch = await mkdtemp(join(tmpdir(), "self-learn-test-"));
 process.env.PI_CODING_AGENT_DIR = scratch;
+// The failure log follows the queue into the scratch directory: a test that fails a publish
+// must not append to the machine's own state/learn-publish.log, and before this line the
+// extension's default path was the real one.
+process.env.PI_LEARN_FAIL_LOG = join(scratch, "learn-publish.log");
 delete process.env.PI_SELF_LEARN;
 // A developer running `npm test` inside `pisandbox` must see the same wiring as CI.
 delete process.env.PI_SANDBOX_MODE;
@@ -112,6 +116,9 @@ const {
 	publishOnce,
 	drainPublishQueue,
 	watchPublish,
+	nextToPublish,
+	readPublishFailures,
+	reclaimStaleClaims,
 	PUBLISH_SUFFIX,
 	PUBLISH_TIMEOUT_MS,
 	PUBLISH_WINDOW_MS,
@@ -3908,8 +3915,12 @@ async function publishFixture(request: Record<string, unknown> = {}) {
 	const rows: Record<string, unknown>[] = [];
 	let status: number | null = 0;
 	let stderr = "";
+	// The failure log lives in the fixture: a test that fails a publish must never append to
+	// the machine's own state/learn-publish.log.
+	const failLog = join(dir, "learn-publish.log");
 	const deps = {
 		dir,
+		failLog,
 		run: async (argv: string[], env: NodeJS.ProcessEnv) => {
 			calls.push({ argv, env });
 			return { status, stdout: "learn-publish: PR #42 exists for learn/x — published", stderr };
@@ -3924,7 +3935,7 @@ async function publishFixture(request: Record<string, unknown> = {}) {
 		status = code;
 		stderr = text;
 	};
-	return { dir, proposal, calls, rows, deps, write, answers };
+	return { dir, proposal, calls, rows, deps, write, answers, failLog };
 }
 
 const request = (over: Record<string, unknown> = {}) => ({
@@ -4381,6 +4392,164 @@ describe("the publish broker", () => {
 			Date.now() - started >= PUBLISH_POLL_MS,
 			`the beat is ${PUBLISH_POLL_MS}ms, and this wait lasted ${Date.now() - started}ms of the broker's own clock`,
 		);
+	});
+});
+
+describe("a queue that drains past a file that failed", () => {
+	// The defect this answers: `agent/proposals/queue/` held 79 files and nobody could tell
+	// whether a hand-off had failed, because a failed attempt deleted its request and wrote the
+	// reason where only a grep of runs.jsonl would find it. Measured on this checkout, those 79
+	// were learner launch evidence (`*.md`), never publish requests: the broker's queue only ever
+	// holds `*.publish.json`, so the head-of-line block the report described was not in that
+	// directory. It was in the claim: a broker that died mid-publish left `.claimed` behind, and
+	// `publishQueue` cannot see a `.claimed` file, so that request was lost for good and in silence.
+	test("the oldest file that is not inside its window is the one tried", () => {
+		const now = 1_000_000_000_000;
+		const a = "/q/a.publish.json";
+		const b = "/q/b.publish.json";
+		assert.equal(nextToPublish([a, b], [], now), a, "with no history, the oldest is first");
+		assert.equal(
+			nextToPublish([a, b], [{ file: a, ts: now - 1 }], now),
+			b,
+			"a file that failed a second ago does not get the next turn: the file behind it does",
+		);
+		assert.equal(
+			nextToPublish([a, b], [{ file: a, ts: now - PUBLISH_WINDOW_MS }], now),
+			a,
+			"one window after its attempt it is worth trying again",
+		);
+		assert.equal(
+			nextToPublish([a, b], [{ file: a, ts: now - PUBLISH_WINDOW_MS + 1 }], now),
+			b,
+			"a millisecond inside the window is still skipped",
+		);
+	});
+
+	test("the skip is counted from the last attempt, not the first", () => {
+		const now = 1_000_000_000_000;
+		const a = "/q/a.publish.json";
+		// Two failures of the same file, newest first: the newest decides, or a file that
+		// just failed would be retried because an older attempt of it aged out.
+		const failures = [
+			{ file: a, ts: now - 1 },
+			{ file: a, ts: now - 3 * PUBLISH_WINDOW_MS },
+		];
+		assert.equal(nextToPublish([a], failures, now), null, "nothing else queued, and a still holds");
+		assert.equal(nextToPublish([a], failures, now + PUBLISH_WINDOW_MS), a, "the window has closed");
+	});
+
+	test("a queue where every file is skipped is nothing to do, not a crash", () => {
+		const now = 1_000_000_000_000;
+		const a = "/q/a.publish.json";
+		const b = "/q/b.publish.json";
+		assert.equal(nextToPublish([a, b], [{ file: a, ts: now }, { file: b, ts: now }], now), null);
+	});
+
+	test("the failure log is read defensively: a broken line is skipped, not fatal", async () => {
+		const f = await publishFixture();
+		await writeFile(
+			f.failLog,
+			[
+				"{not json",
+				JSON.stringify({ ts: "2026-01-01T00:00:00.000Z", file: "/q/kept.publish.json", exit: 1 }),
+				JSON.stringify({ ts: "not a date", file: "/q/timeless.publish.json" }),
+				JSON.stringify({ ts: "2026-01-01T00:00:00.000Z" }),
+				"",
+			].join("\n"),
+			"utf8",
+		);
+		const rows = await readPublishFailures(f.failLog);
+		assert.deepEqual(rows, [{ file: "/q/kept.publish.json", ts: Date.parse("2026-01-01T00:00:00.000Z") }]);
+		assert.deepEqual(await readPublishFailures(join(f.dir, "no-such-log")), [], "a missing log is an empty one");
+	});
+
+	test("a failed publish keeps its request, says so in the log, and the next drain takes the next file", async () => {
+		const f = await publishFixture();
+		f.answers(1, "learn-publish: FAIL — still unpublished\nsecond line nobody needs");
+		const first = `learn-1200${PUBLISH_SUFFIX}`;
+		const second = `learn-1201${PUBLISH_SUFFIX}`;
+		await f.write(first, request({ proposal: f.proposal }));
+		await f.write(second, request({ slug: "learn-1201", branch: "learn/learn-1201", proposal: f.proposal }));
+
+		const row = await publishOnce(f.deps);
+		assert.equal(row?.publish, "failed");
+		assert.equal(f.calls.length, 1, "the first file was tried");
+		assert.ok(
+			(await publishQueue(f.dir)).includes(join(f.dir, first)),
+			"the request that failed is still in the queue: it is evidence, not rubbish",
+		);
+		// One line, the exit code, and the stderr folded to one line — not the whole transcript.
+		const logged = (await readFile(f.failLog, "utf8")).trim().split("\n");
+		assert.equal(logged.length, 1, "one line per failed attempt");
+		const line = JSON.parse(logged[0]);
+		assert.equal(line.file, join(f.dir, first));
+		assert.equal(line.exit, 1);
+		assert.equal(line.stderr, "learn-publish: FAIL — still unpublished second line nobody needs");
+		assert.match(line.ts, /^\d{4}-\d{2}-\d{2}T/);
+
+		// The claim does not linger, so the file is not invisible to the next drain either.
+		assert.equal(existsSync(`${join(f.dir, first)}.claimed`), false);
+		const next = await publishOnce(f.deps);
+		assert.equal(next?.slug, "learn-1201", "the file behind the failure gets its turn instead of waiting forever");
+	});
+
+	test("a publish that worked takes its request out of the queue and logs nothing", async () => {
+		const f = await publishFixture();
+		const name = `learn-1202${PUBLISH_SUFFIX}`;
+		await f.write(name, request({ slug: "learn-1202", branch: "learn/learn-1202", proposal: f.proposal }));
+		const row = await publishOnce(f.deps);
+		assert.equal(row?.publish, "published");
+		assert.deepEqual(await publishQueue(f.dir), [], "a published request is consumed");
+		assert.deepEqual(await readPublishFailures(f.failLog), [], "and nothing red is written for it");
+	});
+
+	test("a request that could not be checked is kept and retried after its window", async () => {
+		const f = await publishFixture();
+		f.answers(2, "learn-publish: could not ask gh — hosts.yml missing");
+		const name = `learn-1203${PUBLISH_SUFFIX}`;
+		await f.write(name, request({ slug: "learn-1203", branch: "learn/learn-1203", proposal: f.proposal }));
+		await publishOnce(f.deps);
+		assert.ok(
+			(await publishQueue(f.dir)).includes(join(f.dir, name)),
+			"unverified is not published, so the request stays",
+		);
+		assert.equal((await readPublishFailures(f.failLog)).length, 1);
+	});
+
+	test("a request that was refused by the parser is parked, never retried, and kept", async () => {
+		const f = await publishFixture();
+		const name = `learn-1204${PUBLISH_SUFFIX}`;
+		await f.write(name, request({ slug: "learn-1204", branch: "main", proposal: f.proposal }));
+		const row = await publishOnce(f.deps);
+		assert.equal(row?.publish, "refused");
+		assert.deepEqual(await publishQueue(f.dir), [], "a request that can never pass is out of the way of the others");
+		assert.ok(existsSync(`${join(f.dir, name)}.rejected`), "and it is still on disk as evidence");
+		assert.equal((await readPublishFailures(f.failLog)).length, 1, "the person can see it was refused, and why");
+	});
+
+	test("a claim left by a broker that died is put back once its window is out", async () => {
+		const f = await publishFixture();
+		const name = `learn-1205${PUBLISH_SUFFIX}`;
+		const claimed = `${join(f.dir, name)}.claimed`;
+		await f.write(name, request({ slug: "learn-1205", branch: "learn/learn-1205", proposal: f.proposal }));
+		await rename(join(f.dir, name), claimed);
+		const old = new Date(Date.now() - 2 * PUBLISH_WINDOW_MS);
+		await utimes(claimed, old, old);
+
+		const row = await publishOnce(f.deps);
+		assert.equal(row?.slug, "learn-1205", "the request nobody could see is published");
+		assert.deepEqual(await publishQueue(f.dir), []);
+	});
+
+	test("a claim that is still inside its window is somebody else's work in progress", async () => {
+		const f = await publishFixture();
+		const name = `learn-1206${PUBLISH_SUFFIX}`;
+		const claimed = `${join(f.dir, name)}.claimed`;
+		await f.write(name, request({ slug: "learn-1206", branch: "learn/learn-1206", proposal: f.proposal }));
+		await rename(join(f.dir, name), claimed);
+		assert.deepEqual(await reclaimStaleClaims(f.dir, Date.now(), PUBLISH_WINDOW_MS), [], "a fresh claim is left alone");
+		assert.equal(await publishOnce(f.deps), null, "and there is nothing for a second broker to do");
+		assert.equal(f.calls.length, 0);
 	});
 });
 
