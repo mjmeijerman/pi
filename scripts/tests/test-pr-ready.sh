@@ -249,6 +249,63 @@ expect_rc "QUEUED is refused" nonzero
 out_has "pending 1" "QUEUED reads as pending"
 
 # ---------------------------------------------------------------------------
+# The conclusion is the verdict, and only SUCCESS, SKIPPED and NEUTRAL are passes.
+#
+# Why these exist: `bin/pr-ready` counted a check as failed only when its conclusion was the word
+# FAILURE, so a `cancelled` job (and `timed_out`, `action_required`, `stale`) was neither failed nor
+# pending — its status is COMPLETED, so it made the count of nothing. PR #281 was reported
+# `checks 21, pending 0, fail 0`, exit 0, while `install (macos-latest)` (job 143473182271) was
+# cancelled after 15m1s. Every case below is that shape.
+case_start "a cancelled check is not a green one"
+write_rollup "$WORK/cancelled.json" "$FULL" "$(repeat_spec run:COMPLETED:SUCCESS 11)" run:COMPLETED:CANCELLED
+run_pr_ready "$WORK/cancelled.json" 209 --sha "$FULL"
+expect_rc "a COMPLETED check with conclusion CANCELLED is refused" nonzero
+out_has "fail 1" "the status line counts it as a failure"
+out_has "c12 cancelled" "the failing name is printed with its conclusion, not just FAILURE"
+out_has "pending 0" "it is not counted as pending"
+
+# ---------------------------------------------------------------------------
+case_start "timed_out, action_required and stale are failures too"
+for conclusion in TIMED_OUT ACTION_REQUIRED STALE STARTUP_FAILURE ERROR; do
+	write_rollup "$WORK/$conclusion.json" "$FULL" "$(repeat_spec run:COMPLETED:SUCCESS 11)" "run:COMPLETED:$conclusion"
+	run_pr_ready "$WORK/$conclusion.json" 209 --sha "$FULL"
+	expect_rc "$conclusion is refused" nonzero
+	out_has "c12 $(printf '%s' "$conclusion" | tr '[:upper:]' '[:lower:]')" "$conclusion is named with its conclusion"
+done
+
+# ---------------------------------------------------------------------------
+case_start "a status context in ERROR or FAILURE is a failure, not a silent pass"
+write_rollup "$WORK/ctx-error.json" "$FULL" "$(repeat_spec ctx:SUCCESS 11)" ctx:ERROR
+run_pr_ready "$WORK/ctx-error.json" 209 --sha "$FULL"
+expect_rc "an ERROR status context is refused" nonzero
+out_has "s12 error" "the context is named with its state"
+
+# ---------------------------------------------------------------------------
+case_start "skipped and neutral are still passes"
+write_rollup "$WORK/skip-neutral.json" "$FULL" "$(repeat_spec run:COMPLETED:SUCCESS 10)" run:COMPLETED:SKIPPED run:COMPLETED:NEUTRAL
+run_pr_ready "$WORK/skip-neutral.json" 209 --sha "$FULL"
+expect_rc "SKIPPED and NEUTRAL are passes" 0
+out_has "checks 12, pending 0, fail 0" "the status line says so"
+
+# ---------------------------------------------------------------------------
+case_start "one success and one cancelled is not a mix that passes"
+write_rollup "$WORK/success-and-cancelled.json" "$FULL" "$(repeat_spec run:COMPLETED:SUCCESS 10)" run:COMPLETED:SUCCESS run:COMPLETED:CANCELLED
+run_pr_ready "$WORK/success-and-cancelled.json" 209 --sha "$FULL"
+expect_rc "a single cancelled check among successes is refused" nonzero
+out_has "fail 1" "the count is the cancelled one"
+
+# ---------------------------------------------------------------------------
+case_start "a rollup of nothing but cancelled checks is not a green one"
+# The shape #281 nearly had: every check completed, none pending, none FAILURE, and none of them
+# work that happened. It must not read as an empty rollup either.
+write_rollup "$WORK/all-cancelled.json" "$FULL" "$(repeat_spec run:COMPLETED:CANCELLED 12)"
+run_pr_ready "$WORK/all-cancelled.json" 209 --sha "$FULL"
+expect_rc "twelve cancelled checks are refused" nonzero
+out_has "checks 12, pending 0, fail 12" "the total is reported as twelve, never as zero checks"
+out_lacks "no checks" "it is not told as a rollup nobody reported on"
+out_has "c1 cancelled" "every failing check is named with its conclusion"
+
+# ---------------------------------------------------------------------------
 case_start "a failed check is not a green one"
 write_rollup "$WORK/failure.json" "$FULL" "$(repeat_spec run:COMPLETED:SUCCESS 11)" run:COMPLETED:FAILURE
 run_pr_ready "$WORK/failure.json" 209 --sha "$FULL"

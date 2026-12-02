@@ -32,6 +32,20 @@ jobs:
   install:
     name: install (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # What the job needs, measured rather than guessed: every successful leg of this matrix runs its
+    # eleven steps in 10-20s (ubuntu 6s, windows 46s, macOS 14-18s across the fifteen runs before
+    # 2026-12-02). Ten minutes is thirty times the slowest leg, so a leg that hits this limit is a
+    # hang worth reading, and it ends as `timed_out` instead of sitting to the 360-minute default.
+    #
+    # It does not make a job run. On 2026-12-02 the macOS leg was cancelled at exactly 15m01s with
+    # `runner_id: 0` and `steps: []`: it never got a hosted macOS runner, and GitHub cancels a job
+    # no runner acquired after about fifteen minutes (annotated "The job was not acquired by Runner
+    # of type hosted even after multiple attempts"; actions/runner#4833). That is a platform queue
+    # miss, not a concurrency cancel (no newer run on the same ref existed) and not a slow install
+    # (no step ever ran). `timeout-minutes` does not cover queue time, so the remedy is a re-run —
+    # and the reason `bin/pr-ready` now reads a cancelled check as a failure it names, rather than
+    # as one that counts for nothing.
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
