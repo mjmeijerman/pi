@@ -66,6 +66,12 @@
 #       could not be asked (read-only: no spawn, no log row).
 #   scripts/learn-publish.sh <slug> --dry-run
 #       print the spec the publishing agent would get; spawn nothing.
+#   scripts/learn-publish.sh --drain N
+#       walk the oldest N publish requests in agent/proposals/queue/, one at a
+#       time, printing the verdict per file. Sequential on purpose: two
+#       publishing agents at once is two PRs nobody asked for. A file that
+#       published is moved out of the queue; one that failed stays, for the
+#       host broker to retry after its window.
 #
 # Options:
 #   --repo DIR     checkout holding the branch (default $LEARN_PUBLISH_ROOT or
@@ -98,6 +104,7 @@ PROPOSAL=""
 TIER=""
 MODE="run"
 SLUG=""
+DRAIN=""
 WAIT="${LEARN_PUBLISH_WAIT:-180}"
 POLL="${LEARN_PUBLISH_POLL:-5}"
 
@@ -121,13 +128,82 @@ while [ $# -gt 0 ]; do
 		--tier) [ $# -ge 2 ] || die "--tier needs a value"; TIER="$2"; shift 2 ;;
 		--check) MODE="check"; shift ;;
 		--dry-run) MODE="dry-run"; shift ;;
-		-h|--help) sed -n '2,69p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		--drain) [ $# -ge 2 ] || die "--drain needs a count"; DRAIN="$2"; MODE="drain"; shift 2 ;;
+		-h|--help) sed -n '2,92p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
 		-*) die "unknown option $1" ;;
 		*) [ -z "$SLUG" ] || die "unexpected argument $1"; SLUG="$1"; shift ;;
 	esac
 done
 
-[ -n "$SLUG" ] || die "usage: learn-publish.sh <slug> [--proposal FILE] [--check|--dry-run]"
+[ -n "$SLUG" ] || [ "$MODE" = drain ] || die "usage: learn-publish.sh <slug> [--proposal FILE] [--check|--dry-run|--drain N]"
+
+# --drain N: the oldest N publish requests, one file at a time.
+#
+# A publish request is a file the sandboxed learner wrote; the host broker drains them, and when
+# the broker failed silently a backlog had no way out by hand. This is that way back: it reuses
+# the single-slug path below, so nothing here can publish in a shape the broker would not, and it
+# finishes one file before starting the next, so there is never more than one PR in flight.
+drain_queue() {
+	local n="$1" dir file name slug proposal rc published=0 failed=0 unverified=0
+	local -a args
+	case "$n" in '' | *[!0-9]* | 0) die "--drain takes a positive count, not '$n'" ;; esac
+	dir="$REPO/agent/proposals/queue"
+	if [ ! -d "$dir" ]; then
+		echo "learn-publish: no queue at $dir — nothing to drain"
+		return 0
+	fi
+	# Oldest first by mtime: the file names carry no date, so the file's own age is the only
+	# order that means anything.
+	local names
+	names=$(ls -1tr "$dir" 2>/dev/null | grep -E '\.publish\.json$' | head -n "$n")
+	if [ -z "$names" ]; then
+		echo "learn-publish: 0 publish requests queued — nothing to drain"
+		return 0
+	fi
+	while IFS= read -r name; do
+		[ -n "$name" ] || continue
+		file="$dir/$name"
+		slug=$(grep -o '"slug"[[:space:]]*:[[:space:]]*"[^"]*"' "$file" | head -1 | sed -E 's/.*"([^"]*)"$/\1/')
+		proposal=$(grep -o '"proposal"[[:space:]]*:[[:space:]]*"[^"]*"' "$file" | head -1 | sed -E 's/.*"([^"]*)"$/\1/')
+		if [ -z "$slug" ]; then
+			echo "learn-publish: drain $name — no slug in the request; left in the queue" >&2
+			failed=$((failed + 1))
+			continue
+		fi
+		args=("$slug" --repo "$REPO" --pane "$PANE" --pane-cwd "$CWD" --gh "$GH_CMD")
+		[ -z "$proposal" ] || args+=(--proposal "$proposal")
+		[ -z "$TIER" ] || args+=(--tier "$TIER")
+		rc=0
+		bash "${BASH_SOURCE[0]}" "${args[@]}" || rc=$?
+		case $rc in
+		0)
+			published=$((published + 1))
+			# Out of the queue: the broker would otherwise publish it a second time.
+			mv -f "$file" "${file%.publish.json}.drained.json" 2>/dev/null
+			echo "learn-publish: drain $name — published"
+			;;
+		2)
+			unverified=$((unverified + 1))
+			echo "learn-publish: drain $name — unverified (gh could not be asked); left in the queue" >&2
+			;;
+		*)
+			failed=$((failed + 1))
+			echo "learn-publish: drain $name — failed; left in the queue for the broker's next window" >&2
+			;;
+		esac
+	done <<EOF
+$names
+EOF
+	echo "learn-publish: drain: $published published, $failed failed, $unverified unverified"
+	[ "$unverified" -eq 0 ] || return 2
+	[ "$failed" -eq 0 ] || return 1
+	return 0
+}
+
+if [ "$MODE" = drain ]; then
+	drain_queue "$DRAIN"
+	exit $?
+fi
 BRANCH="learn/$SLUG"
 SPACE="$SLUG-pr"
 PROPOSAL_DIR="$REPO/agent/proposals"

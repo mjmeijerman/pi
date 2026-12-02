@@ -8,7 +8,7 @@
  * so it cannot spawn a learner of its own.
  */
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, utimes, writeFile, chmod, appendFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, utimes, writeFile, chmod, appendFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
@@ -31,6 +31,10 @@ const learnerCtx = (options: Record<string, any> = {}): ReturnType<typeof create
 // scratch directory so a test run never writes into ~/.pi/agent/proposals.
 const scratch = await mkdtemp(join(tmpdir(), "self-learn-test-"));
 process.env.PI_CODING_AGENT_DIR = scratch;
+// The failure log follows the queue into the scratch directory: a test that fails a publish
+// must not append to the machine's own state/learn-publish.log, and before this line the
+// extension's default path was the real one.
+process.env.PI_LEARN_FAIL_LOG = join(scratch, "learn-publish.log");
 delete process.env.PI_SELF_LEARN;
 // A developer running `npm test` inside `pisandbox` must see the same wiring as CI.
 delete process.env.PI_SANDBOX_MODE;
@@ -112,6 +116,11 @@ const {
 	publishOnce,
 	drainPublishQueue,
 	watchPublish,
+	nextToPublish,
+	readPublishFailures,
+	reclaimStaleClaims,
+	logPublishFailure,
+	publishFailLog,
 	PUBLISH_SUFFIX,
 	PUBLISH_TIMEOUT_MS,
 	PUBLISH_WINDOW_MS,
@@ -2214,6 +2223,22 @@ describe("wiring", () => {
 		assert.equal(learn.calls, 2);
 	});
 
+	test("a session that never baselined its branch pays for the baseline once", async () => {
+		const { emit, ctx, learn } = setup();
+		const branch: any[] = [{ type: "message", id: "m1", message: { role: "user", content: "hi" } }];
+		ctx.sessionManager = { getBranch: () => branch };
+		branch.push({ type: "compaction", id: "c-base-1", summary: "s", firstKeptEntryId: "m1", tokensBefore: 120_000 });
+		// No session_start: the first look marks what is already on the branch as handled, so
+		// a session that began before this extension loaded does not teach an old compaction.
+		await emit("turn_start", { type: "turn_start" }, ctx);
+		assert.equal(learn.calls, 0, "the first look is the baseline, not evidence");
+		await emit("turn_start", { type: "turn_start" }, ctx);
+		assert.equal(learn.calls, 0, "and the entry it baselined is still not evidence on the next turn");
+		branch.push({ type: "compaction", id: "c-base-2", summary: "s", firstKeptEntryId: "m1", tokensBefore: 120_000 });
+		await emit("turn_start", { type: "turn_start" }, ctx);
+		assert.equal(learn.calls, 1, "an entry that arrived after the baseline is new evidence");
+	});
+
 	test("a pi-native compaction is not counted twice by the boundary scan", async () => {
 		const { emit, ctx, started, learn } = setup();
 		const branch: any[] = [];
@@ -4010,8 +4035,12 @@ async function publishFixture(request: Record<string, unknown> = {}) {
 	const rows: Record<string, unknown>[] = [];
 	let status: number | null = 0;
 	let stderr = "";
+	// The failure log lives in the fixture: a test that fails a publish must never append to
+	// the machine's own state/learn-publish.log.
+	const failLog = join(dir, "learn-publish.log");
 	const deps = {
 		dir,
+		failLog,
 		run: async (argv: string[], env: NodeJS.ProcessEnv) => {
 			calls.push({ argv, env });
 			return { status, stdout: "learn-publish: PR #42 exists for learn/x — published", stderr };
@@ -4026,7 +4055,7 @@ async function publishFixture(request: Record<string, unknown> = {}) {
 		status = code;
 		stderr = text;
 	};
-	return { dir, proposal, calls, rows, deps, write, answers };
+	return { dir, proposal, calls, rows, deps, write, answers, failLog };
 }
 
 const request = (over: Record<string, unknown> = {}) => ({
@@ -4483,6 +4512,355 @@ describe("the publish broker", () => {
 			Date.now() - started >= PUBLISH_POLL_MS,
 			`the beat is ${PUBLISH_POLL_MS}ms, and this wait lasted ${Date.now() - started}ms of the broker's own clock`,
 		);
+	});
+});
+
+describe("a queue that drains past a file that failed", () => {
+	// The defect this answers: `agent/proposals/queue/` held 79 files and nobody could tell
+	// whether a hand-off had failed, because a failed attempt deleted its request and wrote the
+	// reason where only a grep of runs.jsonl would find it. Measured on this checkout, those 79
+	// were learner launch evidence (`*.md`), never publish requests: the broker's queue only ever
+	// holds `*.publish.json`, so the head-of-line block the report described was not in that
+	// directory. It was in the claim: a broker that died mid-publish left `.claimed` behind, and
+	// `publishQueue` cannot see a `.claimed` file, so that request was lost for good and in silence.
+	test("the oldest file that is not inside its window is the one tried", () => {
+		const now = 1_000_000_000_000;
+		const a = "/q/a.publish.json";
+		const b = "/q/b.publish.json";
+		assert.equal(nextToPublish([a, b], [], now), a, "with no history, the oldest is first");
+		assert.equal(
+			nextToPublish([a, b], [{ file: a, ts: now - 1 }], now),
+			b,
+			"a file that failed a second ago does not get the next turn: the file behind it does",
+		);
+		assert.equal(
+			nextToPublish([a, b], [{ file: a, ts: now - PUBLISH_WINDOW_MS }], now),
+			a,
+			"one window after its attempt it is worth trying again",
+		);
+		assert.equal(
+			nextToPublish([a, b], [{ file: a, ts: now - PUBLISH_WINDOW_MS + 1 }], now),
+			b,
+			"a millisecond inside the window is still skipped",
+		);
+	});
+
+	test("the skip is counted from the last attempt, not the first", () => {
+		const now = 1_000_000_000_000;
+		const a = "/q/a.publish.json";
+		// Two failures of the same file, newest first: the newest decides, or a file that
+		// just failed would be retried because an older attempt of it aged out.
+		const failures = [
+			{ file: a, ts: now - 1 },
+			{ file: a, ts: now - 3 * PUBLISH_WINDOW_MS },
+		];
+		assert.equal(nextToPublish([a], failures, now), null, "nothing else queued, and a still holds");
+		assert.equal(nextToPublish([a], failures, now + PUBLISH_WINDOW_MS), a, "the window has closed");
+		// The same file, oldest entry first: the newest attempt still decides, so the order the
+		// log happens to be in cannot hand a file an earlier retry.
+		assert.equal(
+			nextToPublish(
+				[a],
+				[
+					{ file: a, ts: now - 3 * PUBLISH_WINDOW_MS },
+					{ file: a, ts: now - 1 },
+				],
+				now,
+			),
+			null,
+			"the newest attempt decides, whatever order the log is in",
+		);
+	});
+
+	test("a queue where every file is skipped is nothing to do, not a crash", () => {
+		const now = 1_000_000_000_000;
+		const a = "/q/a.publish.json";
+		const b = "/q/b.publish.json";
+		assert.equal(nextToPublish([a, b], [{ file: a, ts: now }, { file: b, ts: now }], now), null);
+	});
+
+	test("the failure log is read defensively: a broken line is skipped, not fatal", async () => {
+		const f = await publishFixture();
+		await writeFile(
+			f.failLog,
+			[
+				"{not json",
+				JSON.stringify({ ts: "2026-01-01T00:00:00.000Z", file: "/q/kept.publish.json", exit: 1 }),
+				JSON.stringify({ ts: "not a date", file: "/q/timeless.publish.json" }),
+				JSON.stringify({ ts: "2026-01-01T00:00:00.000Z" }),
+				// Every shape that is not a row: a bare null (a `row.file` would throw on it),
+				// a file that is a number, and a file that is the empty string.
+				"null",
+				JSON.stringify({ ts: "2026-01-01T00:00:00.000Z", file: 42 }),
+				JSON.stringify({ ts: "2026-01-01T00:00:00.000Z", file: "" }),
+				"   ",
+				"",
+			].join("\n"),
+			"utf8",
+		);
+		const rows = await readPublishFailures(f.failLog);
+		assert.deepEqual(rows, [{ file: "/q/kept.publish.json", ts: Date.parse("2026-01-01T00:00:00.000Z") }]);
+		assert.deepEqual(await readPublishFailures(join(f.dir, "no-such-log")), [], "a missing log is an empty one");
+	});
+
+	test("a failed publish keeps its request, says so in the log, and the next drain takes the next file", async () => {
+		const f = await publishFixture();
+		f.answers(1, "learn-publish: FAIL — still unpublished\nsecond line nobody needs");
+		const first = `learn-1200${PUBLISH_SUFFIX}`;
+		const second = `learn-1201${PUBLISH_SUFFIX}`;
+		await f.write(first, request({ proposal: f.proposal }));
+		await f.write(second, request({ slug: "learn-1201", branch: "learn/learn-1201", proposal: f.proposal }));
+
+		const row = await publishOnce(f.deps);
+		assert.equal(row?.publish, "failed");
+		assert.equal(f.calls.length, 1, "the first file was tried");
+		assert.ok(
+			(await publishQueue(f.dir)).includes(join(f.dir, first)),
+			"the request that failed is still in the queue: it is evidence, not rubbish",
+		);
+		// One line, the exit code, and the stderr folded to one line — not the whole transcript.
+		const logged = (await readFile(f.failLog, "utf8")).trim().split("\n");
+		assert.equal(logged.length, 1, "one line per failed attempt");
+		const line = JSON.parse(logged[0]);
+		assert.equal(line.file, join(f.dir, first));
+		assert.equal(line.exit, 1);
+		assert.equal(line.stderr, "learn-publish: FAIL — still unpublished second line nobody needs");
+		assert.match(line.ts, /^\d{4}-\d{2}-\d{2}T/);
+
+		// The claim does not linger, so the file is not invisible to the next drain either.
+		assert.equal(existsSync(`${join(f.dir, first)}.claimed`), false);
+		const next = await publishOnce(f.deps);
+		assert.equal(next?.slug, "learn-1201", "the file behind the failure gets its turn instead of waiting forever");
+	});
+
+	test("a publish that worked takes its request out of the queue and logs nothing", async () => {
+		const f = await publishFixture();
+		const name = `learn-1202${PUBLISH_SUFFIX}`;
+		await f.write(name, request({ slug: "learn-1202", branch: "learn/learn-1202", proposal: f.proposal }));
+		const row = await publishOnce(f.deps);
+		assert.equal(row?.publish, "published");
+		assert.deepEqual(await publishQueue(f.dir), [], "a published request is consumed");
+		assert.deepEqual(await readPublishFailures(f.failLog), [], "and nothing red is written for it");
+	});
+
+	test("a request that could not be checked is kept and retried after its window", async () => {
+		const f = await publishFixture();
+		f.answers(2, "learn-publish: could not ask gh — hosts.yml missing");
+		const name = `learn-1203${PUBLISH_SUFFIX}`;
+		await f.write(name, request({ slug: "learn-1203", branch: "learn/learn-1203", proposal: f.proposal }));
+		await publishOnce(f.deps);
+		assert.ok(
+			(await publishQueue(f.dir)).includes(join(f.dir, name)),
+			"unverified is not published, so the request stays",
+		);
+		assert.equal((await readPublishFailures(f.failLog)).length, 1);
+	});
+
+	test("a request that was refused by the parser is parked, never retried, and kept", async () => {
+		const f = await publishFixture();
+		const name = `learn-1204${PUBLISH_SUFFIX}`;
+		await f.write(name, request({ slug: "learn-1204", branch: "main", proposal: f.proposal }));
+		const row = await publishOnce(f.deps);
+		assert.equal(row?.publish, "refused");
+		assert.deepEqual(await publishQueue(f.dir), [], "a request that can never pass is out of the way of the others");
+		assert.ok(existsSync(`${join(f.dir, name)}.rejected`), "and it is still on disk as evidence");
+		assert.equal((await readPublishFailures(f.failLog)).length, 1, "the person can see it was refused, and why");
+		// The reason travels into the log: a line that says it was refused but not why is the
+		// silent failure the log exists to end.
+		const refusedLine = JSON.parse((await readFile(f.failLog, "utf8")).trim());
+		assert.equal(refusedLine.file, join(f.dir, name));
+		assert.equal(refusedLine.exit, null);
+		assert.ok(String(refusedLine.stderr).length > 0, `the refusal is quoted, not blank: ${JSON.stringify(refusedLine)}`);
+	});
+
+	test("a claim left by a broker that died is put back once its window is out", async () => {
+		const f = await publishFixture();
+		const name = `learn-1205${PUBLISH_SUFFIX}`;
+		const claimed = `${join(f.dir, name)}.claimed`;
+		await f.write(name, request({ slug: "learn-1205", branch: "learn/learn-1205", proposal: f.proposal }));
+		await rename(join(f.dir, name), claimed);
+		const old = new Date(Date.now() - 2 * PUBLISH_WINDOW_MS);
+		await utimes(claimed, old, old);
+
+		const row = await publishOnce(f.deps);
+		assert.equal(row?.slug, "learn-1205", "the request nobody could see is published");
+		assert.deepEqual(await publishQueue(f.dir), []);
+	});
+
+	test("a claim that is still inside its window is somebody else's work in progress", async () => {
+		const f = await publishFixture();
+		const name = `learn-1206${PUBLISH_SUFFIX}`;
+		const claimed = `${join(f.dir, name)}.claimed`;
+		await f.write(name, request({ slug: "learn-1206", branch: "learn/learn-1206", proposal: f.proposal }));
+		await rename(join(f.dir, name), claimed);
+		assert.deepEqual(await reclaimStaleClaims(f.dir, Date.now(), PUBLISH_WINDOW_MS), [], "a fresh claim is left alone");
+		assert.equal(await publishOnce(f.deps), null, "and there is nothing for a second broker to do");
+		assert.equal(f.calls.length, 0);
+	});
+
+	test("the skip window a caller passes is the one used, not the default", async () => {
+		const f = await publishFixture();
+		const name = `learn-1207${PUBLISH_SUFFIX}`;
+		const file = join(f.dir, name);
+		await f.write(name, request({ slug: "learn-1207", branch: "learn/learn-1207", proposal: f.proposal }));
+		const at = Date.parse("2026-01-01T00:00:00.000Z");
+		await writeFile(f.failLog, `${JSON.stringify({ ts: new Date(at).toISOString(), file, exit: 1 })}\n`, "utf8");
+		// It failed 50ms before "now": out of a 10ms window, but well inside the 15-minute
+		// default. A caller that narrows the window must get its file back sooner.
+		const row = await publishOnce({ ...f.deps, now: () => at + 50, windowMs: 10 });
+		assert.equal(row?.slug, "learn-1207", "a 10ms window is out after 50ms");
+	});
+});
+
+describe("the log a failed attempt leaves", () => {
+	// The log is the bug report: one JSON line per attempt, and the same words on stderr so a
+	// watched session says it out loud. Both are asserted exactly, because a line that reads
+	// "no detail" where the reason should be is the silent failure this log exists to end.
+	async function captureStderr(fn: () => Promise<void>): Promise<string> {
+		const written: string[] = [];
+		const real = process.stderr.write.bind(process.stderr);
+		(process.stderr as any).write = (chunk: any) => {
+			written.push(String(chunk));
+			return true;
+		};
+		try {
+			await fn();
+		} finally {
+			(process.stderr as any).write = real;
+		}
+		return written.join("");
+	}
+
+	test("one line says which file, when, and what the run printed", async () => {
+		const dir = await mkdtemp(join(scratch, "faillog-"));
+		// Two directories that do not exist yet: the log makes both instead of failing quietly.
+		const log = join(dir, "state", "learn", "learn-publish.log");
+		const when = Date.parse("2026-02-03T04:05:06.000Z");
+		const said = await captureStderr(() =>
+			logPublishFailure({ ts: when, file: "/q/learn-1.publish.json", exit: 1, stderr: "gh said no" }, log),
+		);
+		assert.equal(said, "self-learn: publish failed for learn-1.publish.json: gh said no\n");
+		const line = JSON.parse((await readFile(log, "utf8")).trim());
+		assert.deepEqual(line, {
+			ts: "2026-02-03T04:05:06.000Z",
+			file: "/q/learn-1.publish.json",
+			exit: 1,
+			stderr: "gh said no",
+		});
+	});
+
+	test("an attempt with no exit and no output still says something", async () => {
+		const dir = await mkdtemp(join(scratch, "faillog-"));
+		const log = join(dir, "learn-publish.log");
+		const said = await captureStderr(() => logPublishFailure({ ts: NOW, file: "/q/learn-2.publish.json" }, log));
+		assert.equal(said, "self-learn: publish failed for learn-2.publish.json: no detail\n");
+		const line = JSON.parse((await readFile(log, "utf8")).trim());
+		assert.equal(line.stderr, "", "nothing was printed, so the field is empty, not invented");
+		assert.equal(line.exit, null);
+	});
+});
+
+describe("a claim nobody owns", () => {
+	test("a queue directory that is not there is nothing to put back", async () => {
+		assert.deepEqual(await reclaimStaleClaims(join(scratch, "no-such-queue"), NOW, PUBLISH_WINDOW_MS), []);
+	});
+
+	test("only a file whose name is a claim is considered, however old it is", async () => {
+		const dir = await mkdtemp(join(scratch, "claims-"));
+		const old = new Date(NOW - 2 * PUBLISH_WINDOW_MS);
+		const unrelated = join(dir, "notes.md");
+		const plain = join(dir, `learn-1${PUBLISH_SUFFIX}`);
+		const directoryClaim = join(dir, `learn-2${PUBLISH_SUFFIX}.claimed`);
+		await writeFile(unrelated, "x", "utf8");
+		await writeFile(plain, "x", "utf8");
+		await mkdir(directoryClaim, { recursive: true });
+		for (const path of [unrelated, plain, directoryClaim]) await utimes(path, old, old);
+		assert.deepEqual(await reclaimStaleClaims(dir, NOW, PUBLISH_WINDOW_MS), [], "neither a note, a queued file nor a directory is renamed");
+		assert.ok(existsSync(unrelated) && existsSync(plain) && existsSync(directoryClaim), "all three are where they were");
+	});
+
+	test("a claim exactly one window old is put back, and the file is returned", async () => {
+		const dir = await mkdtemp(join(scratch, "claims-"));
+		const claimed = join(dir, `learn-3${PUBLISH_SUFFIX}.claimed`);
+		const file = join(dir, `learn-3${PUBLISH_SUFFIX}`);
+		await writeFile(claimed, "x", "utf8");
+		await utimes(claimed, new Date(NOW - PUBLISH_WINDOW_MS), new Date(NOW - PUBLISH_WINDOW_MS));
+		// Measured from the file, not from the clock: exactly one window is out, not in.
+		const set = await stat(claimed);
+		const back = await reclaimStaleClaims(dir, set.mtimeMs + PUBLISH_WINDOW_MS, PUBLISH_WINDOW_MS);
+		assert.deepEqual(back, [file], "the file it put back is named in the answer");
+		assert.ok(existsSync(file), "the request is visible to the next drain again");
+		assert.equal(existsSync(claimed), false, "and the claim is gone");
+	});
+});
+
+describe("where a failed attempt is written", () => {
+	test("the environment variable wins, and without it the state directory does", () => {
+		assert.equal(publishFailLog(), join(scratch, "learn-publish.log"), "the test process points it at its scratch directory");
+		const before = process.env.PI_LEARN_FAIL_LOG;
+		delete process.env.PI_LEARN_FAIL_LOG;
+		try {
+			assert.equal(publishFailLog(), join(REPO, "state", "learn-publish.log"), "the default is next to the other state, never beside it");
+		} finally {
+			process.env.PI_LEARN_FAIL_LOG = before;
+		}
+	});
+});
+
+describe("a drain that throws says so", () => {
+	// The defect: `.catch(() => {})` swallowed it, so a broker that could not read its own
+	// queue looked exactly like a queue with nothing in it. The line names which drain
+	// failed and what it said; a line without either is the silence this replaces.
+	const queueDir = () => join(scratch, "proposals", "queue");
+
+	async function brokenDrain(event: string, failLog: string) {
+		await mkdir(queueDir(), { recursive: true });
+		const file = join(queueDir(), `learn-drain${PUBLISH_SUFFIX}`);
+		await writeFile(file, JSON.stringify({ slug: "learn-drain", branch: "learn/learn-drain", reason: "x" }), "utf8");
+		const fake = createFakePi();
+		selfLearn(fake.pi, {
+			launch: () => ({ ok: true, status: 0 }),
+			confirm: async () => ({ ok: true, source: "session" }),
+			closeSpace: async () => {},
+			countNotes: async () => 0,
+			has: () => true,
+			exists: () => true,
+			ciRuns: async () => ({ runs: [], warning: null }),
+			workspace: async () => ({ reports: [], decisions: [], present: false, warnings: [] }),
+			transcriptPath: () => null,
+			proposalExists: () => true,
+			outcomePollMs: 5,
+			outcomeTimeoutMs: 100,
+			publishWindowMs: 0,
+			failLog,
+			publishRun: async () => {
+				throw new Error("gh is not on PATH");
+			},
+		});
+		const { ctx } = learnerCtx();
+		try {
+			await fake.emit(event, {}, ctx);
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			return await readFile(failLog, "utf8").catch(() => "");
+		} finally {
+			await rm(queueDir(), { recursive: true, force: true });
+		}
+	}
+
+	test("on session start the line names that drain and its message", async () => {
+		const dir = await mkdtemp(join(scratch, "drainfail-"));
+		const log = await brokenDrain("session_start", join(dir, "learn-publish.log"));
+		const line = JSON.parse(log.trim());
+		assert.equal(line.file, "the publish queue drain on session start");
+		assert.match(String(line.stderr), /gh is not on PATH/);
+	});
+
+	test("before a turn the line names that drain and its message", async () => {
+		const dir = await mkdtemp(join(scratch, "drainfail-"));
+		const log = await brokenDrain("before_agent_start", join(dir, "learn-publish.log"));
+		const line = JSON.parse(log.trim());
+		assert.equal(line.file, "the publish queue drain before a turn");
+		assert.match(String(line.stderr), /gh is not on PATH/);
 	});
 });
 

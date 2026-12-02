@@ -65,6 +65,12 @@ const READ_MARKS = path.join(ROOT, "state", "read");
 // written back. `bin/space-lib.sh`'s space_merge_delegations does the same for the shell side.
 const LEGACY_DELEGATIONS = path.join(ROOT, "state", "delegations.json");
 const LEGACY_REPORTS = path.join(ROOT, "reports");
+// The learner's publication queue and the log of the attempts that did not publish. Both are
+// read, and neither is written here: `state/learn-publish.log` is the extension's, one JSON line
+// per failed attempt (agent/extensions/self-learn.ts, logPublishFailure).
+const LEARN_QUEUE = path.join(ROOT, "agent", "proposals", "queue");
+const LEARN_FAIL_LOG = path.join(ROOT, "state", "learn-publish.log");
+const DAY = 86_400_000;
 
 const UNITS = { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
 const DEFAULT_WINDOW = "7d";
@@ -430,6 +436,44 @@ function collectScorecard(rows) {
 	};
 }
 
+/**
+ * collectLearnQueue — the learner's publication queue, as one line.
+ *
+ * WHY this exists: `agent/proposals/queue/` held 79 files for a fortnight and nobody could say
+ * whether any of them was an unpublished branch, because nothing printed the queue. It counts
+ * only real publish requests (`.publish.json`), so the launch evidence `.md` files that share the
+ * directory are not read as unpublished work — that misreading is what sent a worker hunting a
+ * head-of-line block that the code did not have. `oldest` is the mtime of the oldest waiting
+ * request, and the failure count is the last 24 hours of `state/learn-publish.log`: a file that
+ * keeps failing its window is visible here instead of rotting.
+ */
+function collectLearnQueue(now) {
+	let names = [];
+	try {
+		names = fs.readdirSync(LEARN_QUEUE).filter((name) => name.endsWith(".publish.json"));
+	} catch {}
+	let oldest = null;
+	for (const name of names) {
+		let st;
+		try {
+			st = fs.statSync(path.join(LEARN_QUEUE, name));
+		} catch {
+			continue;
+		}
+		if (!oldest || st.mtimeMs < oldest.ms) oldest = { ms: st.mtimeMs, name };
+	}
+	const failures = readJsonl(LEARN_FAIL_LOG).rows.filter((row) => {
+		const at = ts(row);
+		return Number.isFinite(at) && at >= now - DAY;
+	});
+	return {
+		unpublished: names.length,
+		oldest: oldest ? new Date(oldest.ms).toISOString() : null,
+		oldest_file: oldest ? oldest.name : null,
+		failed_24h: failures.length,
+	};
+}
+
 const tally = (list, keyFn) => {
 	const out = {};
 	for (const item of list) {
@@ -557,6 +601,7 @@ function collect(sinceMs, windowLabel) {
 		usage: { rows: uRows.length, unreadable: usage.unreadable },
 		futures: collectFutures(),
 		jev_scorecard: collectScorecard(dRows),
+		learn_queue: collectLearnQueue(now),
 	};
 }
 
@@ -650,6 +695,11 @@ function render(stats) {
 	const queueLine = q.unread_reports
 		? `review queue: ${q.unread_reports} unread report${q.unread_reports === 1 ? "" : "s"} (oldest ${age(q.oldest_age_seconds)}, ${q.oldest_slug})`
 		: "review queue: 0 unread reports";
+	// The learner's queue, in the shape the spec asked for: a count, the oldest date and how
+	// many attempts failed in a day. Printed always, like the review queue, so zero is a reading
+	// and not a missing line.
+	const lq = stats.learn_queue;
+	const learnLine = `learn queue: ${lq.unpublished} unpublished, oldest ${lq.oldest ? lq.oldest.slice(0, 10) : "—"}, ${lq.failed_24h} failed attempts in the last 24h`;
 
 	out.push(`window: last ${stats.window.duration} (${stats.window.since} → ${stats.window.until})`);
 	out.push("");
@@ -660,6 +710,7 @@ function render(stats) {
 		out.push("");
 		out.push("no local model activity in this window");
 		out.push(queueLine);
+		out.push(learnLine);
 		out.push(stats.local_work_path.summary);
 		return out.join("\n");
 	}
@@ -685,6 +736,7 @@ function render(stats) {
 	);
 	out.push("");
 	out.push(queueLine);
+	out.push(learnLine);
 	out.push(stats.local_work_path.summary);
 	return out.join("\n");
 }
