@@ -375,6 +375,9 @@ describe("evidenceMarkdown: a stopped command is listed, never a gate signal", (
 	test("no kill: the killed section says None, and stays after the aborts", () => {
 		const md = render();
 		assert.match(md, /## Commands killed with no output\n\nNone\./);
+		// The blank line the heading is pushed behind: without it the section lands in the
+		// `None.` of the aborts above and the heading is no longer a heading.
+		assert.match(md, /None\.\n\n## Commands killed with no output/, "the heading follows the aborts' None\. after a blank line");
 		assert.ok(
 			md.indexOf("## Commands the person aborted") < md.indexOf("## Commands killed with no output"),
 			"the killed section sits under the aborts, above /suggest",
@@ -385,15 +388,44 @@ describe("evidenceMarkdown: a stopped command is listed, never a gate signal", (
 		const sample = "(no output) | Command exited with code 143";
 		const md = render({ kills: abortsOf({ [sample]: 4 }) });
 		const cell = "(no output) \\| Command exited with code 143";
+		// `lines.push("", heading, "")` then the table header: without the empty elements the
+		// section collides with the `None.` above it and the heading stops being a heading.
+		assert.ok(
+			md.includes(
+				"## Commands killed with no output\n\n| signature | tool | count | what it said (redacted) |\n| --- | --- | --- | --- |",
+			),
+			"the killed section is a table of its own, under its own heading",
+		);
 		assert.ok(
 			md.includes(`| \`${shortSignature(signatureOf("bash", sample))}\` | bash | 4 | ${cell} |`),
 			"the count the gate ignored is still readable, and a pipe stays in the cell",
 		);
+		// The empty element in `lines.push("", sentence)` is the blank line under the table.
 		assert.ok(
-			md.includes("`Command exited with code 143` (SIGTERM) or `137` (SIGKILL) with `(no output)`"),
-			"the sentence names both signals",
+			md.includes(
+				`| bash | 4 | ${cell} |\n\n\`Command exited with code 143\` (SIGTERM) or \`137\` (SIGKILL) with \`(no output)\``,
+			),
+			"the sentence names both signals, under a blank line",
 		);
 		assert.match(md, /## Failed tool calls since the last compaction\n\nNone\./, "a kill is not a failed tool call");
+	});
+
+	test("a newline in a killed sample is flattened, never dropped", () => {
+		// One row is one line: a sample the shell tool wrapped arrives with a newline in it,
+		// and a table cell that swallows the break glues two words into one.
+		const sample = "(no output) Command exited with code 137\nand waiting";
+		const md = render({ kills: abortsOf({ [sample]: 1 }) });
+		assert.ok(
+			md.includes("| (no output) Command exited with code 137 and waiting |"),
+			"the break becomes a space, so the two words stay two words",
+		);
+	});
+
+	test("the loudest kill comes first, like the aborts above it", () => {
+		// Inserted quiet-first on purpose: the sort, its comparator and its subtraction each
+		// survive a test whose two counts happen to sit in the order the table prints them.
+		const md = render({ kills: abortsOf({ "(no output) quiet": 2, "(no output) loud": 7 }) });
+		assert.ok(md.indexOf("(no output) loud") < md.indexOf("(no output) quiet"), "sorted by count, not by insertion");
 	});
 
 	test("an abort is never in the failed-tool table it sits under", () => {
