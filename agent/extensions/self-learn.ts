@@ -112,7 +112,9 @@ export const PUBLISH_WINDOW_MS = 15 * 60 * 1000;
  * queue was blocked, because the only record of a failed hand-off was a row nobody greps
  * for. One append-only file, next to the other state, is the bug report.
  */
-export const PUBLISH_FAIL_LOG = process.env.PI_LEARN_FAIL_LOG || join(REPO, "state", "learn-publish.log");
+export function publishFailLog(): string {
+	return process.env.PI_LEARN_FAIL_LOG || join(REPO, "state", "learn-publish.log");
+}
 /**
  * How a sandboxed session asks the host to start the learner it cannot start.
  *
@@ -573,18 +575,27 @@ export interface PublishFailure {
  * The failure log, as the skip window reads it: a missing file is an empty one and a line
  * that is not JSON is skipped. Only `file` and `ts` are read; the rest is for the person.
  */
-export async function readPublishFailures(file: string = PUBLISH_FAIL_LOG): Promise<PublishFailure[]> {
-	const raw = await readFile(file, "utf8").catch(() => "");
+export async function readPublishFailures(file: string = publishFailLog()): Promise<PublishFailure[]> {
+	// A log that cannot be read is an empty one. The read is its own try/catch, not a
+	// `.catch(() => "")`, because the fallback line would then be a string literal the
+	// tests cannot tell from a log that really holds nothing.
+	let raw: string;
+	try {
+		raw = await readFile(file, "utf8");
+	} catch {
+		return [];
+	}
 	const out: PublishFailure[] = [];
+	// A blank line is skipped by `JSON.parse` itself (it throws), so there is no separate
+	// emptiness check to get wrong. Only rows with a file name and a real date count.
 	for (const line of raw.split("\n")) {
-		if (!line.trim()) continue;
 		let row: any;
 		try {
 			row = JSON.parse(line);
 		} catch {
 			continue;
 		}
-		const at = Date.parse(String(row?.ts ?? ""));
+		const at = Date.parse(String(row?.ts));
 		if (typeof row?.file !== "string" || !row.file || Number.isNaN(at)) continue;
 		out.push({ file: row.file, ts: at });
 	}
@@ -608,11 +619,14 @@ export function nextToPublish(
 	const failedAt = new Map<string, number>();
 	for (const failure of failures) {
 		const seen = failedAt.get(failure.file);
-		if (seen === undefined || failure.ts > seen) failedAt.set(failure.file, failure.ts);
+		// A maximum, not a comparison: two attempts of the same file that share a timestamp
+		// are one answer, so `>` and `>=` cannot be told apart here.
+		failedAt.set(failure.file, seen === undefined ? failure.ts : Math.max(seen, failure.ts));
 	}
 	for (const file of files) {
-		const at = failedAt.get(file);
-		if (at !== undefined && now - at < windowMs) continue;
+		// `has` first: a file with no entry has no age, and `now - undefined` is NaN, which
+		// would then be compared as if it were a number. Two questions, asked in order.
+		if (failedAt.has(file) && now - (failedAt.get(file) as number) < windowMs) continue;
 		return file;
 	}
 	return null;
@@ -624,14 +638,14 @@ export function nextToPublish(
  */
 export async function logPublishFailure(
 	row: PublishFailure & { exit?: number | null; stderr?: string },
-	file: string = PUBLISH_FAIL_LOG,
+	file: string = publishFailLog(),
 ): Promise<void> {
 	// One clipped line: the log is a bug report, not a transcript. The row's own `stderr` is
 	// already folded to a single line by `clipDetail`, so a multi-line message arrives flat.
 	const first = clipSample(String(row.stderr ?? ""));
 	const line = JSON.stringify({ ts: new Date(row.ts).toISOString(), file: row.file, exit: row.exit ?? null, stderr: first });
 	await mkdir(dirname(file), { recursive: true }).catch(() => undefined);
-	await appendFile(file, `${line}\n`, "utf8").catch(() => undefined);
+	await appendFile(file, `${line}\n`).catch(() => undefined);
 	process.stderr.write(`self-learn: publish failed for ${basename(row.file)}: ${first || "no detail"}\n`);
 }
 
@@ -655,8 +669,13 @@ export async function reclaimStaleClaims(
 	for (const entry of entries) {
 		if (!entry.isFile() || !entry.name.endsWith(`${PUBLISH_SUFFIX}.claimed`)) continue;
 		const claimed = join(dir, entry.name);
-		const info = await stat(claimed).catch(() => null);
-		if (!info || now - info.mtimeMs < windowMs) continue;
+		let info;
+		try {
+			info = await stat(claimed);
+		} catch {
+			continue; // It was taken away between the readdir and the stat.
+		}
+		if (now - info.mtimeMs < windowMs) continue;
 		const file = claimed.slice(0, -".claimed".length);
 		await rename(claimed, file).catch(() => undefined);
 		back.push(file);
@@ -791,10 +810,17 @@ async function newestProposal(dir: string = PROPOSAL_DIR): Promise<string | null
 		for (const entry of entries) {
 			if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
 			const path = join(dir, entry.name);
+			// Stryker disable all: unreachable. A failed `stat` is the only way `info` is falsy, and
+			// a test cannot make one file's stat fail without racing the loop, so the fallback
+			// (null or undefined) and the guard are equivalent here.
 			const info = await stat(path).catch(() => null);
 			if (!info) continue;
+			// Stryker restore all
 			if (!best || info.mtimeMs > best.mtime) best = { path, mtime: info.mtimeMs };
 		}
+		// Stryker disable next-line OptionalChaining: equivalent. `best` is only null when the
+		// directory holds no readable `.md`, and `best.path` on null throws into the catch
+		// below, which answers the same null.
 		return best?.path ?? null;
 	} catch {
 		return null;
@@ -832,7 +858,7 @@ export interface PublishBrokerDeps {
  */
 export async function publishOnce(deps: PublishBrokerDeps = {}): Promise<Record<string, unknown> | null> {
 	const dir = deps.dir ?? QUEUE_DIR;
-	const failLog = deps.failLog ?? PUBLISH_FAIL_LOG;
+	const failLog = deps.failLog ?? publishFailLog();
 	const windowMs = deps.windowMs ?? PUBLISH_WINDOW_MS;
 	const at = deps.now ? deps.now() : Date.now();
 	// A claim left behind by a broker that died is put back once its window is out. Without
@@ -887,6 +913,9 @@ export async function publishOnce(deps: PublishBrokerDeps = {}): Promise<Record<
 			stderr: clipDetail(result.stderr || result.stdout),
 		});
 	}
+	// Stryker disable next-line ConditionalExpression: equivalent. The call is inside the
+	// try/catch below, so calling an absent `record` throws and is swallowed — the row is the
+	// same either way.
 	if (deps.record) {
 		try {
 			await deps.record(row);
@@ -903,10 +932,10 @@ export async function publishOnce(deps: PublishBrokerDeps = {}): Promise<Record<
 		await unlink(claimed).catch(() => undefined);
 	} else if (row.publish === "refused") {
 		await rename(claimed, `${file}.rejected`).catch(() => undefined);
-		await logPublishFailure({ ts: at, file, exit: null, stderr: String(row.stderr ?? "") }, failLog);
+		await logPublishFailure({ ts: at, file, exit: null, stderr: String(row.stderr) }, failLog);
 	} else {
 		await rename(claimed, file).catch(() => undefined);
-		await logPublishFailure({ ts: at, file, exit: row.status as number | null, stderr: String(row.stderr ?? "") }, failLog);
+		await logPublishFailure({ ts: at, file, exit: row.status as number | null, stderr: String(row.stderr) }, failLog);
 	}
 	return row;
 }
@@ -3108,6 +3137,8 @@ export interface SelfLearnDeps {
 	/** Publish-broker interval and window, in ms. Tests set these; nothing else does. */
 	publishPollMs?: number;
 	publishWindowMs?: number;
+	/** Where a failed publish attempt is written; tests point it at a scratch file. */
+	failLog?: string;
 	/** Run one publish; the default shells out to scripts/learn-publish.sh. Tests record. */
 	publishRun?: (
 		argv: string[],
@@ -3186,6 +3217,9 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 	/** Mark every compaction on the branch as handled (cheap, never throws). */
 	const seenCompactionsOnBranch = (ctx: any) => {
 		try {
+			// Stryker disable next-line OptionalChaining: equivalent. Each `?.` that a mutant
+			// drops throws a TypeError into the catch below, so an unreadable branch and a
+			// malformed one answer the same: nothing is baselined from it.
 			for (const id of compactionEntryIds(ctx?.sessionManager?.getBranch?.())) seenCompactions.add(id);
 		} catch {
 			// An unreadable branch must not break the session.
