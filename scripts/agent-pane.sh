@@ -249,20 +249,32 @@ cmd_spawn() {
 	fi
 	[ -n "$terminal" ] || die "could not read terminal from: $out"
 
-	# Wait for pi's banner before sending; a send to a booting agent can be dropped.
+	# Wait for pi to be in the terminal before sending; a send to a booting agent can
+	# be dropped. Two signals, because the screen one is not enough: `hc read` used to
+	# show `escape interrupt  /commands`, and pi 1.7.0 prints neither string anywhere in
+	# its bundle — so a screen-only check kills a healthy pi after 40 s. Learners died to
+	# exactly that (`pi did not start in t1sf: [Context]`, three runs on 2026-12-03).
+	# `hc ls` names the agent a terminal is running, which is pi's own report that it is
+	# up, and it lists a tab as soon as pi is in it.
 	# A space whose pi never starts is not a worker: it is closed and reported here,
 	# because the alternative is an empty tab the person has to find and end by hand.
-	local i ready=0 seen="" why tries pause
+	local i ready=0 seen="" why tries pause agent_line
 	tries=${PI_PANE_BANNER_TRIES:-40}
 	pause=${PI_PANE_BANNER_PAUSE:-1}
 	for i in $(seq 1 "$tries"); do
 		seen=$(hc read "$terminal" 2>&1 || true)
 		if printf '%s' "$seen" | grep -q "escape interrupt\|/[Cc]ommands"; then ready=1; break; fi
+		agent_line=$(hc ls 2>/dev/null | grep -o "{[^{}]*\"address\":\"$terminal\"[^{}]*}" || true)
+		if printf '%s' "$agent_line" | grep -q '"agent":"pi"'; then ready=1; break; fi
 		[ "$pause" = 0 ] || sleep "$pause"
 	done
 	if [ "$ready" != 1 ]; then
 		why=$(printf '%s\n' "$seen" | grep -m1 -i 'error' || true)
-		[ -n "$why" ] || why=$(printf '%s\n' "$seen" | grep -m1 -v '^[[:space:]]*$' || true)
+		# No error line: the last lines, not the first. A TUI's first line is its own
+		# decoration — `[Context]` was line one of every died learner and says nothing —
+		# while the reason it is not up is the last thing it said.
+		[ -n "$why" ] || why=$(printf '%s\n' "$seen" | grep -v '^[[:space:]]*$' | tail -3)
+		why=${why//$'\n'/ | }
 		[ -n "$why" ] || why="no output from $terminal"
 		why=$(printf '%s' "$why" | cut -c1-300)
 		if [ -n "$tab" ]; then

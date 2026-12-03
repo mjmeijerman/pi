@@ -79,7 +79,20 @@ let caseId = 0;
  * A stub host: `herdr-app` and `hc` record their argv, and `herdr-app` answers
  * space.new with the JSON the real app prints. `spaceNew` decides how it answers.
  */
-function fixture({ spaceNew = "ok", spaceClose = "ok", hc = true, herdrApp = true, banner = true, status = "ok", select = "ok" } = {}) {
+function fixture({
+	spaceNew = "ok",
+	spaceClose = "ok",
+	hc = true,
+	herdrApp = true,
+	banner = true,
+	// What `hc ls` answers: a terminal pi is running in, a terminal it is not, or the
+	// stub's default. The readiness loop reads it, so it has to be answerable here.
+	lsAgent = null,
+	// A screen with no banner and no word "error" in it, for the fallback message.
+	readText = null,
+	status = "ok",
+	select = "ok",
+} = {}) {
 	const dir = join(tmp, `case-${++caseId}`);
 	const bin = join(dir, "bin");
 	const work = join(dir, "work");
@@ -133,13 +146,20 @@ fi
 		const stub = join(bin, "hc");
 		const bannerStub = banner
 			? "printf 'escape interrupt   /commands\\n'"
-			: `printf '%s\\n' "${BANNERLESS}" >&2; exit 1`;
+			: readText
+				? `printf '%s\\n' '${readText}'`
+				: `printf '%s\\n' "${BANNERLESS}" >&2; exit 1`;
+		const lsStub =
+			lsAgent === null
+				? `printf '{"terminals":[]}\\n'`
+				: `printf '{"terminals":[{"address":"t14z","agent":"${lsAgent}","state":"live"}]}\\n'`;
 		writeFileSync(
 			stub,
 			`#!/usr/bin/env bash
 printf '{"bin":"hc","argv":%s}\\n' "$(node -e 'process.stdout.write(JSON.stringify(process.argv.slice(1)))' "$@")" >> "${record}"
 case "$1" in
 	read) ${bannerStub} ;;
+	ls) ${lsStub} ;;
 	send|kill|rm) printf '{}\\n' ;;
 	*) printf '{"address":"t14z"}\\n' ;;
 esac
@@ -426,6 +446,45 @@ test("a space whose pi never starts is closed, and the spawn fails", () => {
 	assert.ok(calls.some((call) => call.bin === "hc" && call.argv[0] === "kill"), "and the terminal goes with it");
 	const state = existsSync(f.state) ? JSON.parse(readFileSync(f.state, "utf8")) : {};
 	assert.equal(state["learn-1200"], undefined, "no state entry for a worker that never started");
+});
+
+test("pi that paints no banner is still a worker once hc ls says pi is in the terminal", () => {
+	// The readiness loop used to require a string pi 1.7.0 does not print anywhere in
+	// its bundle, so a healthy pi was killed after 40 s and the failure named whatever
+	// decoration sat on line one — `[Context]`, three learners on 2026-12-03.
+	const f = fixture({ banner: false, lsAgent: "pi" });
+	const r = f.run(["spawn", "learn-1200", f.spec, "--cwd", f.work, "--visible", "--sandbox"], {
+		PI_PANE_BANNER_TRIES: "2",
+		PI_PANE_BANNER_PAUSE: "0",
+	});
+	assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+	const calls = f.calls();
+	const sent = calls.find((call) => call.bin === "hc" && call.argv[0] === "send");
+	assert.ok(sent, "the task reaches a pi that is up without any banner");
+	assert.equal(sent.argv[2], `Read ${f.spec} and do it`, "with the spec, not a placeholder");
+	assert.ok(
+		!calls.some((call) => call.bin === "hc" && call.argv[0] === "kill"),
+		"and the terminal is not killed on the way",
+	);
+});
+
+test("a terminal whose pi never starts is reported by its last lines, not its first", () => {
+	const f = fixture({
+		banner: false,
+		lsAgent: "zsh",
+		readText: "[Context]\nloading AGENTS.md\nbooting the session\nwaiting for the model\nstill waiting for a prompt",
+	});
+	const r = f.run(["spawn", "learn-1200", f.spec, "--cwd", f.work, "--visible", "--sandbox"], {
+		PI_PANE_BANNER_TRIES: "1",
+		PI_PANE_BANNER_PAUSE: "0",
+	});
+	assert.notEqual(r.status, 0, "a terminal with a shell in it is not a worker");
+	assert.doesNotMatch(r.stderr, /\[Context\]/, "the decoration on line one is not the reason");
+	assert.match(
+		r.stderr,
+		/waiting for the model \| still waiting for a prompt/,
+		"the tail of the screen, joined onto one line, is the reason",
+	);
 });
 
 test("the fixture PATH cannot reach the real herdr on this host", () => {
