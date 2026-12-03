@@ -125,6 +125,9 @@ const {
 	PUBLISH_TIMEOUT_MS,
 	PUBLISH_WINDOW_MS,
 	PUBLISH_POLL_MS,
+	PUBLISH_MAX_FAILURES,
+	quarantineRequest,
+	publishFailureCounts,
 	runOnce,
 	abortedByPerson,
 	killedWithoutOutput,
@@ -2060,7 +2063,9 @@ describe("wiring", () => {
 			"Concrete values for this run:",
 			"3. Ask the host to publish it — one JSON object, one line, exactly these fields:",
 			"```json",
-			"   Write that file and stop there. The broker picks it up exactly once and runs",
+			"   `cwd` is the checkout that holds your branch, and the broker publishes there — without",
+			"   it the host looks in `~/.pi`, which never holds a project learner's branch. Write that",
+			"   file and stop there. The broker picks it up exactly once and runs",
 			"   `learn-publish.sh` on the host, which writes the PR body, gate-checks it, and",
 			"   starts the agent space that pushes and opens the pull request. One `publish`",
 			"   row lands in `agent/proposals/runs.jsonl`: `published`, `failed` (gh answered,",
@@ -2078,7 +2083,10 @@ describe("wiring", () => {
 		assert.match(body, /- proposal: .+\.md\n/);
 		assert.match(body, /- queue file to write: .+\.publish\.json\n\n1\. Cut a worktree: /);
 		assert.match(body, /2\. Apply your diff there, run the checks it names, commit on that branch\.\n/);
-		assert.match(body, /exactly these fields:\n\n```json\n.+\n```\n\n   Write that file/);
+		assert.match(
+			body,
+			/exactly these fields:\n\n```json\n.+\n```\n\n   `cwd` is the checkout that holds your branch[^]*?\n   file and stop there/,
+		);
 		// The last step a learner reads is not "close your own space": a sandboxed learner
 		// cannot, and the host closes the tab the host made (self-learn.ts`finishOutcome`).
 		assert.match(body, /the row is on the host\.\n4\. Close nothing\. The host closes your tab when the run ends/);
@@ -2095,10 +2103,18 @@ describe("wiring", () => {
 		}
 		const example = body.match(/```json\n(.+)\n```/);
 		assert.ok(example, "the example request is fenced in the queue file");
+		const parsedExample = parsePublishRequest(example[1]);
 		assert.equal(
-			parsePublishRequest(example[1]).ok,
+			parsedExample.ok,
 			true,
 			"and the example a learner copies is a request the broker accepts",
+		);
+		// The field the broker needs to find a project learner's branch at all: an example
+		// without it is an example that publishes into `~/.pi` and fails forever.
+		assert.equal(
+			parsedExample.ok ? parsedExample.request.cwd : null,
+			SPACE.project,
+			"and it names the checkout the branch lives in",
 		);
 
 		// The prompt file itself, not only the generated queue file.
@@ -4512,6 +4528,109 @@ describe("the publish broker", () => {
 			Date.now() - started >= PUBLISH_POLL_MS,
 			`the beat is ${PUBLISH_POLL_MS}ms, and this wait lasted ${Date.now() - started}ms of the broker's own clock`,
 		);
+	});
+});
+
+describe("the project a publish belongs to", () => {
+	// The defect this answers, measured on this checkout: `state/learn-publish.log` grew one
+	// identical line per session for `learn-12-47-p` — "no branch learn/learn-12-47-p in
+	// /home/mark/.pi" at 12:48, 13:07, 13:23 and 15:14. The learning was about a project
+	// (compose targets that exec into a container that is not up), its branch was cut in that
+	// project, and the broker looked for it in the workspace, where it can never be.
+	test("a request naming its checkout is published there, not in the workspace", async () => {
+		const f = await publishFixture();
+		const project = join(scratch, "project-checkout");
+		await mkdir(project, { recursive: true });
+		await f.write(`learn-1200${PUBLISH_SUFFIX}`, request({ proposal: f.proposal, cwd: project }));
+		const row = await publishOnce(f.deps);
+		assert.deepEqual(
+			f.calls[0].argv.slice(1),
+			["learn-1200", "--proposal", f.proposal, "--repo", project],
+			"the branch is in the project, so the script is sent to the project",
+		);
+		assert.equal(row?.repo, project, "and the row says which checkout was searched");
+	});
+
+	test("a request with no cwd is an old one: the workspace, said once, not once a session", async () => {
+		const f = await publishFixture();
+		f.answers(1, "learn-publish: FAIL — still unpublished");
+		await f.write(`learn-1200${PUBLISH_SUFFIX}`, request({ proposal: f.proposal }));
+		const said: string[] = [];
+		const original = process.stderr.write;
+		// eslint-disable-next-line no-underscore-dangle
+		(process.stderr as unknown as { write: (chunk: string) => boolean }).write = (chunk: string) => {
+			said.push(String(chunk));
+			return true;
+		};
+		try {
+			// `windowMs: 0` is the second session: the file failed a moment ago and is retried now.
+			await publishOnce({ ...f.deps, windowMs: 0 });
+			await publishOnce({ ...f.deps, windowMs: 0 });
+		} finally {
+			(process.stderr as unknown as { write: typeof original }).write = original;
+		}
+		assert.deepEqual(
+			f.calls[0].argv.slice(1),
+			["learn-1200", "--proposal", f.proposal, "--repo", REPO],
+			"a request written before the field existed still publishes where it always did",
+		);
+		assert.equal(f.calls.length, 2, "it was tried twice");
+		assert.equal(
+			said.filter((line) => line.includes("names no cwd")).length,
+			1,
+			"the fallback is a fact about the file, said once, not a line per session",
+		);
+	});
+
+	test("a cwd that is not absolute is refused, and the refusal quotes what was written", () => {
+		const parsed = parsePublishRequest(JSON.stringify(request({ cwd: "projects/app" })));
+		assert.equal(parsed.ok, false);
+		if (!parsed.ok) assert.match(parsed.why, /cwd is not an absolute path: "projects\/app"/);
+		const blank = parsePublishRequest(JSON.stringify(request({ cwd: "   " })));
+		assert.equal(blank.ok, true, "a blank field is no field: it is an old request, not a broken one");
+		if (blank.ok) assert.equal(blank.request.cwd, undefined);
+	});
+
+	test("the quota is three, and a request that spent it is quarantined with its last words", async () => {
+		const f = await publishFixture();
+		f.answers(1, "learn-publish: no branch learn/learn-1200 in " + REPO + " — nothing to publish");
+		const name = `learn-1200${PUBLISH_SUFFIX}`;
+		await f.write(name, request({ proposal: f.proposal }));
+		const failedDir = join(f.dir, "failed");
+		for (let attempt = 1; attempt < PUBLISH_MAX_FAILURES; attempt += 1) {
+			await publishOnce({ ...f.deps, windowMs: 0 });
+			assert.ok(
+				(await publishQueue(f.dir)).includes(join(f.dir, name)),
+				`attempt ${attempt} of ${PUBLISH_MAX_FAILURES} is still a retry, not a verdict`,
+			);
+			assert.equal(existsSync(failedDir), false, "nothing is quarantined before the budget is spent");
+		}
+		const last = await publishOnce({ ...f.deps, windowMs: 0 });
+		assert.equal(last?.publish, "failed");
+		assert.deepEqual(await publishQueue(f.dir), [], "the queue's head is not held by a ghost");
+		const parked = join(failedDir, name);
+		assert.ok(existsSync(parked), `the request is kept, not deleted: ${parked}`);
+		const words = await readFile(`${parked}.failed.log`, "utf8");
+		assert.match(words, /no branch learn\/learn-1200/, "and so are the words that say why it never could");
+		// One line saying where it went and why: a quarantine nobody can find is the silence
+		// this whole file exists to end.
+		const lines = (await readFile(f.failLog, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+		const moved = lines.filter((line) => line.moved_to === parked);
+		assert.equal(moved.length, 1, "one log line names the move");
+		assert.match(String(moved[0].stderr), /quarantined after 3 failed attempts/);
+		assert.equal(await publishOnce({ ...f.deps, windowMs: 0 }), null, "a fourth session does not retry it");
+	});
+
+	test("two failures are still a retry, and the counts are per file", () => {
+		const a = "/q/a.publish.json";
+		const b = "/q/b.publish.json";
+		const counts = publishFailureCounts([
+			{ file: a, ts: 1 },
+			{ file: a, ts: 2 },
+			{ file: b, ts: 3 },
+		]);
+		assert.equal(counts.get(a), 2);
+		assert.equal(counts.get(b), 1, "one file's attempts are not another's");
 	});
 });
 

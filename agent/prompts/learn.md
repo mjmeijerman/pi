@@ -122,9 +122,13 @@ do not guess.
    `~/.pi/agent/proposals/queue/<slug>.publish.json`:
 
    ```json
-   {"slug":"<slug>","branch":"learn/<slug>","reason":"<one line: what the branch fixes>","proposal":"<proposal path from the queue file>"}
+   {"slug":"<slug>","branch":"learn/<slug>","reason":"<one line: what the branch fixes>","cwd":"<the checkout holding your branch>","proposal":"<proposal path from the queue file>"}
    ```
 
+   `cwd` is the project the branch lives in — the directory you cut the worktree
+   from. The broker runs `learn-publish.sh --repo <cwd>`, because that is where the
+   branch is; a request that names no `cwd` is published in `~/.pi`, which is only
+   right for a harness learner.
    The broker picks it up exactly once (the rename is the claim), runs
    `learn-publish.sh` for it on the host — which reads the review tier from your
    proposal, writes the PR body, gate-checks it, and starts the agent space
