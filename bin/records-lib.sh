@@ -62,36 +62,76 @@ records_age() {
 	printf '%s' "$((now - mtime))"
 }
 
+# records_owner <dir> — the stamp the writer that made <dir> wrote inside it, or empty when the
+# directory has no owner file yet (a writer between `mkdir` and its stamp write).
+records_owner() { cat "${1:?records_owner needs a directory}/owner" 2>/dev/null; }
+
 # records_lock <file> — take `<file>.lock` with flock where flock is on PATH (Linux, CI), else the
-# atomic `mkdir <file>.lock.d` retry loop (macOS, git-bash). A lock older than
-# RECORDS_STALE_SECONDS is broken with one warning line naming the file and the age.
+# atomic `mkdir <file>.lock.d` retry loop (macOS, git-bash).
+#
+# The mkdir path is identity-checked, and it has to be. `mkdir` alone says only that *somebody*
+# made the directory; when a lock is broken or released it says nothing about *whose* directory is
+# there, and those two gaps are how a write that reported success was lost:
+#
+#   - breaking a stale lock with `rm -rf $dir` removes whatever directory is at that path, so a
+#     writer that mkdir'd between the age check and the `rm` loses its live lock and a second
+#     writer walks in beside it;
+#   - `records_unlock`'s bare `rmdir` removes whatever directory is there too, so a writer whose
+#     lock was broken on its way out deletes the next writer's lock and a third walks in.
+#
+# So the writer stamps the directory it made (`$dir/owner`, its pid and two random words), and
+# every later decision reads that stamp back:
+#
+#   - an unlock removes the owner file and the directory only while the stamp is still its own;
+#   - a break happens only past RECORDS_STALE_SECONDS, only with the stamp unchanged across two
+#     reads taken inside a one-breaker-at-a-time guard (`$dir.break`), and it drops the *claim*
+#     (`$dir/owner`) and then the directory with `rmdir` instead of `rm -rf`-ing the path, so a
+#     directory someone re-created in that window is left alone rather than deleted.
+#
+# The contract is unchanged: a lock taken here is held by one writer, and a writer that cannot take
+# it returns non-zero and names the lock on stderr.
 records_lock() {
 	local file=${1:?records_lock needs a file} lock=$1.lock dir=$1.lock.d age broken=0 waited=0
+	local token
 	if command -v flock >/dev/null 2>&1; then
 		eval "exec 9>>\"\$lock\"" || return 1
 		if flock -w "$RECORDS_LOCK_WAIT" 9; then
 			RECORDS_LOCK_KIND="flock"
+			RECORDS_LOCK_TOKEN=""
 			return 0
 		fi
 		exec 9>&-
 		printf 'records: %s stayed locked for %ss, so nothing was written\n' "$lock" "$RECORDS_LOCK_WAIT" >&2
 		return 1
 	fi
+	token="$$.${RANDOM:-$SECONDS}.${RANDOM:-$broken}"
 	while :; do
 		if mkdir "$dir" 2>/dev/null; then
-			RECORDS_LOCK_KIND="mkdir"
-			return 0
-		fi
-		age=$(records_age "$dir")
-		if [ "${age:-0}" -ge "$RECORDS_STALE_SECONDS" ]; then
-			broken=$((broken + 1))
-			if [ "$broken" -gt 3 ]; then
-				printf 'records: %s was stale three times running, so nothing was written\n' "$dir" >&2
-				return 1
+			if printf '%s\n' "$token" >"$dir/owner" 2>/dev/null && [ "$(records_owner "$dir")" = "$token" ]; then
+				RECORDS_LOCK_KIND="mkdir"
+				RECORDS_LOCK_TOKEN="$token"
+				return 0
 			fi
-			printf 'records: warning: breaking the stale lock %s (%ss old) on %s\n' "$dir" "$age" "$file" >&2
-			rm -rf "$dir"
-			continue
+			# Our directory went away under the stamp write. Only a directory that still carries our
+			# own stamp may be cleaned up here.
+			if [ "$(records_owner "$dir")" = "$token" ]; then
+				rm -f "$dir/owner" 2>/dev/null
+				rmdir "$dir" 2>/dev/null
+			fi
+		else
+			age=$(records_age "$dir")
+			# Only an age past the stale threshold breaks a lock: an empty stamp is a writer between
+			# `mkdir` and its stamp write, and a live stamp is a writer inside. Both wait.
+			if [ "${age:-0}" -ge "$RECORDS_STALE_SECONDS" ]; then
+				broken=$((broken + 1))
+				if [ "$broken" -gt 3 ]; then
+					printf 'records: %s was stale three times running, so nothing was written\n' "$dir" >&2
+					return 1
+				fi
+				records_break "$dir" "$file"
+				sleep 0.05
+				continue
+			fi
 		fi
 		waited=$((waited + 1))
 		if [ "$waited" -gt $((RECORDS_LOCK_WAIT * 10)) ]; then
@@ -102,17 +142,67 @@ records_lock() {
 	done
 }
 
+# records_break <dir> <file> — take a lock that cannot still be held away, once.
+#
+# Three rules keep the writers it wakes from becoming two inside at the same time:
+#
+#   - only an age past RECORDS_STALE_SECONDS breaks anything. A directory with no owner stamp yet is
+#     a writer between `mkdir` and its stamp write, not a corpse: breaking on "no live owner" here
+#     broke live locks a millisecond old;
+#   - one breaker at a time (`mkdir $dir.break`), and the stamp is read twice inside that guard. An
+#     owner that re-stamped in between is a writer making progress, and the break is dropped;
+#   - the claim is dropped and the *directory* removed, not the path `rm -rf`'d. `rmdir` fails when
+#     anything else is in there, and that is the answer: a directory somebody re-created a
+#     millisecond before is left alone instead of deleted under its new owner.
+records_break() {
+	local dir=${1:?records_break needs a directory} file=${2:-} guard=$1.break stamp1 stamp2 age2
+	if ! mkdir "$guard" 2>/dev/null; then
+		# One breaker at a time. A guard left behind by a killed breaker is not worth waiting for:
+		# a break is milliseconds of `rm`, so one older than the stale threshold is a corpse.
+		if [ "$(records_age "$guard")" -ge "$RECORDS_STALE_SECONDS" ]; then
+			rm -rf "$guard"
+		fi
+		sleep 0.05
+		return 0
+	fi
+	age2=$(records_age "$dir")
+	stamp1=$(records_owner "$dir")
+	if [ -d "$dir" ] && [ "${age2:-0}" -ge "$RECORDS_STALE_SECONDS" ]; then
+		sleep 0.05
+		stamp2=$(records_owner "$dir")
+		if [ "$stamp1" = "$stamp2" ] && [ -d "$dir" ]; then
+			printf 'records: warning: breaking the stale lock %s (%ss old) on %s\n' "$dir" "$age2" "$file" >&2
+			rm -f "$dir/owner" 2>/dev/null
+			rmdir "$dir" 2>/dev/null
+		fi
+	fi
+	rmdir "$guard" 2>/dev/null
+	return 0
+}
+
 # records_unlock <file> — release exactly what records_lock took, and only then.
 records_unlock() {
-	local file=${1:?records_unlock needs a file}
+	local file=${1:?records_unlock needs a file} dir=$1.lock.d
 	case ${RECORDS_LOCK_KIND:-} in
 	flock)
 		flock -u 9 2>/dev/null
 		exec 9>&-
 		;;
-	mkdir) rmdir "$file.lock.d" 2>/dev/null ;;
+	mkdir)
+		# The directory at that path may no longer be the one this writer made: a breaker moved it
+		# aside and another writer made its own there. Removing it here is how the *next* writer's
+		# lock was lost, so the stamp decides, and a stamp that is not ours (or no stamp at all,
+		# which is also not ours) leaves the directory exactly as it is.
+		if [ -n "${RECORDS_LOCK_TOKEN:-}" ] && [ "$(records_owner "$dir")" = "$RECORDS_LOCK_TOKEN" ]; then
+			rm -f "$dir/owner" 2>/dev/null
+			rmdir "$dir" 2>/dev/null
+		elif [ -d "$dir" ]; then
+			printf 'records: warning: %s is not ours any more, so it was left alone\n' "$dir" >&2
+		fi
+		;;
 	esac
 	RECORDS_LOCK_KIND=""
+	RECORDS_LOCK_TOKEN=""
 	return 0
 }
 

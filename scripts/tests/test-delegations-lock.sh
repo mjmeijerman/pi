@@ -18,8 +18,14 @@
 #   3. a stale lock: a 40 s old lock directory is broken by records_lock, with one warning line,
 #      and the write then succeeds;
 #   4. the same eight again with flock hidden from PATH, so the mkdir path is what runs;
-#   5. two real `bin/delegate` invocations, started together against a stub space: the spawn's new
+#   5. a lock broken by a stale-breaker while its owner is still alive: the owner's unlock must not
+#      hand the next writer the breaker's lock, so two writers are never inside at once;
+#   6. an unlock whose lock directory was taken by someone else leaves that directory alone;
+#   7. two real `bin/delegate` invocations, started together against a stub space: the spawn's new
 #      entry and the close's deletion both land, so neither erases the other.
+#
+# Cases 5 and 6 are the mkdir path's two silent losses, and they are deterministic where case 4 is
+# a race: both are red on the `rm -rf`/bare-`rmdir` code and green once the lock is identity-checked.
 set -uo pipefail
 # Not a worker's suite: `delegate spawn` and `delegate wait --forever` are refused for a worker
 # (its own `AGENT_SLUG`), and this suite is the boss's side of both. Pinned here, beside $HOME and
@@ -252,7 +258,133 @@ else
 fi
 if [ -e "$FILE.lock.d" ]; then fail 'the mkdir lock was left behind'; else pass 'the mkdir lock was removed'; fi
 
-# --- 5. two real delegate invocations against one stub space ---------------------------------
+# --- 5. a stale lock broken under a live owner, then the owner's unlock ----------------------
+# The sequence the old code lost a write with, made to happen in order instead of by luck:
+#
+#   A holds the lock, A's critical section runs long enough for the directory to look stale (aged
+#   here rather than waited for), B breaks it and takes the lock. A then unlocks. A's unlock must
+#   leave B's directory alone: if it removes it, C walks in beside B and both write.
+new_case 'a lock broken under a live owner, then that owner unlocks'
+FILE="$WORK/broken.json"
+seed_record "$FILE"
+MARK="$WORK/broken.mark"
+RELEASE_A="$WORK/broken.release-a"
+RELEASE_B="$WORK/broken.release-b"
+: >"$MARK"
+rm -f "$RELEASE_A" "$RELEASE_B"
+# A: takes the lock, ages its own directory past the stale threshold, holds until released.
+PATH="$SHIM" bash -c '
+	. "$1"
+	records_lock "$2" || exit 1
+	# The critical section is milliseconds in practice; "A is still in it 40 s later" is what the
+	# age has to say for the break under a live owner to be the interesting case at all.
+	node -e "const fs=require(\"fs\");const t=new Date(Date.now()-40000);fs.utimesSync(process.argv[1],t,t)" "$2.lock.d"
+	printf "A-holding\n" >>"$3"
+	while [ ! -e "$4" ]; do sleep 0.05; done
+	records_unlock "$2"
+' _ "$LIB" "$FILE" "$MARK" "$RELEASE_A" 2>"$WORK/broken.a.err" &
+A_PID=$!
+for _ in $(seq 1 200); do grep -q 'A-holding' "$MARK" 2>/dev/null && break; sleep 0.05; done
+# B: an ordinary writer. The directory it finds names a live pid and is 40 s old.
+PATH="$SHIM" bash -c '
+	. "$1"
+	records_lock "$2" || exit 1
+	printf "B-holding\n" >>"$3"
+	while [ ! -e "$4" ]; do sleep 0.05; done
+	records_unlock "$2"
+' _ "$LIB" "$FILE" "$MARK" "$RELEASE_B" 2>"$WORK/broken.b.err" &
+B_PID=$!
+for _ in $(seq 1 200); do grep -q 'B-holding' "$MARK" 2>/dev/null && break; sleep 0.05; done
+if grep -q 'B-holding' "$MARK" 2>/dev/null; then
+	pass 'the stale lock under a live owner was broken, so B got in'
+else
+	fail 'B never got the lock the stale break should have handed it' "$(cat "$WORK/broken.b.err" 2>/dev/null)"
+fi
+if grep -q 'breaking the stale lock' "$WORK/broken.b.err" 2>/dev/null; then
+	pass 'the break under a live owner says which lock it broke'
+else
+	fail 'the break was silent, so a lost write would have no explanation' "$(cat "$WORK/broken.b.err" 2>/dev/null)"
+fi
+# A unlocks now, while B is inside. This is the step that used to steal B's directory.
+touch "$RELEASE_A"
+wait "$A_PID" 2>/dev/null
+sleep 0.3
+# C: one non-blocking attempt. RECORDS_LOCK_WAIT=0 refuses on the first failed mkdir, so "did not
+# get in" needs no timeout and no sleep: a writer that gets the lock here got it beside B.
+C_OUT=$(RECORDS_LOCK_WAIT=0 PATH="$SHIM" bash -c '
+	. "$1"
+	records_lock "$2" || exit 1
+	printf "C-inside\n"
+	records_unlock "$2"
+' _ "$LIB" "$FILE" 2>/dev/null)
+if [ "$C_OUT" = 'C-inside' ]; then
+	fail 'C got the lock while B held it: A got a lock broken under it, and A'\''s unlock handed C B'\''s lock' \
+		"B's directory: $([ -d "$FILE.lock.d" ] && printf 'still there' || printf 'gone')" \
+		"$(cat "$WORK/broken.a.err" 2>/dev/null)"
+else
+	pass 'C was refused while B held the lock'
+fi
+if [ -d "$FILE.lock.d" ]; then
+	pass 'B still holds its own directory after A unlocked'
+else
+	fail 'A removed B'\''s lock directory on its way out'
+fi
+# B releases, and the lock is then free for the next writer.
+touch "$RELEASE_B"
+wait "$B_PID" 2>/dev/null
+D_OUT=$(RECORDS_LOCK_WAIT=0 PATH="$SHIM" bash -c '
+	. "$1"
+	records_lock "$2" || exit 1
+	printf "D-inside\n"
+	records_unlock "$2"
+' _ "$LIB" "$FILE" 2>/dev/null)
+if [ "$D_OUT" = 'D-inside' ]; then
+	pass 'once B is done the lock is free again'
+else
+	fail 'the lock stayed held after every writer let go' "$(cat "$WORK/broken.b.err" 2>/dev/null)"
+fi
+if [ -e "$FILE.lock.d" ]; then fail 'the lock directory was left behind'; else pass 'nothing is left locked'; fi
+
+# --- 6. an unlock that does not own the directory leaves it alone ----------------------------
+new_case 'an unlock whose directory was taken by someone else leaves it alone'
+FILE="$WORK/steal.json"
+seed_record "$FILE"
+STEAL_OUT=$(PATH="$SHIM" bash -c '
+	. "$1"
+	records_lock "$2" || exit 1
+	# A breaker moved the first lock aside and B has already made its own at that same path, not
+	# yet stamped: the window a bare `rmdir` walked into and emptied.
+	rm -rf "$2.lock.d"
+	mkdir "$2.lock.d"
+	records_unlock "$2"
+	printf "after\n"
+' _ "$LIB" "$FILE" 2>/dev/null)
+if [ "$STEAL_OUT" = after ]; then pass 'the unlock returned'; else fail 'the unlock failed' "$STEAL_OUT"; fi
+if [ -d "$FILE.lock.d" ]; then
+	pass 'the directory somebody else made is still there'
+else
+	fail 'the unlock removed a lock directory that was not its own'
+fi
+rm -rf "$FILE.lock.d"
+# The same with a stamp already in it, so an unlock that decides by "is there a directory" and not
+# by "is the stamp mine" is caught even when it tries to delete rather than empty the path.
+STEAL_OUT=$(PATH="$SHIM" bash -c '
+	. "$1"
+	records_lock "$2" || exit 1
+	rm -rf "$2.lock.d"
+	mkdir "$2.lock.d"
+	printf "99999.0.0\n" >"$2.lock.d/owner"
+	records_unlock "$2"
+	printf "after\n"
+' _ "$LIB" "$FILE" 2>/dev/null)
+if [ "$(cat "$FILE.lock.d/owner" 2>/dev/null)" = '99999.0.0' ]; then
+	pass 'the other writer'\''s stamp is untouched'
+else
+	fail 'the other writer'\''s stamp was rewritten or removed' "$(cat "$FILE.lock.d/owner" 2>/dev/null)"
+fi
+rm -rf "$FILE.lock.d"
+
+# --- 7. two real delegate invocations against one stub space ---------------------------------
 # The stubs are the shape scripts/tests/test-space-delegate.sh already builds: herdr-app hands out
 # tab ids and lists nothing, hc says the banner is on screen, jev answers one plan. No herdr, no pi,
 # no network — and the record is the real one bin/delegate writes.
