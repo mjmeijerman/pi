@@ -384,6 +384,69 @@ describe("evidenceMarkdown: a stopped command is listed, never a gate signal", (
 		assert.match(render(), /## Commands the person aborted\n\nNone\./);
 	});
 
+	test("a harness learner is told to publish its own branch, never to wait for a broker", () => {
+		// The fixture space is the harness one, so `render()` is the queue file a bare learner
+		// reads. It said "This session runs sandboxed" to that learner too, and a bare learner
+		// that obeys writes a publish request instead of pushing: the branch stays unpublished.
+		const md = render();
+		assert.match(md, /## Publish it yourself, then stop/, "the hand-off heading says who publishes");
+		assert.ok(md.includes("gh pr create --fill"), "a bare learner opens its own PR");
+		assert.doesNotMatch(md, /This session runs sandboxed/, "and is not told it is sandboxed");
+		assert.doesNotMatch(md, /queue file to write|\.publish\.json/, "nor asked for a publish request");
+		// Every line of the paragraph is read back word for word, the way the project variant
+		// is: the block is the part the learner acts on, and an emptied line still renders. The
+		// blank lines are part of the layout, so the block is compared whole, not line by line.
+		assert.ok(
+			md.includes(
+				[
+					"## Publish it yourself, then stop: do this last, every time",
+					"",
+					"You run bare, not sandboxed: this checkout has a `gh` login and a git",
+					"credential, so the branch is yours to publish — `agent/prompts/learn.md` says so",
+					"under *Kind: harness*. Do not write a publish queue file, and do not run",
+					"`scripts/learn-publish.sh`: that hand-off belongs to a sandboxed project learner,",
+					"and the script refuses anyone but the host's broker. Never merge, and never push",
+					"main.",
+					"",
+					"- slug / herdr space: learn-20-25",
+					"- repo (never switch this checkout): /home/m/.pi",
+					`- proposal: ${join(scratch, "proposals", "2026-11-26-20-25-44-824Z.md")}`,
+					"",
+					"1. Cut a worktree: git -C /home/m/.pi worktree add ../selflearn-learn-20-25-worktree -b learn/learn-20-25",
+					"2. Apply your diff there, run the checks it names, commit on that branch.",
+					"3. Publish it: `git push -u origin learn/learn-20-25`, then `gh pr create --fill`",
+					"   with one line in the body on what repeated and what you changed. Say the PR",
+					"   number in your proposal: that is the evidence it exists.",
+					"4. Close nothing. The host closes your tab when the run ends — a proposal, a",
+					"   death, or nothing written — so write everything you will write before you",
+					"   stop. Never run the pane script's close from here: it closes the space, not",
+					"   the tab.",
+					"",
+					'A "nothing" proposal skips the worktree and the push, and stops there, with the proposal file.',
+				].join("\n"),
+			),
+			"the whole harness hand-off, blank lines and all",
+		);
+	});
+
+	test("a project learner keeps the hand-off: it is the one with no credential", () => {
+		const md = render({ space: { slug: "project-x", kind: "project", project: "/home/m/project-x" } });
+		assert.match(md, /## Hand the branch over, then close/);
+		assert.match(
+			md,
+			/## Hand the branch over, then close: do this last, every time\n\nYou cannot publish from here/,
+			"the heading's blank line is part of the layout",
+		);
+		assert.match(md, /This session runs sandboxed/);
+		assert.match(
+			md,
+			/the tab\.\n\nA "nothing" proposal skips steps 1-3 and stops there/,
+			"and so is the one before the last sentence",
+		);
+		assert.match(md, /- queue file to write: .+\.publish\.json/, "the request the broker publishes");
+		assert.doesNotMatch(md, /gh pr create --fill/, "a sandboxed learner never pushes its own branch");
+	});
+
 	test("no kill: the killed section says None, and stays after the aborts", () => {
 		const md = render();
 		assert.match(md, /## Commands killed with no output\n\nNone\./);
