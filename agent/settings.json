@@ -1,6 +1,6 @@
 {
   "lastChangelogVersion": "1.7.0",
-  "theme": "system",
+  "theme": "vrolijk",
   "enableSkillCommands": true,
   "defaultTools": [
     "+codemode"
