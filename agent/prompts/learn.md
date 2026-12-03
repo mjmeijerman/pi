@@ -122,13 +122,17 @@ do not guess.
    `~/.pi/agent/proposals/queue/<slug>.publish.json`:
 
    ```json
-   {"slug":"<slug>","branch":"learn/<slug>","reason":"<one line: what the branch fixes>","proposal":"<proposal path from the queue file>"}
+   {"slug":"<slug>","branch":"learn/<slug>","reason":"<one line: what the branch fixes>","cwd":"<the project checkout you cut the worktree from>","proposal":"<proposal path from the queue file>"}
    ```
 
+   `cwd` is the project checkout you cut the worktree from: the worktree holds the
+   branch, the checkout has the ref. A request that names no `cwd` is published in
+   `~/.pi`, which is only right for a harness learner.
    The broker picks it up exactly once (the rename is the claim), runs
-   `learn-publish.sh` for it on the host — which reads the review tier from your
-   proposal, writes the PR body, gate-checks it, and starts the agent space
-   `<slug>-pr` — and appends one `publish` row to `agent/proposals/runs.jsonl`:
+   `learn-publish.sh --repo <cwd>` for it on the host — which reads the
+   review tier from your proposal, writes the PR body, gate-checks it, and starts
+   the agent space `<slug>-pr` — and appends one `publish` row to
+   `agent/proposals/runs.jsonl`:
    `published` (a PR exists), `failed` (gh answered, no PR) or `unverified` (gh
    could not be asked). Do not push, do not run the script, do not wait: your
    branch and sha belong in the proposal, and the row is on the host.

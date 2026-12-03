@@ -174,6 +174,10 @@ function run(f, args, extraEnv = {}) {
 		env: {
 			...process.env,
 			LEARN_PUBLISH_ROOT: f.dir,
+			// The workspace side of a publish — the queue, the proposals, the log, the pane
+			// script — is this fixture repo too, so every path the cases expect is the same
+			// as before. `--repo` moves only the checkout holding the branch.
+			LEARN_PUBLISH_HOME: f.dir,
 			LEARN_PUBLISH_GH: f.gh,
 			LEARN_PUBLISH_PANE: f.pane,
 			LEARN_PUBLISH_CWD: f.cwd,

@@ -110,5 +110,27 @@ n="$(printf '%s' "$out" | j review_queue.unread_reports)"
 printf '%s' "$out" | grep -q 'legacy-worker' && pass 'the legacy slug reaches the queue line' ||
 	fail 'the legacy slug reaches the queue line' "no legacy-worker in the queue"
 
+# Case 7: the learner's publish queue is counted where it lives, and the requests the broker gave
+# up on are counted apart from the ones still waiting. A `failed/` file is not "queued": the
+# line that said only `unpublished` could not tell a ghost from a branch nobody has published.
+QUEUE="$WORK/root/agent/proposals/queue"
+mkdir -p "$QUEUE/failed"
+printf '{"slug":"learn-0800","branch":"learn/learn-0800","reason":"fixture"}\n' >"$QUEUE/learn-0800.publish.json"
+printf '{"slug":"learn-0900","branch":"learn/learn-0900","reason":"fixture"}\n' >"$QUEUE/learn-0900.publish.json"
+printf '{"slug":"learn-0700","branch":"learn/learn-0700","reason":"fixture"}\n' >"$QUEUE/failed/learn-0700.publish.json"
+printf 'learn-publish: no branch learn/learn-0700 in /home/x/.pi\n' >"$QUEUE/failed/learn-0700.publish.json.failed.log"
+out="$(stats_json)"
+n="$(printf '%s' "$out" | j learn_queue.unpublished)"
+[ "$n" = 2 ] && pass 'two requests are queued, and the quarantined one is not one of them' ||
+	fail 'two requests are queued, and the quarantined one is not one of them' "learn_queue.unpublished=$n, want 2"
+m="$(printf '%s' "$out" | j learn_queue.failed)"
+[ "$m" = 1 ] && pass 'the quarantined request is counted as failed' ||
+	fail 'the quarantined request is counted as failed' "learn_queue.failed=$m, want 1"
+line="$(node "$STATS" 2>&1 | grep '^learn publish:')"
+case "$line" in
+"learn publish: 2 queued, 1 failed (oldest "????-??-??")") pass 'the line says how many wait, how many failed and how old the oldest is' ;;
+*) fail 'the line says how many wait, how many failed and how old the oldest is' "$line" ;;
+esac
+
 [ "$FAIL" = 0 ] && printf '\nall cases passed\n'
 exit "$FAIL"

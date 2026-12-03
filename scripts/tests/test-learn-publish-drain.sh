@@ -47,8 +47,12 @@ make_fixture() {
 	local name="$1"
 	shift
 	STATE="$TMP/$name"
-	mkdir -p "$STATE/learn" "$TMP/$name-repo/agent/proposals/queue" "$TMP/$name-repo/pane-cwd"
+	# Two directories, because a publish has two: the checkout holding the branch (REPO) and
+	# the workspace holding the queue, the proposals and the log (HOME_REPO). A project
+	# learner's branch is in its own project, and that is what \`cwd\` in the request names.
+	mkdir -p "$STATE/learn" "$TMP/$name-repo/pane-cwd" "$TMP/$name-home/agent/proposals/queue"
 	REPO="$TMP/$name-repo"
+	HOME_REPO="$TMP/$name-home"
 	git -C "$REPO" init -q -b main .
 	printf 'fixture\n' >"$REPO/README.md"
 	git -C "$REPO" add -A
@@ -57,7 +61,7 @@ make_fixture() {
 	for slug in "$@"; do
 		git -C "$REPO" branch "learn/$slug" main
 	done
-	QUEUE="$REPO/agent/proposals/queue"
+	QUEUE="$HOME_REPO/agent/proposals/queue"
 
 	GH="$TMP/$name-gh"
 	cat >"$GH" <<'STUB'
@@ -95,20 +99,30 @@ if [ -f "$STATE/fail" ]; then
 fi
 touch "$STATE/learn/$slug.pr"
 echo "$space" >>"$STATE/spawned"
+# The pane's own --cwd: the directory the publishing agent was started in.
+prev=""
+for a in "$@"; do [ "$prev" = "--cwd" ] && echo "$a" >>"$STATE/pane-cwd"; prev="$a"; done
 rm -f "$STATE/lock"
 exit 0
 STUB
 	chmod +x "$GH" "$PANE"
 }
 
+# \`cwd\` is optional on purpose: a request written before the field existed has none, and the
+# drain must still publish it in the repo it was told about.
 queued() {
-	local slug="$1"
-	printf '{"slug":"%s","branch":"learn/%s","reason":"the drain test asked"}\n' "$slug" "$slug" \
-		>"$QUEUE/$slug.publish.json"
+	local slug="$1" cwd="${2:-}"
+	if [ -n "$cwd" ]; then
+		printf '{"slug":"%s","branch":"learn/%s","reason":"the drain test asked","cwd":"%s"}\n' "$slug" "$slug" "$cwd" \
+			>"$QUEUE/$slug.publish.json"
+	else
+		printf '{"slug":"%s","branch":"learn/%s","reason":"the drain test asked"}\n' "$slug" "$slug" \
+			>"$QUEUE/$slug.publish.json"
+	fi
 }
 
 drain() {
-	STATE="$STATE" REPO="$REPO" GH="$GH" PANE="$PANE" "$SCRIPT" --drain "$1" \
+	STATE="$STATE" REPO="$REPO" LEARN_PUBLISH_HOME="$HOME_REPO" GH="$GH" PANE="$PANE" "$SCRIPT" --drain "$1" \
 		--repo "$REPO" --gh "$GH" --pane "$PANE" --pane-cwd "$REPO/pane-cwd" 2>&1
 }
 
@@ -152,7 +166,27 @@ grep -q 'learn-dd.publish.json — failed; left in the queue' <<<"$out" &&
 grep -q 'drain: 0 published, 1 failed, 0 unverified' <<<"$out" &&
 	ok "the summary counts the failure" || bad "the summary counts the failure" "$out"
 
-# --- case 3: the count is a count ------------------------------------------
+# --- case 3: the request's own project is where the branch is found ---------
+# The defect this pins: a project learner's branch is in its project, and a publisher that looks
+# for it in the workspace says "no branch … nothing to publish" on every session, forever.
+make_fixture owned
+PROJECT="$TMP/owned-project"
+mkdir -p "$PROJECT"
+git -C "$PROJECT" init -q -b main .
+printf 'project\n' >"$PROJECT/README.md"
+git -C "$PROJECT" add -A
+git -C "$PROJECT" commit -q -m init
+git -C "$PROJECT" branch "learn/learn-ff" main
+queued learn-ff "$PROJECT"
+out=$(drain 1)
+rc=$?
+[ "$rc" -eq 0 ] && ok "a request naming its own cwd publishes there" || bad "a request naming its own cwd publishes there" "$out"
+grep -q "no branch learn/learn-ff in $REPO" <<<"$out" &&
+	bad "the workspace was not searched for a branch it does not hold" "$out"
+[ "$(tr '\n' ' ' <"$STATE/pane-cwd" 2>/dev/null)" = "$PROJECT " ] &&
+	ok "and the publishing agent started in that project" || bad "the publishing agent started in that project" "$(cat "$STATE/pane-cwd" 2>/dev/null)"
+
+# --- case 4: the count is a count ------------------------------------------
 make_fixture count learn-ee
 out=$(drain 0)
 rc=$?

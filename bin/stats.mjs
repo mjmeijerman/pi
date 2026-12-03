@@ -69,6 +69,7 @@ const LEGACY_REPORTS = path.join(ROOT, "reports");
 // read, and neither is written here: `state/learn-publish.log` is the extension's, one JSON line
 // per failed attempt (agent/extensions/self-learn.ts, logPublishFailure).
 const LEARN_QUEUE = path.join(ROOT, "agent", "proposals", "queue");
+const LEARN_FAILED = path.join(LEARN_QUEUE, "failed");
 const LEARN_FAIL_LOG = path.join(ROOT, "state", "learn-publish.log");
 const DAY = 86_400_000;
 
@@ -448,19 +449,29 @@ function collectScorecard(rows) {
  * keeps failing its window is visible here instead of rotting.
  */
 function collectLearnQueue(now) {
-	let names = [];
-	try {
-		names = fs.readdirSync(LEARN_QUEUE).filter((name) => name.endsWith(".publish.json"));
-	} catch {}
-	let oldest = null;
-	for (const name of names) {
-		let st;
+	const publishRequests = (dir) => {
 		try {
-			st = fs.statSync(path.join(LEARN_QUEUE, name));
+			return fs.readdirSync(dir).filter((name) => name.endsWith(".publish.json"));
 		} catch {
-			continue;
+			return [];
 		}
-		if (!oldest || st.mtimeMs < oldest.ms) oldest = { ms: st.mtimeMs, name };
+	};
+	const names = publishRequests(LEARN_QUEUE);
+	const failedNames = publishRequests(LEARN_FAILED);
+	let oldest = null;
+	for (const [dir, list] of [
+		[LEARN_QUEUE, names],
+		[LEARN_FAILED, failedNames],
+	]) {
+		for (const name of list) {
+			let st;
+			try {
+				st = fs.statSync(path.join(dir, name));
+			} catch {
+				continue;
+			}
+			if (!oldest || st.mtimeMs < oldest.ms) oldest = { ms: st.mtimeMs, name };
+		}
 	}
 	const failures = readJsonl(LEARN_FAIL_LOG).rows.filter((row) => {
 		const at = ts(row);
@@ -468,6 +479,7 @@ function collectLearnQueue(now) {
 	});
 	return {
 		unpublished: names.length,
+		failed: failedNames.length,
 		oldest: oldest ? new Date(oldest.ms).toISOString() : null,
 		oldest_file: oldest ? oldest.name : null,
 		failed_24h: failures.length,
@@ -695,11 +707,12 @@ function render(stats) {
 	const queueLine = q.unread_reports
 		? `review queue: ${q.unread_reports} unread report${q.unread_reports === 1 ? "" : "s"} (oldest ${age(q.oldest_age_seconds)}, ${q.oldest_slug})`
 		: "review queue: 0 unread reports";
-	// The learner's queue, in the shape the spec asked for: a count, the oldest date and how
-	// many attempts failed in a day. Printed always, like the review queue, so zero is a reading
-	// and not a missing line.
+	// The learner's queue: how many requests still wait, how many the broker gave up on after its
+	// budget (`queue/failed/`), and the age of the oldest of either — the number that says whether
+	// an unpublished lesson is rotting. Printed always, like the review queue, so zero is a
+	// reading and not a missing line.
 	const lq = stats.learn_queue;
-	const learnLine = `learn queue: ${lq.unpublished} unpublished, oldest ${lq.oldest ? lq.oldest.slice(0, 10) : "—"}, ${lq.failed_24h} failed attempts in the last 24h`;
+	const learnLine = `learn publish: ${lq.unpublished} queued, ${lq.failed ?? 0} failed (oldest ${lq.oldest ? lq.oldest.slice(0, 10) : "—"})`;
 
 	out.push(`window: last ${stats.window.duration} (${stats.window.since} → ${stats.window.until})`);
 	out.push("");

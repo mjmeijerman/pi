@@ -93,6 +93,15 @@ const PUBLISH_SCRIPT = join(REPO, "scripts", "learn-publish.sh");
  * learn-publish.sh, and a sandboxed learner cannot reach herdr-app anyway.
  */
 export const PUBLISH_SUFFIX = ".publish.json";
+/**
+ * How many failed attempts one request gets before it is quarantined.
+ *
+ * Three is what `state/learn-publish.log` showed for `learn-12-47-p`: the same request tried at
+ * 12:48, 13:07, 13:23 and 15:14 over two days, each time saying the branch was not in `~/.pi`,
+ * each time guaranteed to say it again. A request that fails this often is not waiting for a
+ * retry, it is a ghost that takes the head of the queue on every session start.
+ */
+export const PUBLISH_MAX_FAILURES = 3;
 /** How a learner names its own proposal file when it forgets the absolute path. */
 export const PROPOSAL_RELATIVE_PREFIX = "agent/proposals/";
 /**
@@ -528,6 +537,14 @@ export interface PublishRequest {
 	branch: string;
 	reason: string;
 	proposal?: string;
+	/**
+	 * The project the branch lives in: the checkout the learner cut its worktree from.
+	 *
+	 * Absent in a request written before this field existed. Without it the broker looks for
+	 * the branch in `~/.pi`, which is only ever right for a harness learner — a project
+	 * learner's branch is in its project, and that is the whole reason this field is here.
+	 */
+	cwd?: string;
 }
 
 export type PublishParse = { ok: true; request: PublishRequest } | { ok: false; why: string };
@@ -590,7 +607,22 @@ export function parsePublishRequest(raw: string): PublishParse {
 		}
 		proposal = resolved;
 	}
-	return { ok: true, request: proposal ? { slug, branch, reason, proposal } : { slug, branch, reason } };
+	// Absolute, for the same reason `SpawnRequest.cwd` is: a relative path would be read
+	// against the host session's directory, which is not the checkout the learner worked in.
+	// A request that names no `cwd` is an old one and is published in the workspace, which is
+	// what it was written for — that fallback is said out loud, once, in `publishOnce`.
+	let cwd: string | undefined;
+	// `trim` once, here: a learner that wrote `" /projects/app "` named that checkout, and a
+	// path with a space around it is not a different path.
+	const rawCwd = typeof object.cwd === "string" ? object.cwd.trim() : object.cwd;
+	if (rawCwd !== undefined && rawCwd !== null && rawCwd !== "") {
+		if (typeof rawCwd !== "string" || !rawCwd.startsWith("/")) {
+			return { ok: false, why: `cwd is not an absolute path: ${JSON.stringify(object.cwd ?? null)}` };
+		}
+		cwd = rawCwd;
+	}
+	const fields = { slug, branch, reason, ...(proposal ? { proposal } : {}), ...(cwd ? { cwd } : {}) };
+	return { ok: true, request: fields };
 }
 
 /** One failed attempt: the file it tried, when, and what the run said. */
@@ -666,16 +698,48 @@ export function nextToPublish(
  * being watched says it out loud. Neither write is allowed to break the caller.
  */
 export async function logPublishFailure(
-	row: PublishFailure & { exit?: number | null; stderr?: string },
+	row: PublishFailure & { exit?: number | null; stderr?: string; movedTo?: string },
 	file: string = publishFailLog(),
 ): Promise<void> {
 	// One clipped line: the log is a bug report, not a transcript. The row's own `stderr` is
 	// already folded to a single line by `clipDetail`, so a multi-line message arrives flat.
 	const first = clipSample(String(row.stderr ?? ""));
-	const line = JSON.stringify({ ts: new Date(row.ts).toISOString(), file: row.file, exit: row.exit ?? null, stderr: first });
+	const line = JSON.stringify({
+		ts: new Date(row.ts).toISOString(),
+		file: row.file,
+		exit: row.exit ?? null,
+		stderr: first,
+		...(row.movedTo ? { moved_to: row.movedTo } : {}),
+	});
 	await mkdir(dirname(file), { recursive: true }).catch(() => undefined);
 	await appendFile(file, `${line}\n`).catch(() => undefined);
 	process.stderr.write(`self-learn: publish failed for ${basename(row.file)}: ${first || "no detail"}\n`);
+}
+
+/** How many attempts each request has spent, by queue file path. */
+export function publishFailureCounts(failures: readonly PublishFailure[]): Map<string, number> {
+	const counts = new Map<string, number>();
+	for (const failure of failures) counts.set(failure.file, (counts.get(failure.file) ?? 0) + 1);
+	return counts;
+}
+
+/**
+ * Park a request the queue must stop retrying.
+ *
+ * `queue/failed/` keeps the request exactly as the learner wrote it and the attempt's last
+ * words beside it, so nothing is lost and the queue's head stops being held by something that
+ * can never publish. Nothing is deleted: the pair is the evidence a person needs to decide.
+ */
+export async function quarantineRequest(file: string, from: string, detail: string, dir: string): Promise<string> {
+	const failedDir = join(dir, "failed");
+	const moved = join(failedDir, basename(file));
+	// Stryker disable next-line ObjectLiteral,BooleanLiteral: equivalent. `failed/` sits inside the queue
+	// directory, which exists or the request could not have been read, so a non-recursive mkdir
+	// makes the same directory.
+	await mkdir(failedDir, { recursive: true }).catch(() => undefined);
+	await rename(from, moved).catch(() => undefined);
+	await writeFile(`${moved}.failed.log`, `${detail}\n`).catch(() => undefined);
+	return moved;
 }
 
 /**
@@ -871,6 +935,9 @@ export interface PublishBrokerDeps {
 	windowMs?: number;
 }
 
+/** Files whose workspace fallback has already been said. One line per file, not per session. */
+const warnedCwdFallback = new Set<string>();
+
 /**
  * Take one queue file and publish it, exactly once.
  *
@@ -921,7 +988,19 @@ export async function publishOnce(deps: PublishBrokerDeps = {}): Promise<Record<
 	} else {
 		const request = parsed.request;
 		const proposal = request.proposal ?? (await newestProposal());
-		const argv = [PUBLISH_SCRIPT, request.slug, ...(proposal ? ["--proposal", proposal] : []), "--repo", REPO];
+		// The branch is in the project the learner worked in, not in the workspace: a project
+		// learner's worktree was cut from its own checkout, and looking for `learn/<slug>` in
+		// `~/.pi` answers "no branch" forever — which is exactly what `learn-12-47-p` did, one
+		// identical log line per session. A request with no `cwd` predates this field and asks
+		// for the workspace, so it gets it — said out loud once per file, not once per session.
+		const repo = request.cwd ?? REPO;
+		if (!request.cwd && !warnedCwdFallback.has(file)) {
+			warnedCwdFallback.add(file);
+			process.stderr.write(
+				`self-learn: ${basename(file)} names no cwd (written before the field existed); publishing in ${REPO}\n`,
+			);
+		}
+		const argv = [PUBLISH_SCRIPT, request.slug, ...(proposal ? ["--proposal", proposal] : []), "--repo", repo];
 		const env: NodeJS.ProcessEnv = { ...process.env, PI_LEARN_BROKER: "1" };
 		// This is the host side. Markers inherited from a sandboxed caller would only
 		// make learn-publish.sh refuse the hand-off the broker is asking for.
@@ -929,11 +1008,12 @@ export async function publishOnce(deps: PublishBrokerDeps = {}): Promise<Record<
 		delete env.PI_SANDBOX_NET;
 		const result = deps.run
 			? await deps.run(argv, env)
-			: await runOnce(argv, REPO, PUBLISH_TIMEOUT_MS, env);
+			: await runOnce(argv, repo, PUBLISH_TIMEOUT_MS, env);
 		Object.assign(row, {
 			slug: request.slug,
 			branch: request.branch,
 			reason: request.reason,
+			repo,
 			proposal: proposal ?? null,
 			status: result.status,
 			// Same three answers as the script: 0 a PR exists, 1 gh said there is none,
@@ -965,6 +1045,24 @@ export async function publishOnce(deps: PublishBrokerDeps = {}): Promise<Record<
 	} else {
 		await rename(claimed, file).catch(() => undefined);
 		await logPublishFailure({ ts: at, file, exit: row.status as number | null, stderr: String(row.stderr) }, failLog);
+		// A budget, then the door. Three attempts is the number the log showed for the request
+		// that could never succeed: retrying it on every session start is a queue that never
+		// reaches the file behind it, and a log line that never stops saying the same thing.
+		// The attempt just logged is in the count already: the row above is this one's.
+		const attempts = (publishFailureCounts(await readPublishFailures(failLog)).get(file) ?? 0);
+		if (attempts >= PUBLISH_MAX_FAILURES) {
+			const moved = await quarantineRequest(file, file, String(row.stderr), dir);
+			await logPublishFailure(
+				{
+					ts: at,
+					file,
+					exit: row.status as number | null,
+					stderr: `quarantined after ${attempts} failed attempts: moved to ${moved}`,
+					movedTo: moved,
+				},
+				failLog,
+			);
+		}
 	}
 	return row;
 }
@@ -4117,19 +4215,21 @@ export function evidenceMarkdown(input: {
 		"Concrete values for this run:",
 		"",
 		`- slug / herdr space: ${slug}`,
-		`- repo (never switch this checkout): ${REPO}`,
+		`- repo (never switch this checkout): ${space.project}`,
 		`- proposal: ${proposalPath}`,
 		`- queue file to write: ${join(QUEUE_DIR, `${slug}${PUBLISH_SUFFIX}`)}`,
 		"",
-		`1. Cut a worktree: git -C ${REPO} worktree add ../selflearn-${slug}-worktree -b learn/${slug}`,
+		`1. Cut a worktree: git -C ${space.project} worktree add ../selflearn-${slug}-worktree -b learn/${slug}`,
 		"2. Apply your diff there, run the checks it names, commit on that branch.",
 		"3. Ask the host to publish it — one JSON object, one line, exactly these fields:",
 		"",
 		"```json",
-		`{"slug":"${slug}","branch":"learn/${slug}","reason":"<one line: what the branch fixes>","proposal":"${proposalPath}"}`,
+		`{"slug":"${slug}","branch":"learn/${slug}","reason":"<one line: what the branch fixes>","cwd":"${space.project}","proposal":"${proposalPath}"}`,
 		"```",
 		"",
-		"   Write that file and stop there. The broker picks it up exactly once and runs",
+		"   `cwd` is the checkout that holds your branch, and the broker publishes there — without",
+		"   it the host looks in `~/.pi`, which never holds a project learner's branch. Write that",
+		"   file and stop there. The broker picks it up exactly once and runs",
 		"   `learn-publish.sh` on the host, which writes the PR body, gate-checks it, and",
 		"   starts the agent space that pushes and opens the pull request. One `publish`",
 		"   row lands in `agent/proposals/runs.jsonl`: `published`, `failed` (gh answered,",

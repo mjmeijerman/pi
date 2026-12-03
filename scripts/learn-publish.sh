@@ -75,9 +75,11 @@
 #
 # Options:
 #   --repo DIR     checkout holding the branch (default $LEARN_PUBLISH_ROOT or
-#                  ~/.pi)
+#                  ~/.pi). The queue, the proposals, the publish log and the pane
+#                  script stay in the workspace: a project learner's branch is in
+#                  its project, the harness's bookkeeping is here.
 #   --pane SCRIPT  agent-pane.sh (default $LEARN_PUBLISH_PANE or
-#                  <repo>/scripts/agent-pane.sh); tests stub it
+#                  $LEARN_PUBLISH_HOME/scripts/agent-pane.sh); tests stub it
 #   --pane-cwd DIR where the publishing agent starts (default
 #                  $LEARN_PUBLISH_CWD or the repo above)
 #   --gh CMD       gh command (default $LEARN_PUBLISH_GH or gh); tests stub it
@@ -95,10 +97,17 @@
 set -uo pipefail
 
 REPO="${LEARN_PUBLISH_ROOT:-$HOME/.pi}"
-# The publishing agent starts in the checkout whose gh and ssh credentials it uses, and that is
-# this repo: the workspace it used to start in is retired.
+# Where the harness's own side of a publish lives: the pane script, the proposals, the PR body
+# files, the publish log and the queue. That is the workspace, and it is NOT the repo the
+# branch lives in: a project learner's branch is in its project, while its proposal, its queue
+# file and the agent that publishes it all belong to this checkout. `--repo` moves the first;
+# this one does not move.
+HOME_REPO="${LEARN_PUBLISH_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+# The publishing agent starts in the checkout whose gh and ssh credentials it uses. A project
+# learner's branch is pushed from the project, so the pane starts there; the pane script itself
+# is the harness's, wherever the branch lives.
 CWD="${LEARN_PUBLISH_CWD:-$REPO}"
-PANE="${LEARN_PUBLISH_PANE:-$REPO/scripts/agent-pane.sh}"
+PANE="${LEARN_PUBLISH_PANE:-$HOME_REPO/scripts/agent-pane.sh}"
 GH_CMD="${LEARN_PUBLISH_GH:-gh}"
 PROPOSAL=""
 TIER=""
@@ -115,12 +124,12 @@ die() { echo "learn-publish: $*" >&2; exit 2; }
 # the host's broker is the only caller. PI_SANDBOX_MODE is set by
 # sandbox/pi-sandbox.sh, so "am I contained?" has one honest answer.
 if [ -n "${PI_SANDBOX_MODE:-}" ]; then
-	die "this shell is sandboxed ($PI_SANDBOX_MODE) — do not run this script here; write {\"slug\":\"<slug>\",\"branch\":\"learn/<slug>\",\"reason\":\"<one line>\"} to ${LEARN_PUBLISH_ROOT:-$HOME/.pi}/agent/proposals/queue/<slug>.publish.json and the host's self-learn broker runs it"
+	die "this shell is sandboxed ($PI_SANDBOX_MODE) — do not run this script here; write {\"slug\":\"<slug>\",\"branch\":\"learn/<slug>\",\"reason\":\"<one line>\",\"cwd\":\"<the checkout holding the branch>\"} to ${LEARN_PUBLISH_HOME:-$HOME/.pi}/agent/proposals/queue/<slug>.publish.json and the host's self-learn broker runs it"
 fi
 
 while [ $# -gt 0 ]; do
 	case "$1" in
-		--repo) [ $# -ge 2 ] || die "--repo needs a value"; REPO="$2"; [ -z "${LEARN_PUBLISH_PANE:-}" ] && PANE="$REPO/scripts/agent-pane.sh"; shift 2 ;;
+		--repo) [ $# -ge 2 ] || die "--repo needs a value"; REPO="$2"; shift 2 ;;
 		--pane) [ $# -ge 2 ] || die "--pane needs a value"; PANE="$2"; shift 2 ;;
 		--pane-cwd) [ $# -ge 2 ] || die "--pane-cwd needs a value"; CWD="$2"; shift 2 ;;
 		--gh) [ $# -ge 2 ] || die "--gh needs a value"; GH_CMD="$2"; shift 2 ;;
@@ -144,10 +153,10 @@ done
 # the single-slug path below, so nothing here can publish in a shape the broker would not, and it
 # finishes one file before starting the next, so there is never more than one PR in flight.
 drain_queue() {
-	local n="$1" dir file name slug proposal rc published=0 failed=0 unverified=0
+	local n="$1" dir file name slug proposal cwd rc published=0 failed=0 unverified=0
 	local -a args
 	case "$n" in '' | *[!0-9]* | 0) die "--drain takes a positive count, not '$n'" ;; esac
-	dir="$REPO/agent/proposals/queue"
+	dir="$HOME_REPO/agent/proposals/queue"
 	if [ ! -d "$dir" ]; then
 		echo "learn-publish: no queue at $dir — nothing to drain"
 		return 0
@@ -170,7 +179,9 @@ drain_queue() {
 			failed=$((failed + 1))
 			continue
 		fi
-		args=("$slug" --repo "$REPO" --pane "$PANE" --pane-cwd "$CWD" --gh "$GH_CMD")
+		# The project the branch lives in, so `--drain` publishes where the broker would.
+		cwd=$(grep -o '"cwd"[[:space:]]*:[[:space:]]*"[^"]*"' "$file" | head -1 | sed -E 's/.*"([^"]*)"$/\1/')
+		args=("$slug" --repo "${cwd:-$REPO}" --pane "$PANE" --pane-cwd "${cwd:-$CWD}" --gh "$GH_CMD")
 		[ -z "$proposal" ] || args+=(--proposal "$proposal")
 		[ -z "$TIER" ] || args+=(--tier "$TIER")
 		rc=0
@@ -206,13 +217,16 @@ if [ "$MODE" = drain ]; then
 fi
 BRANCH="learn/$SLUG"
 SPACE="$SLUG-pr"
-PROPOSAL_DIR="$REPO/agent/proposals"
+PROPOSAL_DIR="$HOME_REPO/agent/proposals"
 LOG="$PROPOSAL_DIR/publish-log.jsonl"
 SPEC_DIR="$PROPOSAL_DIR/publish"
 SPEC="$SPEC_DIR/$SPACE.md"
 # The body the publishing agent passes to `gh pr create --body-file`.
 BODY_FILE="$SPEC_DIR/$SPACE.pr.md"
+# The project's own gate when it has one, else the harness's: a project learner's body is read
+# by the rules of the project it lands in.
 GATE="$REPO/scripts/pr-gate.sh"
+[ -f "$GATE" ] || GATE="$HOME_REPO/scripts/pr-gate.sh"
 
 git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || die "$REPO is not a git checkout"
 SHA=$(git -C "$REPO" rev-parse --verify --quiet "refs/heads/$BRANCH" 2>/dev/null) \
