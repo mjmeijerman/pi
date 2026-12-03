@@ -70,28 +70,87 @@ out_has_once() { # <why> <text> — exactly one line, so a per-poll announcement
 	fi
 }
 
-# A gh stub: `gh pr view <n> --json ...` prints the rollup fixture, or the comments fixture when the
-# --json list asks for comments. A numbered sibling ($GH_FIXTURE.1, .2, ...) is used when it exists,
-# so --wait can be given one fixture per poll.
+# A gh stub. pr-ready makes two calls for the rollup — `gh repo view --json nameWithOwner` and
+# `gh api graphql` — and `gh pr view` only for the changed files and the comments. A numbered sibling
+# ($GH_FIXTURE.1, .2, ...) is used when it exists, so --wait can be given one fixture per poll.
+#
+# `gh pr view ... --json statusCheckRollup` is still answered, from GH_PR_FIXTURE: that fixture is the
+# pull request's *whole* history, stale runs included, so a regression that reads it again names a
+# check from an older commit and the head-only cases below go red instead of quietly passing.
 cat >"$WORK/stub/gh" <<'STUB'
 #!/usr/bin/env bash
-[ "$1" = pr ] && [ "$2" = view ] || {
-	printf 'gh stub: unexpected argv: %s\n' "$*" >&2
-
-exit 64
+count_poll() {
+	n=$(( $(cat "$GH_COUNT" 2>/dev/null || printf 0) + 1 ))
+	printf '%s\n' "$n" >"$GH_COUNT"
 }
-f=$GH_FIXTURE
-for arg in "$@"; do
-	case $arg in
-	*comments*) f=$GH_COMMENTS ;;
-	*statusCheckRollup*) f=$GH_FIXTURE ;;
-	*files*) f=$GH_FILES ;;
-	esac
-done
-n=$(( $(cat "$GH_COUNT" 2>/dev/null || printf 0) + 1 ))
-printf '%s\n' "$n" >"$GH_COUNT"
-[ -f "$f.$n" ] && f=$f.$n
-cat "$f"
+case ${1:-} in
+repo)
+	[ "${2:-}" = view ] || {
+		printf 'gh stub: unexpected argv: %s\n' "$*" >&2
+		exit 64
+	}
+	printf 'acme/widgets\n'
+	exit 0
+	;;
+api)
+	[ "${2:-}" = graphql ] || {
+		printf 'gh stub: unexpected argv: %s\n' "$*" >&2
+		exit 64
+	}
+	if [ -n "${GH_GRAPHQL_ERROR:-}" ]; then
+		printf 'gh: GraphQL: %s\n' "$GH_GRAPHQL_ERROR" >&2
+		exit 1
+	fi
+	count_poll
+	f=$GH_FIXTURE
+	[ -f "$f.$n" ] && f=$f.$n
+	jq -c '{
+	  data: {
+	    repository: {
+	      pullRequest: {
+	        headRefOid: .headRefOid,
+	        commits: {
+	          nodes: [
+	            {
+	              commit: {
+	                oid: .headRefOid,
+	                statusCheckRollup: {
+	                  contexts: {
+	                    pageInfo: { hasNextPage: false },
+	                    nodes: [ (.statusCheckRollup // [])[] ]
+	                  }
+	                }
+	              }
+	            }
+	          ]
+	        }
+	      }
+	    }
+	  }
+	}' "$f"
+	exit $?
+	;;
+pr)
+	[ "${2:-}" = view ] || {
+		printf 'gh stub: unexpected argv: %s\n' "$*" >&2
+		exit 64
+	}
+	f=$GH_FIXTURE
+	for arg in "$@"; do
+		case $arg in
+		*comments*) f=$GH_COMMENTS ;;
+		*statusCheckRollup*) f=$GH_PR_FIXTURE ;;
+		*files*) f=$GH_FILES ;;
+		esac
+	done
+	cat "$f"
+	exit $?
+	;;
+*)
+	printf 'gh stub: unexpected argv: %s\n' "$*" >&2
+	exit 64
+	;;
+esac
 STUB
 chmod +x "$WORK/stub/gh"
 
@@ -138,39 +197,65 @@ prose_comment() { # <answer1> ... <answer5>
 	printf '%s' "$out"
 }
 
-# write_rollup <file> <head> <spec>... — one statusCheckRollup.
-#   run:<status>:<conclusion|empty for null>   a CheckRun (status and conclusion, like gh)
-#   ctx:<state>                                a StatusContext (state only, like gh)
+# write_rollup <file> <head> <spec>... — one statusCheckRollup, in the shape `gh pr view --json
+# statusCheckRollup` returns (the stub turns it into the GraphQL answer).
+#   run:<status>:<conclusion|empty for null>[:<name>[:<startedAt>]]   a CheckRun
+#   ctx:<state>[:<name>]                                             a StatusContext
+# The name defaults to cN / sN, and the two trailing fields exist for the re-run cases: two runs of one
+# name on the head, where `startedAt` decides which is the newest. One argument is one spec — a name
+# holds spaces, so `run:COMPLETED:CANCELLED:review tier` is one quoted argument — and specs produced
+# by repeat_spec arrive joined on `|`, which no check name holds.
 write_rollup() {
-	local file=$1 head=$2 items="" spec i=0
-	local -a list=()
+	local file=$1 head=$2 items="" spec blob i=0 name=
 	shift 2
-	# "$*" joins on a space and read -a splits on the shell's default IFS, which is
-	# whitespace, so a caller may hand the specs over as one quoted line
-	# ("$(repeat_spec ...)") instead of unquoted words. No IFS assignment: the default
-	# already splits on that space, and semgrep refuses a line that sets it.
-	read -r -a list <<<"$*"
-	for spec in "${list[@]}"; do
-		i=$((i + 1))
-		case $spec in
-		run:*)
-			local rest=${spec#run:}
-			local status=${rest%%:*}
-			local conclusion=${rest#*:}
-			if [ -z "$conclusion" ]; then conclusion=null; else conclusion="\"$conclusion\""; fi
-			items="$items${items:+,}{\"__typename\":\"CheckRun\",\"name\":\"c$i\",\"status\":\"$status\",\"conclusion\":$conclusion}"
-			;;
-		ctx:*) items="$items${items:+,}{\"__typename\":\"StatusContext\",\"context\":\"s$i\",\"state\":\"${spec#ctx:}\"}" ;;
-		esac
+	for arg in "$@"; do
+		blob=$arg
+		while [ -n "$blob" ]; do
+			spec=${blob%%|*}
+			if [ "$spec" = "$blob" ]; then blob=""; else blob=${blob#*|}; fi
+			[ -n "$spec" ] || continue
+			i=$((i + 1))
+			case $spec in
+			run:*)
+				local rest=${spec#run:} status conclusion start
+				status=${rest%%:*}
+				rest=${rest#*:}
+				case $rest in
+				*:*)
+					conclusion=${rest%%:*}
+					rest=${rest#*:}
+					;;
+				*) conclusion=$rest rest="" ;;
+				esac
+				name=${rest%%:*}
+				if [ "$name" = "$rest" ]; then start=""; else start=${rest#*:}; fi
+				[ -n "$name" ] || name="c$i"
+				if [ -z "$conclusion" ]; then conclusion=null; else conclusion="\"$conclusion\""; fi
+				local when=""
+				[ -z "$start" ] || when=",\"startedAt\":\"$start\""
+				items="$items${items:+,}{\"__typename\":\"CheckRun\",\"name\":\"$name\",\"status\":\"$status\",\"conclusion\":$conclusion$when}"
+				;;
+			ctx:*)
+				local state
+				rest=${spec#ctx:}
+				state=${rest%%:*}
+				name=${rest#*:}
+				[ "$name" = "$rest" ] && name="s$i"
+				[ -n "$name" ] || name="s$i"
+				items="$items${items:+,}{\"__typename\":\"StatusContext\",\"context\":\"$name\",\"state\":\"$state\"}"
+				;;
+			esac
+		done
 	done
 	printf '{"headRefOid":"%s","statusCheckRollup":[%s]}\n' "$head" "$items" >"$file"
 }
 
-# repeat_spec <spec> <count> — the same spec on one line, for the quoted call form.
+# repeat_spec <spec> <count> — the same spec <count> times, joined on `|` for one quoted argument.
 repeat_spec() {
-	local spec=$1 n=$2 out="" i=0
-	while [ "$i" -lt "$n" ]; do
-		out="$out$spec "
+	local spec=$1 n=$2 out="" i=1 sep=""
+	while [ "$i" -le "$n" ]; do
+		out="$out$sep$spec"
+		sep="|"
 		i=$((i + 1))
 	done
 	printf '%s' "$out"
@@ -192,6 +277,8 @@ run_pr_ready() { # <fixture> [args...]
 	OUT=$(env -i PATH="$WORK/stub:/usr/bin:/bin" HOME="$WORK/home" TMPDIR="$WORK" \
 		GH_FIXTURE="$fixture" GH_COMMENTS="${COMMENTS_FIXTURE:-$WORK/comments-none.json}" \
 		GH_FILES="${FILES_FIXTURE:-$WORK/files-code.json}" \
+		GH_PR_FIXTURE="${PR_FIXTURE:-$fixture}" \
+		GH_GRAPHQL_ERROR="${GRAPHQL_ERROR:-}" \
 		GH_COUNT="$WORK/count" \
 		bash "$PR_READY" "$@" 2>&1)
 	RC=$?
@@ -312,6 +399,80 @@ run_pr_ready "$WORK/failure.json" 209 --sha "$FULL"
 expect_rc "FAILURE is refused" nonzero
 out_has "fail 1" "the status line counts the failure"
 out_has "FAILED" "the refusal says a check failed"
+
+# ---------------------------------------------------------------------------
+# The head commit's rollup, and not the pull request's history.
+#
+# Measured: `bin/pr-ready 287 --sha f25832f` printed `checks 29, pending 0, fail 3` and refused while
+# `gh pr checks 287` listed 18 rows, all SUCCESS or skipped, and GitHub said MERGEABLE CLEAN. The
+# three it named were `review tier`, `test change justified` and `radar blip cited` on *earlier*
+# commits of the same branch. #288 read `checks 22, fail 4`, all four the previous head's pr-tier
+# jobs. A pull request's statusCheckRollup is every run on every commit the branch ever had.
+case_start "an older commit's cancelled run is not the head's verdict"
+# The head: twelve passes, one of them named `review tier`. The pull request's history: the same
+# twelve plus a cancelled `review tier` and a failed `test change justified` from an earlier commit.
+write_rollup "$WORK/head-only.json" "$FULL" "$(repeat_spec run:COMPLETED:SUCCESS 11)" "run:COMPLETED:SUCCESS:review tier"
+write_rollup "$WORK/stale-history.json" "$FULL" "$(repeat_spec run:COMPLETED:SUCCESS 11)" \
+	"run:COMPLETED:SUCCESS:review tier" "run:COMPLETED:CANCELLED:review tier" "run:COMPLETED:FAILURE:test change justified"
+PR_FIXTURE=$WORK/stale-history.json
+run_pr_ready "$WORK/head-only.json" 287 --sha "$FULL"
+PR_FIXTURE=""
+expect_rc "a green head behind a stale history passes" 0
+out_has "checks 12, pending 0, fail 0" "only the head's twelve checks are counted"
+out_lacks "review tier cancelled" "the superseded cancelled run is not named"
+out_lacks "test change justified" "the superseded failure is not named"
+
+# ---------------------------------------------------------------------------
+case_start "a failure on the head itself is still refused, named with its conclusion"
+write_rollup "$WORK/head-failure.json" "$FULL" "$(repeat_spec run:COMPLETED:SUCCESS 11)" "run:COMPLETED:FAILURE:review tier"
+run_pr_ready "$WORK/head-failure.json" 287 --sha "$FULL"
+expect_rc "a head-only FAILURE is refused" nonzero
+out_has "review tier failure" "it is named with its conclusion, not just as FAILURE"
+out_has "fail 1" "exactly one check failed"
+
+# ---------------------------------------------------------------------------
+# A re-run puts two runs of one name on the same commit. The newest is the verdict, and the choice is
+# printed once so a count that dropped an entry is not silent.
+case_start "two runs of one name on the head: the newer SUCCESS is the verdict"
+write_rollup "$WORK/rerun-green.json" "$FULL" "$(repeat_spec run:COMPLETED:SUCCESS 11)" \
+	"run:COMPLETED:FAILURE:review tier:2026-01-01T00:00:00Z" "run:COMPLETED:SUCCESS:review tier:2026-01-01T01:00:00Z"
+run_pr_ready "$WORK/rerun-green.json" 287 --sha "$FULL"
+expect_rc "a re-run whose newest attempt passed is ready" 0
+out_has "superseded: judging the newest run of review tier" "it says which run was judged"
+out_has "checks 12, pending 0, fail 0" "the superseded run is not counted"
+out_lacks "review tier failure" "the older failure is not named"
+
+# ---------------------------------------------------------------------------
+case_start "two runs of one name on the head: the newer CANCELLED is the verdict"
+write_rollup "$WORK/rerun-cancelled.json" "$FULL" "$(repeat_spec run:COMPLETED:SUCCESS 11)" \
+	"run:COMPLETED:SUCCESS:review tier:2026-01-01T00:00:00Z" "run:COMPLETED:CANCELLED:review tier:2026-01-01T01:00:00Z"
+run_pr_ready "$WORK/rerun-cancelled.json" 287 --sha "$FULL"
+expect_rc "a re-run that was cancelled is refused, even behind a SUCCESS" nonzero
+out_has "review tier cancelled" "the newest run is the one named"
+out_has "fail 1" "exactly one check failed"
+
+# ---------------------------------------------------------------------------
+case_start "a GraphQL error is a refusal, never a green one"
+GRAPHQL_ERROR='Could not resolve to a PullRequest with the number of 287.'
+run_pr_ready "$WORK/head-only.json" 287 --sha "$FULL"
+GRAPHQL_ERROR=""
+expect_rc "an unreadable head is refused" nonzero
+out_has "not ready" "the refusal says it is not ready"
+out_lacks "checks 12" "no count is printed for a rollup nobody read"
+out_has "GraphQL" "the error gh returned is quoted"
+
+# ---------------------------------------------------------------------------
+case_start "the head's rollup is read, never the pull request's history"
+# The stub serves the history fixture for `--json statusCheckRollup`; the head differs from it. If
+# the gate read the history again, the cancelled `review tier` above would be named and this passes
+# would become a refusal — so both halves are asserted here.
+all_success "$WORK/head-plain.json" "$FULL"
+PR_FIXTURE=$WORK/stale-history.json
+run_pr_ready "$WORK/head-plain.json" 287 --sha "$FULL"
+PR_FIXTURE=""
+expect_rc "a stale history does not turn a green head red" 0
+out_lacks "review tier" "nothing from the older commits is named"
+out_has "checks 12, pending 0, fail 0" "the head's twelve are the whole count"
 
 # ---------------------------------------------------------------------------
 case_start "all green on the asked-about commit is the only pass"
