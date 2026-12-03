@@ -612,11 +612,14 @@ export function parsePublishRequest(raw: string): PublishParse {
 	// A request that names no `cwd` is an old one and is published in the workspace, which is
 	// what it was written for — that fallback is said out loud, once, in `publishOnce`.
 	let cwd: string | undefined;
-	if (object.cwd !== undefined && object.cwd !== null && !(typeof object.cwd === "string" && !object.cwd.trim())) {
-		if (typeof object.cwd !== "string" || !object.cwd.trim().startsWith("/")) {
+	// `trim` once, here: a learner that wrote `" /projects/app "` named that checkout, and a
+	// path with a space around it is not a different path.
+	const rawCwd = typeof object.cwd === "string" ? object.cwd.trim() : object.cwd;
+	if (rawCwd !== undefined && rawCwd !== null && rawCwd !== "") {
+		if (typeof rawCwd !== "string" || !rawCwd.startsWith("/")) {
 			return { ok: false, why: `cwd is not an absolute path: ${JSON.stringify(object.cwd ?? null)}` };
 		}
-		cwd = object.cwd.trim();
+		cwd = rawCwd;
 	}
 	const fields = { slug, branch, reason, ...(proposal ? { proposal } : {}), ...(cwd ? { cwd } : {}) };
 	return { ok: true, request: fields };
@@ -730,9 +733,12 @@ export function publishFailureCounts(failures: readonly PublishFailure[]): Map<s
 export async function quarantineRequest(file: string, from: string, detail: string, dir: string): Promise<string> {
 	const failedDir = join(dir, "failed");
 	const moved = join(failedDir, basename(file));
+	// Stryker disable next-line ObjectLiteral: equivalent. `failed/` sits inside the queue
+	// directory, which exists or the request could not have been read, so a non-recursive mkdir
+	// makes the same directory.
 	await mkdir(failedDir, { recursive: true }).catch(() => undefined);
 	await rename(from, moved).catch(() => undefined);
-	await writeFile(`${moved}.failed.log`, `${detail}\n`, "utf8").catch(() => undefined);
+	await writeFile(`${moved}.failed.log`, `${detail}\n`).catch(() => undefined);
 	return moved;
 }
 

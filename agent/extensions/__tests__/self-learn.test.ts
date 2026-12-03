@@ -4583,12 +4583,26 @@ describe("the project a publish belongs to", () => {
 	});
 
 	test("a cwd that is not absolute is refused, and the refusal quotes what was written", () => {
-		const parsed = parsePublishRequest(JSON.stringify(request({ cwd: "projects/app" })));
-		assert.equal(parsed.ok, false);
-		if (!parsed.ok) assert.match(parsed.why, /cwd is not an absolute path: "projects\/app"/);
-		const blank = parsePublishRequest(JSON.stringify(request({ cwd: "   " })));
-		assert.equal(blank.ok, true, "a blank field is no field: it is an old request, not a broken one");
-		if (blank.ok) assert.equal(blank.request.cwd, undefined);
+		for (const [cwd, quoted] of [
+			["projects/app", '"projects\\/app"'],
+			[42, "42"],
+		] as [unknown, string][]) {
+			const parsed = parsePublishRequest(JSON.stringify(request({ cwd })));
+			assert.equal(parsed.ok, false, String(cwd));
+			if (!parsed.ok) assert.match(parsed.why, new RegExp(`cwd is not an absolute path: ${quoted}`));
+		}
+		// Absent, null and blank are one answer: the field was not filled in, so this is an old
+		// request (or a learner that wrote nothing), and it publishes where it always did.
+		for (const cwd of [undefined, null, "", "   "]) {
+			const parsed = parsePublishRequest(JSON.stringify(request({ cwd })));
+			assert.equal(parsed.ok, true, JSON.stringify(cwd));
+			if (parsed.ok) assert.equal(parsed.request.cwd, undefined);
+		}
+		// A path with spaces around it names the same checkout, and the spaced form is not
+		// absolute until it is trimmed.
+		const padded = parsePublishRequest(JSON.stringify(request({ cwd: "  /projects/app  " })));
+		assert.equal(padded.ok, true);
+		if (padded.ok) assert.equal(padded.request.cwd, "/projects/app");
 	});
 
 	test("the quota is three, and a request that spent it is quarantined with its last words", async () => {
@@ -4619,6 +4633,17 @@ describe("the project a publish belongs to", () => {
 		assert.equal(moved.length, 1, "one log line names the move");
 		assert.match(String(moved[0].stderr), /quarantined after 3 failed attempts/);
 		assert.equal(await publishOnce({ ...f.deps, windowMs: 0 }), null, "a fourth session does not retry it");
+	});
+
+	test("a quarantine with no words of its own still writes a log, not a copy", async () => {
+		const f = await publishFixture();
+		const name = `learn-1209${PUBLISH_SUFFIX}`;
+		await f.write(name, request({ slug: "learn-1209", branch: "learn/learn-1209", proposal: f.proposal }));
+		// A run killed by a signal says nothing at all, on either stream.
+		const silent = { ...f.deps, windowMs: 0, run: async () => ({ status: 1, stdout: "", stderr: "" }) };
+		for (let i = 0; i < PUBLISH_MAX_FAILURES; i += 1) await publishOnce(silent);
+		const words = await readFile(join(f.dir, "failed", `${name}.failed.log`), "utf8");
+		assert.equal(words.trim(), "", "a run that said nothing leaves nothing: no invented fallback text");
 	});
 
 	test("two failures are still a retry, and the counts are per file", () => {
