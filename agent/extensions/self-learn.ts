@@ -733,7 +733,7 @@ export function publishFailureCounts(failures: readonly PublishFailure[]): Map<s
 export async function quarantineRequest(file: string, from: string, detail: string, dir: string): Promise<string> {
 	const failedDir = join(dir, "failed");
 	const moved = join(failedDir, basename(file));
-	// Stryker disable next-line ObjectLiteral: equivalent. `failed/` sits inside the queue
+	// Stryker disable next-line ObjectLiteral,BooleanLiteral: equivalent. `failed/` sits inside the queue
 	// directory, which exists or the request could not have been read, so a non-recursive mkdir
 	// makes the same directory.
 	await mkdir(failedDir, { recursive: true }).catch(() => undefined);
@@ -1051,7 +1051,7 @@ export async function publishOnce(deps: PublishBrokerDeps = {}): Promise<Record<
 		// The attempt just logged is in the count already: the row above is this one's.
 		const attempts = (publishFailureCounts(await readPublishFailures(failLog)).get(file) ?? 0);
 		if (attempts >= PUBLISH_MAX_FAILURES) {
-			const moved = await quarantineRequest(file, file, String(row.stderr ?? ""), dir);
+			const moved = await quarantineRequest(file, file, String(row.stderr), dir);
 			await logPublishFailure(
 				{
 					ts: at,
