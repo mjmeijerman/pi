@@ -62,6 +62,13 @@ STUB
 cat >"$WORK/stub/gh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_LOG"
+# `pr diff <n> --name-only` is the other half of a PR: which files it changes, asked once per open
+# pull request so a spawn can prove its own files are disjoint. $GH_DIFF is that answer, empty
+# unless a case says otherwise.
+if [ "$1 $2" = "pr diff" ]; then
+	[ -f "${GH_DIFF:-/nonexistent}" ] && cat "$GH_DIFF"
+	exit 0
+fi
 if [ -f "${GH_PRS:-/nonexistent}" ]; then cat "$GH_PRS"; else printf '[]\n'; fi
 STUB
 cat >"$PI_SPACE_ROOT/bin/jev" <<'STUB'
@@ -125,26 +132,39 @@ mkdir -p "$PROJ"
 printf 'x\n' >"$PROJ/a.txt"
 "$SPACE" new --name demo --project "$PROJ" >/dev/null
 
-# ------------------------------------------------------- one live worker per space --
-new_case 'a space with a live worker'
+# ------------------------------------------------------- the worker limit per space --
+# The limit is the space's own number (`worker_limit = max_open_prs`, three by default), so the
+# one-worker rule is now a case of it: a space that says 1 refuses the second worker and names the
+# number, the worker and the two ways out.
+new_case 'a space at its worker limit of one'
+run "$SPACE" policy demo --max-open-prs 1
 printf 't1\n' >"$WORK/terms"
 HC_TERMS="$WORK/terms"; export HC_TERMS
 mkworker demo w1 t1
-run "$DELEGATE" spawn w2 --space demo --cwd "$PROJ" "write another line in a.txt"
-if [ "$RC" -ne 0 ]; then pass 'the second spawn is refused'; else fail 'two workers were allowed in one space' "$OUT"; fi
+run "$DELEGATE" spawn w2 --space demo --cwd "$PROJ" --paths a.txt "write another line in a.txt"
+if [ "$RC" -ne 0 ]; then pass 'the second spawn is refused'; else fail 'two workers were allowed in a space that allows one' "$OUT"; fi
 case $OUT in
-*"already has a live worker: w1"*) pass 'the refusal names the live worker' ;;
+*"has 1 live worker(s): w1"*) pass 'the refusal names the live worker' ;;
 *) fail 'the refusal does not name the live worker' "$OUT" ;;
+esac
+case $OUT in
+*"worker limit is 1"*) pass 'the refusal names the limit' ;;
+*) fail 'the refusal does not name the limit' "$OUT" ;;
 esac
 case $OUT in
 *"wait w1 --forever"*) pass 'the refusal names the wait command' ;;
 *) fail 'the refusal does not name delegate wait' "$OUT" ;;
 esac
+case $OUT in
+*"--max-open-prs 2"*) pass 'the refusal names the way to raise the limit' ;;
+*) fail 'the refusal does not name bin/space policy' "$OUT" ;;
+esac
 
 new_case 'the same space once that worker is gone'
 printf '' >"$WORK/terms"
-run "$DELEGATE" spawn w2 --space demo --cwd "$PROJ" "write another line in a.txt"
+run "$DELEGATE" spawn w2 --space demo --cwd "$PROJ" --paths a.txt "write another line in a.txt"
 if [ "$RC" -eq 0 ]; then pass 'the spawn goes ahead'; else fail 'a gone worker still blocked the space' "$OUT"; fi
+run "$SPACE" policy demo --max-open-prs 3
 
 # --------------------------------------------------------- merged before the next --
 GITPROJ="$WORK/gitproj"
@@ -158,8 +178,11 @@ gh_set() { printf '%s\n' "$1" >"$WORK/prs"; GH_PRS="$WORK/prs"; export GH_PRS; }
 
 new_case 'a git space with an open pull request'
 "$SPACE" new --name gitdemo --project "$GITPROJ" >/dev/null
+# One pull request at a time here, because the case is about the count and not about the default:
+# the default of three is what the paths gate in test-delegate-paths.sh is asked about.
+run "$SPACE" policy gitdemo --max-open-prs 1
 gh_set '[{"number":7,"headRefName":"feat/elsewhere","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/7"}]'
-run "$DELEGATE" spawn gw1 --space gitdemo --cwd "$GITPROJ" "write one line"
+run "$DELEGATE" spawn gw1 --space gitdemo --cwd "$GITPROJ" --paths a.txt "write one line"
 if [ "$RC" -ne 0 ]; then pass 'the spawn is refused'; else fail 'a spawn went ahead with an open PR' "$OUT"; fi
 case $OUT in
 *"1 open pull requests (#7)"*) pass 'the refusal names the pull request' ;;
@@ -185,7 +208,7 @@ new_case 'a pull request an old commit carries the trailer for'
 mkdir -p "$(sd gitdemo)/specs"
 printf '# Worker gw1\n\nMission: the worker that opened PR #9\n' >"$(sd gitdemo)/specs/gw1.md"
 gh_set '[{"number":9,"headRefName":"feat/trailer","updatedAt":"2020-01-01T00:00:00Z","url":"https://example.invalid/pull/9"}]'
-run "$DELEGATE" spawn gw2 --space gitdemo --cwd "$GITPROJ" "write two lines"
+run "$DELEGATE" spawn gw2 --space gitdemo --cwd "$GITPROJ" --paths a.txt "write two lines"
 if [ "$RC" -ne 0 ]; then pass 'the spawn is refused'; else fail 'the trailer did not block the spawn' "$OUT"; fi
 case $OUT in
 *"open pull requests (#9)"*) pass 'the refusal names PR #9, found by its trailer' ;;
@@ -202,7 +225,7 @@ new_case 'a pull request another space owns'
 	git checkout -q -
 	git update-ref refs/remotes/origin/feat/trailer "$SHA"
 )
-run "$DELEGATE" spawn gw3 --space gitdemo --cwd "$GITPROJ" "write three lines"
+run "$DELEGATE" spawn gw3 --space gitdemo --cwd "$GITPROJ" --paths a.txt "write three lines"
 if [ "$RC" -eq 0 ]; then
 	pass 'a PR whose trailer names another worker does not block'
 else
@@ -223,9 +246,10 @@ fi
 TWO_PRS='[{"number":7,"headRefName":"feat/elsewhere","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/7"},
           {"number":12,"headRefName":"feat/two","updatedAt":"2020-01-01T00:00:00Z","url":"https://example.invalid/pull/12"}]'
 
-new_case 'two open pull requests against the default limit of one'
+new_case 'two open pull requests against a limit of one'
+run "$SPACE" policy gitdemo --max-open-prs 1
 gh_set "$TWO_PRS"
-run "$DELEGATE" spawn gx1 --space gitdemo --cwd "$GITPROJ" "write four lines"
+run "$DELEGATE" spawn gx1 --space gitdemo --cwd "$GITPROJ" --paths a.txt "write four lines"
 if [ "$RC" -ne 0 ]; then pass 'the spawn is refused'; else fail 'a spawn started beside two open PRs' "$OUT"; fi
 case $OUT in
 *"has 2 open pull requests (#7, #12)"*) pass 'the refusal counts both and names both numbers' ;;
@@ -247,7 +271,7 @@ esac
 new_case 'two open pull requests against a limit of two'
 run "$SPACE" policy gitdemo --max-open-prs 2
 if [ "$RC" -eq 0 ]; then pass 'the limit is raised'; else fail 'space policy failed' "$OUT"; fi
-run "$DELEGATE" spawn gx2 --space gitdemo --cwd "$GITPROJ" "write five lines"
+run "$DELEGATE" spawn gx2 --space gitdemo --cwd "$GITPROJ" --paths a.txt "write five lines"
 if [ "$RC" -ne 0 ]; then pass 'the spawn is refused at exactly the limit'; else fail 'the count reached the limit and was allowed' "$OUT"; fi
 case $OUT in
 *"has 2 open pull requests"*"max_open_prs is 2"*) pass 'the refusal names the count and the raised limit' ;;
@@ -255,7 +279,7 @@ case $OUT in
 esac
 # One of them merged: the same space, same limit, one open PR — the spawn goes ahead.
 gh_set '[{"number":7,"headRefName":"feat/elsewhere","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/7"}]'
-run "$DELEGATE" spawn gx2 --space gitdemo --cwd "$GITPROJ" "write five lines"
+run "$DELEGATE" spawn gx2 --space gitdemo --cwd "$GITPROJ" --paths a.txt "write five lines"
 if [ "$RC" -eq 0 ]; then pass 'the spawn goes ahead at a limit of two with one open'; else fail 'one open PR blocked a limit of two' "$OUT"; fi
 
 new_case 'unbounded never refuses for pull requests'
@@ -264,7 +288,7 @@ if [ "$RC" -eq 0 ]; then pass 'the limit is unbounded'; else fail 'space policy 
 gh_set '[{"number":7,"headRefName":"feat/elsewhere","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/7"},
          {"number":9,"headRefName":"feat/trailer","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/9"},
          {"number":12,"headRefName":"feat/two","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/12"}]'
-run "$DELEGATE" spawn gx3 --space gitdemo --cwd "$GITPROJ" "write six lines"
+run "$DELEGATE" spawn gx3 --space gitdemo --cwd "$GITPROJ" --paths a.txt "write six lines"
 if [ "$RC" -eq 0 ]; then pass 'three open PRs are allowed'; else fail 'unbounded still refused for pull requests' "$OUT"; fi
 
 # ------------------------------------------------------------------ --updates --
@@ -282,7 +306,7 @@ new_case '--updates continues the PR instead of counting it'
 )
 run "$SPACE" policy gitdemo --max-open-prs 1
 gh_set '[{"number":7,"headRefName":"feat/updates","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/7"}]'
-run "$DELEGATE" spawn gx4 --space gitdemo --cwd "$GITPROJ" --updates 7 "write seven lines"
+run "$DELEGATE" spawn gx4 --space gitdemo --cwd "$GITPROJ" --paths a.txt --updates 7 "write seven lines"
 if [ "$RC" -eq 0 ]; then pass 'continuing the only open PR is allowed at a limit of one'; else fail '--updates was counted as a second PR' "$OUT"; fi
 SPEC="$(sd gitdemo)/specs/gx4.spawn.md"
 if grep -q 'continuing PR #7 on' "$SPEC" && grep -q 'feat/updates' "$SPEC"; then
@@ -303,7 +327,7 @@ git -C "$GITPROJ" worktree remove --force .worktrees/gx4 2>/dev/null
 
 new_case '--updates with a PR that belongs to another space'
 gh_set '[{"number":7,"headRefName":"feat/updates","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/7"}]'
-run "$DELEGATE" spawn gx5 --space gitdemo --cwd "$GITPROJ" --updates 9 "write eight lines"
+run "$DELEGATE" spawn gx5 --space gitdemo --cwd "$GITPROJ" --paths a.txt --updates 9 "write eight lines"
 if [ "$RC" -ne 0 ]; then pass 'it is refused'; else fail 'a PR of another space was continued' "$OUT"; fi
 case $OUT in
 *"PR #9 is not one of space 'gitdemo' open pull requests"*) pass 'the refusal names the PR and the space' ;;
@@ -316,12 +340,15 @@ esac
 
 # ------------------------------------------------------------------ the ceiling --
 new_case 'eight live spaces is the ceiling'
+# The ceiling is a fact about the machine, so the space's own worker limit is lifted out of the way
+# first: this case is about the ninth worker, not about the fourth.
+run "$SPACE" policy demo --max-open-prs unbounded
 gh_set '[]'
 for n in 1 2 3 4 5 6 7 8; do
 	mkworker demo "c$n" "t-c$n"
 done
 printf 't-boss\n' >"$WORK/terms"
-run "$DELEGATE" spawn c9 --space demo --cwd "$PROJ" "write nine lines"
+run "$DELEGATE" spawn c9 --space demo --cwd "$PROJ" --paths a.txt "write nine lines"
 if [ "$RC" -ne 0 ]; then pass 'the ninth worker is refused'; else fail 'nine workers were tracked' "$OUT"; fi
 case $OUT in
 *"live ceiling of 8"*) pass 'the refusal names the ceiling' ;;
@@ -335,7 +362,7 @@ mkdir -p "$NG"
 printf 'x\n' >"$NG/note.txt"
 "$SPACE" new --name nogit --project "$NG" >/dev/null
 rm -f "$(sd demo)/delegations.json"
-run "$DELEGATE" spawn ng1 --space nogit --cwd "$NG" "append one line to note.txt"
+run "$DELEGATE" spawn ng1 --space nogit --cwd "$NG" --paths note.txt "append one line to note.txt"
 if [ "$RC" -eq 0 ]; then pass 'the spawn succeeds'; else fail 'the spawn failed' "$OUT"; fi
 SPEC="$(sd nogit)/specs/ng1.spawn.md"
 if grep -qi 'work directly in' "$SPEC"; then pass 'the spec says work directly in the folder'; else fail 'the spec does not say work directly in the folder'; fi

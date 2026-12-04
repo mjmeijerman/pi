@@ -22,7 +22,7 @@ if [ -f "$shell_dir/worker-argv.sh" ]; then
 fi
 
 #   delegate spawn <slug> --cwd DIR [--space SLUG] [--mode bare|sandboxed|no-net] [--thinking LEVEL]
-#                  [--acceptance] [--patch FILE] [--updates PR]
+#                  [--paths a,b,c] [--acceptance] [--patch FILE] [--updates PR]
 #                  [--allow-matrix --reason TEXT]
 #                  [--override-jev --reason TEXT] "<task>"
 #   delegate wait <slug> [--space SLUG] [--timeout SECONDS] [--forever]
@@ -46,12 +46,22 @@ fi
 # is refused with the `bin/space new` command that fixes it. Two spaces can never share a
 # project path, because the one that owns it is the one that was made first.
 #
-# A space holds one worker at a time, on a git project only while nothing of its is unmerged.
-# Both are hard refusals, not notes: two workers in one space was the thing spaces exist to stop.
-# The pull-request half is the space's own to set: `max_open_prs` in its record is an integer of 1
-# or more, or `unbounded`, absent meaning 1 (bin/space policy). The gate counts every open pull
-# request of the space and refuses only when the count reaches the limit, naming the count, the
-# limit and the ways out. `spawn --updates <n>` continues one of those pull requests instead of
+# A space holds as many workers as its own `max_open_prs` allows — three by default — and on a git
+# project only while nothing of its is unmerged. `worker_limit` is that same number, so one number
+# explains both how many workers run and how many pull requests they may hold: the gate counts the
+# live workers and the open pull requests separately and refuses each at the limit, naming what is
+# running, the limit and the ways out.
+#
+# Three workers beside each other are only useful when they cannot collide, so a spawn says which
+# paths it will touch (`--paths`, or the spec's `Files:` line) and is refused when any of them meets
+# a path an open pull request changes or a running worker's worktree holds. No `--paths` is refused
+# too: a worker that will not say what it touches is not disjoint from anything. Each worker also
+# gets its own block of ten ports (3400, 3410, 3420...) in PI_WORKER_PORT/PI_WORKER_PORTS, so three
+# `make ci` runs do not fight over one number; the harness binds none of them.
+#
+# `max_open_prs` in the record is an integer of 1 or more, or `unbounded`; absent means 3
+# (bin/space policy). The gate counts every open pull request of the space and refuses only when
+# the count reaches the limit, naming the count, the limit and the ways out. `spawn --updates <n>` continues one of those pull requests instead of
 # opening a second one: it is exempt from the count, refused when #n is not one of this space's
 # open PRs, and the worker's worktree goes on #n's head branch, so publish refreshes that PR.
 # `--space X` with a `--cwd` that another space claims is refused naming both, because the work in
@@ -494,7 +504,46 @@ Merge one, raise the limit, or continue one of them:  $BIN/space policy $space -
                                                      $BIN/delegate spawn <slug> --cwd $project --updates $first \"<task>\""
 }
 
-# space_gate <space> [<updates-pr>] — the three refusals a space keeps. All are hard, and all name
+# delegation_slugs <file> — every worker slug one delegations document holds, one per line.
+delegation_slugs() {
+	node -e '
+		const fs = require("fs");
+		let j = {};
+		try { j = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch {}
+		for (const k of Object.keys(j)) console.log(k);' "${1:-}"
+}
+
+# worker_port_slot <space> — the lowest free slot among the space's running workers, 0-based.
+#
+# A slot is a block of ten ports this worker may bind: `PI_WORKER_PORT` is 3400 + 10 * slot and
+# `PI_WORKER_PORTS` is its last port, so three workers get 3400-3409, 3410-3419 and 3420-3429. The
+# lowest free index is what makes the number survive a restart: kill the middle of three and the
+# next spawn takes 3410 again, so a port a supervisor, a test or a bookmark already knows keeps
+# working. Nothing in the harness binds these; the number is what the boss hands over.
+worker_port_slot() {
+	local space=${1:-} s st used=" " i=0
+	if [ -n "$space" ] && [ -f "$(space_delegations "$space")" ]; then
+		while IFS= read -r s; do
+			[ -n "$s" ] || continue
+			st=$(worker_state "$s")
+			[ "$st" = working ] || continue
+			st=$(delegation_field "$s" portSlot)
+			case $st in '' | *[!0-9]*) continue ;; esac
+			used="$used$st "
+		done <<<"$(delegation_slugs "$(space_delegations "$space")")"
+	fi
+	while :; do
+		case $used in
+		*" $i "*) i=$((i + 1)) ;;
+		*)
+			printf '%s' "$i"
+			return 0
+			;;
+		esac
+	done
+}
+
+# space_gate <space> [<updates-pr>] — the refusals a space keeps. All are hard, and all name
 # the next move. A PR the worker continues with --updates is subtracted from the count: continuing
 # one is not opening a second one.
 #
@@ -503,8 +552,14 @@ Merge one, raise the limit, or continue one of them:  $BIN/space policy $space -
 # branch sat unpublished until a person noticed. The refusal quotes the same sentence the prompt
 # line carries (`agent/extensions/open-work.ts`), so the two mechanisms cannot disagree about what
 # the next move is.
+# Two workers in one space used to be the thing spaces existed to prevent: one worker at a time,
+# merged before the next. That is a limit now, and the limit is the space's own number —
+# `worker_limit = max_open_prs`, so one number explains both how many workers run and how many pull
+# requests they may hold open. A space at its limit is refused naming the running workers, the limit
+# and the two ways out; a space below it spawns beside its siblings, which is only safe because the
+# spawn also proves its files are disjoint (space_paths_gate) and its ports are its own.
 space_gate() {
-	local space=$1 updates=${2:-0} project git remote live="" unpublished="" unpublished_report="" s st prs
+	local space=$1 updates=${2:-0} project git remote live="" live_n=0 limit="" unpublished="" unpublished_report="" s st prs
 	project=$(space_field "$space" project)
 	git=$(space_field "$space" git)
 	remote=$(space_field "$space" remote)
@@ -513,17 +568,20 @@ space_gate() {
 			[ -n "$s" ] || continue
 			st=$(worker_state "$s")
 			case $st in
-			working) [ -n "$live" ] || live=$s ;;
+			working)
+				live="${live:+$live, }$s"
+				live_n=$((live_n + 1))
+				;;
 			reported) [ -n "$unpublished" ] || { unpublished=$s; unpublished_report=$(report_of "$s"); } ;;
 			esac
-		done <<<"$(node -e '
-			const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}
-			for (const k of Object.keys(j)) console.log(k);' "$(space_delegations "$space")")"
+		done <<<"$(delegation_slugs "$(space_delegations "$space")")"
 	fi
-	if [ -n "$live" ]; then
-		die "space '$space' already has a live worker: $live
-Two workers in one space is the thing spaces exist to prevent. Wait for it, then spawn again:
-  $BIN/delegate wait $live --forever"
+	limit=$(space_max_open_prs "$space")
+	if [ "$limit" != unbounded ] && [ "$live_n" -ge "$limit" ]; then
+		die "space '$space' has $live_n live worker(s): $live — its worker limit is $limit (worker_limit = max_open_prs)
+Wait for one to report and publish it, or raise the limit:
+  $BIN/delegate wait $live --forever
+  $BIN/space policy $space --max-open-prs $((limit + 1))"
 	fi
 	if [ -n "$unpublished" ]; then
 		die "worker $unpublished: reported, report at $unpublished_report — next: bin/delegate finish $unpublished
@@ -535,10 +593,9 @@ That report is written and unpublished, so space '$space' is not finished with i
 	# stopped by its own second pull request. `--updates <n>` subtracts the PR the worker continues
 	# — continuing one is not opening a second one — and `unbounded` never refuses here. The live
 	# worker and ceiling refusals above are untouched: this is only the pull-request half.
-	local limit n prs count
+	local n prs count
 	prs=$(space_open_pr "$space" "$project" "$remote")
 	[ -n "$prs" ] || return 0
-	limit=$(space_max_open_prs "$space")
 	if [ "$updates" != 0 ]; then
 		prs=$(printf '%s\n' "$prs" | awk -v n="$updates" '$1 != n')
 		[ -n "$prs" ] || return 0
@@ -557,7 +614,9 @@ delegation_field() {
 		let j = {};
 		try { j = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch {}
 		const r = j[process.argv[2]];
-		if (r && r[process.argv[3]]) process.stdout.write(String(r[process.argv[3]]));' \
+		// 0 is a value: a first port block starts at slot 0, and `if (r && r[key])` reads it as absent.
+		const v = r ? r[process.argv[3]] : undefined;
+		if (v !== undefined && v !== null) process.stdout.write(String(v));' \
 		"$DELEGATIONS" "${1:-}" "${2:-}"
 }
 
@@ -1055,6 +1114,112 @@ paths_overlap() {
 		for (const tp of t) for (const wp of w) if (meets(tp, wp)) { out.push(tp + " -> " + wp); break; }
 		process.stdout.write(out.join("\n"));
 	'
+}
+
+# spec_files_line <spec> — the paths a spec claims, from its one `Files:` line, comma-separated.
+#
+# A boss writing a spec has already said what the work touches; asking for it again on the command
+# line is how the two drift. `Files:` is the only shape read, on its own line, with or without the
+# `- ` or `**` a markdown file may put around it, because a gate that guesses at prose is a gate
+# that cannot be predicted.
+spec_files_line() {
+	[ -f "${1:-}" ] || return 0
+	sed -n -e 's/^[[:space:]*_-]*Files:[[:space:]]*//p' "$1" | head -1
+}
+
+# worktree_paths <worktree> — every path a running worker's worktree touches, one per line: what is
+# dirty in it and what its commits put on its branch. The dirty half is read from `git status`
+# because a worker that has not committed yet is still writing in those files; the committed half is
+# read from the merge base with origin, so a branch that has fallen behind does not read as touching
+# every file main touched since.
+worktree_paths() {
+	local wt=${1:-} base=""
+	[ -n "$wt" ] && [ -d "$wt" ] || return 0
+	git -C "$wt" status --porcelain 2>/dev/null | sed -e 's/^...//' -e 's/.* -> //' -e 's/^"//' -e 's/"$//'
+	base=$(git -C "$wt" merge-base HEAD origin/HEAD 2>/dev/null) ||
+		base=$(git -C "$wt" merge-base HEAD origin/main 2>/dev/null) ||
+		base=$(git -C "$wt" merge-base HEAD origin/master 2>/dev/null) || base=""
+	if [ -n "$base" ]; then git -C "$wt" diff --name-only "$base" HEAD 2>/dev/null; fi
+	return 0
+}
+
+# space_held_paths <space> <project> <remote> [<updates-pr>] — every path already claimed in this
+# repo, one per line as "<holder>|<path>": the changed files of every open pull request the space
+# has, and the dirty plus committed-but-unmerged files of every running worker's worktree.
+#
+# A pull request whose diff cannot be read (`gh` absent, no network, no remote) contributes nothing:
+# an unreadable answer is silence here, the same way `space_open_pr` treats it, and a repo this side
+# cannot ask about is not a repo with nothing in it. The running workers are read from the record and
+# from their worktrees, which is local and certain.
+space_held_paths() {
+	local space=${1:-} project=${2:-} remote=${3:-} updates=${4:-0} num branch url slug word cwd wt path
+	if [ -n "$project" ] && [ -n "$remote" ] && command -v gh >/dev/null 2>&1; then
+		# `if` and not `[ ... ] && ...`: a false guard on the last line of a loop body is a failing
+		# command under `set -e`, and this function runs inside a command substitution, where that
+		# would quietly return no held paths at all — the one answer a gate must never give.
+		# Not `IFS= read`: an empty IFS turns off word splitting, and the whole line would arrive as
+		# one number. `space_open_pr` writes number, branch and url separated by single spaces.
+		while read -r num branch url; do
+			[ -n "${num:-}" ] || continue
+			if [ "$num" = "$updates" ]; then continue; fi
+			while IFS= read -r path; do
+				if [ -n "$path" ]; then printf 'PR #%s|%s\n' "$num" "$path"; fi
+			done <<<"$(gh pr diff "$num" --repo "$remote" --name-only 2>/dev/null || true)"
+		done <<<"$(space_open_pr "$space" "$project" "$remote")"
+	fi
+	[ "$(space_field "$space" git)" = true ] || return 0
+	[ -f "$(space_delegations "$space")" ] || return 0
+	while IFS= read -r slug; do
+		[ -n "$slug" ] || continue
+		word=$(worker_state "$slug")
+		[ "$word" = working ] || continue
+		cwd=$(delegation_field "$slug" cwd)
+		[ "$project" = "$(readlink -f -- "$cwd" 2>/dev/null)" ] || continue
+		wt=$project/.worktrees/$slug
+		while IFS= read -r path; do
+			if [ -n "$path" ]; then printf 'worker %s|%s\n' "$slug" "$path"; fi
+		done <<<"$(worktree_paths "$wt")"
+	done <<<"$(delegation_slugs "$(space_delegations "$space")")"
+}
+
+# space_paths_gate <space> <project> <remote> <paths> [<updates-pr>] — refuse a spawn whose declared
+# paths meet a path already held in the same repo.
+#
+# Three workers at once is only worth having when they cannot collide, and "cannot" is a check and
+# not a hope: what this spawn says it will touch is compared with what every open pull request of
+# the space changes and what every running worker's worktree holds. An overlap is refused naming
+# the path and who holds it, because "overlaps" without the path is a claim.
+#
+# No paths at all is refused too: a spawn that will not say what it touches is not disjoint from
+# anything, and treating "unknown" as "safe" is how three workers end up on one file. A non-git
+# project has no pull requests and no worktrees, so nothing can be held there and this returns.
+space_paths_gate() {
+	local space=${1:-} project=${2:-} remote=${3:-} paths=${4:-} updates=${5:-0} hits
+	if [ -z "$(printf '%s' "$paths" | tr -d '[:space:],')" ]; then
+		die "spawn needs --paths: what this worker will touch, comma-separated and repo-relative (--paths bin/delegate,docs/)
+A spawn with no paths is not disjoint from anything, so it is not allowed beside the workers already running.
+  $BIN/delegate spawn <slug> --cwd $project --paths bin/delegate,docs/ \"<task>\""
+	fi
+	hits=$(SPAWN_PATHS=$paths HELD="$(space_held_paths "$space" "$project" "$remote" "$updates")" node -e '
+		// A trailing slash is how `git status --porcelain` reports a whole untracked directory and how
+		// a person writes one; "src/" and "src" are the same claim, so both sides are trimmed once.
+		const clean = (s) => String(s || "").trim().replace(/\/+$/, "");
+		const paths = String(process.env.SPAWN_PATHS || "").split(/[\n,]/).map(clean).filter(Boolean);
+		const held = String(process.env.HELD || "").split("\n").filter(Boolean).map((l) => {
+			const i = l.indexOf("|");
+			return { holder: l.slice(0, i), path: clean(l.slice(i + 1)) };
+		});
+		const meets = (a, b) => a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
+		const out = [];
+		for (const p of paths) for (const h of held) if (meets(p, h.path)) { out.push(p + "  (held by " + h.holder + ", which touches " + h.path + ")"); break; }
+		process.stdout.write(out.join("\n"));
+	')
+	if [ -n "$hits" ]; then
+		die "refusing to spawn in $project: the paths this worker claims are already held — $hits
+Three workers in one space only work when their files are disjoint. Two ways out:
+  cut this work differently, and spawn with paths nothing else holds:  --paths <other paths>
+  or wait for the holder to merge:  $BIN/delegate list"
+	fi
 }
 
 
@@ -2112,14 +2277,22 @@ EOF
 # `cmd_wait` and `cmd_spawn` make that harmless; this line is what stops it happening at all. Two
 # call sites write it (spawn and restart) and four send it (tab.new and hc send in each), so it is a
 # function and not a string spelled five times.
-worker_task_text() { # <slug> <spec> <report>
+worker_task_text() { # <slug> <spec> <report> [<first-port> <last-port>]
+	# The ports line is the boss's own words in the worker's mouth: the block is already exported into
+	# the tab's environment, and a worker that never reads it will still reach for 3000 and take a
+	# sibling's port. Named here so the first thing a worker sees is the number it may bind.
+	if [ -n "${4:-}" ] && [ -n "${5:-}" ]; then
+		printf 'You ARE the worker %s; never wait for it, never spawn a worker: write your report and stop.\nYour ports are $PI_WORKER_PORT-$PI_WORKER_PORTS (%s-%s); never assume 3000/8080.\nRead %s and do it. Report to %s.\n' \
+			"$1" "$4" "$5" "$2" "$3"
+		return 0
+	fi
 	printf 'You ARE the worker %s; never wait for it, never spawn a worker: write your report and stop.\nRead %s and do it. Report to %s.\n' \
 		"$1" "$2" "$3"
 }
 
 cmd_spawn() {
-	local slug="" cwd="" space_opt="" mode="" thinking="" task="" override_jev=0 allow_matrix=0 reason="" runner="" acceptance=0 patch="" patch_given=0 updates=0
-	[ "$#" -ge 1 ] || die 'usage: delegate spawn <slug> --cwd DIR [--space SLUG] [--mode M] [--thinking LEVEL] [--acceptance] [--patch FILE] [--updates PR] [--allow-matrix --reason TEXT] [--override-jev --reason TEXT] "<task>"'
+	local slug="" cwd="" space_opt="" mode="" thinking="" task="" override_jev=0 allow_matrix=0 reason="" runner="" acceptance=0 patch="" patch_given=0 updates=0 paths=""
+	[ "$#" -ge 1 ] || die 'usage: delegate spawn <slug> --cwd DIR [--space SLUG] [--mode M] [--thinking LEVEL] [--paths a,b] [--acceptance] [--patch FILE] [--updates PR] [--allow-matrix --reason TEXT] [--override-jev --reason TEXT] "<task>"'
 	# A worker that spawns a worker is the mistake above wearing a different hat: two workers, one
 	# slug's worth of waiting, and nobody left to write the report. Refused before jev is asked and
 	# before a space is touched, so a worker that tries costs one line and no money.
@@ -2137,6 +2310,7 @@ cmd_spawn() {
 		--acceptance) acceptance=1; shift ;;
 		--patch) patch=${2:-}; patch_given=1; shift 2 ;;
 		--updates) updates=${2:-}; shift 2 ;;
+		--paths) paths=${2:-}; shift 2 ;;
 		--allow-matrix) allow_matrix=1; shift ;;
 		--override-jev) override_jev=1; shift ;;
 		--reason) reason=${2:-}; shift 2 ;;
@@ -2227,6 +2401,20 @@ To open a new one instead:  $BIN/delegate spawn <slug> --cwd $up_project \"<task
 	# The two refusals a space carries travel together: one live worker, and the pull requests it
 	# may have open at once. Both are about this space, so both run before anything is created or asked.
 	space_gate "$SPACE" "$updates"
+	# What this worker will touch, and whether anything else already holds it. `--paths` wins; a spec
+	# the boss wrote with a `Files:` line is the default, so the two never drift; and neither is a
+	# refusal to say, which is refused before a tab exists. A non-git project has no pull requests and
+	# no worktrees to collide with, and the gate says so itself.
+	local cwd_real paths_src="--paths"
+	cwd_real=$(readlink -f -- "$cwd" 2>/dev/null || printf '%s' "$cwd")
+	if [ -z "$paths" ]; then
+		paths=$(spec_files_line "$SPECS/$slug.md")
+		[ -z "$paths" ] || paths_src="the Files: line of $SPECS/$slug.md"
+	fi
+	# `grep -v` finds nothing to print when every path was blank, and a pipeline that ends that way
+	# fails under `pipefail`: an empty list is an answer, not an error, so it is read as one.
+	paths=$(printf '%s' "$paths" | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -v '^$' | sort -u | paste -sd, -) || paths=""
+	space_paths_gate "$SPACE" "$cwd_real" "$(space_field "$SPACE" remote)" "$paths" "$updates"
 	case $thinking in
 	"" | off | minimal | low | medium | high | xhigh | max) ;;
 	*) die "thinking must be off, minimal, low, medium, high, xhigh or max: '$thinking'" ;;
@@ -2556,6 +2744,14 @@ PATCH
 	# worker turn was spent on a stub. A `<slug>.md` that exists is the task; spawn points at it and
 	# changes no byte of it.
 	local spawn_slug=$slug spec=$SPECS/$slug.spawn.md hand_spec=$SPECS/$slug.md report=$REPORTS/$slug.md
+	# The ports this worker may bind: the lowest free block among the space's running workers, ten
+	# at a time from 3400. Computed before the spec is written, because the spec is where the boss and
+	# the worker both read the number; recorded in the delegation record, so a restart and a respawn
+	# take the same block instead of two workers fighting over one port.
+	local port_slot port_first port_last
+	port_slot=$(worker_port_slot "$SPACE")
+	port_first=$((3400 + 10 * port_slot))
+	port_last=$((port_first + 9))
 	local record_spec=$spec
 	local argv out space tab pane terminal
 	local rule2 rule5 rule7 updates_header=""
@@ -2613,6 +2809,8 @@ You are the genie. Prove it runs.
 
 - Work in: \`$cwd\`. Report file: \`$report\`.
 - Mode: \`$mode\` ($mode_src$overridden_note), route: $jev_route ($route_src), thinking: \`$jev_level\` ($thinking_src: $jev_effort)
+- Files: $paths ($paths_src)
+- Ports: $port_first-$port_last — your ports are \$PI_WORKER_PORT-\$PI_WORKER_PORTS; never assume 3000/8080.
 $updates_header- Mission: who is better off and what shows it, in one line. Effort counts are cost, not progress.
 - Iteration: expect at least two cycles; you may throw this away.
 - Spec history: read the newest \`specs/archive/\` spec for this area first; it is the previous
@@ -2684,7 +2882,7 @@ EOF
 		# gets the same skeleton and two copies of it would drift.
 		write_report_skeleton "$report" "$spawn_slug" "$is_git"
 
-	argv=$(worker_tab_argv "cd $(printf '%q' "$cwd") && export AGENT_SLUG=$(printf '%q' "$spawn_slug") && exec $(printf '%q' "$runner") --thinking $(printf '%q' "$jev_level") -a") ||
+	argv=$(worker_tab_argv "cd $(printf '%q' "$cwd") && export AGENT_SLUG=$(printf '%q' "$spawn_slug") PI_WORKER_PORT=$port_first PI_WORKER_PORTS=$port_last && exec $(printf '%q' "$runner") --thinking $(printf '%q' "$jev_level") -a") ||
 		die "cannot start $spawn_slug: the argv its tab is started with could not be built, so no tab was opened and nothing was sent.
 It is a bash this Windows can spell: install Git for Windows, or set PI_GIT_BASH=C:/Program Files/Git/bin/bash.exe"
 	# The worker arrives as a tab in the space that asked for it: `tab.new` takes the space's id,
@@ -2700,7 +2898,7 @@ Open it again, or make a new space and start there:
   $self_bin/space new --name <slug> --project $cwd"
 
 	out=$(herdr-app do tab.new --name "$spawn_slug" --space "$space_id" --folder "$cwd" \
-		--argv "$argv" --task "$(worker_task_text "$spawn_slug" "$spec" "$report")" --focus false 2>&1) \
+		--argv "$argv" --task "$(worker_task_text "$spawn_slug" "$spec" "$report" "$port_first" "$port_last")" --focus false 2>&1) \
 		|| die "tab.new failed for $spawn_slug in space $SPACE ($space_id): $out"
 
 	space=$(printf '%s' "$out" | json_field space)
@@ -2712,15 +2910,17 @@ Open it again, or make a new space and start there:
 	# The record is written once the tab exists, and only the read-modify-write is locked: no
 	# herdr call, no sleep and no `hc send` happens inside the lock.
 	records_mutate "$DELEGATIONS_WRITE" '
-		const fs=require("fs");const [state,slug,space,tab,pane,terminal,cwd,mode,thinking,spec,report,jevEffort,overridden,reason,branch,acceptance,sourceSpec,spaceName,updates]=process.argv.slice(1);
+		const fs=require("fs");const [state,slug,space,tab,pane,terminal,cwd,mode,thinking,spec,report,jevEffort,overridden,reason,branch,acceptance,sourceSpec,spaceName,updates,portSlot,port,portLast,paths]=process.argv.slice(1);
 		let j={};try{j=JSON.parse(fs.readFileSync(state,"utf8"))}catch{}
 		j[slug]={slug,kind:"tab",space,spaceName,tab,pane,terminal,cwd,mode,thinking,thinkingEffort:jevEffort,spec,report,
 			overridden:overridden==="true",overrideReason:reason||null,branch:branch||null,acceptance:acceptance==="true",
-			updates:updates==="0"?null:Number(updates),
+			updates:updates==="0"?null:Number(updates),paths:paths||null,
+			portSlot:Number(portSlot),port:Number(port),portLast:Number(portLast),
 			acceptanceSpec:sourceSpec||null,started:new Date().toISOString()};
 		process.stdout.write(JSON.stringify(j,null,2)+"\n");' \
 		"$spawn_slug" "$space" "$tab" "$pane" "$terminal" "$cwd" "$mode" "$thinking" "$record_spec" "$report" \
 		"$jev_effort" "$overridden" "$reason" "${updates_branch:-$base_branch}" "$acceptance_bool" "$source_spec" "$SPACE" "$updates" \
+		"$port_slot" "$port_first" "$port_last" "$paths" \
 		|| die "$spawn_slug was started in tab ${terminal:-?} but its record could not be written to $DELEGATIONS_WRITE, so nothing tracks it. Close that tab and start the worker again:
   herdr-app do tab.close --id ${tab:-?}
   $BIN/delegate spawn $spawn_slug --cwd $cwd \"<task>\""
@@ -2745,11 +2945,11 @@ Open it again, or make a new space and start there:
 		printf '%s: warning: %s did not start in terminal %s (tab %s): %s\n' \
 			"$prog" "$spawn_slug" "${terminal:-?}" "${tab:-?}" "${last_line:-the terminal printed nothing}" >&2
 	fi
-	hc send "$terminal" "$(worker_task_text "$spawn_slug" "$spec" "$report")" >/dev/null 2>&1 \
+	hc send "$terminal" "$(worker_task_text "$spawn_slug" "$spec" "$report" "$port_first" "$port_last")" >/dev/null 2>&1 \
 		|| printf '%s: warning: could not send the task to %s\n' "$prog" "$terminal" >&2
 
-	printf '{"slug":"%s","space":"%s","herdr_space":"%s","mode":"%s","thinking":"%s","thinking_effort":"%s","route":"%s","overridden":%s,"acceptance":%s,"patch":"%s","cwd":"%s","report":"%s","branch":"%s"}\n' \
-		"$spawn_slug" "$SPACE" "$space" "$mode" "$jev_level" "$jev_effort" "$jev_route" "$overridden" "$acceptance_bool" "$patch_spec" "$cwd" "$report" "$base_branch"
+	printf '{"slug":"%s","space":"%s","herdr_space":"%s","mode":"%s","thinking":"%s","thinking_effort":"%s","route":"%s","overridden":%s,"acceptance":%s,"patch":"%s","cwd":"%s","report":"%s","branch":"%s","paths":"%s","ports":"%s-%s"}\n' \
+		"$spawn_slug" "$SPACE" "$space" "$mode" "$jev_level" "$jev_effort" "$jev_route" "$overridden" "$acceptance_bool" "$patch_spec" "$cwd" "$report" "$base_branch" "$paths" "$port_first" "$port_last"
 	fi
 }
 
@@ -2759,7 +2959,7 @@ Open it again, or make a new space and start there:
 # appended to, never rewritten: the task is the same work, and the next reader must be able to see
 # that this is run 2 and not a second task.
 restart_worker() {
-	local slug=$1 attempt=$2 spec report cwd mode level runner argv out space tab terminal
+	local slug=$1 attempt=$2 spec report cwd mode level runner argv out space tab terminal port_first port_last
 	spec=$(delegation_field "$slug" spec)
 	report=$(report_path "$slug")
 	cwd=$(delegation_field "$slug" cwd)
@@ -2779,10 +2979,16 @@ restart_worker() {
 	fi
 	case $mode in bare|sandboxed) runner=$(bin_prog "pi-$mode") ;; *) runner=$(bin_prog pi-nonet) ;; esac
 	[ -x "$runner" ] || die "cannot restart $slug: no runner for mode '${mode:-?}' ($runner)"
+	# The ports are the ones the record already holds: a restart is the same worker, and a fresh block
+	# would move the number under whatever the boss already told it to use. A record written before
+	# ports existed gets the lowest free block, the same way a spawn does.
+	port_first=$(delegation_field "$slug" port)
+	port_last=$(delegation_field "$slug" portLast)
+	case ${port_first:-} in '' | *[!0-9]*) port_first=$((3400 + 10 * $(worker_port_slot "$SPACE"))); port_last=$((port_first + 9)) ;; esac
 
 	printf '\n---\n\nRestart %s: the previous terminal died before the report was written. Same spec,\nsame slug, a fresh tab in the same space.\n' "$attempt" >>"$spec"
 	write_report_skeleton "$report" "$slug" "$(space_field "$SPACE" git)"
-	argv=$(worker_tab_argv "cd $(printf '%q' "$cwd") && export AGENT_SLUG=$(printf '%q' "$slug") && exec $(printf '%q' "$runner") --thinking $(printf '%q' "$level") -a") ||
+	argv=$(worker_tab_argv "cd $(printf '%q' "$cwd") && export AGENT_SLUG=$(printf '%q' "$slug") PI_WORKER_PORT=$port_first PI_WORKER_PORTS=$port_last && exec $(printf '%q' "$runner") --thinking $(printf '%q' "$level") -a") ||
 		die "cannot restart $slug: the argv its tab is started with could not be built, so no tab was opened.
 It is a bash this Windows can spell: install Git for Windows, or set PI_GIT_BASH=C:/Program Files/Git/bin/bash.exe"
 	# A restart is a fresh tab in the space that asked for the worker, not a space of its own: the
@@ -2791,7 +2997,7 @@ It is a bash this Windows can spell: install Git for Windows, or set PI_GIT_BASH
 	space_id=$(space_id_ensure "$SPACE")
 	[ -n "$space_id" ] || die "cannot restart $slug: space $SPACE has no herdr id and herdr does not list it by name — $self_bin/space list"
 	out=$(herdr-app do tab.new --name "$slug-r$attempt" --space "$space_id" --folder "$cwd" \
-		--argv "$argv" --task "$(worker_task_text "$slug" "$spec" "$report")" --focus false 2>&1) ||
+		--argv "$argv" --task "$(worker_task_text "$slug" "$spec" "$report" "$port_first" "$port_last")" --focus false 2>&1) ||
 		die "restart $attempt of $slug failed: herdr-app said: $out"
 	space=$space_id
 	tab=$(printf '%s' "$out" | json_field tab)
@@ -2818,7 +3024,7 @@ It is a bash this Windows can spell: install Git for Windows, or set PI_GIT_BASH
 		|| printf '%s: warning: restart %s of %s could not be recorded in %s\n' "$prog" "$attempt" "$slug" "$DELEGATIONS_WRITE" >&2
 
 	record_decision restart "$spec" "restarted" "the terminal was gone before a report; restart $attempt of 3 as $slug-r$attempt$mode_note" false "$slug"
-	hc send "$terminal" "$(worker_task_text "$slug" "$spec" "$report")" >/dev/null 2>&1 ||
+	hc send "$terminal" "$(worker_task_text "$slug" "$spec" "$report" "$port_first" "$port_last")" >/dev/null 2>&1 ||
 		printf '%s: warning: could not send the task to restarted worker %s\n' "$prog" "$terminal" >&2
 	return 0
 }

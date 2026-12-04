@@ -449,7 +449,7 @@ mkdir -p "$PI_SPACE_ROOT/state/spaces/sp/state"
 printf '{"command":"wipe","task":"old","decision":"skipped","reason":"the fixture worker threw nothing away","overridden":false,"slug":"old"}\n' \
 	>>"$PI_SPACE_ROOT/state/spaces/sp/state/decisions.jsonl"
 
-"$DELEGATE" spawn new --cwd "$PRJ" "write one line in a.txt" >"$WORK/spawn.log" 2>&1 &
+"$DELEGATE" spawn new --paths a.txt --cwd "$PRJ" "write one line in a.txt" >"$WORK/spawn.log" 2>&1 &
 SPAWN_PID=$!
 "$DELEGATE" close old >"$WORK/close.log" 2>&1 &
 CLOSE_PID=$!

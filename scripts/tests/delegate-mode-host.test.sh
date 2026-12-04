@@ -161,7 +161,7 @@ fi
 new_case 'an explicit mode the host cannot run is refused before any tab is opened'
 if [ "$IS_WIN" = 1 ]; then
 	: >"$WORK/tabs.log"
-	STUB_JEV_MODE=sandboxed run env STUB_JEV_MODE=sandboxed "$DELEGATE" spawn w-sbx --cwd "$PRJ" --mode sandboxed "write one line in b.txt"
+	STUB_JEV_MODE=sandboxed run env STUB_JEV_MODE=sandboxed "$DELEGATE" spawn w-sbx --paths a.txt --cwd "$PRJ" --mode sandboxed "write one line in b.txt"
 	if [ "$RC" -ne 0 ]; then pass "the spawn exits $RC, not 0"; else fail 'a mode the host cannot run was accepted'; fi
 	case $OUT in
 	*"cannot run on this host"*) pass 'the refusal says why' ;;
@@ -186,7 +186,7 @@ new_case "a mode that came from jev falls back to bare with one line and a decis
 if [ "$IS_WIN" = 1 ]; then
 	: >"$WORK/tabs.log"
 	: >"$SD/state/decisions.jsonl"
-	STUB_JEV_MODE=sandboxed run env STUB_JEV_MODE=sandboxed "$DELEGATE" spawn w-fall --cwd "$PRJ" "write one line in b.txt"
+	STUB_JEV_MODE=sandboxed run env STUB_JEV_MODE=sandboxed "$DELEGATE" spawn w-fall --paths a.txt --cwd "$PRJ" "write one line in b.txt"
 	if [ "$RC" -eq 0 ]; then pass 'the spawn starts a worker instead of a dead tab'; else fail "the spawn failed: $OUT"; fi
 	NOTES=$(printf '%s\n' "$OUT" | grep -c 'note: mode sandboxed cannot run on this host')
 	if [ "$NOTES" = 1 ]; then
@@ -224,7 +224,7 @@ new_case 'a start nobody witnessed prints the terminal'"'"'s own last line'
 : >"$WORK/tabs.log"
 STUB_HC_READ='pi-sandboxed: no sandbox on native Windows; run pi under WSL2' \
 	run env STUB_HC_READ='pi-sandboxed: no sandbox on native Windows; run pi under WSL2' \
-	"$DELEGATE" spawn w-dead --cwd "$PRJ" "write one line in b.txt"
+	"$DELEGATE" spawn w-dead --paths a.txt --cwd "$PRJ" "write one line in b.txt"
 if [ "$RC" -eq 0 ]; then
 	pass 'the spawn still exits 0: the tab exists and the wait can still watch it'
 else

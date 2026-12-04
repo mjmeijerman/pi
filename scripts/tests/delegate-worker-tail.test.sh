@@ -75,7 +75,7 @@ run() { OUT=$("$@" 2>&1); RC=$?; }
 new_case 'spawn --patch with a file that does not exist'
 EMPTY="$WORK/no-space-here"
 mkdir -p "$EMPTY"
-run "$DELEGATE" spawn w1 --cwd "$EMPTY" --patch "$WORK/nowhere.patch" "land the patch"
+run "$DELEGATE" spawn w1 --paths a.txt --cwd "$EMPTY" --patch "$WORK/nowhere.patch" "land the patch"
 if [ "$RC" -ne 0 ]; then pass "it exits $RC, not 0"; else fail 'it accepted a patch file that does not exist'; fi
 case $OUT in
 *"nowhere.patch"*) pass 'it names the file it could not find' ;;
