@@ -228,14 +228,19 @@ for n in 1 2 3; do
 	run "$DELEGATE" spawn "q$n" --cwd "$PORTSPROJ" --paths "f$n.txt" "write f$n.txt"
 	if [ "$RC" -eq 0 ]; then pass "worker q$n spawns"; else fail "worker q$n was refused" "$OUT"; fi
 done
-for pair in "q1 3400" "q2 3410" "q3 3420"; do
-	set -- $pair
-	if grep -q "\"port\": $2" <(node -e 'const j=require(process.argv[1]);process.stdout.write(JSON.stringify(j[process.argv[2]]||{},null,2))' "$(sd ports)/delegations.json" "$1"); then
-		pass "$1 has the block starting at $2"
+# Read from a here-document rather than a `set -- $pair` split: semgrep refuses an unquoted
+# expansion there, and it is right to.
+while read -r slug first_port; do
+	if grep -q "\"port\": $first_port" <(node -e 'const j=require(process.argv[1]);process.stdout.write(JSON.stringify(j[process.argv[2]]||{},null,2))' "$(sd ports)/delegations.json" "$slug"); then
+		pass "$slug has the block starting at $first_port"
 	else
-		fail "$1 does not have the block starting at $2" "$(cat "$(sd ports)/delegations.json")"
+		fail "$slug does not have the block starting at $first_port" "$(cat "$(sd ports)/delegations.json")"
 	fi
-done
+done <<'PAIRS'
+q1 3400
+q2 3410
+q3 3420
+PAIRS
 
 new_case 'a fourth worker at a limit of three'
 : >"$HERDR_LOG"
