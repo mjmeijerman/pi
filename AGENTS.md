@@ -23,6 +23,12 @@ names the PR, the next action is asking the person to merge, never spawning agai
 A space may raise that rule in its own record (`bin/space policy <slug> --max-open-prs 2`, or
 `unbounded`), and `spawn --updates <n>` continues an open PR without counting it.
 
+A space runs up to `max_open_prs` workers at once (3 by default). Workers in one space must not
+touch the same files: every spawn carries `--paths` (or a `Files:` line in its spec) and the gate
+refuses an overlap with an open PR or a running worker, naming the path. Each spawn prints its port
+block (`3400`, `3410`, `3420` …); the boss puts the worker's ports and its file set in the task
+text, so no two workers run CI on one port.
+
 A worker is done when `bin/delegate list` says `reported` or `bin/delegate wait <slug>`
 returns — never by grepping its report for a field: a report's prose is the worker's own
 wording, and ``Commit: `e8d8358` `` is not `Commit: e8d8358`. Quote `bin/delegate status
@@ -114,6 +120,11 @@ this checkout; a rule that arrived without the person reading it is one they wil
 
 What now works, one line per worker, what is open, the next action. Effort is cost, never
 progress: no line counts, no PR counts, no "N agents".
+
+In a git project the report back is the pull request, and it goes back only when nothing is left
+to do on it: `bin/pr-ready <n> --sha <sha>` exits 0, `gh pr view <n> --json mergeable` says
+`MERGEABLE`, and every prose finding is answered in the diff or in a reply. "CI green but the PR is
+not mergeable" is not a report, it is the middle of one; say which check is still out and keep going.
 
 ## The person merges
 
