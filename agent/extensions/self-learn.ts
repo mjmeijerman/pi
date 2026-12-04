@@ -3274,6 +3274,315 @@ export async function watchOutcome(input: {
 	}
 }
 
+/**
+ * A learner's tab that outlived the watch that started it, and what to do about it.
+ *
+ * `OUTCOME_POLICY.unknown` keeps a tab open on purpose — it is the proof of life of a
+ * learner that may still be working. What was missing is the second look: a learner that
+ * outlives the watch window is `unknown` forever, so when it then finishes on its own and
+ * its `pi` exits, nothing re-asks and the tab stays with no owner and no row (the learner
+ * `learn-07-45-h`: one `spawned` row, its pull request merged, its tab left for a person to
+ * close by hand).
+ * The sweep below is that second look, and it runs where the publish queue drains: a session
+ * start. A tab whose program is still running is left alone, exactly as the policy wants.
+ */
+
+/** One terminal as `hc ls --all --json` names it. Finished ones are listed too. */
+export interface GhostTabRef {
+	terminal: string;
+	cwd?: string;
+}
+
+/** What one terminal says about itself, from `hc get <t> --json`. */
+export interface GhostTabFacts {
+	terminal: string;
+	cwd?: string;
+	argv?: readonly string[];
+	labels?: Readonly<Record<string, string>>;
+	/** `hc`'s word for it: `live`, `finished`, … */
+	state?: string;
+	exitCode?: number | null;
+}
+
+/** The two assignments a learner's tab is started with, read from its own argv. */
+export const TAB_SLUG_KEY = "PI_SELF_LEARN_SLUG";
+export const TAB_PROPOSAL_KEY = "PI_SELF_LEARN_PROPOSAL";
+
+/**
+ * One `KEY=value` out of a shell command line, however `printf %q` spelled it.
+ *
+ * `scripts/agent-pane.sh` builds the tab's argv as `export …KEY=value…`, and `%q` quotes
+ * a value with a space in it and leaves a plain path bare, so all three spellings are read.
+ *
+ * Scanned rather than matched with a pattern built from `key`: a regular expression whose
+ * source is a variable is the shape a security scanner has to call a risk, and this needs no
+ * pattern to be correct.
+ */
+export function tabAssignment(line: string, key: string): string | null {
+	const marker = `${key}=`;
+	const boundary = " ;\t";
+	for (let at = line.indexOf(marker); at >= 0; at = line.indexOf(marker, at + 1)) {
+		// `xPI_SELF_LEARN_SLUG=` is another variable whose name ends in ours, not ours.
+		if (at > 0 && !boundary.includes(line[at - 1])) continue;
+		const start = at + marker.length;
+		const quote = line[start];
+		if (quote === "'" || quote === '"') {
+			const end = line.indexOf(quote, start + 1);
+			if (end < 0) return null;
+			const quoted = line.slice(start + 1, end);
+			return quoted.length > 0 ? quoted : null;
+		}
+		let end = start;
+		while (end < line.length && !boundary.includes(line[end])) end++;
+		const bare = line.slice(start, end);
+		return bare.length > 0 ? bare : null;
+	}
+	return null;
+}
+
+/**
+ * The learner a terminal is, by its own labels and then its own argv.
+ *
+ * Never by the terminal's name: `learn-20-09` is a name a person could type, and closing a
+ * tab because it is called something is how a sweep closes someone else's work. `null` means
+ * "not provably a learner", which is the only answer this is allowed to act on.
+ */
+export function learnerTab(facts: GhostTabFacts): { slug: string; proposal: string | null } | null {
+	const labels = facts.labels ?? {};
+	const line = (facts.argv ?? []).join(" ");
+	const slug = labels[TAB_SLUG_KEY] || tabAssignment(line, TAB_SLUG_KEY);
+	if (!slug || !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(slug)) return null;
+	const proposal = labels[TAB_PROPOSAL_KEY] || tabAssignment(line, TAB_PROPOSAL_KEY);
+	return { slug, proposal };
+}
+
+/** Has the program in the terminal stopped? `hc` says `finished` or names an exit status. */
+export function tabStopped(facts: GhostTabFacts): boolean {
+	const state = String(facts.state ?? "").toLowerCase();
+	if (state === "finished" || state === "done" || state === "exited") return true;
+	return typeof facts.exitCode === "number";
+}
+
+/**
+ * The terminals that sit in one space.
+ *
+ * `agent-pane.sh spawn … --space <slug>` opens the tab in the space's own project, so the
+ * folder is the space. A tab in another checkout belongs to that space's sweep.
+ */
+export function tabsInSpace(tabs: readonly GhostTabRef[], project: string): GhostTabRef[] {
+	const here = normalisePath(project);
+	return tabs.filter((tab) => normalisePath(tab.cwd ?? "") === here);
+}
+
+/** The slugs whose outcome is already on the trail: a ghost is closed once, never twice. */
+export function settledSlugs(rows: readonly unknown[]): Set<string> {
+	const out = new Set<string>();
+	for (const row of rows) {
+		const entry = row as { kind?: unknown; slug?: unknown } | null;
+		if (entry?.kind !== "outcome" || typeof entry.slug !== "string") continue;
+		out.add(entry.slug);
+	}
+	return out;
+}
+
+/** One entry of `git worktree list --porcelain`. */
+export interface GitWorktree {
+	path: string;
+	/** `refs/heads/…` as git spells it, or null for a detached worktree. */
+	branch: string | null;
+}
+
+/** `git worktree list --porcelain`, one entry per worktree. */
+export function parseWorktrees(text: string): GitWorktree[] {
+	const out: GitWorktree[] = [];
+	let current: GitWorktree | null = null;
+	for (const line of text.split("\n")) {
+		if (line.startsWith("worktree ")) {
+			if (current) out.push(current);
+			current = { path: line.slice("worktree ".length).trim(), branch: null };
+			continue;
+		}
+		if (current && line.startsWith("branch ")) current.branch = line.slice("branch ".length).trim();
+	}
+	if (current) out.push(current);
+	return out.filter((tree) => tree.path.length > 0);
+}
+
+/**
+ * The learner slug a worktree is named after, or nothing.
+ *
+ * A learner cuts its worktree beside the project as `selflearn-<slug>-worktree` on
+ * `learn/<slug>` (`agent/prompts/learn.md`), and both halves have to agree: a folder with
+ * that name on another branch is somebody's work, not this learner's leftover.
+ */
+export function worktreeSlug(tree: GitWorktree): string | null {
+	const match = /^selflearn-(.+)-worktree$/.exec(basename(tree.path));
+	if (!match) return null;
+	return tree.branch === `refs/heads/learn/${match[1]}` ? match[1] : null;
+}
+
+/** Everything the sweep needs, injected so a case needs no herdr, no git and no pi. */
+export interface GhostSweepDeps {
+	/** Live terminals, as `hc ls --all --json` reports them. */
+	tabs: () => Promise<readonly GhostTabRef[]>;
+	/** One terminal's own words. `null` when it is gone. */
+	inspect: (terminal: string) => Promise<GhostTabFacts | null>;
+	/** Does the proposal the tab names exist? That is the whole difference proposal/died. */
+	exists: (path: string) => boolean;
+	/** Close one learner's tab on the host. */
+	close: (slug: string) => Promise<void> | void;
+	/** Append the row that says what the sweep did. */
+	record: (row: Record<string, unknown>) => Promise<void> | void;
+	/** Slugs that already have an outcome row, from `runs.jsonl`. */
+	settled: () => Promise<ReadonlySet<string>>;
+	/** The project whose learn worktrees the sweep may clean. */
+	project: string;
+	worktrees: (project: string) => Promise<readonly GitWorktree[]>;
+	merged: (project: string, branch: string) => Promise<boolean>;
+	removeWorktree: (project: string, path: string) => Promise<void>;
+	now?: () => number;
+}
+
+/** What one sweep did, for the caller that reports it. */
+export interface GhostSweepResult {
+	closed: string[];
+	worktrees: string[];
+}
+
+/**
+ * Close the learner tabs whose program has exited, and delete the merged worktrees they left.
+ *
+ * Two halves of one ghost: a tab nobody owns, and the folder a merged branch still stands in.
+ * The rules, in the order they protect the person's work:
+ *
+ * - a tab is a learner only when its own labels or argv say so (`learnerTab`), never by name;
+ * - a tab whose program is still running is left alone: that is the proof of life
+ *   `OUTCOME_POLICY.unknown` exists to keep;
+ * - a slug that already has an outcome row is skipped, so one ghost is one row and one close;
+ * - the row is the shape `finishOutcome` writes, so `runs.jsonl` keeps reading as one trail;
+ * - a worktree goes only when its branch is an ancestor of `origin/main`; an unmerged one is
+ *   the learner's work and stays.
+ *
+ * Nothing in here throws: a session start that dies because herdr was busy is worse than the
+ * tab it left behind, and a close that failed is a row saying `closed: false`.
+ */
+export async function reconcileGhosts(deps: GhostSweepDeps): Promise<GhostSweepResult> {
+	const at = deps.now ?? (() => Date.now());
+	const settled = new Set(await deps.settled());
+	const closed: string[] = [];
+	const worktrees: string[] = [];
+	const tabs = await deps.tabs();
+	for (const tab of tabs) {
+		const facts = await deps.inspect(tab.terminal);
+		if (!facts) continue;
+		const learner = learnerTab(facts);
+		if (!learner) continue;
+		if (settled.has(learner.slug)) continue;
+		if (!tabStopped(facts)) continue;
+		const outcome: LearnerOutcome = learner.proposal && deps.exists(learner.proposal) ? "proposal" : "died";
+		let wasClosed = false;
+		try {
+			await deps.close(learner.slug);
+			wasClosed = true;
+		} catch {
+			// The row below is the report: `closed: false` is a tab the person still has.
+		}
+		await deps.record({
+			ts: new Date(at()).toISOString(),
+			kind: "outcome",
+			slug: learner.slug,
+			launcher: "sweep",
+			proposal: learner.proposal,
+			outcome,
+			closed: wasClosed,
+		});
+		settled.add(learner.slug);
+		closed.push(learner.slug);
+	}
+	const trees = await deps.worktrees(deps.project);
+	for (const tree of trees) {
+		const slug = worktreeSlug(tree);
+		if (!slug) continue;
+		if (!(await deps.merged(deps.project, `learn/${slug}`))) continue;
+		try {
+			await deps.removeWorktree(deps.project, tree.path);
+		} catch {
+			// A worktree that would not come away is not worth failing a session start for.
+			continue;
+		}
+		await deps.record({ ts: new Date(at()).toISOString(), kind: "worktree-removed", slug, project: deps.project, path: tree.path });
+		worktrees.push(tree.path);
+	}
+	return { closed, worktrees };
+}
+
+/** `hc ls --all --json`: every terminal, the finished ones included. */
+export async function hcTabs(bin = "hc"): Promise<GhostTabRef[]> {
+	const result = await runOnce([bin, "ls", "--all", "--json"], REPO, 5_000);
+	if (result.status !== 0) return [];
+	let parsed: any;
+	try {
+		parsed = JSON.parse(result.stdout);
+	} catch {
+		return [];
+	}
+	const terminals = Array.isArray(parsed?.terminals) ? parsed.terminals : [];
+	const out: GhostTabRef[] = [];
+	for (const terminal of terminals) {
+		if (typeof terminal?.address !== "string" || !terminal.address) continue;
+		out.push({ terminal: terminal.address, ...(typeof terminal.cwd === "string" ? { cwd: terminal.cwd } : {}) });
+	}
+	return out;
+}
+
+/** `hc get <t> --json`: one terminal's own argv, labels and state. `null` when gone. */
+export async function hcFacts(terminal: string, bin = "hc"): Promise<GhostTabFacts | null> {
+	const result = await runOnce([bin, "get", terminal, "--json"], REPO, 5_000);
+	if (result.status !== 0) return null;
+	let parsed: any;
+	try {
+		parsed = JSON.parse(result.stdout);
+	} catch {
+		return null;
+	}
+	if (!parsed || typeof parsed !== "object") return null;
+	return {
+		terminal,
+		...(typeof parsed.cwd === "string" ? { cwd: parsed.cwd } : {}),
+		...(Array.isArray(parsed.argv) ? { argv: parsed.argv.map((word: unknown) => String(word)) } : {}),
+		...(parsed.labels && typeof parsed.labels === "object" ? { labels: parsed.labels as Record<string, string> } : {}),
+		...(typeof parsed.state === "string" ? { state: parsed.state } : {}),
+		...(typeof parsed.exit_code === "number" ? { exitCode: parsed.exit_code } : {}),
+	};
+}
+
+/** `git -C <project> worktree list --porcelain`. */
+export async function gitWorktrees(project: string): Promise<GitWorktree[]> {
+	const result = await runOnce(["git", "-C", project, "worktree", "list", "--porcelain"], project, 5_000);
+	return result.status === 0 ? parseWorktrees(result.stdout) : [];
+}
+
+/** Is `branch` an ancestor of `origin/main`? A branch that does not exist is not merged. */
+export async function branchMerged(project: string, branch: string): Promise<boolean> {
+	const result = await runOnce(["git", "-C", project, "merge-base", "--is-ancestor", branch, "origin/main"], project, 5_000);
+	return result.status === 0;
+}
+
+/** Remove one worktree. Leaves the branch, so nothing a person may still want is deleted. */
+export async function dropWorktree(project: string, path: string): Promise<void> {
+	const result = await runOnce(["git", "-C", project, "worktree", "remove", "--force", path], project, 20_000);
+	if (result.status !== 0) throw new Error(clipDetail(result.stderr) || `git worktree remove exited ${result.status}`);
+}
+
+/** Every parsable row of `runs.jsonl`, or nothing when it cannot be read. */
+async function learnRuns(): Promise<unknown[]> {
+	try {
+		return parseRuns(await readFile(LOG, "utf8"));
+	} catch {
+		return [];
+	}
+}
+
 /** Evidence gathered outside the session, and the sources that failed to answer. */
 export interface ExternalEvidence {
 	ciFailures: CiFailure[];
@@ -3325,6 +3634,11 @@ export interface SelfLearnDeps {
 		argv: string[],
 		env: NodeJS.ProcessEnv,
 	) => Promise<{ status: number | null; stdout: string; stderr: string }>;
+	/**
+	 * The learner-tab sweep on session start, injected whole: the default asks `hc` for the
+	 * tabs in this space and git for the worktrees, and a case needs neither.
+	 */
+	ghosts?: GhostSweepDeps;
 	now?: () => number;
 }
 
@@ -3445,6 +3759,36 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 		void logPublishFailure({ ts: now(), file: what, exit: null, stderr: message }, deps.failLog);
 	};
 
+	/**
+	 * The sweep's real wiring: `hc` for the tabs, this repo's git for the worktrees.
+	 *
+	 * A session that no space owns has nothing to sweep, and saying so is cheaper than
+	 * calling `hc` to learn the same thing. A caller that injected `ghosts` gets its own
+	 * deps untouched, which is how the wiring case runs with no herdr and no git.
+	 */
+	const sweepGhostTabs = async (ctx: any): Promise<void> => {
+		if (deps.ghosts) {
+			await reconcileGhosts(deps.ghosts);
+			return;
+		}
+		const cwd = typeof ctx?.cwd === "string" && ctx.cwd.trim() ? ctx.cwd.trim() : process.cwd();
+		const space = learnerSpace(await readSpaceRecords(), cwd);
+		if (!space) return;
+		await reconcileGhosts({
+			tabs: async () => tabsInSpace(await hcTabs(), space.project),
+			inspect: hcFacts,
+			exists: fileExists,
+			close,
+			record,
+			settled: async () => settledSlugs(await learnRuns()),
+			project: space.project,
+			worktrees: gitWorktrees,
+			merged: branchMerged,
+			removeWorktree: dropWorktree,
+			now,
+		});
+	};
+
 	pi.on("session_start", (_event: any, ctx: any) => {
 		reset();
 		seenCompactionsOnBranch(ctx);
@@ -3460,6 +3804,10 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 		// The same hand-off for the launch: a sandboxed session wrote the evidence and
 		// asked here, and this session is the one that can make a visible space.
 		void drainSpawnQueue(ctx).catch(() => {});
+		// And the third: a learner that outlived its watch left a tab nobody owns. The
+		// policy never closes a tab that may still be working, so the answer is a second
+		// look on the next session start, not a wider close.
+		void sweepGhostTabs(ctx).catch(drainFailed("the learner-tab sweep on session start"));
 	});
 
 	pi.on("before_agent_start", (_event: any, ctx: any) => {
