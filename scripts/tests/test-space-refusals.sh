@@ -462,6 +462,94 @@ case $OUT in
 *) fail 'delegate list does not list PR #32' "$OUT" ;;
 esac
 
+# ------------------------------------------- a space counts its own work, not the repo's --
+# #298 counted every open row so an over-count would be visible, and then a fork and a bot crowded
+# a space out of its limit: remote-agent-swarm held 8 rows against a limit of 3, every spawn
+# refused. A fork branch cannot be pushed to and no worker opens a pull request as a bot, so both
+# are dropped here — from the owner and author `gh pr list` reports, never from the branch name.
+OWNPROJ="$WORK/ownproj"
+mkdir -p "$OWNPROJ"
+printf 'x\n' >"$OWNPROJ/c.txt"
+git -C "$OWNPROJ" init -q
+git -C "$OWNPROJ" -c core.hooksPath=/dev/null -c user.email=t@e -c user.name=t commit -q --allow-empty -m init
+git -C "$OWNPROJ" remote add origin git@github.com:me/ownproj.git
+"$SPACE" new --name ownwork --project "$OWNPROJ" >/dev/null
+# Room to spawn: the live ceiling counts every tracked worker, and this suite has spent its eight
+# above. The two learner records dropped here are gone and no case below asks about them again.
+node -e 'const fs=require("fs");const f=process.argv[1];let j={};try{j=JSON.parse(fs.readFileSync(f,"utf8"))}catch{}
+delete j.ln1;delete j.ln2;fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n")' "$(sd learners)/delegations.json"
+mkbranch "$OWNPROJ" feat/ours ""
+# Eight rows, the shape of remote-agent-swarm: seven fork or bot, one in-repo row with no trailer.
+# Every row shares the one branch, because the branch name is exactly what must not decide this.
+OWN_PRS='[{"number":61,"headRefName":"feat/ours","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/61","isCrossRepository":true,"headRepositoryOwner":{"login":"See-Horse"},"author":{"login":"See-Horse"}},
+          {"number":62,"headRefName":"feat/ours","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/62","headRepositoryOwner":{"login":"stranger"}},
+          {"number":63,"headRefName":"feat/ours","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/63","author":{"login":"dependabot[bot]"}},
+          {"number":64,"headRefName":"feat/ours","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/64","author":{"login":"app/dependabot"}},
+          {"number":65,"headRefName":"feat/ours","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/65","author":{"login":"renovate"}},
+          {"number":66,"headRefName":"feat/ours","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/66","author":{"login":"renovate[bot]"}},
+          {"number":67,"headRefName":"feat/ours","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/67","isCrossRepository":true,"author":{"login":"someone"}},
+          {"number":68,"headRefName":"feat/ours","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/68","isCrossRepository":false,"headRepositoryOwner":{"login":"me"},"author":{"login":"me"}}]'
+gh_set "$OWN_PRS"
+: >"$GH_LOG"
+
+new_case 'a fork and a bot are never this space work'
+run "$DELEGATE" list --space ownwork --prs
+case $OUT in
+*"PR #68"*) pass 'the in-repo row is listed' ;;
+*) fail 'the in-repo row is missing' "$OUT" ;;
+esac
+for bad in 61 62 63 64 65 66 67; do
+	case $OUT in
+	*"PR #$bad"*) fail "fork or bot PR #$bad was listed and counted" "$OUT" ;;
+	*) pass "PR #$bad (fork or bot) is neither listed nor counted" ;;
+	esac
+done
+
+new_case 'eight rows of which seven are fork or bot count as one'
+run "$SPACE" policy ownwork --max-open-prs 3
+run "$DELEGATE" spawn ow1 --space ownwork --cwd "$OWNPROJ" --paths c.txt "write c.txt"
+if [ "$RC" -eq 0 ]; then
+	pass 'a limit of three is not reached by one row of the eight'
+else
+	fail 'the fork and bot rows still count against the limit' "$OUT"
+fi
+
+# Two counted rows in this space, so the default view has something to summarise and a scoped
+# listing has another space to leave out.
+mkbranch "$OWNPROJ" feat/ours2 ""
+gh_set '[{"number":68,"headRefName":"feat/ours","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/68","author":{"login":"me"}},
+         {"number":69,"headRefName":"feat/ours2","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/69","author":{"login":"me"}}]'
+
+new_case 'delegate list with no flags is the worker table plus one summary line'
+run "$DELEGATE" list
+case $OUT in
+*"PR #"*) fail 'the default view still prints pull-request rows' "$OUT" ;;
+*) pass 'no PR # row is printed' ;;
+esac
+case $OUT in
+*"space(s) hold"*"open pull request(s)"*) pass 'one summary line counts them' ;;
+*) fail 'the summary line is missing' "$OUT" ;;
+esac
+case $OUT in
+*"delegate list --space <slug> --prs"*) pass 'the summary line names the command that shows them' ;;
+*) fail 'the summary line does not name the command' "$OUT" ;;
+esac
+case $OUT in
+*"ownwork"*) pass 'the worker table is still printed' ;;
+*) fail 'the worker table is gone' "$OUT" ;;
+esac
+
+new_case '--space --prs lists that space and no other'
+run "$DELEGATE" list --space ownwork --prs
+case $OUT in
+*"PR #68"*"PR #69"*) pass 'both of this space rows are listed' ;;
+*) fail 'a row of this space is missing' "$OUT" ;;
+esac
+case $OUT in
+*"PR #7 "*|*"PR #21"*|*"PR #31"*) fail 'another space row was printed' "$OUT" ;;
+*) pass 'no row of another space is printed' ;;
+esac
+
 # ------------------------------------------------------------------ the ceiling --
 new_case 'eight live spaces is the ceiling'
 # The ceiling is a fact about the machine, so the space's own worker limit is lifted out of the way

@@ -456,14 +456,23 @@ space_claims_branch() {
 		process.exit(1);' "$file"
 }
 
-# space_pr_class <space> <project> <branch> <recent> — how this open pull request was decided the
-# space's: `space` for a branch a worktree or the record holds, or a tip commit whose `Agent-Slug:`
-# names the space, a tracked worker, or a worker with a spec; `unclassified` for a row nothing here
-# can read but which is younger than the recency window; nothing at all for an older row of another
-# space. The old filter printed only the first kind and dropped the rest, so a learner's PR — no
-# tracked worker, no spec — was invisible to the gate and to `--updates` alike.
+# space_pr_class <space> <project> <branch> <recent> [<foreign>] [<bot>] — how this open pull
+# request was decided the space's: `space` for a branch a worktree or the record holds, or a tip
+# commit whose `Agent-Slug:` names the space, a tracked worker, or a worker with a spec;
+# `unclassified` for a row nothing here can read but which is younger than the recency window;
+# nothing at all for an older row of another space, and nothing at all for a row this space can
+# never have opened.
+#
+# The old filter printed only the first kind and dropped the rest, so a learner's PR — no tracked
+# worker, no spec — was invisible to the gate and to `--updates` alike. #298 counted every row
+# instead, which let someone else's fork and a bot crowd a space out of its limit: a fork PR is a
+# branch no worker here can push to, and no worker opens a pull request as `dependabot[bot]`. Both
+# are dropped here, from the two facts `space_open_pr` reads out of `gh pr list` — never from the
+# branch name, which says nothing about who owns it.
 space_pr_class() {
-	local space=$1 project=$2 branch=${3:-} recent=${4:-0} trailer
+	local space=$1 project=$2 branch=${3:-} recent=${4:-0} foreign=${5:-0} bot=${6:-0} trailer
+	[ "${foreign:-0}" = 1 ] && return 0
+	[ "${bot:-0}" = 1 ] && return 0
 	if space_claims_branch "$space" "$project" "$branch"; then
 		printf 'space'
 		return 0
@@ -493,28 +502,41 @@ space_pr_class() {
 #
 # No gh, no remote or no answer at all is silence: an unreadable service is not a merged PR.
 space_open_pr() {
-	local space=$1 project=$2 remote=${3:-} prs num branch url recent
+	local space=$1 project=$2 remote=${3:-} prs num branch url recent foreign bot owner
 	command -v gh >/dev/null 2>&1 || return 0
 	[ -n "$remote" ] || return 0
+	# The owner of the remote, because a fork's `headRepositoryOwner.login` is someone else's and
+	# that is the whole test: "git@github.com:me/repo.git" and "https://github.com/me/repo" both end
+	# in `<owner>/<repo>`, so one strip covers the two spellings a record holds.
+	owner=$(printf '%s' "$remote" | sed -e 's/\.git$//' -e 's|.*[:/]\([^/:]*\)/[^/:]*$|\1|')
 	prs=$(gh pr list --repo "$remote" --state open --limit 50 \
-		--json number,headRefName,updatedAt,url 2>/dev/null) || return 0
+		--json number,headRefName,updatedAt,url,isCrossRepository,headRepositoryOwner,author 2>/dev/null) || return 0
 	[ -n "$prs" ] || return 0
-	prs=$(printf '%s' "$prs" | node -e '
+	prs=$(printf '%s' "$prs" | PR_OWNER="$owner" node -e '
 		let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{
 			let j=[];try{j=JSON.parse(d)}catch{return}
-			const now=Date.now(), month=30*24*3600*1000;
+			const now=Date.now(), month=30*24*3600*1000, owner=String(process.env.PR_OWNER||"");
 			for (const p of (Array.isArray(j)?j:[])) {
 				if (!p||p.number==null) continue;
 				const t=Date.parse(p.updatedAt||"");
 				const recent=(!Number.isNaN(t)&&now-t<=month)?"1":"0";
+				// A fork: gh says so outright, or the head owner is not the owner of this remote. An
+				// unknown owner on either side is not a reason to drop a row — the branch still
+				// counts, marked unclassified, the way #298 wanted an over-count to be visible.
+				const headOwner=String((p.headRepositoryOwner||{}).login||"");
+				const fork=(p.isCrossRepository===true||(owner&&headOwner&&headOwner!==owner))?"1":"0";
+				// A bot: GitHub spells every app account `x[bot]`; `app/dependabot` is the other
+				// spelling gh returns for the two bots that open pull requests here.
+				const who=String((p.author||{}).login||"").replace(/^app\//,"");
+				const bot=(/\[bot\]$/.test(who)||who==="dependabot"||who==="renovate")?"1":"0";
 				// "|" and not a tab: read(1) collapses adjacent whitespace delimiters, and an
 				// empty url would then shift the recent flag into its place.
-				process.stdout.write([p.number,String(p.headRefName||""),String(p.url||""),recent].join("|")+"\n");
+				process.stdout.write([p.number,String(p.headRefName||""),String(p.url||""),recent,fork,bot].join("|")+"\n");
 			}
 		})')
-	while IFS='|' read -r num branch url recent; do
+	while IFS='|' read -r num branch url recent foreign bot; do
 		[ -n "${num:-}" ] || continue
-		[ -n "$(space_pr_class "$space" "$project" "$branch" "$recent")" ] || continue
+		[ -n "$(space_pr_class "$space" "$project" "$branch" "$recent" "$foreign" "$bot")" ] || continue
 		printf '%s %s %s\n' "$num" "${branch:-?}" "$url"
 	done <<<"$prs"
 	return 0
@@ -3221,19 +3243,58 @@ Its last terminal was $(delegation_field "$slug" terminal), and $(delegation_fie
 	die "$slug has not reported after ${timeout}s — ask the user whether to keep waiting (--forever waits and restarts it)"
 }
 
+# cmd_list_prs <space|""> <prs> -- the pull-request half of `delegate list`. One row per counted
+# pull request, marked with how it was decided the space's: `unclassified` is a row nothing here can
+# read that is still counted, and it is printed so the next refusal names a number the reader has
+# already seen. Not asked for (`--prs`, or one space named) is one summary line counting every space
+# that holds any, and silence when none does.
+cmd_list_prs() {
+	local space_opt=$1 prs_opt=$2 list_space rows n=0 spaces=0
+	if [ "$prs_opt" = 1 ] || [ -n "$space_opt" ]; then
+		for list_space in ${space_opt:-$(space_slugs)}; do
+			[ "$(space_field "$list_space" git)" = true ] || continue
+			rows=$(space_pr_rows "$list_space")
+			[ -n "$rows" ] || continue
+			printf '%s\n' "$rows"
+		done
+		return 0
+	fi
+	for list_space in $(space_slugs); do
+		[ "$(space_field "$list_space" git)" = true ] || continue
+		rows=$(space_open_pr "$list_space" "$(space_field "$list_space" project)" "$(space_field "$list_space" remote)")
+		[ -n "$rows" ] || continue
+		spaces=$((spaces + 1))
+		n=$((n + $(printf '%s\n' "$rows" | grep -c .)))
+	done
+	[ "$n" -eq 0 ] || say "$spaces space(s) hold $n open pull request(s): delegate list --space <slug> --prs to see the rows"
+	return 0
+}
+
+# cmd_list [--space SLUG] [--prs] -- the worker table, and the pull requests a spawn's count is
+# about only when they were asked for. `--space X` scopes both tables to one space; `--prs` adds
+# the rows for every space the flags select. With neither, the other spaces' rows are one summary
+# line: every space's dependabot and fork branches printed by default is 44 rows on this machine,
+# and the worker table the reader asked for is buried under them.
 cmd_list() {
-	local space_opt=""
+	local space_opt="" prs_opt=0
 	while [ "$#" -gt 0 ]; do
 		case $1 in
 		--space) space_opt=${2:-}; shift 2 ;;
-		*) die "unknown option $1 — usage: delegate list [--space SLUG]" ;;
+		--prs) prs_opt=1; shift ;;
+		*) die "unknown option $1 — usage: delegate list [--space SLUG] [--prs]" ;;
 		esac
 	done
 	DELEGATIONS=$(delegations_all)
 	if [ -n "$space_opt" ] && ! space_exists "$space_opt"; then
 		die "no such space: $space_opt — bin/space list"
 	fi
-	[ -f "$DELEGATIONS" ] || { say "no workers"; return 0; }
+	if [ ! -f "$DELEGATIONS" ]; then
+		# No record is no worker, never no space: a space holding pull requests still has a summary
+		# line to print, so the return waits until after the rows below.
+		say "no workers"
+		cmd_list_prs "$space_opt" "$prs_opt"
+		return 0
+	fi
 	# Reconcile against herdr before anything is printed: the state of each row is read from what
 	# herdr still runs, not only from the entry spawn wrote (see worker_state). A herdr that does
 	# not answer leaves the record standing and says so on stderr, once.
@@ -3282,14 +3343,7 @@ cmd_list() {
 			const where = r.kind === "tab" ? String(r.space||"-")+"/"+String(r.tab||"-") : String(r.space||"-");
 			console.log([String(who).padEnd(22),String(r.spaceName||"-").padEnd(16),String(r.mode||"").padEnd(10),String(level).padEnd(8),state.padEnd(9),jev.padEnd(44),where,"cwd="+String(r.cwd||"-")].join(" "));
 		}' "$DELEGATIONS" "$DECISIONS"
-	# The pull requests a spawn's count is about, one row each and marked with how it was decided
-	# the space's. `unclassified` is a row nothing here can read that is still counted, and it is
-	# printed so the next refusal names a number the reader has already seen.
-	local list_space
-	for list_space in ${space_opt:-$(space_slugs)}; do
-		[ "$(space_field "$list_space" git)" = true ] || continue
-		space_pr_rows "$list_space"
-	done
+	cmd_list_prs "$space_opt" "$prs_opt"
 	# One summary line, always, when herdr cannot be asked: the count of rows that read `unknown`
 	# and the command that fixes it. Said here, once, instead of on every row — a row's `unknown` is
 	# a fact about herdr, and the record underneath it is a note, not a live fact.
