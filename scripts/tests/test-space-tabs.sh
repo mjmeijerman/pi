@@ -142,7 +142,7 @@ for d in "$PROJ" "$OTHER" "$STRAY"; do mkdir -p "$d"; printf 'x\n' >"$d/a.txt"; 
 
 # ------------------------------------------------ spawn opens a tab, never a space --
 new_case 'a spawn in a space opens a tab in it'
-run "$DELEGATE" spawn w1 --cwd "$PROJ" "write one line in a.txt"
+run "$DELEGATE" spawn w1 --paths a.txt --cwd "$PROJ" "write one line in a.txt"
 if [ "$RC" -eq 0 ]; then pass 'the spawn succeeds'; else fail 'the spawn failed' "$OUT"; fi
 TABLINE=$(grep -F 'do tab.new' "$HERDR_LOG" | head -n 1)
 if [ -n "$TABLINE" ]; then pass 'tab.new is what opens the worker'; else fail 'tab.new was never called' "$(cat "$HERDR_LOG")"; fi
@@ -170,24 +170,28 @@ new_case 'list prints the space and the tab'
 run "$DELEGATE" list
 if printf '%s\n' "$OUT" | grep -q '^w1 .*s-boss/tb2'; then pass 'the row carries the tab, and the space it is in'; else fail 'the row hides which tab the worker is' "$OUT"; fi
 
-# ---------------------------------------------------- one live worker is still one --
-new_case 'a space with a live worker refuses a second spawn, before any tab'
+# ------------------------------------------- a space at its worker limit spawns nothing --
+# The limit is the space's own number (`worker_limit = max_open_prs`, three by default), so this is
+# asked at a limit of one: the second worker is refused before a tab exists.
+new_case 'a space at its worker limit refuses a second spawn, before any tab'
+run "$SPACE" policy demo --max-open-prs 1
 printf 't2\n' >"$WORK/terms"
 HC_TERMS="$WORK/terms"; export HC_TERMS
 : >"$HERDR_LOG"
-run "$DELEGATE" spawn w2 --space demo --cwd "$PROJ" "write two lines in a.txt"
-if [ "$RC" -ne 0 ]; then pass 'the second spawn is refused'; else fail 'two workers were allowed in one space' "$OUT"; fi
+run "$DELEGATE" spawn w2 --paths a.txt --space demo --cwd "$PROJ" "write two lines in a.txt"
+if [ "$RC" -ne 0 ]; then pass 'the second spawn is refused'; else fail 'two workers were allowed in a space that allows one' "$OUT"; fi
 case $OUT in
-*"already has a live worker: w1"*) pass 'the refusal names the live worker' ;;
+*"has 1 live worker(s): w1"*) pass 'the refusal names the live worker' ;;
 *) fail 'the refusal does not name the live worker' "$OUT" ;;
 esac
+run "$SPACE" policy demo --max-open-prs 3
 if grep -qF 'do tab.new' "$HERDR_LOG"; then fail 'a tab was opened for a refused spawn' "$(cat "$HERDR_LOG")"; else pass 'no tab was opened'; fi
 printf '' >"$WORK/terms"
 
 # ------------------------------------------- --space against another space's folder --
 new_case '--space that contradicts the folder is refused, naming both'
 : >"$HERDR_LOG"
-run "$DELEGATE" spawn w3 --space other --cwd "$PROJ" "write three lines in a.txt"
+run "$DELEGATE" spawn w3 --paths a.txt --space other --cwd "$PROJ" "write three lines in a.txt"
 if [ "$RC" -ne 0 ]; then pass 'it is refused'; else fail 'a worker was started in a space that does not own the folder' "$OUT"; fi
 case $OUT in
 *"--space other"*"--cwd $PROJ"*"belongs to space demo"*)
@@ -206,7 +210,7 @@ node -e '
 	const j=JSON.parse(fs.readFileSync(f,"utf8"));delete j.id;
 	fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n");' "$(record other)"
 : >"$HERDR_LOG"
-run "$DELEGATE" spawn w9 --space other --cwd "$STRAY" "write nine lines in a.txt"
+run "$DELEGATE" spawn w9 --paths a.txt --space other --cwd "$STRAY" "write nine lines in a.txt"
 unset HERDR_SPACES
 if [ "$RC" -eq 0 ]; then pass 'the spawn succeeds'; else fail 'the spawn failed' "$OUT"; fi
 if grep -q '"id": "s-other"' "$(record other)"; then pass 'the id is written into the record'; else fail 'the record still has no id' "$(cat "$(record other)")"; fi
@@ -263,7 +267,7 @@ new_case 'close leaves the space with the Boss tab and nothing else'
 # name "2", argv ["/usr/bin/zsh"], once right after a `delegate finish`). The close is finished
 # only when the space holds what it held minus that tab, so the leftover is closed too and the
 # space lists the Boss tab and nothing else — the person never sees a tab they did not open.
-run "$DELEGATE" spawn w4 --cwd "$PROJ" "write four lines in a.txt"
+run "$DELEGATE" spawn w4 --paths a.txt --cwd "$PROJ" "write four lines in a.txt"
 report "$(sd demo)/reports/w4.md"
 printf 't4\n' >"$WORK/terms"
 HC_TERMS="$WORK/terms"; export HC_TERMS
@@ -291,7 +295,7 @@ new_case 'a tab with a name of its own is not swept away by a close'
 # The other half of the same rule: a tab that appeared while a worker closed and carries a name is
 # somebody's, so it is named and left open — a sweep that closes a named tab is a sweep that eats a
 # person's work.
-run "$DELEGATE" spawn w5 --cwd "$PROJ" "write five lines in a.txt"
+run "$DELEGATE" spawn w5 --paths a.txt --cwd "$PROJ" "write five lines in a.txt"
 report "$(sd demo)/reports/w5.md"
 printf 't5\n' >"$WORK/terms"
 HC_TERMS="$WORK/terms"; export HC_TERMS

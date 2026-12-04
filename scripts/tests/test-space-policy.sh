@@ -79,21 +79,21 @@ new_case 'a record with no max_open_prs'
 run "$SPACE" policy demo
 if [ "$RC" -eq 0 ]; then pass 'policy succeeds'; else fail 'policy failed' "$OUT"; fi
 case $OUT in
-*"max_open_prs: 1 (default)"*) pass 'an absent field reads 1 (default)' ;;
-*) fail 'an absent field does not read 1 (default)' "$OUT" ;;
+*"max_open_prs: 3 (default)"*) pass 'an absent field reads 3 (default)' ;;
+*) fail 'an absent field does not read 3 (default)' "$OUT" ;;
 esac
 if grep -q 'max_open_prs' "$(record demo)"; then fail 'reading wrote the field'; else pass 'reading wrote nothing'; fi
 
 new_case 'show prints the effective limit beside the other fields'
 run "$SPACE" show demo
 case $OUT in
-*"max_open_prs: 1 (default)"*) pass 'show says 1 (default)' ;;
+*"max_open_prs: 3 (default)"*) pass 'show says 3 (default)' ;;
 *) fail 'show does not print the limit' "$OUT" ;;
 esac
 
 new_case 'policy --json says so too'
 run "$SPACE" policy demo --json
-if printf '%s' "$OUT" | grep -q '"max_open_prs":1' && printf '%s' "$OUT" | grep -q '"default":true'; then
+if printf '%s' "$OUT" | grep -q '"max_open_prs":3' && printf '%s' "$OUT" | grep -q '"default":true'; then
 	pass '--json prints the effective value and that it defaulted'
 else
 	fail '--json does not print the effective value' "$OUT"
@@ -154,6 +154,51 @@ if [ "$RC" -ne 0 ]; then pass 'it is refused'; else fail 'policy invented a spac
 new_case 'policy with no space name'
 run "$SPACE" policy
 if [ "$RC" -ne 0 ]; then pass 'it is refused'; else fail 'it printed something anyway' "$OUT"; fi
+
+# ------------------------------------------- the default is three, and it migrates --
+# The default moved from 1 to 3 (state/spaces/harness/specs/three-workers.md): three workers on
+# disjoint files is what a space is worth. A record that holds an older number is the migration's
+# case; a record that holds a bigger one, or `unbounded`, is somebody's decision and stays byte for
+# byte. `bin/space policy` is the read side of both, so each is asked here as a person would.
+MIGRATE="$ROOT/scripts/migrate-max-open-prs.sh"
+[ -x "$MIGRATE" ] || {
+	printf 'FATAL: %s is not executable\n' "$MIGRATE" >&2
+	exit 1
+}
+R="$WORK/third"
+project "$R"
+run "$SPACE" new --name third --project "$R"
+if [ "$RC" -eq 0 ]; then pass 'the third fixture space is made'; else fail 'space new failed' "$OUT"; fi
+
+new_case 'a record written under the old rule says 1'
+run "$SPACE" policy demo --max-open-prs 1
+if grep -q '"max_open_prs": 1' "$(record demo)"; then pass 'the record holds 1'; else fail 'the record does not hold 1'; fi
+run "$SPACE" policy other --max-open-prs 7
+if grep -q '"max_open_prs": 7' "$(record other)"; then pass 'a second record holds 7'; else fail 'the second record does not hold 7'; fi
+run "$SPACE" policy third --max-open-prs unbounded
+if grep -q '"max_open_prs": "unbounded"' "$(record third)"; then pass 'a third record holds unbounded'; else fail 'the third record does not hold unbounded'; fi
+
+new_case 'the migration raises what is below three and leaves the rest'
+SEVEN_BEFORE=$(cat "$(record other)")
+UNBOUNDED_BEFORE=$(cat "$(record third)")
+run bash "$MIGRATE"
+if [ "$RC" -eq 0 ]; then pass 'the migration runs'; else fail 'the migration failed' "$OUT"; fi
+case $OUT in
+*"demo: 1 -> 3"*) pass 'the 1 became a 3' ;;
+*) fail 'the 1 was not raised' "$OUT" ;;
+esac
+run "$SPACE" policy demo
+case $OUT in
+*"max_open_prs: 3"*) pass 'policy reads 3 back' ;;
+*) fail 'policy does not read 3 back' "$OUT" ;;
+esac
+if [ "$(cat "$(record other)")" = "$SEVEN_BEFORE" ]; then pass 'the 7 is byte-identical'; else fail 'the 7 was rewritten' "$SEVEN_BEFORE" "$(cat "$(record other)")"; fi
+if [ "$(cat "$(record third)")" = "$UNBOUNDED_BEFORE" ]; then pass 'the unbounded is byte-identical'; else fail 'the unbounded was rewritten' "$UNBOUNDED_BEFORE" "$(cat "$(record third)")"; fi
+run bash "$MIGRATE"
+if printf '%s' "$OUT" | grep -q '0 record(s)'; then pass 'a second run changes nothing'; else fail 'the migration is not idempotent' "$OUT"; fi
+if [ "$(cat "$(record demo)")" != "" ] && grep -q '"max_open_prs": 3' "$(record demo)"; then pass 'the raised record is still a record'; else fail 'the raised record is not a record'; fi
+run bash "$MIGRATE" --dry-run
+if printf '%s' "$OUT" | grep -q '0 record(s) would change'; then pass '--dry-run writes nothing and says so'; else fail '--dry-run says something else' "$OUT"; fi
 
 printf '\n%d passed, %d failed\n' "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]

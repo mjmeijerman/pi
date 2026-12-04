@@ -106,7 +106,7 @@ write_record
 printf '# Report — w1\n\nMission: a finished worker nobody published\n\n## Evidence\n\nCommand: `true`\n\nOutput (last 20 lines):\n\n```\nnothing\n```\n' >"$REPORT"
 run "$DELEGATE" status w1
 if [ "$OUT" = reported ]; then pass 'status says reported' ; else fail "status said $OUT, so this is not the state the refusal guards" ; fi
-run "$DELEGATE" spawn w2 --cwd "$PRJ" "write one line in b.txt"
+run "$DELEGATE" spawn w2 --paths a.txt --cwd "$PRJ" "write one line in b.txt"
 if [ "$RC" -ne 0 ]; then pass "the spawn exits $RC, not 0"; else fail 'a spawn beside an unpublished report was allowed'; fi
 EXPECT="worker w1: reported, report at $REPORT — next: bin/delegate finish w1"
 case $OUT in
@@ -131,7 +131,7 @@ new_case 'the same spawn is allowed once the report is published and the worker 
 # spec stay behind. Deleting the entry is that step; the report file is untouched on purpose, so the
 # case proves the gate reads the record and not the leftover file.
 printf '{}\n' >"$REC"
-run "$DELEGATE" spawn w2 --cwd "$PRJ" "write one line in b.txt"
+run "$DELEGATE" spawn w2 --paths a.txt --cwd "$PRJ" "write one line in b.txt"
 if [ "$RC" -eq 0 ]; then pass 'the spawn exits 0'; else fail 'the spawn still failed' "$OUT"; fi
 case $OUT in
 *"reported, report at"*) fail 'the refusal survived the published report' "$OUT" ;;

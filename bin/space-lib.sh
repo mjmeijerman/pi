@@ -163,9 +163,14 @@ space_remove_tab() {
 }
 
 # space_max_open_prs <slug> — how many of this space's pull requests may be open at once, as the
-# record says it: a positive integer, or `unbounded`. Absent reads as `1`, which is the rule every
-# record written before the field existed was made under; a record hand-edited to something that is
-# neither is read the same way, because a typo must not quietly raise the gate it was meant to set.
+# record says it: a positive integer, or `unbounded`. Absent reads as `3`, the default a space is
+# made under: three workers, on disjoint files and on their own ports, is what a space is worth to a
+# person (state/spaces/harness/specs/three-workers.md), and a record that says nothing keeps that
+# default rather than the old one-worker rule. A record hand-edited to something that is neither is
+# read as the default too, because a typo must not quietly raise the gate it was meant to set.
+#
+# This number is also the space's worker limit (`worker_limit` in bin/delegate): one number to
+# explain, not two that can disagree.
 space_max_open_prs() {
 	local v
 	v=$(space_field "${1:-}" max_open_prs)
@@ -175,7 +180,7 @@ space_max_open_prs() {
 		if printf '%s' "$v" | grep -Eq '^[1-9][0-9]*$'; then
 			printf '%s' "$v"
 		else
-			printf '1'
+			printf '3'
 		fi
 		;;
 	esac

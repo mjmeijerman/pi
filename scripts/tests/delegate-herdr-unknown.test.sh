@@ -162,7 +162,7 @@ check_skeleton() { # <project> <space-name> <slug>
 	sd="$PI_SPACE_ROOT/state/spaces/$space"
 	report="$sd/reports/$slug.md"
 	new_case "a fresh skeleton in $space is not reported"
-	PATH="$WORK/stub-live:$PATH" both "$DELEGATE" spawn "$slug" --space "$space" --cwd "$proj" "write one line and stop"
+	PATH="$WORK/stub-live:$PATH" both "$DELEGATE" spawn "$slug" --space "$space" --cwd "$proj" --paths a.txt "write one line and stop"
 	if [ "$RC" -eq 0 ]; then pass 'the spawn succeeds'; else fail "the spawn failed (exit $RC)" "$OUT"; fi
 	if [ -s "$report" ]; then pass 'the skeleton is on disk'; else fail 'no skeleton was written' "$OUT"; fi
 	if grep -q '<fill in' "$report"; then pass 'the skeleton still has its placeholders'; else fail 'the skeleton has no placeholders' "$(cat "$report")"; fi

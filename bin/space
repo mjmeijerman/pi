@@ -38,10 +38,12 @@
 # projects lost their own rules to it. `agent/extensions/space-rules.ts` puts the file in the system
 # prompt at every start, and `bin/space rules` prints it.
 #
-# `max_open_prs` is how many of the space's pull requests may be open at once: an integer of 1 or
-# more, or `unbounded`. Absent means 1, which is the merged-before-the-next rule every record was
-# made under, so a space that wants several open at once says so in its own record rather than
-# every space loosening the rule. `bin/space policy` reads it and writes only that field.
+# `max_open_prs` is how many of the space's pull requests may be open at once, and how many
+# workers may run beside each other: an integer of 1 or more, or `unbounded`. Absent means 3, which
+# is the default every space is made under; a space that wants a different number says so in its own
+# record rather than every space sharing one rule. `bin/space policy` reads it and writes only that
+# field. `scripts/migrate-max-open-prs.sh` is the one migration that brought older records up to
+# the default, from 1 or 2.
 #
 # `forget` drops the record and nothing else, so it asks for the space's name typed back after
 # saying what goes and what stays: a `y` is an answer to a question nobody read.
@@ -102,10 +104,12 @@ usage: bin/space new [<slug>] [--project PATH | --here | --clone URL] [--kind ha
        bin/space tab forget <slug> <name> [--json]
        bin/space tab list <slug> [--json]
 
-bin/space policy prints a space's max_open_prs (1 (default) when the record has none; an
+bin/space policy prints a space's max_open_prs (3 (default) when the record has none; an
 integer of 1 or more, or unbounded) and, with --max-open-prs, writes that field and nothing
-else. bin/space forget asks for the space's name typed back before it drops the record; --yes
-answers it up front for a script and prints the same explanation to stderr.
+else. The number is the space's worker limit too: that many workers may run at once, on
+disjoint files, each with its own block of ten ports. bin/space forget asks for the space's
+name typed back before it drops the record; --yes answers it up front for a script and prints
+the same explanation to stderr.
 bin/space rules prints the space's own rules file (state/spaces/<slug>/space-rules.md); the
 slug defaults to the space the current folder belongs to.
 bin/space tab forget removes one entry from the record's tabs list, which is what bin/guard
@@ -523,7 +527,7 @@ cmd_rules() {
 #
 # The rule a space keeps is `merged before the next`, and the record is where a space says it keeps
 # a different one: a repo other people work in, a prototyping repo. No flag prints the effective
-# value and says `1 (default)` when the field is absent, so a person reads what the gate will do
+# value and says `3 (default)` when the field is absent, so a person reads what the gate will do
 # rather than what the file says. With `--max-open-prs` only that field is written, through the
 # record's temp-file-plus-rename path: every other field, and every other space's record, is
 # untouched. A value that is neither an integer of 1 or more nor `unbounded` is refused naming both

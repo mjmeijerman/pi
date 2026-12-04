@@ -148,7 +148,7 @@ fi
 # --- 3. a worker spawning a worker ------------------------------------------
 new_case 'a worker cannot spawn a worker'
 rm -f "$WORK/herdr.log" "$WORK/jev.log" "$WORK/hc.log"
-OUT=$(AGENT_SLUG=w1 "$DELEGATE" spawn w2 --cwd "$PRJ" "write one line in b.txt" 2>&1)
+OUT=$(AGENT_SLUG=w1 "$DELEGATE" spawn w2 --paths a.txt --cwd "$PRJ" "write one line in b.txt" 2>&1)
 RC=$?
 if [ "$RC" -ne 0 ]; then pass "the spawn exits $RC, not 0"; else fail 'a worker spawned a second worker'; fi
 if has 'cannot spawn workers'; then pass 'the refusal says what it is'; else fail 'the refusal does not say "cannot spawn workers"' "$OUT"; fi

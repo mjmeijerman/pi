@@ -107,7 +107,7 @@ printf 'x\n' >"$OTHER/a.txt"
 new_case 'spawning in a folder no space claims'
 STRAY="$WORK/stray"
 mkdir -p "$STRAY"
-run "$DELEGATE" spawn lost --cwd "$STRAY" "do a thing"
+run "$DELEGATE" spawn lost --paths a.txt --cwd "$STRAY" "do a thing"
 if [ "$RC" -ne 0 ]; then pass 'it is refused'; else fail 'the spawn went ahead' "$OUT"; fi
 case $OUT in
 *"no space claims $STRAY"*) pass 'the refusal names the folder' ;;
@@ -125,7 +125,7 @@ fi
 
 # --------------------------------------------- resolution by project path --
 new_case 'spawn resolves its space from --cwd'
-run "$DELEGATE" spawn w1 --cwd "$OTHER" "write one line in a.txt"
+run "$DELEGATE" spawn w1 --paths a.txt --cwd "$OTHER" "write one line in a.txt"
 if [ "$RC" -eq 0 ]; then pass 'the spawn succeeds'; else fail 'the spawn failed' "$OUT"; fi
 if [ -f "$(delegations other)" ]; then pass 'the record lands in the space that claims the folder'; else fail 'no record in space other' "$OUT"; fi
 if [ "$(wc -c <"$(delegations other)")" -gt 2 ]; then pass 'the record is not empty'; else fail 'the record is empty'; fi
@@ -135,7 +135,7 @@ case $OUT in
 esac
 
 new_case 'the longest project path wins'
-run "$DELEGATE" spawn w2 --cwd "$INNER" "write two lines in a.txt"
+run "$DELEGATE" spawn w2 --paths a.txt --cwd "$INNER" "write two lines in a.txt"
 if [ "$RC" -eq 0 ]; then pass 'the spawn succeeds'; else fail 'the spawn failed' "$OUT"; fi
 case $OUT in
 *"state/spaces/inner/reports/w2.md"*) pass 'the inner space claims its own subfolder' ;;
@@ -156,7 +156,7 @@ fi
 
 # --------------------------------------------------------- --space on its own --
 new_case '--space names the space for a folder no space claims'
-run "$DELEGATE" spawn w3 --space other --cwd "$STRAY" "write three lines in a.txt"
+run "$DELEGATE" spawn w3 --paths a.txt --space other --cwd "$STRAY" "write three lines in a.txt"
 if [ "$RC" -eq 0 ]; then pass 'the spawn succeeds'; else fail 'the spawn failed' "$OUT"; fi
 case $OUT in
 *"state/spaces/other/reports/w3.md"*) pass 'the record went to the space --space named' ;;
@@ -164,7 +164,7 @@ case $OUT in
 esac
 
 new_case '--space with a name that is not a space'
-run "$DELEGATE" spawn w4 --space nowhere --cwd "$OUTER" "write four lines"
+run "$DELEGATE" spawn w4 --paths a.txt --space nowhere --cwd "$OUTER" "write four lines"
 if [ "$RC" -ne 0 ]; then pass 'it is refused'; else fail 'an unknown space was accepted' "$OUT"; fi
 case $OUT in
 *"no such space: nowhere"*) pass 'the refusal names the space' ;;
@@ -190,14 +190,14 @@ JSON
 BEFORE_SUM=$(cksum "$LEGACY")
 run "$DELEGATE" list
 if printf '%s\n' "$OUT" | grep -q '^oldworker '; then pass 'a worker from the old record is listed'; else fail 'the old record is not read' "$OUT"; fi
-run "$DELEGATE" spawn w5 --space other --cwd "$OTHER" "write five lines in a.txt"
+run "$DELEGATE" spawn w5 --paths a.txt --space other --cwd "$OTHER" "write five lines in a.txt"
 AFTER_SUM=$(cksum "$LEGACY")
 if [ "$BEFORE_SUM" = "$AFTER_SUM" ]; then pass 'the old record is untouched by a new spawn'; else fail 'the old record was written'; fi
 if [ -f "$(delegations other)" ] && grep -q '"w5"' "$(delegations other)"; then pass 'the new worker is in the space record'; else fail 'the new worker was not recorded in its space'; fi
 
 # ------------------------------------------------------------ a duplicate slug --
 new_case 'a slug already used in another space'
-run "$DELEGATE" spawn w1 --space inner --cwd "$INNER" "write one line in a.txt"
+run "$DELEGATE" spawn w1 --paths a.txt --space inner --cwd "$INNER" "write one line in a.txt"
 if [ "$RC" -ne 0 ]; then pass 'it is refused'; else fail 'the same slug was reused in another space' "$OUT"; fi
 case $OUT in
 *"already exists in space 'other'"*) pass 'the refusal names the space that holds it' ;;
@@ -228,7 +228,7 @@ printf '# a brief a person wrote\n\nDo the thing in a.txt, and nothing else.\n' 
 BRIEF_SUM=$(cksum "$BRIEF_SPEC")
 
 new_case 'a hand-written spec survives spawn byte-identical'
-run "$DELEGATE" spawn wb --cwd "$BRIEF_PROJ" "write one line in a.txt"
+run "$DELEGATE" spawn wb --paths a.txt --cwd "$BRIEF_PROJ" "write one line in a.txt"
 if [ "$RC" -eq 0 ]; then pass 'the spawn succeeds'; else fail 'the spawn failed' "$OUT"; fi
 if [ "$(cksum "$BRIEF_SPEC")" = "$BRIEF_SUM" ]; then
 	pass 'the brief is byte-identical after spawn'
@@ -258,7 +258,7 @@ mkdir -p "$NOPRJ"
 printf 'x\n' >"$NOPRJ/a.txt"
 "$SPACE" new --name nobrief --project "$NOPRJ" >/dev/null
 NOPR_WRAPPER="$PI_SPACE_ROOT/state/spaces/nobrief/specs/wc.spawn.md"
-run "$DELEGATE" spawn wc --cwd "$NOPRJ" "write two lines in a.txt"
+run "$DELEGATE" spawn wc --paths a.txt --cwd "$NOPRJ" "write two lines in a.txt"
 if [ "$RC" -eq 0 ]; then pass 'the spawn succeeds'; else fail 'the spawn failed' "$OUT"; fi
 if [ -f "$NOPR_WRAPPER" ] && grep -qF 'write two lines in a.txt' "$NOPR_WRAPPER"; then
 	pass 'the wrapper carries the task text'
