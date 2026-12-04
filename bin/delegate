@@ -61,9 +61,14 @@ fi
 #
 # `max_open_prs` in the record is an integer of 1 or more, or `unbounded`; absent means 3
 # (bin/space policy). The gate counts every open pull request of the space and refuses only when
-# the count reaches the limit, naming the count, the limit and the ways out. `spawn --updates <n>` continues one of those pull requests instead of
-# opening a second one: it is exempt from the count, refused when #n is not one of this space's
-# open PRs, and the worker's worktree goes on #n's head branch, so publish refreshes that PR.
+# the count reaches the limit, naming the count, the limit and the ways out. A pull request is the
+# space's when its branch says so — checked out in a worktree of the project, recorded in the
+# space's delegations, or carrying an `Agent-Slug:` this space knows — and a row nothing here can
+# read is still counted, marked `unclassified` in `delegate list`, because an over-count refuses a
+# spawn and says why while an under-count hides a pull request. `spawn --updates <n>` continues a
+# pull request instead of opening a second one: `gh pr view` answering for #n is the only proof it
+# needs (a number the caller named is not a claim to corroborate), it is exempt from the count, and
+# the worker's worktree goes on #n's head branch, so publish refreshes that PR.
 # `--space X` with a `--cwd` that another space claims is refused naming both, because the work in
 # a space is about that space's project.
 #
@@ -430,17 +435,65 @@ space_tracks_worker() {
 		process.exit(j[process.argv[2]]?0:1);' "$file" "${2:-}"
 }
 
-# space_open_pr <space> <project> <remote> — every open pull request of this space, one per line
-# as "<number> <branch> <url>", or nothing.
+# space_claims_branch <space> <project> <branch> — true when the branch itself is evidence this
+# space owns a pull request: it is checked out in a worktree of the project, or a worker of the
+# space records it. A branch is a fact about the repository; `Agent-Slug:` is metadata a worker
+# writes into a commit, and a learner that writes its own slug is still this space's work.
+space_claims_branch() {
+	local space=$1 project=$2 branch=${3:-} file
+	[ -n "$branch" ] || return 1
+	if git -C "$project" worktree list --porcelain 2>/dev/null | grep -qx "branch refs/heads/$branch"; then
+		return 0
+	fi
+	file=$(space_delegations "$space")
+	[ -f "$file" ] || return 1
+	BRANCH=$branch node -e '
+		const fs = require("fs");
+		let j = {};
+		try { j = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch {}
+		const b = String(process.env.BRANCH || "");
+		for (const k of Object.keys(j)) if (String((j[k] || {}).branch || "") === b) process.exit(0);
+		process.exit(1);' "$file"
+}
+
+# space_pr_class <space> <project> <branch> <recent> — how this open pull request was decided the
+# space's: `space` for a branch a worktree or the record holds, or a tip commit whose `Agent-Slug:`
+# names the space, a tracked worker, or a worker with a spec; `unclassified` for a row nothing here
+# can read but which is younger than the recency window; nothing at all for an older row of another
+# space. The old filter printed only the first kind and dropped the rest, so a learner's PR — no
+# tracked worker, no spec — was invisible to the gate and to `--updates` alike.
+space_pr_class() {
+	local space=$1 project=$2 branch=${3:-} recent=${4:-0} trailer
+	if space_claims_branch "$space" "$project" "$branch"; then
+		printf 'space'
+		return 0
+	fi
+	if [ -n "$branch" ] && git -C "$project" rev-parse --verify --quiet "origin/$branch" >/dev/null 2>&1; then
+		trailer=$(git -C "$project" log -1 --format=%B "origin/$branch" 2>/dev/null | sed -n 's/^Agent-Slug:[[:space:]]*//p' | head -1 || true)
+		if [ -n "$trailer" ]; then
+			# A worker that has been closed is gone from the record but its spec is not: the
+			# spec is the durable half, so a PR whose trailer names one is still this space's.
+			if [ "$trailer" = "$space" ] || space_tracks_worker "$space" "$trailer" ||
+				[ -f "$(space_specs "$space")/$trailer.md" ] ||
+				[ -f "$(space_specs "$space")/$trailer.spawn.md" ]; then
+				printf 'space'
+				return 0
+			fi
+		fi
+	fi
+	# Unreadable or foreign: an old row is dropped, a young one is counted and marked, so a count
+	# that is wrong is wrong in the open — an over-count refuses a spawn and says why.
+	[ "${recent:-0}" = 1 ] && printf 'unclassified'
+	return 0
+}
+
+# space_open_pr <space> <project> <remote> — every open pull request this space counts, one per
+# line as "<number> <branch> <url>", or nothing. Three fields, because every caller reads three;
+# the `space`/`unclassified` marker is `space_pr_class`'s and `delegate list` is where it is shown.
 #
-# The trailer is what makes a PR this space's: every commit a worker lands carries `Agent-Slug:`,
-# and a slug this space records (or the space's own name) is a trailer of this space. When the
-# trailer cannot be read — the branch is not fetched here — the fallback is the blunter answer:
-# any open PR on the space's remote touched in the last 30 days is this space's, because a maybe is
-# not a no when the cost of being wrong is a second worker beside the first. No gh, no remote or no
-# answer at all is silence: an unreadable service is not a merged PR.
+# No gh, no remote or no answer at all is silence: an unreadable service is not a merged PR.
 space_open_pr() {
-	local space=$1 project=$2 remote=${3:-} prs num branch url recent trailer
+	local space=$1 project=$2 remote=${3:-} prs num branch url recent
 	command -v gh >/dev/null 2>&1 || return 0
 	[ -n "$remote" ] || return 0
 	prs=$(gh pr list --repo "$remote" --state open --limit 50 \
@@ -461,26 +514,26 @@ space_open_pr() {
 		})')
 	while IFS='|' read -r num branch url recent; do
 		[ -n "${num:-}" ] || continue
-		trailer=""
-		if [ -n "$branch" ] && git -C "$project" rev-parse --verify --quiet "origin/$branch" >/dev/null 2>&1; then
-			trailer=$(git -C "$project" log -1 --format=%B "origin/$branch" 2>/dev/null | sed -n 's/^Agent-Slug:[[:space:]]*//p' | head -1 || true)
-			if [ -n "$trailer" ]; then
-				# A worker that has been closed is gone from the record but its spec is not: the
-				# spec is the durable half, so a PR whose trailer names one is still this space's.
-				if [ "$trailer" = "$space" ] || space_tracks_worker "$space" "$trailer" ||
-					[ -f "$(space_specs "$space")/$trailer.md" ] ||
-					[ -f "$(space_specs "$space")/$trailer.spawn.md" ]; then
-					printf '%s %s %s\n' "$num" "$branch" "$url"
-				fi
-				continue
-			fi
-		fi
-		# Unreadable trailer (not fetched, or no branch at all): the 30-day fallback.
-		if [ "${recent:-0}" = 1 ]; then
-			printf '%s %s %s\n' "$num" "${branch:-?}" "$url"
-		fi
+		[ -n "$(space_pr_class "$space" "$project" "$branch" "$recent")" ] || continue
+		printf '%s %s %s\n' "$num" "${branch:-?}" "$url"
 	done <<<"$prs"
 	return 0
+}
+
+# space_pr_rows <space> — `delegate list`'s pull-request rows: the counted PRs with the marker
+# `space_open_pr` deliberately does not print, so an `unclassified` row is visible instead of
+# arriving as a surprise in the next refusal.
+space_pr_rows() {
+	local space=$1 project remote prs num branch url class
+	project=$(space_field "$space" project)
+	remote=$(space_field "$space" remote)
+	prs=$(space_open_pr "$space" "$project" "$remote")
+	[ -n "$prs" ] || return 0
+	while read -r num branch url; do
+		[ -n "$num" ] || continue
+		class=$(space_pr_class "$space" "$project" "$branch" 1)
+		printf 'PR #%s %s %s  %s\n' "$num" "$branch" "$url" "${class:-unclassified}"
+	done <<<"$prs"
 }
 
 # space_prs_readable <project> <remote> — true when the space's open pull requests can be asked
@@ -496,12 +549,18 @@ space_prs_readable() {
 # space_policy_refusal <space> <project> <prs> <limit> — the refusal in one place, so the count,
 # the limit and the two ways out are one sentence and not three guesses.
 space_policy_refusal() {
-	local space=$1 project=$2 prs=$3 limit=$4 numbers first
+	local space=$1 project=$2 prs=$3 limit=$4 numbers n lines=""
 	numbers=$(printf '%s\n' "$prs" | awk '{ printf "%s#%s", (NR>1?", ":""), $1 }')
-	first=$(printf '%s\n' "$prs" | head -1 | awk '{ print $1 }')
+	# One line per counted PR, in the boss's terms: the number is the argument that continues it, so
+	# the refusal hands over the command instead of naming a flag the reader has to look up.
+	while read -r n _; do
+		[ -n "$n" ] || continue
+		lines="$lines
+PR #$n is open in this space; continuing it is  $BIN/delegate spawn <slug> --cwd $project --updates $n \"<task>\""
+	done <<<"$prs"
 	die "space '$space' has $(printf '%s\n' "$prs" | grep -c .) open pull requests ($numbers); its max_open_prs is $limit
-Merge one, raise the limit, or continue one of them:  $BIN/space policy $space --max-open-prs $(($limit + 1))
-                                                     $BIN/delegate spawn <slug> --cwd $project --updates $first \"<task>\""
+Merge one, raise the limit, or continue one of them:$lines
+  $BIN/space policy $space --max-open-prs $(($limit + 1))"
 }
 
 # delegation_slugs <file> — every worker slug one delegations document holds, one per line.
@@ -2364,9 +2423,12 @@ Or read what space $space_opt is about:
 	fi
 	# --updates <pr>: this worker continues a pull request the space already has, so the PR is
 	# resolved here — before the gate, because continuing one is not opening a second one — and
-	# its head branch is what the worker's worktree goes on. Refused when the PR cannot be read
-	# at all: "continue #7" with no answer behind it is a claim, not a continuation.
-	local updates_branch="" updates_line="" up_project up_remote up_git up_prs
+	# its head branch is what the worker's worktree goes on. A number the caller named is not a
+	# claim that needs corroboration: `gh pr view` answering for that number is the corroboration,
+	# and the head branch is resolved in the project (fetched when it is not there yet). The old
+	# path asked the space's *filtered* list first, so a learner's PR — no tracked worker, no
+	# spec — was refused as "not one of the space's" while it plainly was.
+	local updates_branch="" up_project up_remote up_git up_view up_head up_saw
 	if [ "$updates" != 0 ]; then
 		case $updates in
 		*[!0-9]* | "") die "--updates takes a pull request number: --updates 7, not '$updates'" ;;
@@ -2381,21 +2443,26 @@ Or read what space $space_opt is about:
 			die "--updates $updates needs this space's open pull requests, and they could not be read (no gh on PATH, or space '$SPACE' records no remote).
 Spawn without --updates to open a new pull request instead."
 		fi
-		up_prs=$(space_open_pr "$SPACE" "$up_project" "$up_remote")
-		if [ -z "$up_prs" ]; then
-			die "space '$SPACE' has no open pull requests on $up_remote, so PR #$updates cannot be one of them — spawn again without --updates"
-		fi
-		updates_line=$(printf '%s\n' "$up_prs" | awk -v n="$updates" '$1 == n' | head -1)
-		if [ -z "$updates_line" ]; then
-			die "PR #$updates is not one of space '$SPACE' open pull requests (saw: $(printf '%s\n' "$up_prs" | awk '{ printf "%s#%s", (NR>1?", ":""), $1 }')).
---updates continues a pull request this space already has, so the number is one of those:
-  gh pr list --repo $up_remote --state open
+		up_view=$(gh pr view "$updates" --repo "$up_remote" --json number,headRefName,url 2>/dev/null || true)
+		up_head=$(printf '%s' "$up_view" | node -e '
+			let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{
+				let j=null;try{j=JSON.parse(d)}catch{return}
+				if(!j||typeof j!=="object"||j.number==null)return;
+				process.stdout.write(String(j.headRefName||""));
+			})' 2>/dev/null || true)
+		if [ -z "$up_head" ]; then
+			up_saw=$(space_open_pr "$SPACE" "$up_project" "$up_remote")
+			die "PR #$updates is not one of space '$SPACE' open pull requests — gh does not know an open PR #$updates on $up_remote (saw: $(printf '%s\n' "$up_saw" | awk 'NF { printf "%s#%s", (NR>1?", ":""), $1 }')).
+--updates continues a pull request this space already has, so the number must be one gh can read:
+  gh pr view $updates --repo $up_remote
 To open a new one instead:  $BIN/delegate spawn <slug> --cwd $up_project \"<task>\""
 		fi
-		updates_branch=$(printf '%s' "$updates_line" | awk '{ print $2 }')
-		if [ -z "$updates_branch" ] || [ "$updates_branch" = "?" ]; then
-			die "PR #$updates of space '$SPACE' names no readable head branch here, so there is nothing to continue on — fetch it first:
-  git -C $up_project fetch origin"
+		updates_branch=$up_head
+		git -C "$up_project" rev-parse --verify --quiet "refs/remotes/origin/$updates_branch" >/dev/null 2>&1 ||
+			git -C "$up_project" fetch --quiet origin "+refs/heads/$updates_branch:refs/remotes/origin/$updates_branch" >/dev/null 2>&1 || true
+		if ! git -C "$up_project" rev-parse --verify --quiet "refs/remotes/origin/$updates_branch" >/dev/null 2>&1; then
+			die "PR #$updates heads branch '$updates_branch', which is not in $up_project and could not be fetched, so there is nothing to continue on — fetch it first:
+  git -C $up_project fetch origin $updates_branch"
 		fi
 	fi
 	# The two refusals a space carries travel together: one live worker, and the pull requests it
@@ -3215,6 +3282,14 @@ cmd_list() {
 			const where = r.kind === "tab" ? String(r.space||"-")+"/"+String(r.tab||"-") : String(r.space||"-");
 			console.log([String(who).padEnd(22),String(r.spaceName||"-").padEnd(16),String(r.mode||"").padEnd(10),String(level).padEnd(8),state.padEnd(9),jev.padEnd(44),where,"cwd="+String(r.cwd||"-")].join(" "));
 		}' "$DELEGATIONS" "$DECISIONS"
+	# The pull requests a spawn's count is about, one row each and marked with how it was decided
+	# the space's. `unclassified` is a row nothing here can read that is still counted, and it is
+	# printed so the next refusal names a number the reader has already seen.
+	local list_space
+	for list_space in ${space_opt:-$(space_slugs)}; do
+		[ "$(space_field "$list_space" git)" = true ] || continue
+		space_pr_rows "$list_space"
+	done
 	# One summary line, always, when herdr cannot be asked: the count of rows that read `unknown`
 	# and the command that fixes it. Said here, once, instead of on every row — a row's `unknown` is
 	# a fact about herdr, and the record underneath it is a note, not a live fact.
