@@ -69,6 +69,18 @@ if [ "$1 $2" = "pr diff" ]; then
 	[ -f "${GH_DIFF:-/nonexistent}" ] && cat "$GH_DIFF"
 	exit 0
 fi
+# `pr view <n>` is one pull request, answered from the same fixture list `pr list` prints, so a
+# case describes its PRs once. An unknown number is gh's own answer: nothing on stdout.
+if [ "$1 $2" = "pr view" ]; then
+	NUMBER=$3 node -e '
+		const fs = require("fs");
+		let j = [];
+		try { j = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch {}
+		const p = (Array.isArray(j) ? j : []).find((x) => x && String(x.number) === process.env.NUMBER);
+		if (p) process.stdout.write(JSON.stringify({ number: p.number, headRefName: p.headRefName, url: p.url }));' \
+		"${GH_PRS:-/nonexistent}"
+	exit 0
+fi
 if [ -f "${GH_PRS:-/nonexistent}" ]; then cat "$GH_PRS"; else printf '[]\n'; fi
 STUB
 cat >"$PI_SPACE_ROOT/bin/jev" <<'STUB'
@@ -336,6 +348,118 @@ esac
 case $OUT in
 *"saw: #7"*) pass 'it says what it saw' ;;
 *) fail 'it does not say what it saw' "$OUT" ;;
+esac
+
+# ------------------------------------------------- a learner's PR is continuable --
+# The filter that decides the count is not the filter that decides --updates: a number the caller
+# named and `gh pr view` answers for is a pull request this space continues, whatever trailer its
+# commit carries. Before this, a learner's PR — no tracked worker, no spec file — was dropped by
+# the count and then refused by --updates, so both doors shut on the same number.
+LEARNPROJ="$WORK/learnproj"
+mkdir -p "$LEARNPROJ"
+printf 'x\n' >"$LEARNPROJ/a.txt"
+git -C "$LEARNPROJ" init -q
+git -C "$LEARNPROJ" -c core.hooksPath=/dev/null -c user.email=t@e -c user.name=t commit -q --allow-empty -m init
+# A remote that answers nothing: an unfetchable branch fails here at once instead of over a network.
+git -C "$LEARNPROJ" remote add origin "$WORK/nowhere"
+"$SPACE" new --name learners --project "$LEARNPROJ" >/dev/null
+# A second project, because a folder belongs to one space and the count cases need a space with
+# no live workers of its own.
+COUNTERPROJ="$WORK/counterproj"
+mkdir -p "$COUNTERPROJ"
+printf 'x\n' >"$COUNTERPROJ/b.txt"
+git -C "$COUNTERPROJ" init -q
+git -C "$COUNTERPROJ" -c core.hooksPath=/dev/null -c user.email=t@e -c user.name=t commit -q --allow-empty -m init
+git -C "$COUNTERPROJ" remote add origin "$WORK/nowhere"
+"$SPACE" new --name counter --project "$COUNTERPROJ" >/dev/null
+# A real branch with a real trailer, fetched here, and main left where it was.
+mkbranch() {
+	local repo=$1 branch=$2 trailer=$3
+	(
+		cd "$repo" || exit 1
+		git -c core.hooksPath=/dev/null -c user.email=t@e -c user.name=t checkout -q -B "$branch"
+		if [ -n "$trailer" ]; then
+			git -c core.hooksPath=/dev/null -c user.email=t@e -c user.name=t commit -q --allow-empty \
+				-m 'chore: a change' -m "Agent-Slug: $trailer"
+		else
+			git -c core.hooksPath=/dev/null -c user.email=t@e -c user.name=t commit -q --allow-empty -m 'chore: a change'
+		fi
+		git update-ref "refs/remotes/origin/$branch" "$(git rev-parse HEAD)"
+		git checkout -q -
+	)
+}
+mkbranch "$LEARNPROJ" feat/learner learn-10-52-h
+gh_set '[{"number":21,"headRefName":"feat/learner","updatedAt":"2020-01-01T00:00:00Z","url":"https://example.invalid/pull/21"}]'
+
+new_case '--updates for a learner PR the count can never see'
+run "$DELEGATE" spawn ln1 --space learners --cwd "$LEARNPROJ" --paths a.txt --updates 21 "finish the learner work"
+if [ "$RC" -eq 0 ]; then pass 'a learner PR is continued instead of refused'; else fail 'a learner PR could not be continued' "$OUT"; fi
+SPEC="$(sd learners)/specs/ln1.spawn.md"
+if grep -q 'continuing PR #21 on' "$SPEC" && grep -q 'feat/learner' "$SPEC"; then
+	pass 'the worker is told it continues PR #21 on its branch'
+else
+	fail 'the spec does not say which PR and branch this worker continues' "${SPEC:-missing}"
+fi
+
+new_case '--updates for a branch no record and no spec knows'
+mkbranch "$LEARNPROJ" feat/nobody ghost-slug
+gh_set '[{"number":22,"headRefName":"feat/nobody","updatedAt":"2020-01-01T00:00:00Z","url":"https://example.invalid/pull/22"}]'
+run "$DELEGATE" spawn ln2 --space learners --cwd "$LEARNPROJ" --paths a.txt --updates 22 "finish that work"
+if [ "$RC" -eq 0 ]; then pass 'the number gh answers for is enough'; else fail 'an unknown-slug PR was refused' "$OUT"; fi
+if grep -q 'continuing PR #22 on' "$(sd learners)/specs/ln2.spawn.md"; then pass 'the spec names PR #22'; else fail 'the spec does not name PR #22'; fi
+
+new_case '--updates for a number gh does not know'
+gh_set '[{"number":21,"headRefName":"feat/learner","updatedAt":"2020-01-01T00:00:00Z","url":"https://example.invalid/pull/21"}]'
+run "$DELEGATE" spawn ln3 --space learners --cwd "$LEARNPROJ" --paths a.txt --updates 99 "a PR that is not there"
+if [ "$RC" -ne 0 ]; then pass 'it is refused'; else fail 'a number gh does not know was continued' "$OUT"; fi
+case $OUT in
+*"PR #99"*"gh does not know an open PR #99"*) pass 'the refusal names the number gh could not read' ;;
+*) fail 'the refusal does not name the number' "$OUT" ;;
+esac
+
+new_case '--updates whose head branch cannot be fetched'
+gh_set '[{"number":23,"headRefName":"feat/ghost","updatedAt":"2020-01-01T00:00:00Z","url":"https://example.invalid/pull/23"}]'
+run "$DELEGATE" spawn ln4 --space learners --cwd "$LEARNPROJ" --paths a.txt --updates 23 "a branch that is nowhere"
+if [ "$RC" -ne 0 ]; then pass 'it is refused'; else fail 'a branch that cannot be resolved was continued' "$OUT"; fi
+case $OUT in
+*"could not be fetched"*) pass 'the refusal says the branch is not fetchable' ;;
+*) fail 'the refusal does not say the branch is not fetchable' "$OUT" ;;
+esac
+case $OUT in
+*"git -C $LEARNPROJ fetch origin feat/ghost"*) pass 'the refusal names the fetch command' ;;
+*) fail 'the refusal does not name the fetch command' "$OUT" ;;
+esac
+
+# ------------------------------------------------------- the count trusts the branch --
+# Two PRs nothing here can classify: one learner trailer, one with no trailer at all. The branch
+# is what decided, and both are counted — an over-count refuses a spawn and says why.
+mkbranch "$COUNTERPROJ" feat/count1 learner-99
+mkbranch "$COUNTERPROJ" feat/count2 ""
+run "$SPACE" policy counter --max-open-prs 1
+gh_set '[{"number":31,"headRefName":"feat/count1","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/31"},
+         {"number":32,"headRefName":"feat/count2","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/32"}]'
+
+new_case 'two unclassified pull requests are both counted'
+run "$DELEGATE" spawn lc1 --space counter --cwd "$COUNTERPROJ" --paths b.txt "write b.txt"
+if [ "$RC" -ne 0 ]; then pass 'the spawn is refused'; else fail 'two counted PRs did not stop a spawn' "$OUT"; fi
+case $OUT in
+*"has 2 open pull requests (#31, #32)"*) pass 'the refusal counts both and names both numbers' ;;
+*) fail 'the refusal does not count and name both' "$OUT" ;;
+esac
+case $OUT in
+*"--updates 31"*"--updates 32"*) pass 'it hands over the command that continues either one' ;;
+*) fail 'it does not name --updates for both' "$OUT" ;;
+esac
+
+new_case 'delegate list marks the unclassified row'
+run "$DELEGATE" list --space counter
+case $OUT in
+*"PR #31"*unclassified*) pass 'PR #31 is listed and marked unclassified' ;;
+*) fail 'delegate list does not mark the unclassified PR' "$OUT" ;;
+esac
+case $OUT in
+*"PR #32"*unclassified*) pass 'PR #32 is listed and marked unclassified' ;;
+*) fail 'delegate list does not list PR #32' "$OUT" ;;
 esac
 
 # ------------------------------------------------------------------ the ceiling --

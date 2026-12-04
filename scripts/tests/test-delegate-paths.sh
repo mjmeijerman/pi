@@ -96,6 +96,16 @@ if [ "$1 $2" = "pr diff" ]; then
 	[ -f "${GH_DIFF_DIR:-/nonexistent}/$3" ] && cat "${GH_DIFF_DIR:-/nonexistent}/$3"
 	exit 0
 fi
+if [ "$1 $2" = "pr view" ]; then
+	NUMBER=$3 node -e '
+		const fs = require("fs");
+		let j = [];
+		try { j = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch {}
+		const p = (Array.isArray(j) ? j : []).find((x) => x && String(x.number) === process.env.NUMBER);
+		if (p) process.stdout.write(JSON.stringify({ number: p.number, headRefName: p.headRefName, url: p.url }));' \
+		"${GH_PRS:-/dev/null}"
+	exit 0
+fi
 cat "${GH_PRS:-/dev/null}"
 STUB
 cat >"$PI_SPACE_ROOT/bin/jev" <<'STUB'
