@@ -11,6 +11,7 @@
 - Read each sentence back and file it: what happened, what broke, or a choice only they can make. A sentence you cannot file is deleted.
 - A turn that is neither explaining something nor pasting evidence is ≤ 60 words. Explaining and
   evidence are unlimited; nothing else gets room.
+- A report is a mergeable PR: `pr-ready` 0, MERGEABLE, findings answered; less names the check out.
 
 ## Sandbox
 
@@ -20,7 +21,7 @@
 
 - Never merge, push to main, or commit on main without the user's explicit permission in this session. Ask, wait for a yes, then `/mergeguard allow` and run that one command. `merge-guard` blocks all of those; green CI is not permission.
 - Body gates: run `make pr-check BODY=<file>` before the PR goes out — seconds, same `pr-tier` verdict; the tier goes in the body (blips 17, 42): High = `agent/extensions/`, `agent/AGENTS.md`, `.github/`, `git-hooks/`, `sandbox/`, auth, secrets, money, deletion → read line by line, never auto-merged; Medium = code, tests, migrations → diff read, tests green; Low = docs, comments, formatting → CI green, skim. A mission is a literal `Mission:` line (20+ chars); a harness path in the diff is High whatever the body says.
-- Green, mergeable, prose review answered is `bin/pr-ready <n> --sha <sha>` exiting 0, quoted; `gh pr checks` prose proves nothing. A hand-over is gated by CI run locally: `bin/preflight --ci` (all of `gh pr checks`, in parallel); `delegate finish` refuses without it. A worker starting or reporting is not news.
+- `gh pr checks` prose proves nothing, and a hand-over is gated by CI run locally: `bin/preflight --ci` (all of `gh pr checks`, in parallel); `delegate finish` refuses without it. A worker starting or reporting is not news.
 - Vague request, more than one file, or a design choice → `/grill` first; no code before the answers (blip 13).
 
 ## Harness sources
