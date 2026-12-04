@@ -152,6 +152,28 @@ assert.equal(
 );
 const REPO = join(homedir(), ".pi");
 
+/**
+ * The ghost sweep, unable to do anything at all.
+ *
+ * Every wiring setup below fires `session_start`, which now sweeps learner tabs nobody owns.
+ * Left to itself that sweep asks the real `hc` for the machine's terminals and the real git
+ * for its worktrees: a unit test that reads the machine it runs on is not a unit test, and on
+ * a box with a finished learner tab it would close it. Nothing here is a learner and the
+ * project is a path no worktree can be under.
+ */
+const QUIET_GHOSTS = {
+	tabs: async () => [],
+	inspect: async () => null,
+	exists: () => false,
+	close: async () => {},
+	record: async () => {},
+	settled: async () => new Set<string>(),
+	project: join(scratch, "no-space"),
+	worktrees: async () => [],
+	merged: async () => false,
+	removeWorktree: async () => {},
+};
+
 after(async () => {
 	await rm(scratch, { recursive: true, force: true });
 });
@@ -1277,6 +1299,7 @@ describe("wiring", () => {
 			workspace: async () => ({ reports: [], decisions: [], present: false, warnings: [] }),
 			transcriptPath: () => null,
 			proposalExists: () => true,
+			ghosts: QUIET_GHOSTS,
 			outcomePollMs: 5,
 			// The verifier's whole budget (`outcomePollMs` 5 + this) is what every negative
 			// assertion waits out, and `settle()` above is sized from it. 25 ms is long enough
@@ -2556,6 +2579,7 @@ describe("wiring", () => {
 		const { emit, ctx } = setup({
 			launch: () => ({ ok: true, status: null, exited: Promise.resolve(0) }),
 			proposalExists: () => true,
+			ghosts: QUIET_GHOSTS,
 		});
 		await trip(emit, ctx);
 		await settle();
@@ -5075,6 +5099,7 @@ describe("a drain that throws says so", () => {
 			workspace: async () => ({ reports: [], decisions: [], present: false, warnings: [] }),
 			transcriptPath: () => null,
 			proposalExists: () => true,
+			ghosts: QUIET_GHOSTS,
 			outcomePollMs: 5,
 			outcomeTimeoutMs: 100,
 			publishWindowMs: 0,
@@ -5131,6 +5156,7 @@ describe("a request left by a learner that already finished", () => {
 			workspace: async () => ({ reports: [], decisions: [], present: false, warnings: [] }),
 			transcriptPath: () => null,
 			proposalExists: () => true,
+			ghosts: QUIET_GHOSTS,
 			outcomePollMs: 5,
 			outcomeTimeoutMs: 100,
 			publishWindowMs: 0,
@@ -5206,6 +5232,7 @@ describe("a request left by a learner that already finished", () => {
 			workspace: async () => ({ reports: [], decisions: [], present: false, warnings: [] }),
 			transcriptPath: () => null,
 			proposalExists: () => true,
+			ghosts: QUIET_GHOSTS,
 			outcomePollMs: 5,
 			outcomeTimeoutMs: 100,
 			publishWindowMs: 0,
@@ -5334,6 +5361,7 @@ describe("the host session's half of the broker", () => {
 			workspace: async () => ({ reports: [], decisions: [], present: false, warnings: [] }),
 			transcriptPath: () => null,
 			proposalExists: () => true,
+			ghosts: QUIET_GHOSTS,
 			outcomePollMs: 5,
 			outcomeTimeoutMs: 100,
 			publishWindowMs: 0,
@@ -5440,6 +5468,7 @@ describe("a launch that ends in a request is published", () => {
 			exists: () => true,
 			now: () => clock,
 			proposalExists: () => true,
+			ghosts: QUIET_GHOSTS,
 			ciRuns: async () => ({ runs: [], warning: null }),
 			workspace: async () => ({ reports: [], decisions: [], present: false, warnings: [] }),
 			transcriptPath: () => null,
@@ -5542,6 +5571,7 @@ describe("a launch handed to the host session", () => {
 			workspace: async () => ({ reports: [], decisions: [], present: false, warnings: [] }),
 			transcriptPath: () => null,
 			proposalExists: () => true,
+			ghosts: QUIET_GHOSTS,
 			outcomePollMs: 5,
 			outcomeTimeoutMs: 100,
 			publishPollMs: 5,
@@ -5862,6 +5892,7 @@ describe("a launch handed to the host session", () => {
 				workspace: async () => ({ reports: [], decisions: [], present: false, warnings: [] }),
 				transcriptPath: () => null,
 				proposalExists: () => true,
+				ghosts: QUIET_GHOSTS,
 				outcomePollMs: 5,
 				outcomeTimeoutMs: 100,
 				publishPollMs: 5,
@@ -6279,5 +6310,317 @@ describe("the close path", () => {
 		});
 		assert.equal(outcome, "died");
 		assert.equal(rows.length, 1, "and it is recorded as a death");
+	});
+});
+
+/**
+ * The tab a finished learner left behind.
+ *
+ * `finishOutcome` is the only path that closes a tab, and `OUTCOME_POLICY.unknown` keeps the
+ * tab of a learner that outlived its watch open on purpose — the tab is the proof of life.
+ * What was missing is the second look: on the next session start the sweep asks `hc` which
+ * terminals are still there, reads each one's own words, and closes the ones whose program
+ * has exited. `learn-07-45-h` published PR #293, merged, and left its tab for the person to
+ * close by hand; one `spawned` row and no outcome row is what that looks like in runs.jsonl.
+ */
+describe("the ghost a finished learner leaves behind", () => {
+	const AT = Date.parse("2026-12-04T09:00:00.000Z");
+	const PROJECT = join(scratch, "proj");
+	const PROPOSAL = join(scratch, "proposals", "2026-12-04-07-45-14-338Z.md");
+	const SLUG = "learn-07-45-h";
+	const TAB = "t1";
+
+	/** The command line `agent-pane.sh` builds, `printf %q` quoting and all. */
+	function tabArgv(assignments: Record<string, string>): string[] {
+		const exports = Object.entries(assignments)
+			.map(([key, value]) => `export ${key}=${value.includes("/") ? `'${value}'` : value}`)
+			.join("; ");
+		return ["sh", "-lc", `cd '${PROJECT}'; export PATH=/x:$PATH; ${exports}; exec pi -a`];
+	}
+
+	/** A learner's terminal, with the two things the sweep reads left out on purpose. */
+	function learnerFacts(over: Record<string, unknown> = {}): any {
+		return {
+			terminal: TAB,
+			cwd: PROJECT,
+			argv: tabArgv({ PI_SELF_LEARN: "1", PI_SELF_LEARN_SLUG: SLUG, PI_SELF_LEARN_PROPOSAL: PROPOSAL }),
+			labels: {},
+			state: "finished",
+			exitCode: 0,
+			...over,
+		};
+	}
+
+	interface Options {
+		tabs?: any[];
+		facts?: Record<string, any>;
+		proposals?: string[];
+		settled?: string[];
+		worktrees?: any[];
+		merged?: string[];
+		closeFails?: boolean;
+		removeFails?: boolean;
+	}
+
+	async function run(options: Options = {}) {
+		const calls: string[] = [];
+		const rows: Record<string, any>[] = [];
+		const proposals = new Set(options.proposals ?? [PROPOSAL]);
+		const merged = new Set((options.merged ?? []).map((slug) => `learn/${slug}`));
+		const result = await mod.reconcileGhosts({
+			tabs: async () => options.tabs ?? [{ terminal: TAB, cwd: PROJECT }],
+			inspect: async (terminal: string) => options.facts?.[terminal] ?? null,
+			exists: (path: string) => proposals.has(path),
+			close: async (slug: string) => {
+				calls.push(`close:${slug}`);
+				if (options.closeFails) throw new Error("herdr said no");
+			},
+			record: async (row: Record<string, unknown>) => {
+				rows.push(row);
+			},
+			settled: async () => new Set(options.settled ?? []),
+			project: PROJECT,
+			worktrees: async () => options.worktrees ?? [],
+			merged: async (_project: string, branch: string) => merged.has(branch),
+			removeWorktree: async (_project: string, path: string) => {
+				calls.push(`remove:${path}`);
+				if (options.removeFails) throw new Error("the worktree is busy");
+			},
+			now: () => AT,
+		});
+		return { calls, rows, result };
+	}
+
+	const tree = (slug: string, over: Record<string, unknown> = {}) => ({
+		path: join(scratch, `selflearn-${slug}-worktree`),
+		branch: `refs/heads/learn/${slug}`,
+		...over,
+	});
+
+	test("a learner whose program exited, with a proposal, is closed once and recorded", async () => {
+		const { calls, rows, result } = await run({ facts: { [TAB]: learnerFacts() } });
+		assert.deepEqual(calls, [`close:${SLUG}`]);
+		assert.equal(rows.length, 1);
+		assert.deepEqual(rows[0], {
+			ts: new Date(AT).toISOString(),
+			kind: "outcome",
+			slug: SLUG,
+			launcher: "sweep",
+			proposal: PROPOSAL,
+			outcome: "proposal",
+			closed: true,
+		});
+		assert.deepEqual(result.closed, [SLUG]);
+	});
+
+	test("the same ghost seen twice is one close and one row", async () => {
+		const { calls, rows } = await run({
+			tabs: [
+				{ terminal: "t1", cwd: PROJECT },
+				{ terminal: "t2", cwd: PROJECT },
+			],
+			facts: { t1: learnerFacts(), t2: learnerFacts({ terminal: "t2" }) },
+		});
+		assert.deepEqual(calls, [`close:${SLUG}`], "the second terminal is the same learner");
+		assert.equal(rows.length, 1);
+	});
+
+	test("a ghost whose outcome is already on the trail is not closed again", async () => {
+		const { calls, rows } = await run({ facts: { [TAB]: learnerFacts() }, settled: [SLUG] });
+		assert.deepEqual(calls, []);
+		assert.deepEqual(rows, [], "one ghost is one row, however many sessions look at it");
+	});
+
+	test("a learner whose program is still running is left alone", async () => {
+		const { calls, rows } = await run({ facts: { [TAB]: learnerFacts({ state: "live", exitCode: null }) } });
+		assert.deepEqual(calls, [], "the tab is the proof of life the policy keeps");
+		assert.deepEqual(rows, []);
+	});
+
+	test("a terminal that never says it is a learner is left alone", async () => {
+		const { calls, rows } = await run({
+			facts: { [TAB]: learnerFacts({ argv: ["zsh"], labels: {} }) },
+		});
+		assert.deepEqual(calls, [], "a name is not a label, and a sweep does not guess");
+		assert.deepEqual(rows, []);
+	});
+
+	test("a learner's slug in a label is enough when the argv says nothing", async () => {
+		const { calls } = await run({
+			facts: { [TAB]: learnerFacts({ argv: ["zsh"], labels: { PI_SELF_LEARN_SLUG: SLUG } }) },
+		});
+		assert.deepEqual(calls, [`close:${SLUG}`]);
+	});
+
+	test("a program that exited with no proposal is closed and recorded as died", async () => {
+		const { calls, rows } = await run({ facts: { [TAB]: learnerFacts() }, proposals: [] });
+		assert.deepEqual(calls, [`close:${SLUG}`]);
+		assert.equal(rows.length, 1);
+		assert.equal(rows[0].outcome, "died");
+	});
+
+	test("a close that failed is a row saying the tab is still open, not a crash", async () => {
+		const { rows } = await run({ facts: { [TAB]: learnerFacts() }, closeFails: true });
+		assert.equal(rows.length, 1);
+		assert.equal(rows[0].closed, false);
+	});
+
+	test("a terminal whose detail cannot be read is left alone", async () => {
+		const { calls, rows } = await run({ facts: {} });
+		assert.deepEqual(calls, []);
+		assert.deepEqual(rows, []);
+	});
+
+	test("a merged learn branch's worktree is removed and logged once", async () => {
+		const merged = tree("learn-a");
+		const { calls, rows, result } = await run({ worktrees: [merged], merged: ["learn-a"] });
+		assert.deepEqual(calls, [`remove:${merged.path}`]);
+		assert.equal(rows.length, 1);
+		assert.equal(rows[0].kind, "worktree-removed");
+		assert.deepEqual(result.worktrees, [merged.path]);
+	});
+
+	test("an unmerged learn branch's worktree is the learner's work and stays", async () => {
+		const open = tree("learn-b");
+		const { calls, rows } = await run({ worktrees: [open], merged: [] });
+		assert.deepEqual(calls, []);
+		assert.deepEqual(rows, []);
+	});
+
+	test("a worktree that would not come away leaves no row", async () => {
+		const { rows } = await run({ worktrees: [tree("learn-a")], merged: ["learn-a"], removeFails: true });
+		assert.deepEqual(rows, []);
+	});
+
+	test("a folder that only looks like a learn worktree is not removed", async () => {
+		const odd = tree("learn-c", { branch: "refs/heads/topic" });
+		const { calls } = await run({ worktrees: [odd], merged: ["learn-c"] });
+		assert.deepEqual(calls, [], "the folder and the branch have to agree");
+	});
+});
+
+describe("what a terminal says about itself", () => {
+	const { tabAssignment, learnerTab, tabStopped, tabsInSpace, parseWorktrees, worktreeSlug, settledSlugs } = mod;
+	const SLUG = "learn-07-45-h";
+
+	test("an assignment is read however printf %q quoted it", () => {
+		assert.equal(tabAssignment("export PI_SELF_LEARN_SLUG=learn-x;", "PI_SELF_LEARN_SLUG"), "learn-x");
+		assert.equal(tabAssignment("export PI_SELF_LEARN_PROPOSAL='/a b/c.md';", "PI_SELF_LEARN_PROPOSAL"), "/a b/c.md");
+		assert.equal(tabAssignment('export PI_SELF_LEARN_PROPOSAL="/a/c.md"', "PI_SELF_LEARN_PROPOSAL"), "/a/c.md");
+		assert.equal(tabAssignment("export PI_SELF_LEARN_SLUG=;", "PI_SELF_LEARN_SLUG"), null, "empty is absent");
+		assert.equal(tabAssignment("export OTHER=1;", "PI_SELF_LEARN_SLUG"), null);
+		assert.equal(tabAssignment("xPI_SELF_LEARN_SLUG=learn-x", "PI_SELF_LEARN_SLUG"), null, "not a suffix match");
+		assert.equal(tabAssignment("\texport PI_SELF_LEARN_SLUG=learn-x", "PI_SELF_LEARN_SLUG"), "learn-x", "a tab is a boundary");
+		assert.equal(tabAssignment("export PI_SELF_LEARN_SLUG='learn-x", "PI_SELF_LEARN_SLUG"), null, "an unterminated quote is no value");
+		assert.equal(tabAssignment("export PI_SELF_LEARN_SLUG=learn-x; export PI_SELF_LEARN_SLUG=learn-y", "PI_SELF_LEARN_SLUG"), "learn-x", "the first assignment is the launcher's");
+	});
+
+	test("a learner is recognised by its argv, and never by a name that only looks like one", () => {
+		assert.deepEqual(
+			learnerTab({ terminal: "t1", argv: ["sh", "-lc", "export PI_SELF_LEARN_SLUG=learn-x"] }),
+			{ slug: "learn-x", proposal: null },
+		);
+		assert.equal(learnerTab({ terminal: "t1", argv: ["zsh"], labels: {} }), null);
+		assert.equal(learnerTab({ terminal: "learn-07-45-h", argv: ["zsh"], labels: {} }), null, "a name is not a label");
+		assert.equal(
+			learnerTab({ terminal: "t1", argv: ["sh", "-lc", "export PI_SELF_LEARN_SLUG=../../etc"] }),
+			null,
+			"a slug that is a path is not a slug, and closing it would close something else",
+		);
+	});
+
+	test("a program has stopped when hc says so or names an exit status", () => {
+		assert.equal(tabStopped({ terminal: "t1", state: "finished", exitCode: 0 }), true);
+		assert.equal(tabStopped({ terminal: "t1", state: "done" }), true);
+		assert.equal(tabStopped({ terminal: "t1", state: "exited" }), true);
+		assert.equal(tabStopped({ terminal: "t1", state: "live", exitCode: 3 }), true);
+		assert.equal(tabStopped({ terminal: "t1", state: "live", exitCode: null }), false);
+		assert.equal(tabStopped({ terminal: "t1" }), false, "a terminal that says nothing is not proved dead");
+	});
+
+	test("a tab belongs to the space whose project it sits in", () => {
+		const tabs = [
+			{ terminal: "t1", cwd: "/home/mark/.pi" },
+			{ terminal: "t2", cwd: "/home/mark/.pi/" },
+			{ terminal: "t3", cwd: "/home/mark/other" },
+			{ terminal: "t4" },
+		];
+		assert.deepEqual(
+			tabsInSpace(tabs, "/home/mark/.pi").map((tab: any) => tab.terminal),
+			["t1", "t2"],
+			"a trailing separator is the same folder, and another checkout is another space's sweep",
+		);
+	});
+
+	test("git's porcelain lists one entry per worktree", () => {
+		const porcelain = [
+			"worktree /home/mark/.pi",
+			"HEAD e52667b",
+			"branch refs/heads/main",
+			"",
+			"worktree /home/mark/selflearn-learn-a-worktree",
+			"HEAD 1a2b3c4",
+			"branch refs/heads/learn/learn-a",
+			"",
+			"worktree /home/mark/detached",
+			"HEAD 9f9f9f9",
+			"detached",
+			"",
+		].join("\n");
+		assert.deepEqual(parseWorktrees(porcelain), [
+			{ path: "/home/mark/.pi", branch: "refs/heads/main" },
+			{ path: "/home/mark/selflearn-learn-a-worktree", branch: "refs/heads/learn/learn-a" },
+			{ path: "/home/mark/detached", branch: null },
+		]);
+		assert.deepEqual(parseWorktrees(""), []);
+	});
+
+	test("a worktree names its learner only when the folder and the branch agree", () => {
+		assert.equal(worktreeSlug({ path: `/x/selflearn-${SLUG}-worktree`, branch: `refs/heads/learn/${SLUG}` }), SLUG);
+		assert.equal(worktreeSlug({ path: `/x/selflearn-${SLUG}-worktree`, branch: "refs/heads/topic" }), null);
+		assert.equal(worktreeSlug({ path: `/x/selflearn-${SLUG}-worktree`, branch: null }), null);
+		assert.equal(worktreeSlug({ path: "/x/some-worktree", branch: "refs/heads/learn/some" }), null);
+	});
+
+	test("only an outcome row settles a ghost", () => {
+		assert.deepEqual([...settledSlugs([{ kind: "outcome", slug: "a" }, { kind: "spawned", slug: "b" }, { kind: "outcome" }, null])], ["a"]);
+	});
+});
+
+describe("the sweep on session start", () => {
+	test("a session start asks the sweep, once, without waiting for it", async () => {
+		const closed: string[] = [];
+		const rows: Record<string, any>[] = [];
+		const fake = createFakePi();
+		selfLearn(fake.pi, {
+			launch: () => ({ ok: true, status: 0 }),
+			confirm: async () => ({ ok: true, source: "session" }),
+			closeSpace: async () => {},
+			countNotes: async () => 0,
+			has: () => true,
+			exists: () => true,
+			ciRuns: async () => ({ runs: [], warning: null }),
+			workspace: async () => ({ reports: [], decisions: [], present: false, warnings: [] }),
+			transcriptPath: () => null,
+			proposalExists: () => true,
+			ghosts: {
+				...QUIET_GHOSTS,
+				tabs: async () => [{ terminal: "t1" }],
+				inspect: async (terminal: string) => ({
+					terminal,
+					argv: ["sh", "-lc", "export PI_SELF_LEARN_SLUG=learn-9-15-ghost"],
+					state: "finished",
+					exitCode: 0,
+				}),
+				exists: () => false,
+				close: async (slug: string) => void closed.push(slug),
+				record: async (row: Record<string, unknown>) => void rows.push(row),
+			},
+		});
+		const { ctx } = learnerCtx();
+		await fake.emit("session_start", {}, ctx);
+		await waitFor(() => rows.length === 1, 2000, "the sweep runs from the session start, fire and forget");
+		assert.deepEqual(closed, ["learn-9-15-ghost"]);
+		assert.equal(rows[0].kind, "outcome");
 	});
 });
