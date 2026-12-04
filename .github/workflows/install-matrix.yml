@@ -1,5 +1,9 @@
 # The installer, run on all three operating systems, twice.
 #
+# Where it runs: on a pull request, ubuntu and windows only; macOS on a push to `main`, daily at
+# 04:17 UTC, and by hand. A hosted macOS runner that never arrives cancels the job after 15 minutes
+# with no step run — a merge blocker nobody can fix by reading the diff.
+#
 # Radar basis: #29 harness quality evaluation (a claim nobody runs is a claim),
 # #1 agent sandboxing (the Linux wrapper has to survive the port), #36 agent
 # instruction bloat (setup.mjs's rule filtering is exercised here).
@@ -19,6 +23,12 @@ name: install-matrix
 
 on:
   pull_request:
+  # macOS is not on the pull-request path: a queue miss there costs nobody a merge. It runs where a
+  # red leg is news and not a blocked PR — after the merge, and once a day as a canary.
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 4 * * *'
   workflow_dispatch:
 
 permissions:
@@ -50,6 +60,18 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        # One `exclude` driven by the event, so the steps below exist once instead of in two
+        # near-identical jobs. On a pull request the macOS leg is excluded: GitHub's hosted macOS
+        # queue is what failed, not our workflow (see the timeout comment above and the four
+        # measurements below).
+        #
+        # Measured on 2026-12-02, four pull requests, every failure identical:
+        #   #281, #288, #289 blocked by `install (macos-latest)`: conclusion `cancelled`, `runner_id: 0`,
+        #   `steps: []`, cancelled at 15m01s, annotated "The job was not acquired by Runner of type
+        #   hosted even after multiple attempts" — no step ever ran, so no change of ours could fix it;
+        #   #290 needed two re-runs of the same leg.
+        # A gate that goes red when GitHub has no machine teaches people to re-run instead of to read.
+        exclude: ${{ github.event_name == 'pull_request' && fromJSON('[{"os":"macos-latest"}]') || fromJSON('[]') }}
     defaults:
       run:
         shell: bash
