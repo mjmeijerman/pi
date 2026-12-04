@@ -321,6 +321,60 @@ export function killedWithoutOutput(message: string): boolean {
 	return /\(no output\)/.test(message) && /Command exited with code (?:137|143)(?!\d)/.test(message);
 }
 
+/**
+ * Did the command fail while printing nothing, and with no signal to blame?
+ *
+ * The shell tool answers a failed command with its output and then `Command exited with
+ * code N`. When the output is exactly `(no output)`, the message names nothing that
+ * ran: every quiet `grep -q`, `git diff --quiet` and `test -f` in a session produces
+ * the same text, so one hash stands for all of them — `0d36a273073d` is that text for
+ * `bash` at exit 1. It gated five queue files (2026-11-22, 2026-12-03 twice — both
+ * spaces, and 2026-12-04 twice), and the 2026-12-03 learner could do nothing with it
+ * but write "one session, not identified".
+ *
+ * It is not silenced, the way an aborted or killed command is: a command that really
+ * does fail quietly twice is a pattern worth a learner's turn. The signature and the
+ * sample take the command in the message's place instead (`failureOf`), so two
+ * different quiet commands stay two accidents and the repeated one names itself.
+ */
+export function silentExitCode(message: string): number | null {
+	if (!/\(no output\)/.test(message)) return null;
+	const hit = /Command exited with code ([1-9]\d*)(?:\D|$)/.exec(message);
+	return hit ? Number(hit[1]) : null;
+}
+
+/** Did the command fail while printing nothing, and with no signal to blame? */
+export function silentFailure(message: string): boolean {
+	return silentExitCode(message) !== null;
+}
+
+/** The command a shell tool call carried, trimmed, or "" when the call had none. */
+export function commandOf(input: unknown): string {
+	// `input` is the tool call's own argument object; anything else has no command, and
+	// `?.` answers it without a guard the tests cannot tell from its absence.
+	const command = (input as { command?: unknown } | null | undefined)?.command;
+	return typeof command === "string" ? command.trim() : "";
+}
+
+/**
+ * What one failed tool call contributes to the evidence: the signature it is counted
+ * under, and the sample a learner reads.
+ *
+ * A command that failed without printing anything is the case this exists for: its
+ * message says only that something exited nonzero, so the command takes the message's
+ * place in both halves. Without that, two unrelated silent failures are one signature
+ * and one pattern, and the learner is handed a hash instead of a command.
+ */
+export function failureOf(tool: string, message: string, input: unknown): { signature: string; sample: string } {
+	const code = silentExitCode(message);
+	const command = code === null ? "" : commandOf(input);
+	if (!command) return { signature: signatureOf(tool, message), sample: clipSample(redact(message)) };
+	return {
+		signature: signatureOf(tool, `${message}\u0000${command}`),
+		sample: clipSample(redact(`${command} → no output, exit ${code}`)),
+	};
+}
+
 /** The repeated failure with the highest count, if any reached the threshold. */
 export function worstError(errors: Map<string, Failure>): [string, number] | null {
 	let best: [string, number] | null = null;
@@ -3426,7 +3480,9 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 		if (!event?.isError) return;
 		const tool = event.toolName ?? "unknown";
 		const message = typeof event.content === "string" ? event.content : JSON.stringify(event.content ?? "");
-		const signature = signatureOf(tool, message);
+		// `failureOf` puts the command where a silent failure's message says nothing, so
+		// two different quiet commands are not one signature (`silentFailure`).
+		const { signature, sample } = failureOf(tool, message, event.input);
 		// A person's Escape is not a failure of this harness: it goes into its own map,
 		// stays visible in the evidence file, and never trips the gate. The same for a
 		// command an outside signal killed before it printed anything: no output means
@@ -3434,7 +3490,7 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 		const bucket = abortedByPerson(message) ? aborts : killedWithoutOutput(message) ? kills : errors;
 		const seen = bucket.get(signature);
 		if (seen) seen.count += 1;
-		else bucket.set(signature, { count: 1, tool, sample: clipSample(redact(message)) });
+		else bucket.set(signature, { count: 1, tool, sample });
 	});
 
 	const notify = (ctx: any, message: string, level: "info" | "warning") => {

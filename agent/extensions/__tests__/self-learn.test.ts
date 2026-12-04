@@ -131,6 +131,10 @@ const {
 	runOnce,
 	abortedByPerson,
 	killedWithoutOutput,
+	silentFailure,
+	silentExitCode,
+	commandOf,
+	failureOf,
 	evidenceMarkdown,
 	shortSignature,
 } = mod;
@@ -266,6 +270,41 @@ describe("decideLearner", () => {
 		assert.equal(killedWithoutOutput("(no output)\n\nCommand exited with code 1"), false, "an ordinary failure stays a failure");
 		assert.equal(killedWithoutOutput("(no output)\n\nCommand exited with code 1430"), false, "the code is matched whole");
 		assert.equal(killedWithoutOutput("Command timed out after 900 seconds"), false, "the tool's own timeout is a different sentence");
+	});
+
+	test("a silent failure is named by its command, so two of them are not one signature", () => {
+		// `0d36a273073d` is `(no output)` + exit 1 for bash: every quiet `grep -q`,
+		// `git diff --quiet` and `test -f` produced it, two unrelated ones were read as one
+		// pattern, and the learner that got it wrote "one session, not identified".
+		const quiet = (command: string) => failureOf("bash", '(no output)\n\nCommand exited with code 1', { command });
+		const gate = quiet("grep -q needle haystack");
+		const other = quiet("git diff --quiet -- agent/");
+		assert.notEqual(gate.signature, other.signature, "two different quiet commands are two accidents");
+		assert.equal(quiet("make test").signature, quiet("make test").signature, "the same quiet command twice is one signature");
+		assert.equal(gate.sample, "grep -q needle haystack → no output, exit 1", "the sample names the command, not a hash");
+		assert.equal(decideLearner(evidence({ errors: failures({ [gate.signature]: 2 }) })).spawn, true, "a command that keeps failing quietly still fires");
+	});
+
+	test("a failure that printed something keeps its own message as the sample", () => {
+		const loud = failureOf("bash", 'lint: 3 errors\n\nCommand exited with code 1', { command: "npm run lint" });
+		assert.equal(loud.sample, "lint: 3 errors Command exited with code 1", "the output is what the learner reads, on the sample's one line");
+		assert.equal(loud.signature, failureOf("bash", 'lint: 3 errors\n\nCommand exited with code 1', null).signature, "the command does not split a readable failure");
+		assert.equal(commandOf(null), "");
+		assert.equal(commandOf("make test"), "", "a call that is not an object carries no command");
+		assert.equal(commandOf({}), "");
+		assert.equal(commandOf({ command: 42 }), "");
+		assert.equal(commandOf({ command: "  make test  " }), "make test");
+	});
+
+	test("only a silent nonzero exit is the silent case", () => {
+		assert.equal(silentFailure('(no output)\n\nCommand exited with code 1'), true);
+		assert.equal(silentExitCode('(no output)\n\nCommand exited with code 127'), 127, "the whole code is read, not its first digit");
+		// The shell tool wraps its answer in the tool result's JSON, so the code is followed
+		// by a quote and not by the end of the string.
+		assert.equal(silentExitCode('[{"type":"text","text":"(no output)\\n\\nCommand exited with code 2"}]'), 2);
+		assert.equal(silentFailure('(no output)\n\nCommand exited with code 0'), false, "an exit 0 is a finished command, not a failure");
+		assert.equal(silentFailure('gezondheid=200\n\nCommand exited with code 1'), false, "something that printed is not silent");
+		assert.equal(silentFailure("Command timed out after 900 seconds"), false);
 	});
 
 	test("one /suggest note is enough: the user wrote it on purpose", () => {
