@@ -33,7 +33,7 @@
 #
 # A space's own rules are `state/spaces/<slug>/space-rules.md`, rendered from agent/space-rules.md:
 # one project per space, another project's work is answered with the command to run in its space,
-# one worker at a time, merged before the next. Nothing is written into the project — the block that
+# up to `max_open_prs` workers at once on disjoint `--paths`, each on its own port block. Nothing is written into the project — the block that
 # used to be appended to `<project>/AGENTS.md` wrote harness rules into a repository, and two
 # projects lost their own rules to it. `agent/extensions/space-rules.ts` puts the file in the system
 # prompt at every start, and `bin/space rules` prints it.

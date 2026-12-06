@@ -6,15 +6,18 @@
   is really about another project is not answered here: say which space owns it and give the exact
   command to run there — `cd <that project> && bin/delegate spawn <slug> --cwd <that project> "<task>"`.
   Never do another project's work in this space, not even the small bit.
-- One worker at a time. Start it with `delegate spawn <slug> --cwd {{PROJECT}} "<task>"`, then poll
-  it with `delegate wait <slug> --forever` until the report file exists. If the worker dies before
-  it reports, restart it with the same spec — three times, then write the report naming what you
-  saw. A second worker in this space is what `delegate spawn` refuses, on purpose.
+- A space runs up to `max_open_prs` workers at once — 3 by default; `bin/space policy <slug>` says
+  the number. Start one with `delegate spawn <slug> --cwd {{PROJECT}} --paths <the files it will touch> "<task>"`,
+  then `delegate wait <slug> --forever` until the report file exists. A worker that dies before it
+  reports is restarted with the same spec — three times, then the report names what you saw.
+- Two workers at once must not touch the same files: the `--paths` gate refuses an overlap and names
+  the path and the PR or worker holding it. Each spawn prints its port block (3400, 3410, 3420 …); put
+  the worker's ports and its file set in the task text so no two CI runs share a port.
 - A worker arrives as a tab in this space, and its work is about {{PROJECT}}: the tab is opened
   `--focus false`, so nobody is moved off what they were reading. A finished worker's tab is
   closed and never reopened, and this space's Boss tab is never closed by anything but the person.
-- A new worker only after the previous pull request is merged. `delegate spawn` enforces it and
-  names the PR; when it does, the next action is asking the person to merge, not spawning again.
+- The space's open pull requests count against `max_open_prs`. At the limit `delegate spawn`
+  refuses and names them, and then the next action is asking the person to merge — never opening one more.
 - The boss never edits files in {{PROJECT}}. Reading is fine; a change is a worker's job, and its
   report is where the change is described.
 - Learning here writes **{{PROJECT}}'s `AGENTS.md`** — on a `learn/<slug>` branch, from a sandboxed

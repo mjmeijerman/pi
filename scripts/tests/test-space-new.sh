@@ -2,8 +2,8 @@
 # Tests for bin/space new — the one command that makes a durable space, and the rules file it renders
 # into the space's own state folder.
 #
-# Why these exist: a space is the thing that makes "one worker per space" and "merged before the
-# next" true, and its rules file (state/spaces/<slug>/space-rules.md) is how a later boss learns
+# Why these exist: a space is the thing that makes "up to max_open_prs workers, on disjoint
+# --paths" true, and its rules file (state/spaces/<slug>/space-rules.md) is how a later boss learns
 # that. Both are one command's output, so both are checked here against a throwaway state root and a
 # stub herdr-app: no network, no real herdr, nothing written outside $WORK.
 #
@@ -161,7 +161,17 @@ case $OUT in
 *gitdemo*git*) pass 'list shows it as git' ;;
 *) fail 'list does not show it as git' "$OUT" ;;
 esac
-if grep -qi 'one worker at a time' "$(rulesfile gitdemo)"; then pass 'the rules say one worker at a time'; else fail 'the rules do not say one worker at a time' "$(cat "$(rulesfile gitdemo)" 2>/dev/null)"; fi
+# The rule the template used to carry, twice over, was one worker at a time until the previous PR
+# merged. Both are false since a space runs max_open_prs workers (#296), and a re-render must not
+# bring them back, so both the rendered file and the template itself are read here: a space whose
+# file is missing still gets its rules from the template, and that is the copy a new space keeps.
+if grep -qi 'one worker at a time' "$(rulesfile gitdemo)"; then fail 'the rendered rules say one worker at a time' "$(cat "$(rulesfile gitdemo)")"; else pass 'the rendered rules do not say one worker at a time'; fi
+if grep -qi 'a second worker' "$(rulesfile gitdemo)"; then fail 'the rendered rules refuse a second worker' "$(cat "$(rulesfile gitdemo)")"; else pass 'the rendered rules do not refuse a second worker'; fi
+if grep -qF 'max_open_prs' "$(rulesfile gitdemo)"; then pass 'the rendered rules carry the max_open_prs count'; else fail 'the rendered rules name no limit' "$(cat "$(rulesfile gitdemo)")"; fi
+if grep -qF -- '--paths' "$(rulesfile gitdemo)"; then pass 'the rendered rules carry the --paths gate'; else fail 'the rendered rules do not say --paths' "$(cat "$(rulesfile gitdemo)")"; fi
+if grep -qi 'one worker at a time' "$ROOT/agent/space-rules.md"; then fail 'the template still says one worker at a time' "$(cat "$ROOT/agent/space-rules.md")"; else pass 'the template does not say one worker at a time'; fi
+if grep -qi 'a second worker' "$ROOT/agent/space-rules.md"; then fail 'the template still refuses a second worker' "$(cat "$ROOT/agent/space-rules.md")"; else pass 'the template does not refuse a second worker'; fi
+if grep -qF 'max_open_prs' "$ROOT/agent/space-rules.md" && grep -qF -- '--paths' "$ROOT/agent/space-rules.md"; then pass 'the template itself carries max_open_prs and --paths'; else fail 'the template carries neither the count nor the gate' "$(cat "$ROOT/agent/space-rules.md")"; fi
 if grep -qF -- "--cwd $G" "$(rulesfile gitdemo)"; then pass 'the rules name the spawn command for this project'; else fail 'the rules do not name the spawn command' "$(cat "$(rulesfile gitdemo)" 2>/dev/null)"; fi
 
 new_case '--no-git on a git project'
