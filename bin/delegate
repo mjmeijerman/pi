@@ -633,10 +633,9 @@ worker_port_slot() {
 # branch sat unpublished until a person noticed. The refusal quotes the same sentence the prompt
 # line carries (`agent/extensions/open-work.ts`), so the two mechanisms cannot disagree about what
 # the next move is.
-# Two workers in one space used to be the thing spaces existed to prevent: one worker at a time,
-# merged before the next. That is a limit now, and the limit is the space's own number —
-# `worker_limit = max_open_prs`, so one number explains both how many workers run and how many pull
-# requests they may hold open. A space at its limit is refused naming the running workers, the limit
+# How many workers run in one space is the space's own number — `worker_limit = max_open_prs`, which
+# is 3 by default — so one number explains both how many workers run and how many pull requests they
+# may hold open. A space at its limit is refused naming the running workers, the limit
 # and the two ways out; a space below it spawns beside its siblings, which is only safe because the
 # spawn also proves its files are disjoint (space_paths_gate) and its ports are its own.
 space_gate() {
@@ -2825,8 +2824,9 @@ PATCH
 		)
 	fi
 
-	# One spawn, one worker, one space. A second worker in the same space is the refusal two lines
-	# up; a task that needs more is a second spawn, after this one merged, in its own space.
+	# One spawn, one worker. It takes one of the space's `max_open_prs` slots and its own `--paths` and
+	# port block; a spawn over the limit or over another worker's path is the refusal two lines up, and
+	# that refusal names the number, the path and what holds it.
 	# The wrapper spec is `specs/<slug>.spawn.md`, never `specs/<slug>.md`. That second path is the
 	# obvious place for a person to write their brief, and spawn used to overwrite it a second after it
 	# was written: the worker was then handed "Read this spec and do it" pointing at itself, and a whole
