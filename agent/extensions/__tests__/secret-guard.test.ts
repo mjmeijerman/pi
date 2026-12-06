@@ -51,6 +51,8 @@ const S = {
 	dbUri: ["postgres://appuser", ":s3cretpw", "@db.internal:5432/app"].join(""),
 	assignmentQuoted: 'password = "' + "hunter2xyz" + '"',
 	assignmentBare: "api_key: " + "0123456789abcdef0123456789abcdef",
+	// A minted bearer token: `<scheme>|<opaque>`, unquoted and with the pipe in it.
+	assignmentPiped: "access_" + "token=" + "t|" + "a1b2c3d4e5f6g7h8i9j0",
 	assignmentClientSecret: "client_secret=" + "a1b2c3d4e5f6g7h8i9j0",
 };
 
@@ -68,6 +70,7 @@ describe("pattern table", () => {
 		{ name: "db-uri", sample: S.dbUri },
 		{ name: "secret-assignment", sample: S.assignmentQuoted },
 		{ name: "secret-assignment", sample: S.assignmentBare },
+		{ name: "secret-assignment", sample: S.assignmentPiped },
 	];
 
 	for (const { name, sample } of PATTERN_CASES) {

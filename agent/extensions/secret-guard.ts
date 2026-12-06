@@ -46,7 +46,11 @@ const PATTERNS: { name: string; re: RegExp }[] = [
 	{ name: "jwt", re: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g },
 	{ name: "db-uri", re: /\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis):\/\/[^\s/@:]+:[^\s/@]+@/gi },
 	{ name: "secret-assignment", re: /(?:password|passwd|pwd|secret|api[_-]?key|api[_-]?secret|access[_-]?token|secret[_-]?key|client[_-]?secret|auth[_-]?token|aws[_-]?(?:access[_-]?key|secret[_-]?access[_-]?key)|db[_-]?password)\s*[=:]\s*["'][^"'\n]{6,}["']/gi },
-	{ name: "secret-assignment", re: /(?:password|secret|api[_-]?key|access[_-]?token|secret[_-]?key|client[_-]?secret|auth[_-]?token|aws[_-]?(?:access[_-]?key|secret[_-]?access[_-]?key)|db[_-]?password)\s*[=:]\s*[A-Za-z0-9_\-./+]{16,}\b/gi },
+	// The value class takes `|` because a minted bearer token is `<scheme>|<opaque>`:
+	// `ACCESS_TOKEN=t|…` is a literal secret in a command, and leaving `|` out of the
+	// class let the whole run past both the block and the redaction (measured on a
+	// `t|` + 48-character token, 2026-12-06: unquoted leaked, quoted did not).
+	{ name: "secret-assignment", re: /(?:password|secret|api[_-]?key|access[_-]?token|secret[_-]?key|client[_-]?secret|auth[_-]?token|aws[_-]?(?:access[_-]?key|secret[_-]?access[_-]?key)|db[_-]?password)\s*[=:]\s*[A-Za-z0-9_\-./+|]{16,}\b/gi },
 ];
 
 /**
