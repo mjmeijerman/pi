@@ -284,6 +284,31 @@ file is there the form says which two paths it looked at instead of failing on a
 The `+` beside the spaces is not that. It is Herdr's own `space.new`: it opens a
 space with no record, so the guard does not keep it and a reboot takes it.
 
+## Notifications
+
+`agent/extensions/discord-notify.ts` posts one line to a Discord webhook when a run settles
+(`π klaar`) and when pi is waiting for you (`π wacht op input`). The desktop notification
+already covers the machine you are sitting at; this is the one that reaches a phone.
+
+The webhook is a secret, so it lives outside git and outside the transcript:
+
+```bash
+~/.pi/bin/notify --set      # asks with the echo off; prints only the path, never the URL
+~/.pi/bin/notify --test     # prints "ok: 204", or "failed: <status>" — never the body
+~/.pi/bin/notify --dry-run "π klaar" "harness · pi"   # the JSON payload, sent nowhere
+~/.pi/bin/notify "title" "body"                        # post one line
+```
+
+The URL goes to `~/.pi/state/notify.json` (mode 600, and `state/` is already in the
+repo's `.gitignore`). It is read from `PI_NOTIFY_WEBHOOK` first, then that file, then
+`~/.pi/state/notify.webhook` (one line, no JSON). Any
+`https://discord.com/api/webhooks/…` in a message, a log line or `--dry-run` output is
+replaced by `<webhook-redacted>` before it is printed.
+
+A machine with no webhook is silent, not broken: `notify` writes `skipped: no webhook` to
+`~/.pi/state/notify.log` and exits 0, and a failed post is `failed` in that log with the
+status. Nothing an extension spawns can end a turn in an error.
+
 ## Per-OS differences
 
 | | Linux | macOS | Windows |
