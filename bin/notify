@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# notify — one line to a Discord webhook, for the two moments an agent stops: the run settled, or
+# it is waiting for you.
+#
+#   bin/notify --set                 ask for the webhook URL, echo off, write state/notify.json
+#   bin/notify --test                post "π: testbericht — de webhook werkt"
+#   bin/notify --dry-run <title> [body]   print the JSON payload, send nothing
+#   bin/notify <title> [body]        post
+#
+# Why it exists: `agent/extensions/desktop-notify.ts` already puts "π is klaar" on the desktop of
+# the machine you are sitting at, which is the one you are looking at when you are not waiting for
+# it. A harness that runs several spaces at once needs a channel that reaches a phone, and Discord's
+# webhook is one HTTPS POST with no client library.
+#
+# Radar basis: #23 unattended overnight agentic builds (a build whose stop is invisible is a build
+# nobody checks) and #95 Herdr attention states (the harness already knows the state; this is the
+# one that leaves the machine).
+#
+# The webhook URL is a secret. It is read from `$PI_NOTIFY_WEBHOOK`, then
+# `$SPACE_STATE/notify.json` (`discord_webhook`), then `$SPACE_STATE/notify.webhook`; it is never
+# printed, never written to the log, and any `https://discord(app).com/api/webhooks/…` that reaches
+# the log, stderr or `--dry-run` is replaced by `<webhook-redacted>`.
+#
+# This command never fails its caller: a machine with no webhook, a dead network and a 404 all exit
+# 0, because the thing it reports on has already finished.
+
+set -euo pipefail
+
+_root=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd)
+# shellcheck source=bin/space-lib.sh
+. "$_root/bin/space-lib.sh"
+
+NOTIFY_JSON=$SPACE_STATE/notify.json
+NOTIFY_LOG=$SPACE_STATE/notify.log
+NOTIFY_WEBHOOK_FILE=$SPACE_STATE/notify.webhook
+TITLE_MAX=80
+CONTENT_MAX=1900
+REDACT='s#https://discord(app)?\.com/api/webhooks/[^ "]*#<webhook-redacted>#g'
+
+say() { printf '%s\n' "$*"; }
+warn() { printf '%s\n' "$*" >&2; }
+
+# redact — the one place a webhook URL is removed from text that leaves this process.
+redact() { printf '%s' "$1" | sed -E "$REDACT"; }
+
+# json_escape — stdin to stdout, one JSON string body (quotes and backslashes escaped, newlines
+# as the two characters `\n` so a multi-line body stays one JSON line).
+json_escape() {
+	local LC_ALL=C
+	sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\r//g' -e 's/\t/\\t/g' |
+		sed -e ':a' -e 'N' -e '$!ba' -e 's/\n/\\n/g'
+}
+
+# utf8_cut <bytes> — stdin to stdout, cut to at most that many bytes and never in the middle of a
+# UTF-8 sequence. Discord's 2000-character cap is measured in characters; cutting bytes is always
+# the stricter answer, and the repaired boundary is what keeps an emoji whole.
+utf8_cut() {
+	local max=$1 s t
+	local LC_ALL=C
+	s=$(cat)
+	if [ "$(printf '%s' "$s" | wc -c)" -le "$max" ]; then
+		printf '%s' "$s"
+		return 0
+	fi
+	s=$(printf '%s' "$s" | cut -b "1-$max")
+	while [ -n "$s" ]; do
+		t=$(printf '%s' "${s: -1}" | od -An -tu1 | tr -d ' \n')
+		[ -n "$t" ] || break
+		if [ "$t" -ge 128 ] && [ "$t" -le 191 ]; then
+			s=${s%?}
+			continue
+		fi
+		if [ "$t" -ge 192 ]; then s=${s%?}; fi
+		break
+	done
+	printf '%s' "$s"
+}
+
+# webhook_url — the URL, or nothing. In this order: the environment, the JSON record, the plain file.
+webhook_url() {
+	if [ -n "${PI_NOTIFY_WEBHOOK:-}" ]; then
+		printf '%s' "$PI_NOTIFY_WEBHOOK"
+		return 0
+	fi
+	if [ -f "$NOTIFY_JSON" ]; then
+		local url
+		url=$(sed -nE 's/.*"discord_webhook"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' "$NOTIFY_JSON" | head -1)
+		if [ -n "$url" ]; then
+			printf '%s' "$url"
+			return 0
+		fi
+	fi
+	if [ -f "$NOTIFY_WEBHOOK_FILE" ]; then
+		local url
+		url=$(head -1 "$NOTIFY_WEBHOOK_FILE" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+		if [ -n "$url" ]; then
+			printf '%s' "$url"
+			return 0
+		fi
+	fi
+	return 0
+}
+
+# log_line <ok|skipped|failed> <title> <status> — one line per run, so a silent phone has a trail.
+log_line() {
+	local verdict=$1 title=$2 status=$3
+	title=$(redact "$title" | tr '\n\r\t' '   ' | cut -c "1-$TITLE_MAX")
+	status=$(redact "$status" | tr '\n\r\t' '   ')
+	mkdir -p "$SPACE_STATE" 2>/dev/null || true
+	printf '%s %s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$verdict" "$title" "$status" \
+		>>"$NOTIFY_LOG" 2>/dev/null || true
+}
+
+# payload <title> [body] — the JSON body on stdout, redacted and escaped.
+payload() {
+	local title body content
+	title=$(redact "$1" | utf8_cut 200)
+	body=$(redact "${2:-}")
+	if [ -n "$body" ]; then
+		content=$(printf '%s\n%s' "$title" "$body" | utf8_cut "$CONTENT_MAX" | json_escape)
+	else
+		content=$(printf '%s' "$title" | utf8_cut "$CONTENT_MAX" | json_escape)
+	fi
+	printf '{"username":"π","content":"%s"}\n' "$content"
+}
+
+# send <title> [body] — post, log, and always exit 0.
+send() {
+	local title=$1 body=${2:-} url payload_file status rc err err_file
+	url=$(webhook_url)
+	if [ -z "$url" ]; then
+		warn "skipped: no webhook"
+		log_line skipped "$title" "no-webhook"
+		return 0
+	fi
+
+	payload_file=$(mktemp "${TMPDIR:-/tmp}/pi-notify-payload.XXXXXX")
+	err_file=$(mktemp "${TMPDIR:-/tmp}/pi-notify-stderr.XXXXXX")
+	payload "$title" "$body" >"$payload_file"
+
+	rc=0
+	status=$(curl -sS -m 5 -o /dev/null -w '%{http_code}' \
+		-H 'Content-Type: application/json' -d @- "$url" <"$payload_file" 2>"$err_file") || rc=$?
+	err=$(redact "$(head -c 400 "$err_file" 2>/dev/null || true)")
+
+	if [ "$rc" -ne 0 ]; then
+		warn "failed: curl exit $rc${err:+: $err}"
+		log_line failed "$title" "curl-$rc${err:+ $err}"
+		rm -f -- "$payload_file" "$err_file"
+		return 0
+	fi
+	case $status in
+	2??) ;;
+	*)
+		warn "failed: $status${err:+: $err}"
+		log_line failed "$title" "http-$status${err:+ $err}"
+		rm -f -- "$payload_file" "$err_file"
+		return 0
+		;;
+	esac
+	say "ok: $status"
+	log_line ok "$title" "http-$status"
+	rm -f -- "$payload_file" "$err_file"
+	return 0
+}
+
+# set_webhook — ask with the echo off, refuse anything that is not https, write mode 600.
+set_webhook() {
+	local url scheme
+	if [ -t 0 ]; then
+		read -rsp "webhook URL: " url || true
+		printf '\n' >&2
+	else
+		printf 'webhook URL: ' >&2
+		IFS= read -r url || true
+	fi
+	url=$(printf '%s' "$url" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+	if [ -z "$url" ]; then
+		warn "refused: empty URL, nothing written"
+		return 2
+	fi
+	scheme=${url%%://*}
+	if [ "$scheme" != "https" ] || [ "${url#https://}" = "$url" ]; then
+		warn "refused: not an https URL, nothing written"
+		return 2
+	fi
+
+	mkdir -p "$SPACE_STATE"
+	local tmp=$NOTIFY_JSON.tmp.$$
+	(umask 077 && printf '{"discord_webhook":"%s"}\n' "$(printf '%s' "$url" | json_escape)" >"$tmp")
+	chmod 600 "$tmp"
+	mv -f -- "$tmp" "$NOTIFY_JSON"
+	chmod 600 "$NOTIFY_JSON"
+	say "wrote $NOTIFY_JSON (https://, mode 600)"
+	say "prove it: bin/notify --test"
+	return 0
+}
+
+usage() {
+	sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed -e 's/^# \{0,1\}//'
+}
+
+case ${1:-} in
+'' | -h | --help)
+	usage
+	exit 0
+	;;
+--set) set_webhook ;;
+--test) send "π: testbericht — de webhook werkt" && exit 0 ;;
+--dry-run)
+	shift
+	[ "$#" -ge 1 ] || {
+		warn "notify: --dry-run needs a title"
+		exit 2
+	}
+	payload "$1" "${2:-}"
+	log_line skipped "$1" "dry-run"
+	;;
+-*)
+	warn "notify: unknown option $1"
+	exit 2
+	;;
+*) send "$1" "${2:-}" ;;
+esac

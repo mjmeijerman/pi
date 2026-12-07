@@ -16,6 +16,7 @@ Zero dependencies: `node --test` (Node ≥ 22, dev'd against v26) with native Ty
 | `cost-optimizer.ts` | frontmatter stripping (LF, CRLF, missing, unterminated, mid-file), fallback rules when `SKILL.md` is missing/unreadable, prompt injection, one-shot caching |
 | `usage-footer.ts` | `fmtTokens`/`fmtCost`/`fmtCostPart` boundaries, token/cost/cache-hit aggregation over a fake session branch, provider-reported vs. computed vs. DeepSeek peak/off-peak cost, counts line, `/usage-footer` toggle, TUI-only install |
 | `desktop-notify.ts` | exact `gdbus` argv for `agent_settled` and `ui_prompt_start`, urgency 1 vs 2, Escape suppression, `HERDR_PANE_ID` suffix |
+| `discord-notify.ts` | settled/prompt bodies (space, folder, worker slug, first message line, type guards), 60 s identical-body dedupe, one post per 3 s, a throwing or rejecting `run` is silence, script path from `PI_HOME` with a `$HOME/.pi` fallback |
 | `herdr-agent-state.ts` | enable gate, TUI-only root session, `pane.report_agent_session` + `pane.report_agent` payloads, absolute-vs-id session ref, working/idle/blocked transitions incl. nested blocked counting, dedupe, monotonic `seq` |
 | `dictation.ts` | F8 state machine, `arecord`/whisper argv, `DICTATION_DEVICE`/`DICTATION_LANG`/`DICTATION_AUTOSUBMIT` resolution, editor append vs. steer-submit, failure paths, shutdown hook |
 
@@ -25,7 +26,7 @@ Each test loads the **real extension module**. Only the pi platform is doubled:
 - `stubs/pi-ai.mjs`, `stubs/pi-tui.mjs` — delegate to the real packages found in the pnpm store (`calculateCost`, `visibleWidth`, `truncateToWidth`), with a local fallback. `usage-footer.test.ts` asserts the real ones were used; set `PI_REAL_PACKAGES_DIR` if the store moves.
 - `stubs/pi-coding-agent.mjs` — hand-written copies of `getAgentDir`, `isToolCallEventType`, `isBashToolResult`, `withFileMutationQueue`.
 - `helpers/fake-pi.ts` — fake `ExtensionAPI`/`ExtensionContext` that records handlers, notifications, statuses, footers and `sendUserMessage` calls.
-- `desktop-notify` uses a real `execFile` against a fake `gdbus` on `PATH`; `herdr-agent-state` talks to a real unix socket server.
+- `desktop-notify` uses a real `execFile` against a fake `gdbus` on `PATH`; `discord-notify` injects its `run`, so no `bin/notify` and no webhook is touched; `herdr-agent-state` talks to a real unix socket server.
 
 ## Deliberately not covered
 
