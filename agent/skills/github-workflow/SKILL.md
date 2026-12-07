@@ -9,7 +9,7 @@ description: Branch naming, conventional commits, syncing a branch and reading C
 
 Pushes and PRs from a session go through the harness — `bin/publish`, `bin/delegate finish` — which
 pushes as `vlek-ai-agent`. Never set `user.name` to `mjmeijerman` and never push on Mark's key:
-`git-hooks/scan-identity.sh` refuses it, and `merge-guard` refuses `gh pr merge` from an agent.
+`git-hooks/scan-identity.sh` refuses it; `agent/extensions/merge-guard.ts` refuses `gh pr merge`.
 
 ## Branch and commit
 
@@ -32,7 +32,7 @@ pushes as `vlek-ai-agent`. Never set `user.name` to `mjmeijerman` and never push
 ```bash
 git fetch origin && git switch -c feat/my-change origin/main   # start
 git diff origin/main...HEAD                                    # review
-bin/publish <slug>      # push the branch + open its PR; never git push as mjmeijerman
+bin/publish <slug>      # push the branch + open its PR
 gh pr view -w                                                  # open in browser
 gh pr checks <number>                                          # CI status
 ```
