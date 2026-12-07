@@ -32,7 +32,7 @@ pushes as `vlek-ai-agent`. Never set `user.name` to `mjmeijerman` and never push
 ```bash
 git fetch origin && git switch -c feat/my-change origin/main   # start
 git diff origin/main...HEAD                                    # review
-bin/publish <slug>      # push the branch + open its PR
+bin/publish <slug>
 gh pr view -w                                                  # open in browser
 gh pr checks <number>                                          # CI status
 ```
