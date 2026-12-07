@@ -158,7 +158,7 @@ if [ -f "$CALLS" ]; then fail "curl was never called" "the shim recorded a call"
 
 # ---------------------------------------------------------------------------
 case_start "a 2100-character body is cut below Discord's 2000 cap, on a character boundary"
-BODY=$(printf 'é%.0s' $(seq 1 1400))$(printf '🙂%.0s' $(seq 1 700))
+BODY=$(printf 'é%.0s' {1..1400})$(printf '🙂%.0s' {1..700})
 run "$NOTIFY" --dry-run "π klaar" "$BODY"
 expect_rc "--dry-run exits 0" 0
 if command -v node >/dev/null 2>&1; then
