@@ -34,16 +34,27 @@ export function notifyScript(): string {
 	return join(harnessRoot(), "bin", "notify");
 }
 
-const defaultRun: Run = (script, args) => {
-	// Returns the child's promise, and the promise never rejects: a missing script, a sandbox
-	// without the file, or a slow webhook is silence, not a turn that ends in an exception.
+/**
+ * `execFile(notify, [title, body], { timeout: 6000 })` as a promise that never rejects: a missing
+ * script, a sandbox without the file, or a slow webhook is silence, not a turn that ends in an
+ * exception. The callback carries the error, and the timeout is the ceiling.
+ *
+ * The `exec` argument is the test seam — it is the only way to ask a unit test whether the timeout
+ * was really passed, without spending six seconds on a child that has to be killed.
+ */
+export function spawnRun(
+	exec: (script: string, args: string[], options: { timeout: number }, done: () => void) => unknown,
+	script: string,
+	args: string[],
+): Promise<void> {
 	return new Promise<void>((resolve) => {
-		const child = execFile(script, args, { timeout: 6000 }, () => resolve()) as unknown as {
-			on?: (event: string, listener: () => void) => void;
-		};
-		child?.on?.("error", () => resolve());
+		exec(script, args, { timeout: 6000 }, () => resolve());
 	});
-};
+}
+
+/** The real run: the script, its two arguments, and a 6 s ceiling. */
+export const defaultRun: Run = (script, args) =>
+	spawnRun(execFile as Parameters<typeof spawnRun>[0], script, args);
 
 export interface NotifierOptions {
 	run?: Run;
@@ -61,7 +72,7 @@ export function createNotifier(options: NotifierOptions = {}): Notifier {
 	const run = options.run ?? defaultRun;
 	const now = options.now ?? Date.now;
 	const script = options.script ?? notifyScript();
-	let lastBody = "";
+	let lastBody: string | null = null;
 	let lastBodyAt = Number.NEGATIVE_INFINITY;
 	let lastPostAt = Number.NEGATIVE_INFINITY;
 
@@ -85,7 +96,9 @@ export function createNotifier(options: NotifierOptions = {}): Notifier {
 
 function textOf(value: any): string {
 	if (typeof value === "string") return value;
-	if (!value || typeof value !== "object") return "";
+	// null and undefined are the only values whose property access throws; a number or a
+	// boolean simply has none of the keys below.
+	if (value === null || value === undefined) return "";
 	for (const key of ["text", "content", "message", "summary"]) {
 		if (typeof value[key] === "string") return value[key];
 	}
@@ -96,10 +109,10 @@ function textOf(value: any): string {
 export function lastMessageLine(event: any): string {
 	const candidates = [event?.lastAssistantMessage, event?.lastMessage, event?.assistantMessage, event?.message];
 	for (const candidate of candidates) {
-		const text = textOf(candidate).trim();
-		if (!text) continue;
-		const line = text.split(/\r?\n/).find((part) => part.trim()) ?? "";
-		return line.trim().slice(0, 140);
+		for (const line of textOf(candidate).split(/\r?\n/)) {
+			const part = line.trim();
+			if (part) return part.slice(0, 140);
+		}
 	}
 	return "";
 }
@@ -155,9 +168,7 @@ export function promptHook(deps: { notifier: Notifier; cwd?: string; env?: NodeJ
 	};
 }
 
-export default function (pi: any) {
-	const notifier = createNotifier();
-
+export default function (pi: any, notifier: Notifier = createNotifier()) {
 	// Run fully settled: no retries, no compaction retry, no queued follow-ups left.
 	pi.on("agent_settled", settledHook({ notifier }));
 
