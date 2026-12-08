@@ -14,6 +14,7 @@ import discordNotify, {
 	harnessRoot,
 	isBoss,
 	lastMessageLine,
+	lastMessageSummary,
 	notABossMarker,
 	notifyScript,
 	promptBody,
@@ -50,14 +51,14 @@ function harness(startAt = 1_000_000) {
 }
 
 describe("settledBody", () => {
-	test("names the space, the folder and the last line, and no worker slug", () => {
+	test("names the space, the folder and the whole summary, and no worker slug", () => {
 		const message = settledBody(
 			{ aborted: false, lastAssistantMessage: { text: "Done.\nMore detail below." } },
 			{ cwd: "/home/mark/.pi", env: { PI_SPACE: "harness", PI_DELEGATE_SLUG: "notify" } },
 		);
 		assert.deepEqual(message, {
 			title: "π klaar",
-			body: "harness · .pi · Done.",
+			body: "harness · .pi · Done. More detail below.",
 		});
 	});
 
@@ -373,6 +374,56 @@ describe("the script path", () => {
 		} finally {
 			if (saved !== undefined) process.env.PI_HOME = saved;
 		}
+	});
+});
+
+describe("lastMessageSummary", () => {
+	test("drops a fence and a heading, keeps both sentences", () => {
+		const text = [
+			"# Green everywhere",
+			"All suites pass.",
+			"```",
+			"$ bash scripts/ci-offline.sh",
+			"ok 43 suite(s)",
+			"```",
+			"The branch is ready to publish.",
+		].join("\n");
+		const summary = lastMessageSummary(text);
+		assert.ok(summary.length <= 200, `summary is ${summary.length} characters`);
+		assert.doesNotMatch(summary, /```/);
+		assert.doesNotMatch(summary, /^#/);
+		assert.match(summary, /All suites pass\./);
+		assert.match(summary, /The branch is ready to publish\./);
+		assert.equal(summary, "Green everywhere All suites pass. The branch is ready to publish.");
+	});
+
+	test("a 900-character single sentence is cut at a word boundary and says so", () => {
+		const long = `${"word ".repeat(200)}end`;
+		assert.ok(long.length >= 900, "the fixture is at least 900 characters");
+		const summary = lastMessageSummary(long);
+		assert.ok(summary.length <= 200, `summary is ${summary.length} characters`);
+		assert.ok(summary.endsWith("…"), "a cut sentence ends with an ellipsis");
+		const cut = summary.slice(0, -1);
+		assert.equal(long.slice(0, cut.length), cut, "the cut is a prefix of the message");
+		assert.equal(long[cut.length], " ", "the cut is on a space, so no word is cut in half");
+	});
+
+	test("a pull request URL adds the number the channel links", () => {
+		const message = settledBody(
+			{ lastAssistantMessage: { text: "Pushed to https://github.com/mjmeijerman/pi/pull/305 — flaky test fixed." } },
+			{ cwd: "/home/mark/.pi", env: { PI_SPACE: "harness" } },
+		);
+		assert.match(message?.body ?? "", / · #305$/);
+	});
+
+	test("an empty, absent or non-string message is the body without a summary", () => {
+		for (const lastAssistantMessage of ["", undefined, 42, {}, { text: null }]) {
+			assert.deepEqual(settledBody({ lastAssistantMessage }, { cwd: "/x/y", env: {} }), {
+				title: "π klaar",
+				body: "y · y",
+			});
+		}
+		assert.equal(lastMessageSummary("```\nonly code\n```"), "", "a message of code alone has no summary");
 	});
 });
 

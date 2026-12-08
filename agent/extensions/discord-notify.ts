@@ -117,6 +117,55 @@ export function lastMessageLine(event: any): string {
 	return "";
 }
 
+/** A fenced block, closed or (when the model was cut off) open to the end of the message. */
+const FENCE_RE = /(?:```|~~~)[\s\S]*?(?:```|~~~|$)/g;
+/** Inline `code`, which is a name rather than a sentence. */
+const INLINE_CODE_RE = /`[^`\n]*`/g;
+/** A pull request URL, which the channel renders as a link either way. */
+const PULL_URL_RE = /https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/(\d+)/;
+/** `<your-message>…`: the last space at or before the cut, so no word is cut in half. */
+const TRAILING_PUNCT_RE = /[\s,;:.!?—-]+$/;
+
+/**
+ * One to three sentences of the last assistant message, for the body of `π klaar`: `π klaar` alone
+ * says nothing about *what* finished, and the first line alone is usually a heading.
+ *
+ * Deterministic on purpose — no model call and no network, because this runs on every settled turn.
+ * Fenced blocks and inline code are dropped (a diff or a path is not a sentence), leading markdown is
+ * stripped, whitespace is collapsed, whole sentences are kept while they fit `limit`, and one
+ * over-long sentence is cut at a word boundary with `…`. A pull request URL adds ` · #<n>` so the
+ * channel links it.
+ */
+export function lastMessageSummary(text: unknown, limit = 200): string {
+	if (typeof text !== "string" || !text) return "";
+	const pulled = PULL_URL_RE.exec(text);
+	const plain = text
+		.replace(FENCE_RE, " ")
+		.replace(INLINE_CODE_RE, " ")
+		.split(/\r?\n/)
+		.map((line) => line.replace(/^[\s>*#+-]+/, ""))
+		.join("\n")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (!plain) return pulled ? `#${pulled[1]}` : "";
+
+	let summary = "";
+	for (const sentence of plain.split(/(?<=[.!?])\s+/)) {
+		if (!sentence) continue;
+		const candidate = summary ? `${summary} ${sentence}` : sentence;
+		if ([...candidate].length > limit) break;
+		summary = candidate;
+	}
+	if (!summary) {
+		// One sentence longer than the whole body: keep a whole-word prefix and say it was cut.
+		const head = [...plain].slice(0, Math.max(1, limit - 1)).join("");
+		const space = head.lastIndexOf(" ");
+		const cut = (space > 0 ? head.slice(0, space) : head).replace(TRAILING_PUNCT_RE, "");
+		summary = `${cut}…`;
+	}
+	return pulled ? `${summary} · #${pulled[1]}` : summary;
+}
+
 function spaceName(cwd: string, env: NodeJS.ProcessEnv): string {
 	const slug = env.PI_SPACE;
 	return typeof slug === "string" && slug ? slug : basename(cwd) || cwd;
@@ -132,8 +181,8 @@ export function settledBody(
 	const cwd = options.cwd ?? process.cwd();
 	// No worker slug here: this body is only built by a Boss, and a Boss never carries one.
 	const parts = [spaceName(cwd, env), basename(cwd) || cwd];
-	const line = lastMessageLine(event);
-	if (line) parts.push(line);
+	const summary = lastMessageSummary(textOf(event?.lastAssistantMessage));
+	if (summary) parts.push(summary);
 	return { title: "π klaar", body: parts.join(" · ") };
 }
 
