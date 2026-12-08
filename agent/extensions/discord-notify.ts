@@ -150,8 +150,9 @@ export function lastMessageSummary(text: unknown, limit = 200): string {
 	if (!plain) return pulled ? `#${pulled[1]}` : "";
 
 	let summary = "";
-	for (const sentence of plain.split(/(?<=[.!?])\s+/)) {
-		if (!sentence) continue;
+	// One space, not `\s+`: the collapse above already left nothing else, so the two agree and the
+	// narrower pattern has no mutant that a test could tell apart.
+	for (const sentence of plain.split(/(?<=[.!?]) /)) {
 		const candidate = summary ? `${summary} ${sentence}` : sentence;
 		if ([...candidate].length > limit) break;
 		summary = candidate;
@@ -160,7 +161,7 @@ export function lastMessageSummary(text: unknown, limit = 200): string {
 		// One sentence longer than the whole body: keep a whole-word prefix and say it was cut.
 		const head = [...plain].slice(0, Math.max(1, limit - 1)).join("");
 		const space = head.lastIndexOf(" ");
-		const cut = (space > 0 ? head.slice(0, space) : head).replace(TRAILING_PUNCT_RE, "");
+		const cut = (space === -1 ? head : head.slice(0, space)).replace(TRAILING_PUNCT_RE, "");
 		summary = `${cut}…`;
 	}
 	return pulled ? `${summary} · #${pulled[1]}` : summary;

@@ -444,8 +444,18 @@ describe("lastMessageSummary", () => {
 		assert.equal(summary, `${"x".repeat(9)}…`);
 	});
 
-	test("a cut ending in punctuation drops that punctuation before the ellipsis", () => {
+	test("a cut ending in punctuation drops all of it before the ellipsis", () => {
 		assert.equal(lastMessageSummary("one, ".repeat(60), 20), "one, one, one…");
+		assert.equal(lastMessageSummary("one-- ".repeat(30), 20), "one-- one-- one…");
+	});
+
+	test("a fence or a code span touching a word still leaves the words apart", () => {
+		assert.equal(lastMessageSummary("before```\ncode\n```after"), "before after");
+		assert.equal(lastMessageSummary("before`x`after"), "before after");
+	});
+
+	test("a message that is only a pull request URL is still that PR", () => {
+		assert.equal(lastMessageSummary("```\nhttps://github.com/mjmeijerman/pi/pull/305\n```"), "#305");
 	});
 
 	test("two spaces between sentences are one separator", () => {
