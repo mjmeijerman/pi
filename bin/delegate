@@ -1349,7 +1349,36 @@ report_has_preflight_evidence() {
 				if (tolower(t) ~ /^evidence([[:space:]]+block)?$/) { inblock = 1 }
 				next
 			}
-			if (line ~ /^##[[:space:]]/) exit
+			# Fenced output is pasted, not structure: `git status --short --branch` prints
+			# `## docs/branch`, and ending the block on that line hid the real run below it —
+			# the gate refused a report that carried its own green. The fence bookkeeping is
+			# report_placeholders: a run of three or more backticks or tildes opens a fence and
+			# closes with the same character and at least the same length, and while inside one
+			# no line ends the block.
+			lead = line
+			sub(/^[ \t]+/, "", lead)
+			if (infence) {
+				if (match(lead, /^(`{3,}|~{3,})/)) {
+					m = substr(lead, RSTART, RLENGTH)
+					if (substr(lead, RLENGTH + 1) ~ /^[ \t]*$/ && substr(m, 1, 1) == ch && length(m) >= len) infence = 0
+				}
+				print
+				next
+			}
+			if (match(lead, /^(`{3,}|~{3,})/)) {
+				m = substr(lead, RSTART, RLENGTH)
+				ch = substr(m, 1, 1); len = length(m); infence = 1
+				print
+				next
+			}
+			# Outside a fence, only a section the report skeleton knows ends the block: a `##`
+			# line is content unless it names one of the later sections by name, so pasted
+			# headings nobody planned for cannot cut the evidence short.
+			if (line ~ /^##[[:space:]]/) {
+				if (tolower(t) ~ /^(thrown away|what i would do differently|wat ik anders zou doen|still open|now possible|evidence)$/) exit
+				print
+				next
+			}
 			if (tolower(t) ~ /^(thrown away|what i would do differently)/) exit
 			print
 		}' "$report" | grep -qiE 'preflight'; then
