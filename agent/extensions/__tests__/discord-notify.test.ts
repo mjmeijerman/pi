@@ -416,6 +416,49 @@ describe("lastMessageSummary", () => {
 		assert.match(message?.body ?? "", / · #305$/);
 	});
 
+	test("a message of two fenced blocks keeps what is between and after them", () => {
+		const text = "before\n```\nA. B.\n```\nmiddle\n```\nC.\n```\nafter";
+		assert.equal(lastMessageSummary(text), "before middle after");
+		assert.equal(lastMessageSummary("before\n~~~\nx. y.\n~~~\nafter"), "before after");
+		assert.equal(lastMessageSummary("before\n```\ncode with no closing fence"), "before");
+	});
+
+	test("inline code is not a sentence", () => {
+		assert.equal(lastMessageSummary("Use `a` and `b` here."), "Use and here.");
+		assert.equal(lastMessageSummary("`only code`"), "");
+	});
+
+	test("leading markdown is stripped from every line", () => {
+		const text = "## heading\n> quote\n* item\n- dash\n+ plus\nplain";
+		assert.equal(lastMessageSummary(text), "heading quote item dash plus plain");
+	});
+
+	test("a whole sentence that fits exactly on the limit is kept", () => {
+		assert.equal(lastMessageSummary("aaa bbb.", 8), "aaa bbb.");
+		assert.equal(lastMessageSummary("aaa bbb. ccc.", 8), "aaa bbb.", "the second sentence does not fit");
+	});
+
+	test("a long single word is cut where it is, with the ellipsis inside the limit", () => {
+		const summary = lastMessageSummary("x".repeat(500), 10);
+		assert.equal(summary, `${"x".repeat(9)}…`);
+	});
+
+	test("a cut ending in punctuation drops that punctuation before the ellipsis", () => {
+		assert.equal(lastMessageSummary("one, ".repeat(60), 20), "one, one, one…");
+	});
+
+	test("two spaces between sentences are one separator", () => {
+		assert.equal(lastMessageSummary("A.  B."), "A. B.");
+		assert.equal(lastMessageSummary("A.\r\nB. next line"), "A. B. next line");
+	});
+
+	test("a non-string message is no summary, and it does not throw", () => {
+		assert.doesNotThrow(() => lastMessageSummary(42));
+		assert.equal(lastMessageSummary(42), "");
+		assert.equal(lastMessageSummary(undefined), "");
+		assert.equal(lastMessageSummary(""), "");
+	});
+
 	test("an empty, absent or non-string message is the body without a summary", () => {
 		for (const lastAssistantMessage of ["", undefined, 42, {}, { text: null }]) {
 			assert.deepEqual(settledBody({ lastAssistantMessage }, { cwd: "/x/y", env: {} }), {
