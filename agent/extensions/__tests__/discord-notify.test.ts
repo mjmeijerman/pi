@@ -426,6 +426,7 @@ describe("lastMessageSummary", () => {
 	test("inline code is not a sentence", () => {
 		assert.equal(lastMessageSummary("Use `a` and `b` here."), "Use and here.");
 		assert.equal(lastMessageSummary("`only code`"), "");
+		assert.equal(lastMessageSummary("path`/x`next"), "path next", "a dropped code span leaves a space, not a gap");
 	});
 
 	test("leading markdown is stripped from every line", () => {
@@ -450,6 +451,7 @@ describe("lastMessageSummary", () => {
 	test("two spaces between sentences are one separator", () => {
 		assert.equal(lastMessageSummary("A.  B."), "A. B.");
 		assert.equal(lastMessageSummary("A.\r\nB. next line"), "A. B. next line");
+		assert.equal(lastMessageSummary("alpha\r\nbeta"), "alpha beta", "a CRLF is one separator, not two");
 	});
 
 	test("a non-string message is no summary, and it does not throw", () => {
