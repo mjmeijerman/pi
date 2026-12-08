@@ -12,7 +12,10 @@ import discordNotify, {
 	createNotifier,
 	defaultRun,
 	harnessRoot,
+	isBoss,
 	lastMessageLine,
+	lastMessageSummary,
+	notABossMarker,
 	notifyScript,
 	promptBody,
 	promptHook,
@@ -48,21 +51,21 @@ function harness(startAt = 1_000_000) {
 }
 
 describe("settledBody", () => {
-	test("names the space, the folder, the worker and the last line", () => {
+	test("names the space, the folder and the whole summary, and no worker slug", () => {
 		const message = settledBody(
 			{ aborted: false, lastAssistantMessage: { text: "Done.\nMore detail below." } },
 			{ cwd: "/home/mark/.pi", env: { PI_SPACE: "harness", PI_DELEGATE_SLUG: "notify" } },
 		);
 		assert.deepEqual(message, {
 			title: "π klaar",
-			body: "harness · .pi · notify · Done.",
+			body: "harness · .pi · Done. More detail below.",
 		});
 	});
 
-	test("a learner slug is a worker slug too", () => {
+	test("a Boss body carries no worker slug: a Boss never has one", () => {
 		assert.equal(
-			settledBody({}, { cwd: "/x/y", env: { PI_SELF_LEARN_SLUG: "learn-1" } })?.body,
-			"y · y · learn-1",
+			settledBody({}, { cwd: "/x/y", env: { PI_SELF_LEARN_SLUG: "learn-1", PI_DELEGATE_SLUG: "w" } })?.body,
+			"y · y",
 		);
 	});
 
@@ -247,19 +250,106 @@ describe("defaultRun", () => {
 });
 
 describe("the default extension", () => {
+	// The hooks read `process.env` when no env is injected, and this test process may itself be a
+	// worker's shell — so the Boss markers are cleared for the length of the case.
+	const MARKERS = ["AGENT_SLUG", "PI_WORKER_PORT", "PI_WORKER_PORTS", "PI_SELF_LEARN", "PI_SELF_LEARN_SLUG", "PI_DELEGATE_SLUG"];
+
+	async function asBoss(body: () => Promise<void>): Promise<void> {
+		const saved = MARKERS.map((key) => [key, process.env[key]] as const);
+		for (const key of MARKERS) delete process.env[key];
+		try {
+			await body();
+		} finally {
+			for (const [key, value] of saved) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		}
+	}
+
 	test("registers both moments and posts through the notifier it was given", async () => {
 		const clock = harness();
 		const fake = createFakePi();
 		discordNotify(fake.pi, clock.notifier);
+		await asBoss(async () => {
 		assert.deepEqual([...fake.handlers.keys()], ["agent_settled", "ui_prompt_start"]);
 
-		await fake.emit("agent_settled", { aborted: false, lastAssistantMessage: { text: "Done." } });
-		assert.deepEqual(clock.calls[0]?.args, ["π klaar", `${process.cwd().split(/[\\/]/).pop()} · ${process.cwd().split(/[\\/]/).pop()} · Done.`]);
+			await fake.emit("agent_settled", { aborted: false, lastAssistantMessage: { text: "Done." } });
+			assert.deepEqual(clock.calls[0]?.args, [
+				"π klaar",
+				`${process.cwd().split(/[\\/]/).pop()} · ${process.cwd().split(/[\\/]/).pop()} · Done.`,
+			]);
 
+			clock.advance(3_000);
+			await fake.emit("ui_prompt_start", { kind: "confirm" });
+			assert.equal(clock.calls[1]?.args[0], "π wacht op input");
+			assert.match(clock.calls[1]?.args[1] ?? "", /confirm$/);
+		});
+	});
+});
+
+describe("isBoss", () => {
+	test("a clean environment, with no markers at all, is a Boss", () => {
+		assert.equal(isBoss({}), true);
+		assert.equal(notABossMarker({}), "");
+	});
+
+	test("an empty marker is no marker", () => {
+		assert.equal(isBoss({ AGENT_SLUG: "", PI_WORKER_PORT: "", PI_SELF_LEARN_SLUG: "" }), true);
+	});
+
+	for (const env of [
+		{ AGENT_SLUG: "w" },
+		{ PI_WORKER_PORT: "3400" },
+		{ PI_WORKER_PORTS: "3409" },
+		{ PI_SELF_LEARN: "1" },
+		{ PI_SELF_LEARN_SLUG: "l" },
+		{ PI_DELEGATE_SLUG: "w" },
+	]) {
+		const [key] = Object.keys(env);
+		test(`${key} makes this process a worker, not a Boss`, () => {
+			assert.equal(isBoss(env as NodeJS.ProcessEnv), false);
+			assert.equal(notABossMarker(env as NodeJS.ProcessEnv), key, "the marker that decided it is named");
+		});
+	}
+
+	test("PI_SELF_LEARN only counts as its \"1\" flag", () => {
+		assert.equal(isBoss({ PI_SELF_LEARN: "0" }), true);
+	});
+
+	test("a marker that is not a string is no marker", () => {
+		const env = { AGENT_SLUG: 42, PI_WORKER_PORT: null } as unknown as NodeJS.ProcessEnv;
+		assert.equal(isBoss(env), true);
+	});
+});
+
+describe("the mounted extension in a worker environment", () => {
+	test("posts nothing for agent_settled or ui_prompt_start", async () => {
+		const clock = harness();
+		const fake = createFakePi();
+		discordNotify(fake.pi, clock.notifier);
+		const env = { AGENT_SLUG: "w", PI_WORKER_PORT: "3410", PI_SPACE: "harness" };
+		await settledHook({ notifier: clock.notifier, cwd: "/x/proj", env })({
+			aborted: false,
+			lastAssistantMessage: "Done.",
+		});
+		await promptHook({ notifier: clock.notifier, cwd: "/x/proj", env })({ kind: "confirm" });
+		assert.deepEqual(clock.calls, []);
+	});
+
+	test("the same events in a clean environment still post, so the gate did not break the Boss", async () => {
+		const clock = harness();
+		const fake = createFakePi();
+		discordNotify(fake.pi, clock.notifier);
+		await settledHook({ notifier: clock.notifier, cwd: "/x/proj", env: { PI_SPACE: "sp" } })({
+			aborted: false,
+			lastAssistantMessage: "Done.",
+		});
+		assert.deepEqual(clock.calls.map((call) => call.args), [["π klaar", "sp · proj · Done."]]);
 		clock.advance(3_000);
-		await fake.emit("ui_prompt_start", { kind: "confirm" });
+		await promptHook({ notifier: clock.notifier, cwd: "/x/proj", env: { PI_SPACE: "sp" } })({ kind: "confirm" });
+		assert.equal(clock.calls.length, 2);
 		assert.equal(clock.calls[1]?.args[0], "π wacht op input");
-		assert.match(clock.calls[1]?.args[1] ?? "", /confirm$/);
 	});
 });
 
@@ -284,6 +374,111 @@ describe("the script path", () => {
 		} finally {
 			if (saved !== undefined) process.env.PI_HOME = saved;
 		}
+	});
+});
+
+describe("lastMessageSummary", () => {
+	test("drops a fence and a heading, keeps both sentences", () => {
+		const text = [
+			"# Green everywhere",
+			"All suites pass.",
+			"```",
+			"$ bash scripts/ci-offline.sh",
+			"ok 43 suite(s)",
+			"```",
+			"The branch is ready to publish.",
+		].join("\n");
+		const summary = lastMessageSummary(text);
+		assert.ok(summary.length <= 200, `summary is ${summary.length} characters`);
+		assert.doesNotMatch(summary, /```/);
+		assert.doesNotMatch(summary, /^#/);
+		assert.match(summary, /All suites pass\./);
+		assert.match(summary, /The branch is ready to publish\./);
+		assert.equal(summary, "Green everywhere All suites pass. The branch is ready to publish.");
+	});
+
+	test("a 900-character single sentence is cut at a word boundary and says so", () => {
+		const long = `${"word ".repeat(200)}end`;
+		assert.ok(long.length >= 900, "the fixture is at least 900 characters");
+		const summary = lastMessageSummary(long);
+		assert.ok(summary.length <= 200, `summary is ${summary.length} characters`);
+		assert.ok(summary.endsWith("…"), "a cut sentence ends with an ellipsis");
+		const cut = summary.slice(0, -1);
+		assert.equal(long.slice(0, cut.length), cut, "the cut is a prefix of the message");
+		assert.equal(long[cut.length], " ", "the cut is on a space, so no word is cut in half");
+	});
+
+	test("a pull request URL adds the number the channel links", () => {
+		const message = settledBody(
+			{ lastAssistantMessage: { text: "Pushed to https://github.com/mjmeijerman/pi/pull/305 — flaky test fixed." } },
+			{ cwd: "/home/mark/.pi", env: { PI_SPACE: "harness" } },
+		);
+		assert.match(message?.body ?? "", / · #305$/);
+	});
+
+	test("a message of two fenced blocks keeps what is between and after them", () => {
+		const text = "before\n```\nA. B.\n```\nmiddle\n```\nC.\n```\nafter";
+		assert.equal(lastMessageSummary(text), "before middle after");
+		assert.equal(lastMessageSummary("before\n~~~\nx. y.\n~~~\nafter"), "before after");
+		assert.equal(lastMessageSummary("before\n```\ncode with no closing fence"), "before");
+	});
+
+	test("inline code is not a sentence", () => {
+		assert.equal(lastMessageSummary("Use `a` and `b` here."), "Use and here.");
+		assert.equal(lastMessageSummary("`only code`"), "");
+		assert.equal(lastMessageSummary("path`/x`next"), "path next", "a dropped code span leaves a space, not a gap");
+	});
+
+	test("leading markdown is stripped from every line", () => {
+		const text = "## heading\n> quote\n* item\n- dash\n+ plus\nplain";
+		assert.equal(lastMessageSummary(text), "heading quote item dash plus plain");
+	});
+
+	test("a whole sentence that fits exactly on the limit is kept", () => {
+		assert.equal(lastMessageSummary("aaa bbb.", 8), "aaa bbb.");
+		assert.equal(lastMessageSummary("aaa bbb. ccc.", 8), "aaa bbb.", "the second sentence does not fit");
+	});
+
+	test("a long single word is cut where it is, with the ellipsis inside the limit", () => {
+		const summary = lastMessageSummary("x".repeat(500), 10);
+		assert.equal(summary, `${"x".repeat(9)}…`);
+	});
+
+	test("a cut ending in punctuation drops all of it before the ellipsis", () => {
+		assert.equal(lastMessageSummary("one, ".repeat(60), 20), "one, one, one…");
+		assert.equal(lastMessageSummary("one-- ".repeat(30), 20), "one-- one-- one…");
+	});
+
+	test("a fence or a code span touching a word still leaves the words apart", () => {
+		assert.equal(lastMessageSummary("before```\ncode\n```after"), "before after");
+		assert.equal(lastMessageSummary("before`x`after"), "before after");
+	});
+
+	test("a message that is only a pull request URL is still that PR", () => {
+		assert.equal(lastMessageSummary("```\nhttps://github.com/mjmeijerman/pi/pull/305\n```"), "#305");
+	});
+
+	test("two spaces between sentences are one separator", () => {
+		assert.equal(lastMessageSummary("A.  B."), "A. B.");
+		assert.equal(lastMessageSummary("A.\r\nB. next line"), "A. B. next line");
+		assert.equal(lastMessageSummary("alpha\r\nbeta"), "alpha beta", "a CRLF is one separator, not two");
+	});
+
+	test("a non-string message is no summary, and it does not throw", () => {
+		assert.doesNotThrow(() => lastMessageSummary(42));
+		assert.equal(lastMessageSummary(42), "");
+		assert.equal(lastMessageSummary(undefined), "");
+		assert.equal(lastMessageSummary(""), "");
+	});
+
+	test("an empty, absent or non-string message is the body without a summary", () => {
+		for (const lastAssistantMessage of ["", undefined, 42, {}, { text: null }]) {
+			assert.deepEqual(settledBody({ lastAssistantMessage }, { cwd: "/x/y", env: {} }), {
+				title: "π klaar",
+				body: "y · y",
+			});
+		}
+		assert.equal(lastMessageSummary("```\nonly code\n```"), "", "a message of code alone has no summary");
 	});
 });
 

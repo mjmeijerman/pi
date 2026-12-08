@@ -52,6 +52,11 @@ case_start() {
 	rm -f -- "$CALLS" "$CALLS.stdin"
 	export PI_SPACE_ROOT="$SPACE_ROOT"
 	unset PI_NOTIFY_WEBHOOK
+	# The suite runs in whatever shell started it, and a worker's shell carries the markers that
+	# gate a post; every case below except the "not a boss" ones is a Boss, so they are cleared
+	# here and set per-case with `env` where a worker's shell is what is being tested.
+	unset AGENT_SLUG PI_WORKER_PORT PI_WORKER_PORTS PI_SELF_LEARN PI_SELF_LEARN_SLUG PI_DELEGATE_SLUG
+	unset PI_NOTIFY_FORCE
 	export CURL_OUT="$CALLS"
 	export CURL_HTTP_CODE=204
 	export CURL_EXIT=0
@@ -231,6 +236,37 @@ expect_rc "--set with ftp exits non-zero" 2
 err_has "refused" "the refusal is named"
 if [ -f "$SPACE_ROOT/state/notify.json" ]; then fail "nothing was written" "notify.json exists"; else pass "nothing was written"; fi
 
+# ---------------------------------------------------------------------------
+# Only a Boss posts. A worker's shell carries one of these markers, and its news reaches its Boss
+# through `notify-boss`; a worker that calls this anyway must post nothing and fail nothing.
+case_start "a worker shell posts nothing and says which marker decided it"
+export PI_NOTIFY_WEBHOOK="$WEBHOOK"
+run env PI_WORKER_PORT=3400 "$NOTIFY" "π klaar" "harness · pi"
+expect_rc "a worker that calls notify exits 0" 0
+err_has "skipped: not a boss" "the skip is said on stderr"
+err_has "PI_WORKER_PORT" "the marker that decided it is named"
+log_has "skipped π klaar not-a-boss" "the log records the skip against the title"
+log_has "not-a-boss-PI_WORKER_PORT" "the log names the marker"
+out_hasnt "ok:" "nothing was posted"
+if [ -f "$CALLS" ]; then fail "curl was never called" "the shim recorded a call"; else pass "curl was never called"; fi
+
+# ---------------------------------------------------------------------------
+case_start "--force posts from a worker shell, on purpose"
+export PI_NOTIFY_WEBHOOK="$WEBHOOK"
+run env PI_WORKER_PORT=3400 "$NOTIFY" --force "π klaar" "harness · pi"
+expect_rc "--force in a worker shell exits 0" 0
+out_has "ok:" "--force posted anyway"
+if [ -f "$CALLS" ]; then pass "curl was called under --force"; else fail "curl was called under --force" "the shim saw no call"; fi
+
+# ---------------------------------------------------------------------------
+case_start "--dry-run under a worker marker prints no payload"
+run env AGENT_SLUG=w "$NOTIFY" --dry-run "π klaar" "harness · pi"
+expect_rc "--dry-run in a worker shell exits 0" 0
+out_hasnt "content" "no payload was built or printed"
+err_has "skipped: not a boss (AGENT_SLUG)" "the skip names AGENT_SLUG"
+if [ -f "$CALLS" ]; then fail "curl was never called" "the shim recorded a call"; else pass "curl was never called"; fi
+
+# ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 printf '\n%d passed, %d failed in %d cases\n' "$PASS_N" "$FAIL_N" "$CASE_N"
 [ "$FAIL_N" -eq 0 ]

@@ -117,6 +117,56 @@ export function lastMessageLine(event: any): string {
 	return "";
 }
 
+/** A fenced block, closed or (when the model was cut off) open to the end of the message. */
+const FENCE_RE = /(?:```|~~~)[\s\S]*?(?:```|~~~|$)/g;
+/** Inline `code`, which is a name rather than a sentence. */
+const INLINE_CODE_RE = /`[^`\n]*`/g;
+/** A pull request URL, which the channel renders as a link either way. */
+const PULL_URL_RE = /https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/(\d+)/;
+/** `<your-message>…`: the last space at or before the cut, so no word is cut in half. */
+const TRAILING_PUNCT_RE = /[\s,;:.!?—-]+$/;
+
+/**
+ * One to three sentences of the last assistant message, for the body of `π klaar`: `π klaar` alone
+ * says nothing about *what* finished, and the first line alone is usually a heading.
+ *
+ * Deterministic on purpose — no model call and no network, because this runs on every settled turn.
+ * Fenced blocks and inline code are dropped (a diff or a path is not a sentence), leading markdown is
+ * stripped, whitespace is collapsed, whole sentences are kept while they fit `limit`, and one
+ * over-long sentence is cut at a word boundary with `…`. A pull request URL adds ` · #<n>` so the
+ * channel links it.
+ */
+export function lastMessageSummary(text: unknown, limit = 200): string {
+	if (typeof text !== "string" || !text) return "";
+	const pulled = PULL_URL_RE.exec(text);
+	const plain = text
+		.replace(FENCE_RE, " ")
+		.replace(INLINE_CODE_RE, " ")
+		.split(/\r?\n/)
+		.map((line) => line.replace(/^[\s>*#+-]+/, ""))
+		.join("\n")
+		.replace(/\s+/g, " ")
+		.trim();
+	if (!plain) return pulled ? `#${pulled[1]}` : "";
+
+	let summary = "";
+	// One space, not `\s+`: the collapse above already left nothing else, so the two agree and the
+	// narrower pattern has no mutant that a test could tell apart.
+	for (const sentence of plain.split(/(?<=[.!?]) /)) {
+		const candidate = summary ? `${summary} ${sentence}` : sentence;
+		if ([...candidate].length > limit) break;
+		summary = candidate;
+	}
+	if (!summary) {
+		// One sentence longer than the whole body: keep a whole-word prefix and say it was cut.
+		const head = [...plain].slice(0, Math.max(1, limit - 1)).join("");
+		const space = head.lastIndexOf(" ");
+		const cut = (space === -1 ? head : head.slice(0, space)).replace(TRAILING_PUNCT_RE, "");
+		summary = `${cut}…`;
+	}
+	return pulled ? `${summary} · #${pulled[1]}` : summary;
+}
+
 function spaceName(cwd: string, env: NodeJS.ProcessEnv): string {
 	const slug = env.PI_SPACE;
 	return typeof slug === "string" && slug ? slug : basename(cwd) || cwd;
@@ -130,11 +180,10 @@ export function settledBody(
 	if (event?.aborted) return null;
 	const env = options.env ?? process.env;
 	const cwd = options.cwd ?? process.cwd();
+	// No worker slug here: this body is only built by a Boss, and a Boss never carries one.
 	const parts = [spaceName(cwd, env), basename(cwd) || cwd];
-	const slug = env.PI_SELF_LEARN_SLUG || env.PI_DELEGATE_SLUG;
-	if (typeof slug === "string" && slug) parts.push(slug);
-	const line = lastMessageLine(event);
-	if (line) parts.push(line);
+	const summary = lastMessageSummary(textOf(event?.lastAssistantMessage));
+	if (summary) parts.push(summary);
 	return { title: "π klaar", body: parts.join(" · ") };
 }
 
@@ -149,22 +198,57 @@ export function promptBody(
 	return { title: "π wacht op input", body: [spaceName(cwd, env), cwd, kind].join(" · ") };
 }
 
+/** Every marker a delegate worker, a learner or a worker tab carries. */
+const NOT_A_BOSS_KEYS = [
+	"AGENT_SLUG",
+	"PI_WORKER_PORT",
+	"PI_WORKER_PORTS",
+	"PI_SELF_LEARN",
+	"PI_SELF_LEARN_SLUG",
+	"PI_DELEGATE_SLUG",
+] as const;
+
+/** The marker that decided this process is not a Boss, or "" when it is one. */
+export function notABossMarker(env: NodeJS.ProcessEnv = process.env): string {
+	for (const key of NOT_A_BOSS_KEYS) {
+		const value = env[key];
+		if (typeof value !== "string" || !value) continue;
+		// `PI_SELF_LEARN` is a flag, so only its "1" counts.
+		if (key === "PI_SELF_LEARN" && value !== "1") continue;
+		return key;
+	}
+	return "";
+}
+
+/**
+ * True when this process is a Boss: the only pi that may speak to the channel. A worker's news reaches
+ * its Boss (`notify-boss`) and stops there; otherwise one space running three workers posts four
+ * messages about one thing.
+ */
+export function isBoss(env: NodeJS.ProcessEnv = process.env): boolean {
+	return notABossMarker(env) === "";
+}
+
 /**
  * The `agent_settled` hook body, with its dependencies injected so a test drives it without a
  * child process and without a clock (`self-learn.ts` does the same).
  */
 export function settledHook(deps: { notifier: Notifier; cwd?: string; env?: NodeJS.ProcessEnv }) {
 	return async (event: any) => {
+		if (!isBoss(deps.env ?? process.env)) return null;
 		const message = settledBody(event, { cwd: deps.cwd, env: deps.env });
 		if (message) deps.notifier.post(message.title, message.body);
+		return null;
 	};
 }
 
 /** The `ui_prompt_start` hook body, the same way. */
 export function promptHook(deps: { notifier: Notifier; cwd?: string; env?: NodeJS.ProcessEnv }) {
 	return async (event: any) => {
+		if (!isBoss(deps.env ?? process.env)) return null;
 		const message = promptBody(event, { cwd: deps.cwd, env: deps.env });
 		deps.notifier.post(message.title, message.body);
+		return null;
 	};
 }
 

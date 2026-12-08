@@ -305,6 +305,9 @@ repo's `.gitignore`). It is read from `PI_NOTIFY_WEBHOOK` first, then that file,
 `https://discord.com/api/webhooks/…` in a message, a log line or `--dry-run` output is
 replaced by `<webhook-redacted>` before it is printed.
 
+The channel is the Boss's: each space's Boss is the one voice there, a worker reports to its Boss
+instead, and `bin/notify --force` is how a person proves a webhook from a worker's shell.
+
 A machine with no webhook is silent, not broken: `notify` writes `skipped: no webhook` to
 `~/.pi/state/notify.log` and exits 0, and a failed post is `failed` in that log with the
 status. Nothing an extension spawns can end a turn in an error.
