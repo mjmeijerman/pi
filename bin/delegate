@@ -29,6 +29,8 @@ fi
 #   delegate list [--space SLUG]
 #   delegate status <slug> [--json]   (one word: working, reported, closed or unknown)
 #   delegate tell <slug> "<text>"   (send one line to the worker's own terminal)
+#   delegate notify-boss [<slug>|--all]   (tell the Boss tab that a worker has news -- for a boss
+#                  that is not polling; one that is gets its answer from `wait`)
 #   delegate close <slug> [--space SLUG] [--merged PR-URL-OR-NUMBER]
 #   delegate close <slug> --space SLUG --nothing "<why nothing landed>"   (a worker whose change never landed)
 #   delegate close <slug> --rewritten <sha> "<why the tip is another worker's, rewritten>"
@@ -317,6 +319,9 @@ SPECS=$ROOT/specs
 REPORTS=$ROOT/reports
 DELEGATIONS=$STATE/delegations.json
 DELEGATIONS_WRITE=$STATE/delegations.json
+# What `notify-boss` has already told a Boss about a self-learn learner: one entry per learner slug
+# (`at`, `space`, `outcome`). Written by the notifier, never read back into the run log.
+LEARN_NOTICED=${PI_LEARN_NOTICED:-$SPACE_STATE/learn-noticed.json}
 SPACE=""
 DELEGATIONS_ALL=""
 trap '[ -z "$DELEGATIONS_ALL" ] || rm -f "$DELEGATIONS_ALL"' EXIT
@@ -3504,6 +3509,310 @@ What is tracked:  $BIN/delegate list"
 	printf 'told %s: %s\n' "$slug" "$text"
 }
 
+# boss_terminal <space> -- the terminal the space's Boss tab holds right now, or nothing.
+#
+# This is `bossTerminal` in herdr-mods/prs/route.mjs, written against `hc ls` instead of the app's
+# live space: the record's `uberboss_tab` matched against what herdr lists, else the tab named after
+# the record's `boss` (default "Boss"), else the first terminal the record remembers. A space with
+# no Boss tab answers nothing and the caller sends nothing: a space nobody sits in is not broken.
+#
+# stdin is `hc ls --all --json`, or nothing when herdr cannot be asked. A herdr that says nothing at
+# all is not a herdr that says the tab is gone -- the same refusal `terminal_listed` makes -- so an
+# empty answer falls back to the record, while a list that holds terminals and omits the remembered
+# one means that tab is gone and nothing is typed into it.
+boss_terminal() {
+	local record
+	record=$(space_record "${1:-}")
+	[ -f "$record" ] || return 0
+	RECORD=$record node -e '
+		const fs = require("fs");
+		let raw = "";
+		process.stdin.on("data", (c) => (raw += c)).on("end", () => {
+			let r = {};
+			try { r = JSON.parse(fs.readFileSync(process.env.RECORD, "utf8")); } catch { return; }
+			let j = {};
+			if (raw) { try { j = JSON.parse(raw); } catch {} }
+			const boss = String(r.boss || "Boss").trim() || "Boss";
+			const want = String(r.uberboss_tab || "").trim();
+			const entries = [], listed = [];
+			const push = (e) => { if (e && typeof e === "object" && !entries.includes(e)) entries.push(e); };
+			for (const k of ["tabs", "spaces"]) if (Array.isArray(j[k])) for (const e of j[k]) push(e);
+			if (Array.isArray(j.terminals)) for (const e of j.terminals) push(e);
+			const own = (e) => [e.id, e.tab, e.terminal, e.name, e.title]
+				.filter((v) => typeof v === "string" && v.trim()).map((v) => v.trim());
+			const termsOf = (e) => {
+				const list = [];
+				if (typeof e.terminal === "string" && e.terminal.trim()) list.push(e.terminal.trim());
+				if (Array.isArray(e.terminals)) for (const t of e.terminals) {
+					const id = typeof t === "string" ? t.trim() : String(t?.terminal ?? t?.id ?? "").trim();
+					if (id) list.push(id);
+				}
+				return list;
+			};
+			for (const e of entries) for (const t of termsOf(e)) if (!listed.includes(t)) listed.push(t);
+			// 1. the tab the record remembers, whatever it is called now.
+			if (want) for (const e of entries) if (own(e).includes(want)) {
+				const t = termsOf(e);
+				if (t.length) { process.stdout.write(t[0]); return; }
+			}
+			// 2. the name the record keeps, for a herdr that hands names and no ids.
+			for (const e of entries) if (own(e).includes(boss)) {
+				const t = termsOf(e);
+				if (t.length) { process.stdout.write(t[0]); return; }
+			}
+			// 3. the first terminal the record remembers, unless a live list contradicts it.
+			const remembered = (Array.isArray(r.terminals) ? r.terminals : [])
+				.map((t) => String(t || "").trim()).filter(Boolean)[0] || "";
+			if (!remembered) return;
+			if (!listed.length || listed.includes(remembered)) process.stdout.write(remembered);
+		});'
+}
+
+# notify_text <slug> <word> <space> -- the one line the boss is told, no markdown, one line.
+#
+# It names the command that moves the worker forward, and only `reported` gets `finish`: a `gone`
+# worker is not something to publish, so its line carries `status` and `restart` instead.
+notify_text() {
+	local slug=${1:-} word=${2:-} space=${3:-} next
+	case $word in
+	reported) next="$BIN/delegate finish $slug" ;;
+	gone) next="$BIN/delegate status $slug  then  $BIN/delegate restart $slug" ;;
+	*) next="$BIN/delegate status $slug" ;;
+	esac
+	printf '%s: %s is %s — %s   (report: %s/reports/%s.md)' \
+		"$prog" "$slug" "$word" "$next" "$(space_dir "$space")" "$slug"
+}
+
+# notify_is_news <slug> <word> -- true when the boss has not been told this about this worker yet.
+#
+# Deduped on the record, not on a clock: the same word about the same report is old news, and a
+# report written after the notice, or a `delegate tell` after it, makes the same word news again. A
+# record with no `noticedAt` has never been told, so the first sweep after an upgrade says everything
+# once, which is the honest answer -- nothing recorded is not nothing to say.
+notify_is_news() {
+	local slug=${1:-} word=${2:-} noticed at epoch mtime told
+	noticed=$(delegation_field "$slug" noticedWord)
+	[ "$noticed" = "$word" ] || return 0
+	at=$(delegation_field "$slug" noticedAt)
+	[ -n "$at" ] || return 0
+	epoch=$(node -e 'const t=Date.parse(process.argv[1]);process.stdout.write(Number.isFinite(t)?String(Math.floor(t/1000)):"")' "$at" 2>/dev/null) || epoch=""
+	[ -n "$epoch" ] || return 0
+	mtime=$(file_epoch "$(report_path "$slug")")
+	[ "$mtime" -le "$epoch" ] || return 0
+	told=$(delegation_field "$slug" toldAt)
+	told=${told:-0}
+	case $told in '' | *[!0-9]*) told=0 ;; esac
+	[ "$told" -le "$epoch" ] || return 0
+	return 1
+}
+
+# learner_notice_rows [<slug>] -- one line per self-learn learner that finished and was not
+# announced yet: "<slug>\t<space>\t<outcome>\t<proposal>".
+#
+# A learner is not a delegate worker: it has no delegation record, and its run is rows in
+# agent/proposals/runs.jsonl. The `spawned` row carries the space it was started in and the `outcome`
+# row -- written later, by the same run -- carries how it ended, so the two are joined on the slug.
+# No outcome row is no message: a learner still running is not news.
+#
+# Dedupe lives in state/learn-noticed.json, keyed by slug: the runs file is the log of what happened,
+# and a notifier that rewrote it would be closing the book it reads.
+learner_notice_rows() {
+	local only=${1:-}
+	RUNS=${PI_LEARN_RUNS:-$ROOT/agent/proposals/runs.jsonl} NOTICED=$LEARN_NOTICED ONLY=$only node -e '
+		const fs = require("fs");
+		const spaces = new Map(), outcomes = new Map();
+		let raw = "";
+		try { raw = fs.readFileSync(process.env.RUNS, "utf8"); } catch { raw = ""; }
+		for (const line of raw.split("\n")) {
+			if (!line.trim()) continue;
+			let j = {};
+			try { j = JSON.parse(line); } catch { continue; }
+			const slug = String(j.slug || "").trim();
+			if (!slug) continue;
+			if (j.kind === "spawned" && j.space) spaces.set(slug, String(j.space).trim());
+			if (j.kind === "outcome") {
+				outcomes.set(slug, {
+					outcome: String(j.outcome || "").trim(),
+					proposal: String(j.proposal || "").trim(),
+				});
+			}
+		}
+		let noticed = {};
+		try { noticed = JSON.parse(fs.readFileSync(process.env.NOTICED, "utf8")) || {}; } catch {}
+		const only = process.env.ONLY || "";
+		for (const slug of [...outcomes.keys()].sort()) {
+			if (only && slug !== only) continue;
+			const o = outcomes.get(slug);
+			const space = spaces.get(slug) || "";
+			if (!o.outcome || !o.proposal || !space) continue;
+			if (noticed[slug]) continue;
+			process.stdout.write([slug, space, o.outcome, o.proposal].join("\t") + "\n");
+		}'
+}
+
+# cmd_notify_boss [<slug>|--all] -- tell a boss that is not polling that something has news.
+#
+# A worker is finished when its report exists, and until now only `delegate wait --forever` said so
+# out loud: a boss idle in its prompt, or one that got its answer somewhere else, kept sitting while
+# a finished worker's tab waited, and the person became the polling loop. This is the harness saying
+# it: one `hc send` into the Boss tab's terminal, the way `delegate tell` already reaches a worker's.
+# A self-learn learner is announced the same way, because it is the same wait: the learner writes a
+# row in agent/proposals/runs.jsonl and nobody is told unless the space's Boss is told.
+#
+# Notified worker words are `reported`, `gone` and `unknown`. `working` is not news, and `closed` is
+# something the boss did itself. The record keeps what was said (`noticedWord`, `noticedAt`,
+# `noticedTerminal`), written under the records lock after the send and never during it. A space with
+# no Boss tab is skipped in silence and nothing is written: a space nobody watches is not broken. A
+# failed send is reported per worker and never fails the sweep -- the guard calls this at the end of
+# every pass, so no notification may change an exit status anything depends on.
+#
+# `delegate wait` is still the boss's own path: a boss that is polling gets its answer there. This
+# verb exists for the boss that is not.
+cmd_notify_boss() {
+	local all=0 target="" merged rows learners terms slug space word terminal text summary
+	local record outcome proposal notified=0 quiet=0 nobody=0 failed=0
+	while [ "$#" -gt 0 ]; do
+		case $1 in
+		--all) all=1; shift ;;
+		--) shift; break ;;
+		-*) die "unknown option $1 -- usage: delegate notify-boss [<slug>|--all]" ;;
+		*) target=$1; shift ;;
+		esac
+	done
+	[ "$all" = 1 ] || [ -n "$target" ] || die 'usage: delegate notify-boss [<slug>|--all]'
+	merged=$(delegations_all)
+	rows=$(node -e '
+		const fs=require("fs");
+		let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}
+		const only=process.argv[2]||"";
+		for (const k of Object.keys(j).sort()) {
+			if (only && k!==only) continue;
+			process.stdout.write(k+"\t"+String((j[k]&&j[k].spaceName)||"")+"\n");
+		}' "$merged" "$target")
+	# Learners first: they have no delegation record, so they are not in `rows` at all.
+	learners=$(learner_notice_rows "$target")
+	while IFS=$'\t' read -r slug space outcome proposal; do
+		[ -n "$slug" ] || continue
+		if [ -z "$space" ] || ! space_exists "$space"; then
+			nobody=$((nobody + 1))
+			continue
+		fi
+		use_space "$space"
+		DELEGATIONS=$merged
+		terms=$(herdr_terminals) || terms=""
+		terminal=$(printf '%s' "$terms" | boss_terminal "$space")
+		if [ -z "$terminal" ]; then
+			nobody=$((nobody + 1))
+			continue
+		fi
+		text="$prog: learner $slug is done ($outcome) — report: $proposal"
+		if ! command -v hc >/dev/null 2>&1; then
+			printf '%s: cannot tell the boss about learner %s: hc is not on PATH\n' "$prog" "$slug" >&2
+			failed=$((failed + 1))
+			continue
+		fi
+		if ! hc send "$terminal" "$text" >/dev/null 2>&1; then
+			printf '%s: cannot tell the boss about learner %s: hc did not accept a message for terminal %s\n' \
+				"$prog" "$slug" "$terminal" >&2
+			failed=$((failed + 1))
+			continue
+		fi
+		mkdir -p -- "$(dirname -- "$LEARN_NOTICED")" 2>/dev/null || true
+		if records_mutate "$LEARN_NOTICED" '
+			const fs=require("fs");
+			const [file,slug,space,outcome,terminal]=process.argv.slice(1);
+			let j={};try{j=JSON.parse(fs.readFileSync(file,"utf8"))}catch{}
+			if (!j || typeof j!=="object" || Array.isArray(j)) j={};
+			j[slug]={at:new Date().toISOString(),space:space,outcome:outcome,terminal:terminal};
+			process.stdout.write(JSON.stringify(j,null,2)+"\n");' \
+			"$slug" "$space" "$outcome" "$terminal"; then
+			record_decision notify-boss "$text" sent "told the boss terminal $terminal that learner $slug is done" false "$slug"
+			say "notified $slug: learner $outcome -> $terminal"
+			notified=$((notified + 1))
+		else
+			printf '%s: told the boss about learner %s but %s could not be marked, so the next sweep says it again\n' \
+				"$prog" "$slug" "$LEARN_NOTICED" >&2
+			failed=$((failed + 1))
+		fi
+	done <<<"$learners"
+	if [ -n "$rows" ]; then
+		while IFS=$'\t' read -r slug space; do
+			[ -n "$slug" ] || continue
+			if [ -z "$space" ] || ! space_exists "$space"; then
+				nobody=$((nobody + 1))
+				continue
+			fi
+			use_space "$space"
+			DELEGATIONS=$merged
+			word=$(worker_word "$slug") || word=unknown
+			case $word in
+			reported | gone | unknown) ;;
+			*) quiet=$((quiet + 1)); continue ;;
+			esac
+			if ! notify_is_news "$slug" "$word"; then
+				quiet=$((quiet + 1))
+				continue
+			fi
+			terms=$(herdr_terminals) || terms=""
+			terminal=$(printf '%s' "$terms" | boss_terminal "$space")
+			if [ -z "$terminal" ]; then
+				nobody=$((nobody + 1))
+				continue
+			fi
+			if [ "$terminal" = "$(delegation_field "$slug" terminal)" ]; then
+				# The resolved terminal is the worker's own: a boss running inside its worker, or a
+				# record that points at itself. Never into a worker's own tab.
+				nobody=$((nobody + 1))
+				continue
+			fi
+			text=$(notify_text "$slug" "$word" "$space")
+			if ! command -v hc >/dev/null 2>&1; then
+				printf '%s: cannot tell the boss about %s: hc is not on PATH\n' "$prog" "$slug" >&2
+				failed=$((failed + 1))
+				continue
+			fi
+			if ! hc send "$terminal" "$text" >/dev/null 2>&1; then
+				printf '%s: cannot tell the boss about %s: hc did not accept a message for terminal %s\n' \
+					"$prog" "$slug" "$terminal" >&2
+				failed=$((failed + 1))
+				continue
+			fi
+			record=$(delegation_file "$slug") || record=$DELEGATIONS_WRITE
+			if records_mutate "$record" '
+				const fs=require("fs");
+				const [file,slug,word,terminal,at]=process.argv.slice(1);
+				let j={};try{j=JSON.parse(fs.readFileSync(file,"utf8"))}catch{}
+				if (!j[slug]) process.exit(1);
+				const e=j[slug];
+				e.noticedWord=word;
+				e.noticedAt=at;
+				e.noticedTerminal=terminal;
+				process.stdout.write(JSON.stringify(j,null,2)+"\n");' \
+				"$slug" "$word" "$terminal" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; then
+				record_decision notify-boss "$text" sent "told the boss terminal $terminal that $slug is $word" false "$slug"
+				say "notified $slug: $word -> $terminal"
+				notified=$((notified + 1))
+			else
+				printf '%s: told the boss about %s but %s could not be marked, so the next sweep says it again\n' \
+					"$prog" "$slug" "$record" >&2
+				failed=$((failed + 1))
+			fi
+		done <<<"$rows"
+	elif [ -n "$target" ] && [ -z "$learners" ]; then
+		# A slug with no record and no learner run: a closed worker is what that is, and there is
+		# nothing to say about it to a boss.
+		if [ "$(worker_word "$target" 2>/dev/null || printf 'unknown')" = closed ]; then
+			quiet=$((quiet + 1))
+		else
+			nobody=$((nobody + 1))
+		fi
+	fi
+	summary="notified $notified, quiet $quiet, no boss tab $nobody"
+	[ "$failed" -eq 0 ] || summary="$summary, send failed $failed"
+	say "$summary"
+	return 0
+}
+
 # ask — put a question to Jev before it reaches the user. The question is not the person's to
 # answer until Jev says it is.
 #
@@ -4797,6 +5106,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 	list | ls) shift; cmd_list "$@" ;;
 	status) shift; cmd_status "$@" ;;
 	tell) shift; cmd_tell "$@" ;;
+	notify-boss) shift; cmd_notify_boss "$@" ;;
 	close) shift; cmd_close "$@" ;;
 	ask) shift; cmd_ask "$@" ;;
 	stats)
@@ -4808,6 +5118,6 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 	wipe) shift; cmd_wipe "$@" ;;
 	finish) shift; cmd_finish "$@" ;;
 	land) shift; cmd_land "$@" ;;
-	*) die 'usage: delegate spawn|wait|list|status|tell|close|ask|stats|sweep|wipe|finish|land ...' ;;
+	*) die 'usage: delegate spawn|wait|list|status|tell|notify-boss|close|ask|stats|sweep|wipe|finish|land ...' ;;
 	esac
 fi

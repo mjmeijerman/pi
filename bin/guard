@@ -1221,6 +1221,24 @@ one_space() {
 	restore_boss "$slug" "$name" "$boss" "$match"
 }
 
+# notify_boss_sweep — tell a boss that is not polling that a worker has news.
+#
+# The guard is the one thing on this machine that walks every space every 20 seconds, so it is the
+# only place a finished worker can be announced without a boss or a person polling for it. It runs at
+# the end of a pass, after the boss checks and outside every records lock: records-lib.sh forbids an
+# `hc send` under one, and the restore above holds that lock while it opens a tab.
+#
+# One line, and its exit status is dropped on purpose -- a notification must never become a pass that
+# a person reads as a broken guard. A failure says which command it was, in the log the install's own
+# line points at.
+notify_boss_sweep() {
+	local d=$PI_HOME/bin/delegate
+	[ "$DRY" = 1 ] && return 0
+	[ -x "$d" ] || return 0
+	"$d" notify-boss --all >>"$LOG" 2>&1 || say "harness: $d notify-boss --all returned $?"
+	return 0
+}
+
 # pass — one sweep over the records, with the app asked once.
 pass() {
 	local slugs slug
@@ -1254,6 +1272,7 @@ pass() {
 		[ -n "$slug" ] || continue
 		one_space "$slug"
 	done <<<"$slugs"
+	notify_boss_sweep
 }
 
 # node is not optional here: every record read, every matcher and the Boss witness are node
