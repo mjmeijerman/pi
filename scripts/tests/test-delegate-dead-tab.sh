@@ -38,7 +38,7 @@ export PI_SPACE_ROOT="$WORK/root"
 export PI_BOSS_ROOT="$WORK/root"
 export DELEGATE_NO_REAP=1
 export DELEGATE_POLL_SECONDS=0
-mkdir -p "$HOME" "$WORK/stub-finished" "$WORK/stub-live" "$WORK/stub-empty" \
+mkdir -p "$HOME" "$WORK/stub-finished" "$WORK/stub-finished-alt" "$WORK/stub-live" "$WORK/stub-empty" \
 	"$PI_SPACE_ROOT/state/spaces/demo/specs" "$PI_SPACE_ROOT/state/spaces/demo/reports" \
 	"$PI_SPACE_ROOT/state/spaces/demo/state" "$WORK/proj"
 # The one terminal object herdr prints for a killed tab, and the same terminal still alive.
@@ -54,7 +54,13 @@ cat >"$WORK/stub-empty/hc" <<'STUB'
 #!/usr/bin/env bash
 printf '{"terminals":[]}\n'
 STUB
-chmod +x "$WORK/stub-finished/hc" "$WORK/stub-live/hc" "$WORK/stub-empty/hc"
+# The other terminal shape herdr prints: the id under `terminal`, as `hc ls --json` does for the tab
+# bookkeeping. The same killed tab, read the same way.
+cat >"$WORK/stub-finished-alt/hc" <<'STUB'
+#!/usr/bin/env bash
+printf '{"terminals":[{"terminal":"t1","tab":"tb1","name":"w1","state":"finished","reason":"killed","exit_code":1}]}\n'
+STUB
+chmod +x "$WORK/stub-finished/hc" "$WORK/stub-live/hc" "$WORK/stub-empty/hc" "$WORK/stub-finished-alt/hc"
 # herdr-app: a tab close answers ok and the tab is gone from the next `ls`, keyed off a flag file so
 # the close is observed rather than asserted.
 cat >"$WORK/herdr-app" <<STUB
@@ -149,6 +155,11 @@ case $OUT in
 *w1*gone*) pass 'list marks the row gone' ;;
 *) fail 'list does not mark the row gone' "$OUT" ;;
 esac
+
+new_case 'a finished terminal keyed `terminal` instead of `id` reads gone too'
+reset
+PATH="$WORK/stub-finished-alt:$PATH" word "$DELEGATE" status w1
+if [ "$OUT" = gone ]; then pass 'status says gone'; else fail "status said '$OUT'" "$OUT" "$ERR"; fi
 
 # ---------------------------------------- 2. a live terminal still works --
 new_case 'the same record with a live terminal still reads working'

@@ -831,14 +831,16 @@ terminal_probe() {
 			if (!Array.isArray(j.terminals)) { process.stdout.write("unasked\t"); return; }
 			if (!j.terminals.length) { process.stdout.write("empty\t"); return; }
 			const id = String(process.env.ID || "");
-			const t = j.terminals.find((x) => x && String(x.id) === id);
+			// herdr names a terminal under `id` in `hc ls --json` and under `terminal` in the list the
+			// tab bookkeeping reads; both are the same terminal, so both are matched.
+			const t = j.terminals.find((x) => x && String(x.id ?? x.terminal ?? "") === id);
 			if (!t) { process.stdout.write("absent\t"); return; }
 			const reason = t.reason === undefined || t.reason === null ? "" : String(t.reason);
 			const exit = t.exit_code !== undefined && t.exit_code !== null ? String(t.exit_code) :
 				(t.exitCode !== undefined && t.exitCode !== null ? String(t.exitCode) : "");
 			const state = String(t.state || "").toLowerCase();
 			const dead = state === "finished" || state === "killed" || state === "exited" ||
-				state === "dead" || state === "crashed" || reason !== "" || exit !== "";
+				state === "dead" || state === "crashed" || (state === "" && (reason !== "" || exit !== ""));
 			if (!dead) { process.stdout.write("live\t"); return; }
 			const why = [reason, exit !== "" ? "exit " + exit : ""].filter(Boolean).join(", ");
 			process.stdout.write("finished\t" + why);
