@@ -15,7 +15,7 @@ This repository is the pi coding-agent configuration for this machine: skills, a
 | `gitignore_global` | global gitignore for secret files |
 | `sandbox/` | bubblewrap launcher + policy selftest (`pi-sandbox.sh`) |
 | `herdr-mods/` | Herdr window mods: `prs` shows open pull requests with merge |
-| `bin/` | `space` makes a durable space for one project; `delegate` runs one worker at a time in it; `guard` is the supervisor that puts those spaces and their Boss tabs back; `notify` posts one line to a Discord webhook (`--set` / `--test` / `--dry-run` / post) |
+| `bin/` | `space` makes a durable space for one project; `delegate` runs one worker at a time in it; `publish` opens or refreshes a worker's pull request from its report, whose `Title:` line names it (else the branch's first commit); `guard` is the supervisor that puts those spaces and their Boss tabs back; `notify` posts one line to a Discord webhook (`--set` / `--test` / `--dry-run` / post) |
 | `scripts/` | session report / prune helpers + Herdr pane launcher |
 | `docs/` | Radar conformance audit and the agent working playbook |
 | `install.mjs` | the installer engine, one file for Linux, macOS and Windows (config, hooks, bin entries, services) |
