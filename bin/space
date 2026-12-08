@@ -9,6 +9,10 @@
 #   bin/space policy <slug> [--max-open-prs <n|unbounded>] [--json]
 #   bin/space move <slug> --project PATH [--json]
 #   bin/space forget <slug> [--yes]
+#   bin/space rules --render [<slug>|--all] [--dry-run]
+#   bin/space ask <slug> "<question>" [--json]
+#   bin/space ask --list [<slug>] [--json]
+#   bin/space answer <id> "<reply>"
 #   bin/space tab forget <slug> <name> [--json]
 #   bin/space tab list <slug> [--json]
 #
@@ -101,6 +105,10 @@ usage: bin/space new [<slug>] [--project PATH | --here | --clone URL] [--kind ha
        bin/space move <slug> --project PATH [--json]
        bin/space forget <slug> [--yes]
        bin/space rules [<slug>]
+       bin/space rules --render [<slug>|--all] [--dry-run]
+       bin/space ask <slug> "<question>" [--json]
+       bin/space ask --list [<slug>] [--json]
+       bin/space answer <id> "<reply>"
        bin/space tab forget <slug> <name> [--json]
        bin/space tab list <slug> [--json]
 
@@ -112,6 +120,16 @@ name typed back before it drops the record; --yes answers it up front for a scri
 the same explanation to stderr.
 bin/space rules prints the space's own rules file (state/spaces/<slug>/space-rules.md); the
 slug defaults to the space the current folder belongs to.
+bin/space rules --render re-renders that file from agent/space-rules.md, printing `rendered
+<slug>` or `unchanged <slug>`; --dry-run prints the unified diff it would write, and --all walks
+every record. Re-rendering is how a template change (agent/space-rules.md) reaches the spaces that
+already exist, instead of 14 hand edits.
+bin/space ask <slug> "q" writes the question to THIS space's asks/<id>.json, sends `ask <id> from
+<space>: <q>` into that space's Boss tab, and prints `ask <id> → <slug>`. Asking space = PI_SPACE_SLUG,
+else the record whose project holds $PWD, else $PWD's name. A space with no live Boss tab is
+refused and the ask file is removed again. bin/space answer <id> "a" answers an ask from this
+space's asks/ (or the asking space's, by id), flips it to `answered` and sends `answer <id>: <a>`
+into the asking space's Boss tab. bin/space ask --list prints the open ones, newest first.
 bin/space tab forget removes one entry from the record's tabs list, which is what bin/guard
 rebuilds a space from: a tab closed there stays closed. It edits the record and never talks to
 herdr, refuses the Boss tab (bin/space forget <slug> is the way to drop a whole space), refuses a
@@ -507,8 +525,41 @@ cmd_show() {
 # the file belongs to the space, this is the way to read it. The slug defaults to the space the
 # current folder belongs to, so `bin/space rules` inside a project answers without naming one. A
 # record made before the file existed is rendered here on demand, so an old space is never blank.
+#
+# `--render` is the other direction, and the one the template change of 2026-12-06 needed: the file
+# was written on `space new` only, so every existing space was rewritten by hand. It renders the
+# same text through the same `space_rules_render` the record was made with, so a re-rendered file
+# cannot drift from a new one. `unchanged` is said, not silent, so a cron or a person can tell
+# "nothing to do" from "did not run". `--dry-run` prints the unified diff and writes nothing, which
+# is the only way to look before 14 files move.
 cmd_rules() {
-	local slug=${1:-} file
+	local slug="" file render=0 dry=0 all=0 tmp rc=0 s
+	while [ "$#" -gt 0 ]; do
+		case $1 in
+		--render) render=1; shift ;;
+		--dry-run) dry=1; shift ;;
+		--all) all=1; shift ;;
+		-*) die "rules takes --render, --dry-run and --all, not '$1'" ;;
+		*) [ -z "$slug" ] || die "rules takes one space name, not '$slug' and '$1'"; slug=$1; shift ;;
+		esac
+	done
+	if [ "$dry" = 1 ] && [ "$render" != 1 ]; then die '--dry-run needs --render'; fi
+	if [ "$all" = 1 ] && [ -n "$slug" ]; then die '--all and a space name are two answers, not one'; fi
+	if [ "$render" = 1 ]; then
+		if [ "$all" = 1 ]; then
+			[ -n "$(space_slugs)" ] || die "no spaces in $SPACES_DIR — bin/space list"
+			for s in $(space_slugs); do
+				render_one "$s" || rc=1
+			done
+			return "$rc"
+		fi
+		[ -n "$slug" ] || slug=$(space_resolve "$PWD")
+		[ -n "$slug" ] ||
+			die "this folder ($PWD) is in no space — bin/space rules --render <slug>, or --all"
+		space_exists "$slug" || die "no such space: $slug — bin/space list"
+		render_one "$slug"
+		return $?
+	fi
 	if [ -z "$slug" ]; then
 		slug=$(space_resolve "$PWD")
 		[ -n "$slug" ] ||
@@ -521,6 +572,224 @@ cmd_rules() {
 			die "no rules at $file, and ${SPACE_RULES_TEMPLATE:-the template} is missing — nothing to render"
 	fi
 	cat "$file"
+}
+
+# render_one <slug> — `--render` for one space: rewrite, diff, or say it already matches.
+#
+# The temp file is named here and removed on every path out; nothing is written unless the rendered
+# text differs, so `--render` on a current space touches no mtime and prints `unchanged`. `$dry` is
+# the caller's: bash resolves it through cmd_rules, which is where --dry-run was parsed.
+render_one() {
+	local slug=$1 file tmp
+	file=$(space_rules_file "$slug")
+	tmp=$file.render.$$
+	if ! space_rules_render "$slug" "$(space_field "$slug" project)" >"$tmp"; then
+		rm -f "$tmp"
+		die "no rules rendered for $slug, and ${SPACE_RULES_TEMPLATE:-the template} is missing"
+	fi
+	if [ -f "$file" ] && cmp -s "$file" "$tmp"; then
+		rm -f "$tmp"
+		say "unchanged $slug"
+		return 0
+	fi
+	if [ "$dry" = 1 ]; then
+		if [ -f "$file" ]; then
+			diff -u --label "$slug/space-rules.md (now)" --label "$slug/space-rules.md (rendered)" \
+				"$file" "$tmp" || true
+		else
+			diff -u --label "$slug/space-rules.md (missing)" --label "$slug/space-rules.md (rendered)" \
+				/dev/null "$tmp" || true
+		fi
+		rm -f "$tmp"
+		return 0
+	fi
+	render_warn_sections "$slug" "$file" "$tmp"
+	mv "$tmp" "$file" || {
+		rm -f "$tmp"
+		die "could not write $file"
+	}
+	say "rendered $slug"
+}
+
+# render_warn_sections <slug> <old> <new> — say loudly what a whole-file replace takes with it.
+#
+# `--render` replaces the file whole, which is what makes a re-render exactly a new space's file. But
+# a space may have grown its own sections after the template (owner's rules: `## Round`, `## Heartbeat`,
+# a Discord-webhook policy), and those exist nowhere else — `--dry-run` shows them going, and this says
+# it in one line for the run that did not use `--dry-run`. Only `## ` headings are named: a reflowed
+# paragraph is the template change this verb is for, a dropped section is somebody's rule.
+render_warn_sections() {
+	local slug=$1 old=$2 new=$3 lost
+	[ -f "$old" ] || return 0
+	# A heading the rendered file does not have is a section somebody wrote here. `|| true` because
+	# the last grep failing is the normal case (a file with no extra section) and set -e would exit.
+	lost=$(grep -E '^## ' "$old" 2>/dev/null | while IFS= read -r h; do
+		grep -Fqx -- "$h" "$new" || printf '%s\n' "$h"
+	done) || true
+	[ -z "$lost" ] || printf '%s: warning: %s: re-rendered from %s, which does not have: %s\n' \
+		"$prog" "$slug" "${SPACE_RULES_TEMPLATE:-the template}" "$(printf '%s' "$lost" | paste -sd ',' - | sed 's/,/, /g')" >&2
+}
+
+# cmd_ask — ask another space a question, on the record.
+#
+# A question between spaces used to be an improvisation: a raw `<hc from="…">` line in a Boss's
+# terminal, answered with `hc send <machine id>`, and nothing a later reader could find. This verb
+# is the record. One file per question in the *asking* space's `asks/` (id, when, from, to, the
+# question, and `open`), one line typed into the asked space's Boss tab through the same resolution
+# `delegate notify-boss` uses (`space_boss_send`, bin/space-lib.sh), and a refusal that leaves
+# nothing behind when the question was never delivered: an ask nobody received is not a record of
+# anything, and an `open` file for it is a lie a later reader would have to disprove.
+#
+# The asking space is `space_self`: PI_SPACE_SLUG, else the record whose project holds $PWD, else
+# the folder's own name. `--list` reads the same files back, open ones only, newest first.
+cmd_ask() {
+	local target="" question="" list=0 json=0 self dir file id ts terminal
+	while [ "$#" -gt 0 ]; do
+		case $1 in
+		--list) list=1; shift ;;
+		--json) json=1; shift ;;
+		-*) die "ask takes --list and --json, not '$1'" ;;
+		*)
+			if [ -z "$target" ]; then target=$1; else question="${question:+$question }$1"; fi
+			shift
+			;;
+		esac
+	done
+	self=$(space_self "$PWD")
+	command -v node >/dev/null 2>&1 || die "node is not on PATH"
+	if [ "$list" = 1 ]; then
+		[ -z "$question" ] || die "--list takes a space name and nothing else"
+		space_asks_list "${target:-$self}" "$json"
+		return $?
+	fi
+	[ -n "$target" ] || die 'usage: bin/space ask <slug> "<question>" [--json]'
+	[ -n "${question// /}" ] || die 'usage: bin/space ask <slug> "<question>" [--json]'
+	[ "$target" = "$self" ] && die "that is this space ($self) — ask another space, or write it down"
+	space_exists "$target" || die "no such space: $target — bin/space list"
+	dir=$(space_asks_dir "$self")
+	mkdir -p -- "$dir" || die "could not make $dir"
+	id=$(space_ask_id)
+	while [ -f "$dir/$id.json" ]; do id=$(space_ask_id); done
+	file=$dir/$id.json
+	ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+	node -e '
+		const fs = require("fs");
+		const [file, id, ts, from, to, question] = process.argv.slice(1);
+		const rec = { id, ts, from, to, question, status: "open", replies: [] };
+		fs.writeFileSync(file, JSON.stringify(rec, null, 2) + "\n");
+	' "$file" "$id" "$ts" "$self" "$target" "$question" || {
+		rm -f -- "$file"
+		die "could not write $file"
+	}
+	command -v hc >/dev/null 2>&1 || {
+		rm -f -- "$file"
+		die "hc is not on PATH — the question is not delivered, and $file is removed again"
+	}
+	if ! terminal=$(space_boss_send "$target" "ask $id from $self: $question"); then
+		rm -f -- "$file"
+		die "space $target has no live Boss tab — the question is not delivered"
+	fi
+	if [ "$json" = 1 ]; then
+		node -e 'const [id,to,from,ts,terminal]=process.argv.slice(1);process.stdout.write(JSON.stringify({id,from,to,ts,status:"open",terminal})+"\n")' \
+			"$id" "$target" "$self" "$ts" "$terminal"
+	else
+		say "ask $id → $target"
+	fi
+}
+
+# space_asks_list <slug> <json> — the open asks of one space, newest first.
+#
+# Age is printed the way a person reads it (`3m`, `26h`, `4d`) because "2026-12-08T17:52:46Z" makes
+# a reader subtract dates to learn the one thing they wanted: how long this has been waiting.
+space_asks_list() {
+	local slug=$1 json=$2 dir
+	space_exists "$slug" || die "no such space: $slug — bin/space list"
+	dir=$(space_asks_dir "$slug")
+	node -e '
+		const fs = require("fs"), path = require("path");
+		const [dir, json] = process.argv.slice(1);
+		let names = [];
+		try { names = fs.readdirSync(dir).filter((n) => n.endsWith(".json")); } catch {}
+		const now = Date.now();
+		const rows = [];
+		for (const n of names) {
+			let j = {};
+			try { j = JSON.parse(fs.readFileSync(path.join(dir, n), "utf8")); } catch { continue; }
+			if (j.status !== "open") continue;
+			const at = Date.parse(String(j.ts || ""));
+			rows.push({ rec: j, at: Number.isFinite(at) ? at : 0, id: String(j.id || n.replace(/\.json$/, "")) });
+		}
+		rows.sort((a, b) => (b.at - a.at) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+		const age = (ms) => {
+			const s = Math.max(0, Math.round(ms / 1000));
+			if (s < 60) return s + "s";
+			if (s < 3600) return Math.floor(s / 60) + "m";
+			if (s < 86400) return Math.floor(s / 3600) + "h";
+			return Math.floor(s / 86400) + "d";
+		};
+		if (json === "1") {
+			process.stdout.write(JSON.stringify(rows.map((r) => r.rec), null, 2) + "\n");
+		} else {
+			for (const r of rows) process.stdout.write([r.id, r.rec.from || "", age(now - r.at), r.rec.question || ""].join("\t") + "\n");
+		}
+	' "$dir" "$json"
+}
+
+# cmd_answer — the asked space answers, on the same record.
+#
+# The ask file is found in this space's `asks/` first (a space that was asked keeps its own copy
+# there), then in any other space's, which is what makes the plain case work: the asker wrote the
+# file, the asked space answers it by id. One record either way — the file is appended to, never
+# copied — and `status: answered` is what takes it off every `--list`. The reply goes back into the
+# asker's Boss tab, resolved from the asker's own record, so the person who asked hears it where
+# they asked it.
+cmd_answer() {
+	local id=${1:-} reply="" file="" self dir s found="" terminal
+	[ "$#" -gt 0 ] && shift
+	reply="$*"
+	[ -n "$id" ] || die 'usage: bin/space answer <id> "<reply>"'
+	[ -n "${reply// /}" ] || die 'usage: bin/space answer <id> "<reply>"'
+	command -v node >/dev/null 2>&1 || die "node is not on PATH"
+	self=$(space_self "$PWD")
+	dir=$(space_asks_dir "$self")
+	if [ -f "$dir/$id.json" ]; then
+		file=$dir/$id.json
+	else
+		for s in $(space_slugs); do
+			[ "$s" = "$self" ] && continue
+			if [ -f "$(space_asks_dir "$s")/$id.json" ]; then
+				file=$(space_asks_dir "$s")/$id.json
+				break
+			fi
+		done
+	fi
+	[ -n "$file" ] || die "no such ask $id in space $self (or in any other space's asks/) — bin/space ask --list"
+	found=
+	node -e '
+		const fs = require("fs");
+		const [file, id, reply] = process.argv.slice(1);
+		let j = {};
+		try { j = JSON.parse(fs.readFileSync(file, "utf8")); } catch { process.exit(1); }
+		const ts = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+		if (!Array.isArray(j.replies)) j.replies = [];
+		j.replies.push({ ts, reply });
+		j.status = "answered";
+		j.answered = ts;
+		fs.writeFileSync(file, JSON.stringify(j, null, 2) + "\n");
+		process.stdout.write(String(j.from || ""));
+	' "$file" "$id" "$reply" >"$file.from" || {
+		rm -f -- "$file.from"
+		die "could not write $file"
+	}
+	found=$(cat "$file.from")
+	rm -f -- "$file.from"
+	[ -n "$found" ] || found=$self
+	if ! terminal=$(space_boss_send "$found" "answer $id: $reply"); then
+		printf '%s: space %s has no live Boss tab — the answer is recorded in %s but not delivered\n' \
+			"$prog" "$found" "$file" >&2
+		return 1
+	fi
+	say "answer $id → $found"
 }
 
 # cmd_policy — `max_open_prs`, read and written in one place.
@@ -886,6 +1155,8 @@ policy) shift; cmd_policy "$@" ;;
 move) shift; cmd_move "$@" ;;
 forget) shift; cmd_forget "$@" ;;
 rules) shift; cmd_rules "$@" ;;
+ask) shift; cmd_ask "$@" ;;
+answer) shift; cmd_answer "$@" ;;
 tab) shift; cmd_tab "$@" ;;
 -h | --help | help) usage ;;
 *) usage ;;
