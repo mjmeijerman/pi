@@ -1,0 +1,23 @@
+{
+  "theme": "vrolijk",
+  "enableSkillCommands": true,
+  "defaultTools": ["+codemode"],
+  "defaultProvider": "deepseek",
+  "defaultModel": "deepseek-flash",
+  "packages": [
+    "https://github.com/ayghri/i-have-adhd",
+    "npm:pi-web-access",
+    "git:https://github.com/michielpapenhove/pi-observational-memory.git",
+    "git:github.com/michielpapenhove/pi-prompt-snippets"
+  ],
+  "hideThinkingBlock": true,
+  "observational-memory": {
+    "compactAtContextTokens": 120000,
+    "tailTokens": 20000,
+    "maxTailTokens": 40000,
+    "models": {
+      "observer": { "provider": "deepseek", "id": "deepseek-flash", "thinking": "medium" },
+      "consolidator": { "provider": "deepseek", "id": "deepseek-flash", "thinking": "high" }
+    }
+  }
+}

@@ -3,6 +3,10 @@ agent/sessions/
 agent/auth.json
 agent/models-store.json
 agent/bin/
+# pi writes this file itself (lastChangelogVersion, whatever a /-command changes),
+# so tracking it left the checkout dirty most mornings and `delegate spawn`
+# refusing it. The tracked default a fresh install copies is settings.default.json.
+agent/settings.json
 agent/dictation/recording.wav
 agent/dictation/venv/
 # The wizard's answers: ~/.pi/state/setup.json; re-running with --reask starts over.
