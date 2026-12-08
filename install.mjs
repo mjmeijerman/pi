@@ -521,9 +521,23 @@ function stepAgent() {
 		wrote = copyDirEntries(extSrc, extDst, picked) || wrote;
 	}
 
-	const configFiles = ['settings.json', 'models.json', 'i-have-adhd.json', 'keybindings.json', 'package.json'];
+	const configFiles = ['models.json', 'i-have-adhd.json', 'keybindings.json', 'package.json'];
 	for (const name of configFiles) {
 		wrote = copyFile(path.join(SOURCE_DIR, 'agent', name), path.join(AGENT_DIR, name)) || wrote;
+	}
+	// settings.json is the live file pi writes, so it is untracked (.gitignore) and
+	// never comes from the source tree: copying it would overwrite the person's
+	// settings, and a fresh clone has no copy to make. What a new install gets is
+	// the tracked default, and only when nothing is there yet.
+	const liveSettings = path.join(AGENT_DIR, 'settings.json');
+	const defaultSettings = path.join(SOURCE_DIR, 'agent', 'settings.default.json');
+	if (!exists(liveSettings)) {
+		if (copyFile(defaultSettings, liveSettings)) {
+			wrote = true;
+			note(`created ${path.join(AGENT_DIR, 'settings.json')} from agent/settings.default.json — it is yours now and stays untracked`);
+		} else {
+			warn('agent/settings.default.json is missing — no settings.json was written; pi starts on its built-in defaults');
+		}
 	}
 	// models.json reads the key with a `!command`, so the same question a person
 	// asks ("will pi authenticate?") can be answered here, in one line, without

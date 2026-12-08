@@ -622,7 +622,11 @@ function piPackages() {
 		note('skipped: pi is not installed yet');
 		return;
 	}
-	const settings = path.join(AGENT_DIR, 'settings.json');
+	// The live file is pi's and untracked; a fresh clone has none until install.mjs
+	// seeds it, so the tracked default is the fallback that still names packages.
+	const settings = [path.join(AGENT_DIR, 'settings.json'), path.join(SOURCE_DIR, 'agent', 'settings.default.json')].find((f) =>
+		fs.existsSync(f),
+	);
 	let packages = [];
 	try {
 		packages = JSON.parse(fs.readFileSync(settings, 'utf8')).packages || [];

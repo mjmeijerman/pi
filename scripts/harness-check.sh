@@ -405,7 +405,10 @@ packages_home() { # where pi installs packages — the agent directory
 }
 
 settings_packages() { # every source named in agent/settings.json, one per line
+	# The live file is pi's and untracked, so a fresh clone only has the tracked
+	# default: fall back to it rather than reporting "nothing locked".
 	local file="$ROOT/agent/settings.json"
+	[ -f "$file" ] || file="$ROOT/agent/settings.default.json"
 	[ -f "$file" ] || return 0
 	if command -v node >/dev/null 2>&1; then
 		node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{let v;try{v=JSON.parse(s)}catch(e){process.exit(1)};if(!v||!Array.isArray(v.packages))return;for(const p of v.packages)console.log(String(p))})' \
@@ -1693,6 +1696,64 @@ check_config_schema() {
 	done < <(node "$schema" --root "$ROOT" 2>/dev/null)
 }
 
+# ------------------------------------------------- settings — live vs tracked --
+# Radar blip 84 (Pi): pi writes agent/settings.json itself — lastChangelogVersion
+# after an update, whatever a `/`-command changes — so a tracked copy left the
+# checkout dirty most mornings and `bin/delegate spawn` refused it (measured:
+# four refusals and five log lines in agent/suggestions.jsonl in one week). The
+# live file is the person's and untracked; agent/settings.default.json is the
+# tracked one, and install.mjs seeds a fresh clone from it. Two things can break
+# that: putting the live file back in the index, and a default that a clone
+# cannot install from, so both are checked here.
+check_settings_live() {
+	local live="agent/settings.json" def="agent/settings.default.json"
+	local defFile="$ROOT/$def"
+	if git -C "$ROOT" ls-files --error-unmatch "$live" >/dev/null 2>&1; then
+		verdict settings-live "$live" 0 \
+			"tracked — pi writes this file, so every update leaves the tree dirty; git rm --cached $live"
+	else
+		verdict settings-live "$live" 1 "untracked — pi owns it, a commit never carries the live state"
+	fi
+	if [ ! -f "$defFile" ]; then
+		verdict settings-live "$def" 0 \
+			"missing — a fresh clone installs no settings and no packages; commit the tracked default"
+		return
+	fi
+	if ! command -v node >/dev/null 2>&1; then
+		record WARN settings-live "$def" "node absent — the default was not parsed (jq is not assumed)"
+		return
+	fi
+	local count
+	count=$(node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{let v;try{v=JSON.parse(s)}catch(e){process.exit(1)};console.log(Array.isArray(v.packages)?v.packages.length:0)})' \
+		<"$defFile" 2>/dev/null)
+	if [ -z "$count" ]; then
+		verdict settings-live "$def" 0 "does not parse as JSON — a fresh install would copy a broken config"
+		return
+	fi
+	if [ "$count" -eq 0 ]; then
+		verdict settings-live "$def" 0 "names no package — a fresh clone installs none (blip 72)"
+	else
+		verdict settings-live "$def" 1 "$count package(s) seeded by a fresh install"
+	fi
+	# The default's shape, through the same validator the live file gets: a clone
+	# that copies it must not land a typo, and nobody reads install output for that.
+	local schema="$ROOT/agent/config/schema.mjs" tmp status where message ok=1
+	[ -f "$schema" ] || schema="$HARNESS_ROOT/agent/config/schema.mjs"
+	[ -f "$schema" ] || return 0
+	tmp=$(mktemp -d 2>/dev/null) || return 0
+	mkdir -p "$tmp/agent"
+	cp "$defFile" "$tmp/agent/settings.json"
+	while IFS=$'\t' read -r status where message; do
+		[ "$status" = FAIL ] || continue
+		ok=0
+		verdict settings-live "$def" 0 "$where $message"
+	done < <(node "$schema" --root "$tmp" 2>/dev/null)
+	rm -rf "$tmp"
+	if [ "$ok" = 1 ]; then
+		verdict settings-live "$def" 1 "shape ok (agent/config/schema.mjs, blip 102)"
+	fi
+}
+
 # ----------------------------------------------------------- sandbox marker --
 # A sandbox nobody can see becomes a sandbox nobody checks: once `install.sh`
 # wraps `pi`, the contained session and the one launched with PI_BARE=1 look
@@ -2075,6 +2136,9 @@ check_skills_lock
 # Same cost and the same argument: three git rev-parse calls in the installed tree,
 # so a package list edited without a regenerated lock fails at commit time.
 check_packages_lock
+# One git ls-files and one parse: the live settings file must stay out of the index,
+# and a commit that re-adds it is exactly when someone is looking.
+check_settings_live
 # Reading a handful of small docs costs milliseconds, and a sentence that names
 # the wrong transport is exactly the rot that survives review: this runs in
 # --quick so the commit hook says so, not a reader three months later.
