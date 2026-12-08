@@ -157,7 +157,9 @@ Non-negotiable, enforced by `merge-guard.ts`:
 2. Conventional commit, subject ≤ 72 chars, body explains *why*.
 3. Push the branch, open a PR against `main` with What / Why / How / Testing, and the
    three lines the body gates read: `Mission:`, `Review tier:`, and `Test change:` when a
-   test moved beside its source (`specs/areas/pr-gates.md`).
+   test moved beside its source (`specs/areas/pr-gates.md`). The title comes from the report's
+   `Title:` line, else the branch's first commit — the whole change, never the last commit's
+   subject, which is only ever one step of it.
 4. Merging is the user's decision. Say yes out loud, then `/mergeguard allow` and run the
    single merge command. A green CI run is not permission.
 5. One branch = one logical change. If the PR needs a "stacked" explanation, split the work

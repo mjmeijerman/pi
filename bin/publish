@@ -172,6 +172,73 @@ note() { printf '%s: %s\n' "$prog" "$*" >&2; }
 # So the head is read back, in both places a publish can end: after the push, and on the guard's
 # answers — an "already open" or "already merged" publish pushed nothing, so what it prints as the
 # result must not read as one.
+# pr_title <report> <cwd> <branch> <main> <slug> — what the pull request is called and where the
+# name came from (the source is a note on stderr; the title is the one line on stdout).
+#
+# The title used to be the branch's LAST commit, so a worker that landed `feat(notify): …`, then
+# `test(notify): …`, then `fix(notify): …` opened a pull request called `fix(notify): …`, and the
+# squash merge carried that subject onto main: the history said the change was a fix of something it
+# had introduced. A re-publish never touched the title at all (`gh pr edit --body-file` only), so a
+# pull request kept whichever commit happened to be last when it was first opened.
+#
+# The report is the pull request's body and the only place that describes the whole change, so its
+# `Title:` line is the first source; the branch's first commit is the second (the headline change),
+# the last commit the third (the old behaviour, as the fallback it always should have been), and the
+# slug the fourth. A `Title:` that still holds a `<fill in: …>` placeholder, or that is shorter than
+# 12 characters, is not a title and is refused as a source rather than published as one. Whatever the
+# source, the result is one line of at most 200 characters cut on a word: a title with a newline is a
+# `gh` refusal waiting to happen, and a word cut in half reads as a typo in the merge commit.
+pr_title() {
+	local report=$1 cwd=$2 branch=$3 main=$4 slug=$5 raw title="" src="" range
+	raw=$(grep -m1 -iE '^[[:space:]]*[*_]*[[:space:]]*title[*_]*:[[:space:]]*[*_]*' "$report" 2>/dev/null || true)
+	if [ -n "$raw" ]; then
+		# The label is decoration like the tier's: `**Title:**`, `` `Title:` ``; the trailing
+		# backticks and emphasis of a wrapped value go too, the words between them stay.
+		raw=$(printf '%s' "$raw" |
+			sed -e 's/^[[:space:]]*[*_]*[[:space:]]*[Tt][Ii][Tt][Ll][Ee][*_]*:[[:space:]]*[[:space:]*_`]*//' -e 's/[[:space:]*_`]*$//')
+		if ! printf '%s' "$raw" | grep -qiE '<[[:space:]]*(fill|insert|your|add|paste|todo|tbd)' &&
+			[ "${#raw}" -ge 12 ]; then
+			title=$raw
+			src="the report's Title: line"
+		fi
+	fi
+	if [ -z "$title" ]; then
+		# The first commit is the headline change; origin/<main> is what a worker branches from, and
+		# a repo with no origin falls back to the local main branch rather than to no answer.
+		for range in "origin/$main..$branch" "$main..$branch"; do
+			raw=$(git -C "$cwd" log --reverse --format=%s "$range" 2>/dev/null | head -n 1 || true)
+			if [ -n "$raw" ]; then
+				break
+			fi
+		done
+		if [ -n "$raw" ]; then
+			title=$raw
+			src="the first commit on $branch"
+		fi
+	fi
+	if [ -z "$title" ]; then
+		title=$(git -C "$cwd" log -1 --format=%s "$branch" 2>/dev/null || true)
+		if [ -n "$title" ]; then
+			src="the last commit on $branch"
+		fi
+	fi
+	if [ -z "$title" ]; then
+		title="Worker $slug"
+		src="the slug"
+	fi
+	title=$(printf '%s' "$title" | tr '\n\t\r' '   ' | tr -s ' ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+	if [ "${#title}" -gt 200 ]; then
+		title=$(printf '%s' "$title" | cut -c1-200)
+		case $title in
+		*' ') ;;
+		*) title=${title% *} ;; # the 200th character was inside a word: drop it
+		esac
+		title=$(printf '%s' "$title" | sed -e 's/[[:space:]]*$//')
+	fi
+	note "title: $title (from $src)"
+	printf '%s\n' "$title"
+}
+
 local_head() { # <cwd> <branch> — the sha the branch is at here, empty when git cannot say
 	git -C "$1" rev-parse --verify --quiet "refs/heads/$2" 2>/dev/null || true
 }
@@ -471,7 +538,8 @@ stopped_unpushed() {
 
 usage() {
 	printf 'usage: %s <slug> [--cwd DIR] [--space SLUG] [--body-out FILE]\n' "$prog"
-	printf '  --body-out FILE: write the body this publish would send and stop — no body gate, no push. bin/preflight gates that file.\n' 
+	printf '  --body-out FILE: write the body this publish would send and stop — no body gate, no push. bin/preflight gates that file.\n'
+	printf "  title: the report's Title: line, else the branch's first commit — printed as a note, so --body-out shows it without calling gh.\n"
 	printf '  body gate: make pr-check BODY=<report body> [BRANCH=<worker branch>] — BRANCH is passed only when a dry run shows the recipe expands it, because a gate that diffs a named branch cannot verify a checkout sitting on main otherwise.\n'
 	printf '  duplicate guard: gh pr list --state all for the branch before anything is pushed — an open PR gets the push and its body refreshed from the report, an already-merged one stops the publish, closed is named.\n'
 }
@@ -788,6 +856,11 @@ Low) ;; # Low is docs, comments, formatting: a reviewer skims it and the sentenc
 	;;
 esac
 
+# The title is read here, beside the body and for the same reason: it is the whole change, which
+# only the report can say, and it is read before either destination below so the new-PR path and the
+# open-PR refresh name the pull request the same way.
+title=$(pr_title "$report" "$cwd" "$branch" "$main" "$slug")
+
 body=$(mktemp "${TMPDIR:-/tmp}/publish-body.XXXXXX")
 trap 'rm -f "$body"' EXIT
 {
@@ -1020,7 +1093,7 @@ fi
 # the description untouched. What is printed says what happened, and the last line is the verdict.
 if [ -n "$open_pr" ]; then
 	verify_pr "$cwd" "$open_pr" "$pushed"
-	if ! out=$(cd "$cwd" && gh pr edit "$open_pr" --body-file "$body" 2>&1); then
+	if ! out=$(cd "$cwd" && gh pr edit "$open_pr" --title "$title" --body-file "$body" 2>&1); then
 		printf '%s\n' "$out" >&2
 		die "the branch reached origin/$branch but #$open_pr's description could not be refreshed (gh pr edit failed), so the pull request does not carry this report yet"
 	fi
@@ -1034,8 +1107,6 @@ if [ -n "$open_pr" ]; then
 	exit 0
 fi
 
-title=$(git -C "$cwd" log -1 --format=%s "$branch" 2>/dev/null || true)
-[ -n "$title" ] || title="Worker $slug"
 note "opening a pull request against $main"
 out=$(cd "$cwd" && gh pr create --base "$main" --head "$branch" --title "$title" --body-file "$body" 2>&1) || {
 	# gh refusing with `No commits between <main> and <branch>` is not a failure to report: it is

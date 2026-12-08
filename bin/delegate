@@ -2307,7 +2307,7 @@ measure_prose() {
 	printf '%s\n' "${1:-}" | grep -Ei 'before[[:space:]]*[-/][[:space:]]*(and[[:space:]]+)?after|before[[:space:]]+and[[:space:]]+after|matrix' || true
 }
 
-# write_report_skeleton <report> <slug> — the five lines every report carries, unfilled.
+# write_report_skeleton <report> <slug> — the lines every report carries, unfilled.
 # An unfilled skeleton is refused as a placeholder at close and read as "still working" everywhere
 # else, so it cannot publish, cannot be mistaken for a finished worker, and a restart can start
 # from the same blank page without inventing a sixth shape.
@@ -2325,6 +2325,8 @@ write_report_skeleton() {
 # Report — $slug
 
 Mission: <fill in: who is better off and what shows it, in one line>
+
+Title: <fill in: what the whole pull request changes, one line>
 
 Review tier: <fill in: High|Medium|Low>
 
