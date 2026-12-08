@@ -315,6 +315,11 @@ describe("isBoss", () => {
 	test("PI_SELF_LEARN only counts as its \"1\" flag", () => {
 		assert.equal(isBoss({ PI_SELF_LEARN: "0" }), true);
 	});
+
+	test("a marker that is not a string is no marker", () => {
+		const env = { AGENT_SLUG: 42, PI_WORKER_PORT: null } as unknown as NodeJS.ProcessEnv;
+		assert.equal(isBoss(env), true);
+	});
 });
 
 describe("the mounted extension in a worker environment", () => {
