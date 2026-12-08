@@ -26,5 +26,7 @@ kubeconfig
 vault.yml
 application_default_credentials.json
 
-# observational memory (conversation-derived, per project)
+# agent artefacts — conversation memory and worker worktrees, in every project.
+# Local to the machine, never content of a repo: one entry each, no duplicates.
 .memory/
+.worktrees/
