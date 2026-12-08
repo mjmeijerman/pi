@@ -1,0 +1,460 @@
+#!/usr/bin/env node
+/**
+ * preview-check — click the change before you land it.
+ *
+ *   bin/preview-check <url> [--steps <file.json>] [--shot <out.png>] [--timeout <s>]
+ *                    [--allow-host <host>]... [--allow-console-errors] [--json] [--help]
+ *
+ * Why it exists: `bin/preflight` runs tests, not the product. A suite can be green on a page that
+ * does not render, and nothing in this harness ever looked at a rendered page — so "the tests pass"
+ * was the whole of a UI claim. This opens the page in chromium, does what a person would do to it,
+ * and prints one summary line a worker can paste under `## Evidence`.
+ *
+ * A harness tool, used by every space, so it is one implementation in `bin/` and not a file per
+ * project. Playwright is resolved, never added to a manifest: a checkout with no manifest still
+ * runs it, and a machine with no playwright gets exit 3 rather than a green run that never looked.
+ *
+ * Exit codes, one summary line on stdout for each:
+ *   0  every step passed (no `console.error`, no uncaught page exception)
+ *   1  a step failed, or the page logged an error (unless --allow-console-errors)
+ *   2  usage or guard: bad argument, unknown step, a host that is not local
+ *   3  the tool could not run: playwright missing, browser missing, page unreachable
+ *
+ * The URL guard runs before the browser is launched on purpose: a harness tool may never point
+ * chromium at a third party by accident, and a refusal that had already started a browser could
+ * not say that. For the same reason every step is validated before launch, so `step 3: unknown
+ * step` costs nothing and fetches nothing.
+ *
+ * Localhost is `localhost`, `127.0.0.1`, `[::1]` and `--allow-host <host>`; anything else is exit 2
+ * with the reason, and the reason names the flag that would allow it.
+ */
+'use strict'
+
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
+const INSTALL_HINT = 'install: npm i -g playwright && npx playwright install chromium'
+const STEP_KEYS = new Set(['goto', 'click', 'fill', 'press', 'wait', 'expect', 'expectGone', 'shot'])
+
+const HELP = `preview-check — click the change before you land it.
+
+  bin/preview-check <url> [--steps <file.json>] [--shot <out.png>] [--timeout <s>]
+                   [--allow-host <host>]... [--allow-console-errors] [--json]
+
+  <url>               http(s) page to check; the host must be local (see --allow-host)
+  --steps <file.json> a JSON array of steps, run in order, each exactly one of
+                        {"goto":"/path"}            navigate, relative to the given origin
+                        {"click":"<selector>"}      click it, fail if it never appears
+                        {"fill":["<sel>","<text>"]} fill an input
+                        {"press":"<key>"}           press a key on the focused element
+                        {"wait":"<selector>"}       wait for it to be visible (<= --timeout)
+                        {"expect":"<text>"}         text visible on the page
+                        {"expectGone":"<text>"}     text no longer visible
+                        {"shot":"<file>.png"}       screenshot here
+                      without --steps the page is loaded, its main document must be 2xx,
+                      and one screenshot is taken
+  --shot <out.png>    where the final screenshot goes (default /tmp/preview-<pid>.png)
+  --timeout <s>       per-step timeout in seconds (default 20)
+  --allow-host <host> allow one more host besides localhost/127.0.0.1/[::1] (repeatable)
+  --allow-console-errors  a console.error or uncaught page exception does not fail the run
+  --json              print the summary as one JSON object instead of one line
+  --help              this text
+
+Exit codes: 0 pass, 1 a step failed, 2 usage or guard, 3 the tool could not run.
+
+Worked example — a save button that rewrites the page:
+
+  cat > /tmp/save.json <<'JSON'
+  [{"goto":"/"},{"click":"#save"},{"expect":"Saved"},{"shot":"/tmp/saved.png"}]
+  JSON
+  bin/preview-check http://127.0.0.1:3000 --steps /tmp/save.json
+  # ok preview-check: 4/4 steps, 1 screenshot, 0 console errors, 1.9s — http://127.0.0.1:3000
+`
+
+class Refusal extends Error {
+	constructor(code, message) {
+		super(message)
+		this.code = code
+	}
+}
+
+function parseArgs(argv) {
+	const opts = {
+		url: '',
+		steps: '',
+		shot: '',
+		timeout: 20,
+		allowHosts: [],
+		allowConsoleErrors: false,
+		json: false,
+		help: false,
+	}
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i]
+		const need = () => {
+			if (i + 1 >= argv.length) throw new Refusal(2, `--${arg.replace(/^--/, '')} needs a value`)
+			return argv[++i]
+		}
+		switch (arg) {
+			case '--help':
+			case '-h':
+				opts.help = true
+				return opts
+			case '--steps':
+				opts.steps = need()
+				break
+			case '--shot':
+				opts.shot = need()
+				break
+			case '--timeout': {
+				const raw = need()
+				const n = Number(raw)
+				if (!Number.isFinite(n) || n <= 0) throw new Refusal(2, `--timeout needs a positive number of seconds, got "${raw}"`)
+				opts.timeout = n
+				break
+			}
+			case '--allow-host':
+				opts.allowHosts.push(need())
+				break
+			case '--allow-console-errors':
+				opts.allowConsoleErrors = true
+				break
+			case '--json':
+				opts.json = true
+				break
+			default:
+				if (arg.startsWith('-')) throw new Refusal(2, `unknown option "${arg}" — see --help`)
+				if (opts.url) throw new Refusal(2, `only one url, got "${opts.url}" and "${arg}"`)
+				opts.url = arg
+		}
+	}
+	return opts
+}
+
+/** The URL guard: it runs before anything is launched, and it names the flag that would allow it. */
+function guardUrl(raw, allowHosts) {
+	let url
+	try {
+		url = new URL(raw)
+	} catch {
+		throw new Refusal(2, `not a url: "${raw}" — try http://localhost:3000`)
+	}
+	if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+		throw new Refusal(2, `refusing ${url.protocol} — only http:// and https:// are checked`)
+	}
+	const allowed = new Set([...LOCAL_HOSTS, ...allowHosts.map(h => h.toLowerCase())])
+	if (!allowed.has(url.hostname.toLowerCase())) {
+		throw new Refusal(
+			2,
+			`refusing host "${url.hostname}": only localhost, 127.0.0.1 and [::1] are checked, ` +
+				`and nothing was fetched — pass --allow-host ${url.hostname} if that host is yours`,
+		)
+	}
+	return url
+}
+
+/** Every step is checked before the browser starts, so a typo costs no chromium and no request. */
+function loadSteps(file) {
+	let raw
+	try {
+		raw = fs.readFileSync(file, 'utf8')
+	} catch (err) {
+		throw new Refusal(2, `cannot read --steps ${file}: ${err.code || err.message}`)
+	}
+	let steps
+	try {
+		steps = JSON.parse(raw)
+	} catch (err) {
+		throw new Refusal(2, `--steps ${file} is not JSON: ${err.message}`)
+	}
+	if (!Array.isArray(steps)) throw new Refusal(2, `--steps ${file} must be a JSON array of steps`)
+	if (steps.length === 0) throw new Refusal(2, `--steps ${file} is an empty array — nothing would be checked`)
+	steps.forEach((step, i) => validateStep(step, i + 1))
+	return steps
+}
+
+function validateStep(step, n) {
+	if (!step || typeof step !== 'object' || Array.isArray(step)) {
+		throw new Refusal(2, `step ${n}: expected an object like {"click":"#save"}`)
+	}
+	const keys = Object.keys(step)
+	if (keys.length !== 1) {
+		throw new Refusal(2, `step ${n}: one action per step, got ${keys.length} (${keys.join(', ') || 'none'})`)
+	}
+	const key = keys[0]
+	if (!STEP_KEYS.has(key)) throw new Refusal(2, `step ${n}: unknown step "${key}"`)
+	const value = step[key]
+	const wantString = () => {
+		if (typeof value !== 'string' || value === '') throw new Refusal(2, `step ${n} ${key}: expected a non-empty string`)
+		return value
+	}
+	if (key === 'fill') {
+		if (!Array.isArray(value) || value.length !== 2 || value.some(v => typeof v !== 'string')) {
+			throw new Refusal(2, `step ${n} fill: expected ["<selector>","<text>"]`)
+		}
+		if (value[0] === '') throw new Refusal(2, `step ${n} fill: the selector is empty`)
+		return
+	}
+	wantString()
+}
+
+function resolvePlaywright() {
+	const candidates = ['playwright', 'playwright-core']
+	const home = process.env.HOME || os.homedir()
+	if (home) {
+		candidates.push(path.join(home, 'node_modules', 'playwright'))
+		candidates.push(path.join(home, 'node_modules', 'playwright-core'))
+	}
+	for (const candidate of candidates) {
+		try {
+			return require(candidate)
+		} catch {
+			/* next candidate */
+		}
+	}
+	return null
+}
+
+function fmt(ms) {
+	return `${(ms / 1000).toFixed(1)}s`
+}
+
+function emit(opts, payload) {
+	if (opts.json) {
+		process.stdout.write(JSON.stringify(payload) + '\n')
+		return
+	}
+	process.stdout.write(payload.line + '\n')
+}
+
+function fail(opts, code, message, extra = {}) {
+	const payload = {
+		ok: false,
+		failed: extra.failed ?? null,
+		steps: extra.steps ?? [],
+		screenshots: extra.screenshots ?? [],
+		exit: code,
+		error: message,
+		line: `preview-check: ${message}`,
+	}
+	emit(opts, payload)
+	// A throw rather than process.exit: the browser is closed by the finally in main(), and a
+	// refused run leaves no chromium behind (the suite asserts exactly that for the host guard).
+	const stop = new Error(message)
+	stop.handled = true
+	stop.exitCode = code
+	throw stop
+}
+
+async function main() {
+	let opts
+	try {
+		opts = parseArgs(process.argv.slice(2))
+	} catch (err) {
+		fail({ json: process.argv.includes('--json') }, err.code || 2, err.message)
+	}
+	if (opts.help) {
+		process.stdout.write(HELP)
+		process.exit(0)
+	}
+	if (!opts.url) fail(opts, 2, 'no url given — try: bin/preview-check http://localhost:3000')
+
+	let url
+	let steps
+	try {
+		url = guardUrl(opts.url, opts.allowHosts)
+		steps = opts.steps ? loadSteps(opts.steps) : []
+	} catch (err) {
+		fail(opts, err.code || 2, err.message)
+	}
+
+	const playwright = resolvePlaywright()
+	if (!playwright) {
+		fail(opts, 3, `playwright is not installed — ${INSTALL_HINT}`)
+	}
+
+	const shotDefault = opts.shot || path.join(os.tmpdir(), `preview-${process.pid}.png`)
+	const startedAt = Date.now()
+	const shots = []
+	const consoleErrors = []
+	const stepResults = []
+	let failedStep = null
+	let browser
+	let page
+
+	const timeoutMs = Math.round(opts.timeout * 1000)
+
+	const takeShot = async (file) => {
+		try {
+			await page.screenshot({ path: file, fullPage: true })
+			if (!shots.includes(file)) shots.push(file)
+			return true
+		} catch {
+			return false
+		}
+	}
+
+	try {
+		browser = await playwright.chromium.launch()
+	} catch (err) {
+		fail(opts, 3, `chromium would not start (${String(err.message).split('\n')[0]}) — run: npx playwright install chromium`)
+	}
+
+	try {
+		const context = await browser.newContext()
+		page = await context.newPage()
+		page.on('console', (msg) => {
+			if (msg.type() === 'error') consoleErrors.push(`console.error: ${msg.text()}`)
+		})
+		page.on('pageerror', (err) => consoleErrors.push(`uncaught exception: ${err.message}`))
+
+		if (steps.length === 0) {
+			let response
+			try {
+				response = await page.goto(url.href, { waitUntil: 'load', timeout: timeoutMs })
+			} catch (err) {
+				await takeShot(shotDefault)
+				fail(opts, 3, `could not load ${url.href} (${String(err.message).split('\n')[0]})`, { screenshots: shots })
+			}
+			const status = response ? response.status() : 0
+			if (status < 200 || status > 299) {
+				await takeShot(shotDefault)
+				fail(opts, 1, `step 1 goto ${url.href}: main document is ${status || 'no response'} — expected 2xx`, {
+					failed: 1,
+					screenshots: shots,
+				})
+			}
+			await takeShot(shotDefault)
+		} else {
+			for (let i = 0; i < steps.length; i++) {
+				const n = i + 1
+				const [key, value] = Object.entries(steps[i])[0]
+				const target = key === 'fill' ? value[0] : value
+				let detail = ''
+				try {
+					switch (key) {
+						case 'goto': {
+							const href = new URL(value, url.origin).href
+							const response = await page.goto(href, { waitUntil: 'load', timeout: timeoutMs })
+							const status = response ? response.status() : 0
+							if (status < 200 || status > 299) {
+								detail = `main document is ${status || 'no response'} — expected 2xx`
+								throw new Error(detail)
+							}
+							break
+						}
+						case 'click':
+							await page.locator(value).first().click({ timeout: timeoutMs })
+							break
+						case 'fill':
+							await page.locator(value[0]).first().fill(value[1], { timeout: timeoutMs })
+							break
+						case 'press':
+							await page.keyboard.press(value)
+							break
+						case 'wait':
+							await page.locator(value).first().waitFor({ state: 'visible', timeout: timeoutMs })
+							break
+						case 'expect': {
+							try {
+								await page.getByText(value, { exact: false }).first().waitFor({ state: 'visible', timeout: timeoutMs })
+							} catch {
+								detail = `text "${value}" never became visible`
+								throw new Error(detail)
+							}
+							break
+						}
+						case 'expectGone': {
+							try {
+								await page.getByText(value, { exact: false }).first().waitFor({ state: 'hidden', timeout: timeoutMs })
+							} catch {
+								detail = `text "${value}" is still visible`
+								throw new Error(detail)
+							}
+							break
+						}
+						case 'shot': {
+							const file = path.isAbsolute(value) ? value : path.resolve(process.cwd(), value)
+							await takeShot(file)
+							break
+						}
+					}
+					stepResults.push({ step: n, action: key, target, ok: true })
+				} catch (err) {
+					if (!detail) detail = describe(err, timeoutMs, key)
+					stepResults.push({ step: n, action: key, target, ok: false, error: detail })
+					failedStep = n
+					const failShot = path.join(os.tmpdir(), `preview-fail-${process.pid}-step${n}.png`)
+					const shot = (await takeShot(failShot)) ? ` — screenshot ${failShot}` : ''
+					fail(opts, 1, `step ${n} ${key} ${target}: ${detail}${shot}`, {
+						failed: n,
+						steps: stepResults,
+						screenshots: shots.length ? shots : [],
+					})
+				}
+			}
+			if (shots.length === 0) await takeShot(shotDefault)
+		}
+
+		if (consoleErrors.length > 0 && !opts.allowConsoleErrors) {
+			const first = consoleErrors.slice(0, 3).join(' | ')
+			const failShot = path.join(os.tmpdir(), `preview-fail-${process.pid}-console.png`)
+			const shot = (await takeShot(failShot)) ? ` — screenshot ${failShot}` : ''
+			fail(opts, 1, `page logged ${consoleErrors.length} error(s): ${first}${shot}`, {
+				failed: stepResults.length + 1,
+				steps: stepResults,
+				screenshots: shots,
+			})
+		}
+
+		const elapsed = Date.now() - startedAt
+		const count = steps.length === 0 ? 1 : steps.length
+		const shotWord = shots.length === 1 ? 'screenshot' : 'screenshots'
+		emit(opts, {
+			ok: true,
+			failed: null,
+			steps: stepResults,
+			screenshots: shots,
+			consoleErrors: consoleErrors.slice(0, 3),
+			ok_count: count,
+			elapsed,
+			url: url.href,
+			line:
+				`ok preview-check: ${count}/${count} steps, ${shots.length} ${shotWord}, ` +
+				`${consoleErrors.length} console errors, ${fmt(elapsed)} — ${url.href}` +
+				(shots.length ? ` (${shots[0]})` : ''),
+		})
+		process.exitCode = 0
+	} finally {
+		if (browser) await browser.close().catch(() => {})
+	}
+}
+
+function describe(err, timeoutMs, key) {
+	const raw = String(err.message || err)
+	if (/Timeout \d+ms exceeded/i.test(raw) || /timeout/i.test(raw)) {
+		const where = key === 'expect' || key === 'expectGone' ? 'text not found on the page' : 'element not found'
+		return `timeout ${timeoutMs / 1000}s — ${where}`
+	}
+	return raw.split('\n')[0]
+}
+
+main().catch((err) => {
+	if (err && err.handled) {
+		process.exitCode = err.exitCode
+		return
+	}
+	const message = `preview-check crashed: ${String(err.message || err).split('\n')[0]}`
+	emit({ json: process.argv.includes('--json') }, {
+		ok: false,
+		failed: null,
+		steps: [],
+		screenshots: [],
+		exit: 3,
+		error: message,
+		line: message,
+	})
+	process.exitCode = 3
+})
