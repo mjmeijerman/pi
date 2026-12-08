@@ -7,6 +7,14 @@
 #   bin/notify --dry-run <title> [body]   print the JSON payload, send nothing
 #   bin/notify <title> [body]        post
 #
+# Only a Boss posts: the channel is for the person watching spaces, not for the inside of one. When
+# any worker or learner marker is in the environment (`AGENT_SLUG`, `PI_WORKER_PORT`,
+# `PI_WORKER_PORTS`, `PI_SELF_LEARN=1`, `PI_SELF_LEARN_SLUG`, `PI_DELEGATE_SLUG`) this logs
+# `skipped: not a boss (<the marker>)` and exits 0 — a worker's news goes to its Boss through the
+# `notify-boss` verb, and a worker that somehow calls this must neither post nor fail. `--force`
+# overrides it, for a person proving a webhook from a worker's shell; `--set` is never gated
+# (setting the URL is not posting).
+#
 # Why it exists: `agent/extensions/desktop-notify.ts` already puts "π is klaar" on the desktop of
 # the machine you are sitting at, which is the one you are looking at when you are not waiting for
 # it. A harness that runs several spaces at once needs a channel that reaches a phone, and Discord's
@@ -36,6 +44,30 @@ NOTIFY_WEBHOOK_FILE=$SPACE_STATE/notify.webhook
 TITLE_MAX=80
 CONTENT_MAX=1900
 REDACT='s#https://discord(app)?\.com/api/webhooks/[^ "]*#<webhook-redacted>#g'
+
+# not_a_boss — the first marker that says this shell is a worker or a learner, or nothing.
+not_a_boss() {
+	local key value
+	for key in AGENT_SLUG PI_WORKER_PORT PI_WORKER_PORTS PI_SELF_LEARN PI_SELF_LEARN_SLUG PI_DELEGATE_SLUG; do
+		value=${!key:-}
+		[ -n "$value" ] || continue
+		if [ "$key" = PI_SELF_LEARN ] && [ "$value" != 1 ]; then continue; fi
+		printf '%s' "$key"
+		return 0
+	done
+	return 0
+}
+
+# boss_gate <title> — 0 when this may post, 1 when it is a worker and has said so.
+boss_gate() {
+	local marker
+	[ "${PI_NOTIFY_FORCE:-0}" = 1 ] && return 0
+	marker=$(not_a_boss)
+	[ -z "$marker" ] && return 0
+	warn "skipped: not a boss ($marker)"
+	log_line skipped "${1:-}" "not-a-boss-$marker"
+	return 1
+}
 
 say() { printf '%s\n' "$*"; }
 warn() { printf '%s\n' "$*" >&2; }
@@ -200,19 +232,29 @@ usage() {
 	sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed -e 's/^# \{0,1\}//'
 }
 
+if [ "${1:-}" = --force ]; then
+	PI_NOTIFY_FORCE=1
+	export PI_NOTIFY_FORCE
+	shift
+fi
+
 case ${1:-} in
 '' | -h | --help)
 	usage
 	exit 0
 	;;
 --set) set_webhook ;;
---test) send "π: testbericht — de webhook werkt" && exit 0 ;;
+--test)
+	boss_gate "π: testbericht — de webhook werkt" || exit 0
+	send "π: testbericht — de webhook werkt" && exit 0
+	;;
 --dry-run)
 	shift
 	[ "$#" -ge 1 ] || {
 		warn "notify: --dry-run needs a title"
 		exit 2
 	}
+	boss_gate "$1" || exit 0
 	payload "$1" "${2:-}"
 	log_line skipped "$1" "dry-run"
 	;;
@@ -220,5 +262,8 @@ case ${1:-} in
 	warn "notify: unknown option $1"
 	exit 2
 	;;
-*) send "$1" "${2:-}" ;;
+*)
+	boss_gate "$1" || exit 0
+	send "$1" "${2:-}"
+	;;
 esac

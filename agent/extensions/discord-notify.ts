@@ -130,9 +130,8 @@ export function settledBody(
 	if (event?.aborted) return null;
 	const env = options.env ?? process.env;
 	const cwd = options.cwd ?? process.cwd();
+	// No worker slug here: this body is only built by a Boss, and a Boss never carries one.
 	const parts = [spaceName(cwd, env), basename(cwd) || cwd];
-	const slug = env.PI_SELF_LEARN_SLUG || env.PI_DELEGATE_SLUG;
-	if (typeof slug === "string" && slug) parts.push(slug);
 	const line = lastMessageLine(event);
 	if (line) parts.push(line);
 	return { title: "π klaar", body: parts.join(" · ") };
@@ -149,22 +148,57 @@ export function promptBody(
 	return { title: "π wacht op input", body: [spaceName(cwd, env), cwd, kind].join(" · ") };
 }
 
+/** Every marker a delegate worker, a learner or a worker tab carries. */
+const NOT_A_BOSS_KEYS = [
+	"AGENT_SLUG",
+	"PI_WORKER_PORT",
+	"PI_WORKER_PORTS",
+	"PI_SELF_LEARN",
+	"PI_SELF_LEARN_SLUG",
+	"PI_DELEGATE_SLUG",
+] as const;
+
+/** The marker that decided this process is not a Boss, or "" when it is one. */
+export function notABossMarker(env: NodeJS.ProcessEnv = process.env): string {
+	for (const key of NOT_A_BOSS_KEYS) {
+		const value = env[key];
+		if (typeof value !== "string" || !value) continue;
+		// `PI_SELF_LEARN` is a flag, so only its "1" counts.
+		if (key === "PI_SELF_LEARN" && value !== "1") continue;
+		return key;
+	}
+	return "";
+}
+
+/**
+ * True when this process is a Boss: the only pi that may speak to the channel. A worker's news reaches
+ * its Boss (`notify-boss`) and stops there; otherwise one space running three workers posts four
+ * messages about one thing.
+ */
+export function isBoss(env: NodeJS.ProcessEnv = process.env): boolean {
+	return notABossMarker(env) === "";
+}
+
 /**
  * The `agent_settled` hook body, with its dependencies injected so a test drives it without a
  * child process and without a clock (`self-learn.ts` does the same).
  */
 export function settledHook(deps: { notifier: Notifier; cwd?: string; env?: NodeJS.ProcessEnv }) {
 	return async (event: any) => {
+		if (!isBoss(deps.env ?? process.env)) return null;
 		const message = settledBody(event, { cwd: deps.cwd, env: deps.env });
 		if (message) deps.notifier.post(message.title, message.body);
+		return null;
 	};
 }
 
 /** The `ui_prompt_start` hook body, the same way. */
 export function promptHook(deps: { notifier: Notifier; cwd?: string; env?: NodeJS.ProcessEnv }) {
 	return async (event: any) => {
+		if (!isBoss(deps.env ?? process.env)) return null;
 		const message = promptBody(event, { cwd: deps.cwd, env: deps.env });
 		deps.notifier.post(message.title, message.body);
+		return null;
 	};
 }
 

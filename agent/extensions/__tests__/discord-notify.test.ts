@@ -12,7 +12,9 @@ import discordNotify, {
 	createNotifier,
 	defaultRun,
 	harnessRoot,
+	isBoss,
 	lastMessageLine,
+	notABossMarker,
 	notifyScript,
 	promptBody,
 	promptHook,
@@ -48,21 +50,21 @@ function harness(startAt = 1_000_000) {
 }
 
 describe("settledBody", () => {
-	test("names the space, the folder, the worker and the last line", () => {
+	test("names the space, the folder and the last line, and no worker slug", () => {
 		const message = settledBody(
 			{ aborted: false, lastAssistantMessage: { text: "Done.\nMore detail below." } },
 			{ cwd: "/home/mark/.pi", env: { PI_SPACE: "harness", PI_DELEGATE_SLUG: "notify" } },
 		);
 		assert.deepEqual(message, {
 			title: "π klaar",
-			body: "harness · .pi · notify · Done.",
+			body: "harness · .pi · Done.",
 		});
 	});
 
-	test("a learner slug is a worker slug too", () => {
+	test("a Boss body carries no worker slug: a Boss never has one", () => {
 		assert.equal(
-			settledBody({}, { cwd: "/x/y", env: { PI_SELF_LEARN_SLUG: "learn-1" } })?.body,
-			"y · y · learn-1",
+			settledBody({}, { cwd: "/x/y", env: { PI_SELF_LEARN_SLUG: "learn-1", PI_DELEGATE_SLUG: "w" } })?.body,
+			"y · y",
 		);
 	});
 
@@ -247,19 +249,101 @@ describe("defaultRun", () => {
 });
 
 describe("the default extension", () => {
+	// The hooks read `process.env` when no env is injected, and this test process may itself be a
+	// worker's shell — so the Boss markers are cleared for the length of the case.
+	const MARKERS = ["AGENT_SLUG", "PI_WORKER_PORT", "PI_WORKER_PORTS", "PI_SELF_LEARN", "PI_SELF_LEARN_SLUG", "PI_DELEGATE_SLUG"];
+
+	async function asBoss(body: () => Promise<void>): Promise<void> {
+		const saved = MARKERS.map((key) => [key, process.env[key]] as const);
+		for (const key of MARKERS) delete process.env[key];
+		try {
+			await body();
+		} finally {
+			for (const [key, value] of saved) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		}
+	}
+
 	test("registers both moments and posts through the notifier it was given", async () => {
 		const clock = harness();
 		const fake = createFakePi();
 		discordNotify(fake.pi, clock.notifier);
+		await asBoss(async () => {
 		assert.deepEqual([...fake.handlers.keys()], ["agent_settled", "ui_prompt_start"]);
 
-		await fake.emit("agent_settled", { aborted: false, lastAssistantMessage: { text: "Done." } });
-		assert.deepEqual(clock.calls[0]?.args, ["π klaar", `${process.cwd().split(/[\\/]/).pop()} · ${process.cwd().split(/[\\/]/).pop()} · Done.`]);
+			await fake.emit("agent_settled", { aborted: false, lastAssistantMessage: { text: "Done." } });
+			assert.deepEqual(clock.calls[0]?.args, [
+				"π klaar",
+				`${process.cwd().split(/[\\/]/).pop()} · ${process.cwd().split(/[\\/]/).pop()} · Done.`,
+			]);
 
+			clock.advance(3_000);
+			await fake.emit("ui_prompt_start", { kind: "confirm" });
+			assert.equal(clock.calls[1]?.args[0], "π wacht op input");
+			assert.match(clock.calls[1]?.args[1] ?? "", /confirm$/);
+		});
+	});
+});
+
+describe("isBoss", () => {
+	test("a clean environment, with no markers at all, is a Boss", () => {
+		assert.equal(isBoss({}), true);
+		assert.equal(notABossMarker({}), "");
+	});
+
+	test("an empty marker is no marker", () => {
+		assert.equal(isBoss({ AGENT_SLUG: "", PI_WORKER_PORT: "", PI_SELF_LEARN_SLUG: "" }), true);
+	});
+
+	for (const env of [
+		{ AGENT_SLUG: "w" },
+		{ PI_WORKER_PORT: "3400" },
+		{ PI_WORKER_PORTS: "3409" },
+		{ PI_SELF_LEARN: "1" },
+		{ PI_SELF_LEARN_SLUG: "l" },
+		{ PI_DELEGATE_SLUG: "w" },
+	]) {
+		const [key] = Object.keys(env);
+		test(`${key} makes this process a worker, not a Boss`, () => {
+			assert.equal(isBoss(env as NodeJS.ProcessEnv), false);
+			assert.equal(notABossMarker(env as NodeJS.ProcessEnv), key, "the marker that decided it is named");
+		});
+	}
+
+	test("PI_SELF_LEARN only counts as its \"1\" flag", () => {
+		assert.equal(isBoss({ PI_SELF_LEARN: "0" }), true);
+	});
+});
+
+describe("the mounted extension in a worker environment", () => {
+	test("posts nothing for agent_settled or ui_prompt_start", async () => {
+		const clock = harness();
+		const fake = createFakePi();
+		discordNotify(fake.pi, clock.notifier);
+		const env = { AGENT_SLUG: "w", PI_WORKER_PORT: "3410", PI_SPACE: "harness" };
+		await settledHook({ notifier: clock.notifier, cwd: "/x/proj", env })({
+			aborted: false,
+			lastAssistantMessage: "Done.",
+		});
+		await promptHook({ notifier: clock.notifier, cwd: "/x/proj", env })({ kind: "confirm" });
+		assert.deepEqual(clock.calls, []);
+	});
+
+	test("the same events in a clean environment still post, so the gate did not break the Boss", async () => {
+		const clock = harness();
+		const fake = createFakePi();
+		discordNotify(fake.pi, clock.notifier);
+		await settledHook({ notifier: clock.notifier, cwd: "/x/proj", env: { PI_SPACE: "sp" } })({
+			aborted: false,
+			lastAssistantMessage: "Done.",
+		});
+		assert.deepEqual(clock.calls.map((call) => call.args), [["π klaar", "sp · proj · Done."]]);
 		clock.advance(3_000);
-		await fake.emit("ui_prompt_start", { kind: "confirm" });
+		await promptHook({ notifier: clock.notifier, cwd: "/x/proj", env: { PI_SPACE: "sp" } })({ kind: "confirm" });
+		assert.equal(clock.calls.length, 2);
 		assert.equal(clock.calls[1]?.args[0], "π wacht op input");
-		assert.match(clock.calls[1]?.args[1] ?? "", /confirm$/);
 	});
 });
 
