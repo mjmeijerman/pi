@@ -28,6 +28,7 @@ fi
 #   delegate wait <slug> [--space SLUG] [--timeout SECONDS] [--forever]
 #   delegate list [--space SLUG]
 #   delegate status <slug> [--json]   (one word: working, reported, closed or unknown)
+#   delegate next <slug> [--json]   (the one command that moves this worker forward, or nothing: why)
 #   delegate tell <slug> "<text>"   (send one line to the worker's own terminal)
 #   delegate notify-boss [<slug>|--all]   (tell the Boss tab that a worker has news -- for a boss
 #                  that is not polling; one that is gets its answer from `wait`)
@@ -36,7 +37,6 @@ fi
 #   delegate close <slug> --rewritten <sha> "<why the tip is another worker's, rewritten>"
 #                  (a worker whose only commit is another worker's branch, rebased)
 #   delegate finish <slug> [--cwd DIR] [--skip "<reason>"] [--skip ci "<reason>"]   (publish, wipe, close)
-#   delegate ask "<question>" [--json]
 #   delegate stats [--since DURATION] [--json]
 #   delegate sweep
 #   delegate wipe <slug> [--skip "<reason>"]
@@ -264,8 +264,7 @@ fi
 # Every decision lands in state/decisions.jsonl as one JSON line: timestamp, command, task
 # text, jev decision, jev reason, whether it was overridden, and the resulting slug. The route
 # is the third line for a task (command "route"), the thinking level the fourth (command
-# "thinking"). `delegate ask` writes the same line for a question put to jev before it ever
-# reaches the user.
+# "thinking").
 #
 # `overridden` is per line and means one thing: this decision was overturned by
 # --override-jev. Each line also carries `jev`, the answer jev actually gave, so a reader can
@@ -1139,6 +1138,68 @@ worker_word() {
 	return 1
 }
 
+# herdr_words <slug> -- what herdr's own answer says about the worker's terminal, in words a reader
+# can act on. `terminal_probe`'s word is the fact; this is the same fact spelled out, so `delegate
+# next` quotes the harness instead of guessing at it.
+herdr_words() {
+	local terminal
+	terminal=$(delegation_field "${1:-}" terminal)
+	case $(terminal_probe "$terminal" | cut -f1) in
+	empty) printf 'nothing at all -- it lists no terminal, so this side cannot see herdr' ;;
+	unasked) printf 'nothing it can read -- no hc, or an answer that is not a terminal list' ;;
+	absent) printf 'this terminal is not in its list' ;;
+	finished) printf 'this terminal is finished' ;;
+	none) printf 'nothing -- the record names no terminal' ;;
+	*) printf 'this terminal is live' ;;
+	esac
+}
+
+# worker_next <slug> <word> -- `line<TAB>why`: the one command that moves this worker forward, and
+# the fact it was decided on. A pure function of the state word, the report and
+# state/decisions.jsonl: it sends nothing and writes nothing.
+#
+# It is the only place a next step is composed. `delegate next` prints the line, `notify_text` prints
+# the same line, and neither can advise a verb the harness does not have without the other saying it
+# too -- which is what happened when the notification assembled its own advice and named `restart`.
+worker_next() {
+	local slug=${1:-} word=${2:-} row
+	case $word in
+	working)
+		printf '%s/delegate wait %s --forever\t%s' "$BIN" "$slug" \
+			'its terminal is live and its report is not written yet'
+		;;
+	reported)
+		printf '%s/delegate finish %s\t%s' "$BIN" "$slug" \
+			'the report is written and nothing has published it'
+		;;
+	gone)
+		row=$(wipe_decision "$slug") || row=""
+		if [ -n "$row" ]; then
+			printf '%s/delegate close %s\t%s' "$BIN" "$slug" \
+				'it is dead and the decision that ends it is recorded, so the record can go'
+		elif report_written "$(report_path "$slug")"; then
+			# It wrote a report before it died, so there is a consolidation to answer: the step itself,
+			# then the close that reads it. A --skip here would say "nothing to answer" over the
+			# report that answers it.
+			printf '%s/delegate wipe %s\t%s' "$BIN" "$slug" \
+				'it is dead and its report is written, so record the consolidation and close it on that'
+		else
+			printf '%s/delegate wipe %s --skip "<why %s landed nothing>"\t%s' "$BIN" "$slug" "$slug" \
+				'it died before a report, so record why nothing landed and close it on that'
+		fi
+		;;
+	closed)
+		printf 'nothing: closed %s\t%s' "$(closed_when "$slug")" \
+			'it is closed, and nothing on this record can move it'
+		;;
+	*)
+		printf 'nothing: herdr says %s; %s/delegate status %s for the repair hint\t%s' \
+			"$(herdr_words "$slug")" "$BIN" "$slug" \
+			'herdr cannot be asked, so its terminal is unknown rather than dead'
+		;;
+	esac
+}
+
 # report_of <slug> -- the report on disk for a slug, or nothing. The record's path first, then any
 # space's reports/: a closed worker has no entry left to ask, and its report is still the file a
 # reader wants named.
@@ -1745,25 +1806,137 @@ wipe_recorded() {
 		process.exit(1);' "$DECISIONS" "$1"
 }
 
-# wipe_skip_reason <slug> — the reason `delegate wipe <slug> --skip "<reason>"` recorded, or
-# nothing. A recorded skip is a decision somebody made, and a decision ends the worker: `cmd_close`
-# asks this before the commit gate, because a worker killed mid-turn wrote a report naming no sha
-# and no skip means it stays tracked forever (measured on `retro-clusters`, twice). Only a skip row
-# this reader returns is such a decision; a worker with no commit and no skip has neither.
-wipe_skip_reason() {
+# wipe_decision <slug> -- the wipe line a close acts on: `<decision><TAB><reason>` of the newest
+# `wipe` row this log holds for the slug, `done` or `skipped`, or nothing.
+#
+# A worker whose report names no commit can only end on a decision somebody recorded, and both halves
+# of the wipe are such a decision: `--skip "<why>"` (the step does not apply) and the step itself,
+# answered in the report. `close` read only `skipped` until now, so a worker whose wipe HAD been
+# answered still refused forever for a commit it never made -- the same dead end `--skip` was added
+# to end, one branch over.
+wipe_decision() {
 	[ -f "$DECISIONS" ] || return 1
 	node -e '
 		const fs=require("fs");
 		let lines=[];
 		try{lines=fs.readFileSync(process.argv[1],"utf8").split("\n")}catch{process.exit(1)}
-		let reason=null;
+		let found=null;
 		for(const line of lines){
 			if(!line)continue;
 			let d;try{d=JSON.parse(line)}catch{continue}
-			if(d.command==="wipe"&&d.slug===process.argv[2]&&d.decision==="skipped")reason=d.reason||"no reason recorded";
+			if(d.command==="wipe"&&d.slug===process.argv[2])found=d;
 		}
-		if(reason===null)process.exit(1);
-		process.stdout.write(reason);' "$DECISIONS" "$1"
+		if(!found)process.exit(1);
+		process.stdout.write(String(found.decision||"done")+"\t"+String(found.reason||""));' "$DECISIONS" "$1"
+}
+
+# wipe_decision_line <decision> <reason> -- that decision in the words it was recorded in, for the
+# line `close` prints and for the row it leaves behind. One place phrases it, so the print and the
+# record cannot describe the same decision two ways.
+wipe_decision_line() {
+	local decision=${1:-} reason=${2:-}
+	if [ "$decision" = skipped ]; then
+		printf 'a recorded wipe --skip: %s' "${reason:-no reason recorded}"
+	else
+		printf 'a recorded wipe: the step was answered in the report%s' "${reason:+ -- $reason}"
+	fi
+}
+
+# closed_records_file <space> -- the closed workers of one space, kept as history.
+#
+# A slug is reusable once its worker is closed and its work decided against: a worker killed mid-turn
+# used to burn its slug forever, because the only thing that freed it was a `close` that refused for
+# want of a commit. The delegation record cannot hold the closed worker and the new one under one key,
+# and dropping the entry loses what a later reader needs -- when it closed, and how many attempts the
+# slug has had -- so a close moves the entry here, one JSON object per space, and `spawn` reads the
+# attempt count back out of it.
+closed_records_file() {
+	printf '%s/state/delegations.closed.json' "$(space_dir "${1:-}")"
+}
+
+# closed_record <slug> -- the archived entry of a closed worker, as one JSON object, or nothing. A
+# slug is unique across spaces, so the archive is looked for in every space, the way `worker_word`
+# looks for the report a close leaves behind.
+closed_record() {
+	local slug=${1:-} f s out
+	[ -n "$slug" ] || return 1
+	for s in $(space_slugs); do
+		f=$(closed_records_file "$s")
+		[ -f "$f" ] || continue
+		out=$(node -e '
+			const fs=require("fs");
+			let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}
+			const e=j[process.argv[2]];
+			if (e && typeof e === "object") process.stdout.write(JSON.stringify(e));' "$f" "$slug" 2>/dev/null) || out=""
+		[ -z "$out" ] || {
+			printf '%s' "$out"
+			return 0
+		}
+	done
+	return 1
+}
+
+# closed_when <slug> -- when a closed worker closed, as a timestamp: the archived `closedAt`, else the
+# date of the report the close kept, else its spec's. One of them always exists -- a slug reads `closed`
+# only because it left a spec or a report behind -- and "no date recorded" is said rather than
+# invented, so `delegate next` never prints a time nothing on disk holds.
+closed_when() {
+	local slug=${1:-} rec at f epoch s
+	rec=$(closed_record "$slug") || rec=""
+	if [ -n "$rec" ]; then
+		at=$(printf '%s' "$rec" | node -e '
+			let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{
+				let j={};try{j=JSON.parse(d)}catch{}
+				process.stdout.write(String(j.closedAt||""));})' 2>/dev/null) || at=""
+		[ -z "$at" ] || {
+			printf '%s' "$at"
+			return 0
+		}
+	fi
+	for f in "$(report_path "$slug")" "$SPECS/$slug.md" "$SPECS/archive/$slug.md" "$SPECS/archive/$slug.spawn.md" \
+		$(for s in $(space_slugs); do
+			printf '%s\n' "$(space_reports "$s")/$slug.md" "$(space_specs "$s")/$slug.md" \
+				"$(space_specs "$s")/archive/$slug.md" "$(space_specs "$s")/archive/$slug.spawn.md"
+		done); do
+		[ -f "$f" ] || continue
+		epoch=$(file_epoch "$f")
+		case $epoch in '' | 0 | *[!0-9]*) continue ;; esac
+		node -e 'process.stdout.write(new Date(Number(process.argv[1]) * 1000).toISOString().replace(/\.\d+Z$/, "Z"))' "$epoch"
+		return 0
+	done
+	printf 'no date recorded'
+}
+
+# archive_closed <slug> <space> <tab> <cwd> <branch> <attempt> -- leave a closed worker in its
+# space's closed history, with the attempt number a later spawn of that slug continues from.
+#
+# Best effort on purpose: the tab is closed and the entry is dropped by the time this runs, so the
+# close has already happened. A failed write costs the next spawn its attempt number, and says so;
+# it never makes a close that succeeded print as a failure.
+archive_closed() {
+	local slug=${1:-} space=${2:-} tab=${3:-} cwd=${4:-} branch=${5:-} attempt=${6:-1} file at
+	[ -n "$slug" ] || return 0
+	[ -n "$space" ] || space=${SPACE:-}
+	# No space at all is a worker from before spaces: there is no history file to keep, and the close
+	# that already happened is not undone by saying so.
+	[ -n "$space" ] && [ -d "$(space_dir "$space")" ] || return 0
+	file=$(closed_records_file "$space")
+	mkdir -p -- "$(dirname -- "$file")" || return 0
+	at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+	if records_mutate "$file" '
+		const fs=require("fs");
+		const [file,slug,tab,cwd,branch,space,attempt,at]=process.argv.slice(1);
+		let j={};try{j=JSON.parse(fs.readFileSync(file,"utf8"))}catch{}
+		if (!j || typeof j!=="object" || Array.isArray(j)) j={};
+		j[slug]={slug:slug,kind:"tab",spaceName:space,tab:tab,cwd:cwd,branch:branch,
+			attempt:Number(attempt||1),closedAt:at};
+		process.stdout.write(JSON.stringify(j,null,2)+"\n");' \
+		"$slug" "$tab" "$cwd" "$branch" "$space" "$attempt" "$at" >/dev/null; then
+		return 0
+	fi
+	printf '%s: warning: %s is closed and its entry was dropped, but %s could not be written -- a spawn of the same slug starts its attempt count again\n' \
+		"$prog" "$slug" "$file" >&2
+	return 0
 }
 
 # wipe_answers_present <report> — true when the report carries the answers the wipe asks for: a
@@ -2545,6 +2718,28 @@ Or read what space $space_opt is about:
 		process.exit(j[process.argv[2]]?0:1);' "$DELEGATIONS" "$slug"; then
 		die "a worker named '$slug' already exists in space '$(delegation_field "$slug" spaceName)' — a slug names one worker across all spaces, because 'delegate wait <slug>' has no space argument. Pick another slug, or look at it first: $BIN/delegate list"
 	fi
+	# A closed worker frees its slug. Its entry is not in the merged view -- `close` moved it to the
+	# space's closed history and kept the spec and report -- so nothing above refuses this spawn, but
+	# the report would read `reported` for a worker that has only just started. The closed record stays
+	# where it is (a reader may still ask when it closed), this record carries the attempt number the
+	# next reuse continues from (2 for the first), and the spawn says so rather than looking new.
+	local attempt=1 closing_word
+	closing_word=$(node -e '
+		const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}
+		const e=j[process.argv[2]];
+		process.stdout.write(e&&typeof e==="object"?String(e.attempt||1):"");' "$(closed_records_file "$sp")" "$slug" 2>/dev/null) || closing_word=""
+	if [ -z "$closing_word" ]; then
+		closing_word=$(closed_record "$slug") || closing_word=""
+		[ -z "$closing_word" ] || closing_word=$(printf '%s' "$closing_word" | node -e '
+			let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{
+				let j={};try{j=JSON.parse(d)}catch{}
+				process.stdout.write(String(j.attempt||1));})' 2>/dev/null)
+	fi
+	case $closing_word in '' | *[!0-9]*) closing_word="" ;; esac
+	if [ -n "$closing_word" ]; then
+		attempt=$((closing_word + 1))
+		printf "%s: reusing slug '%s' (attempt %s); the closed record stays for its history\n" "$prog" "$slug" "$attempt" >&2
+	fi
 	# --updates <pr>: this worker continues a pull request the space already has, so the PR is
 	# resolved here — before the gate, because continuing one is not opening a second one — and
 	# its head branch is what the worker's worktree goes on. A number the caller named is not a
@@ -3102,17 +3297,17 @@ Open it again, or make a new space and start there:
 	# The record is written once the tab exists, and only the read-modify-write is locked: no
 	# herdr call, no sleep and no `hc send` happens inside the lock.
 	records_mutate "$DELEGATIONS_WRITE" '
-		const fs=require("fs");const [state,slug,space,tab,pane,terminal,cwd,mode,thinking,spec,report,jevEffort,overridden,reason,branch,acceptance,sourceSpec,spaceName,updates,portSlot,port,portLast,paths]=process.argv.slice(1);
+		const fs=require("fs");const [state,slug,space,tab,pane,terminal,cwd,mode,thinking,spec,report,jevEffort,overridden,reason,branch,acceptance,sourceSpec,spaceName,updates,portSlot,port,portLast,paths,attempt]=process.argv.slice(1);
 		let j={};try{j=JSON.parse(fs.readFileSync(state,"utf8"))}catch{}
 		j[slug]={slug,kind:"tab",space,spaceName,tab,pane,terminal,cwd,mode,thinking,thinkingEffort:jevEffort,spec,report,
 			overridden:overridden==="true",overrideReason:reason||null,branch:branch||null,acceptance:acceptance==="true",
-			updates:updates==="0"?null:Number(updates),paths:paths||null,
+			updates:updates==="0"?null:Number(updates),paths:paths||null,attempt:Number(attempt||1),
 			portSlot:Number(portSlot),port:Number(port),portLast:Number(portLast),
 			acceptanceSpec:sourceSpec||null,started:new Date().toISOString()};
 		process.stdout.write(JSON.stringify(j,null,2)+"\n");' \
 		"$spawn_slug" "$space" "$tab" "$pane" "$terminal" "$cwd" "$mode" "$thinking" "$record_spec" "$report" \
 		"$jev_effort" "$overridden" "$reason" "${updates_branch:-$base_branch}" "$acceptance_bool" "$source_spec" "$SPACE" "$updates" \
-		"$port_slot" "$port_first" "$port_last" "$paths" \
+		"$port_slot" "$port_first" "$port_last" "$paths" "$attempt" \
 		|| die "$spawn_slug was started in tab ${terminal:-?} but its record could not be written to $DELEGATIONS_WRITE, so nothing tracks it. Close that tab and start the worker again:
   herdr-app do tab.close --id ${tab:-?}
   $BIN/delegate spawn $spawn_slug --cwd $cwd \"<task>\""
@@ -3498,6 +3693,58 @@ cmd_status() {
 	return "$rc"
 }
 
+# cmd_next <slug> [--json] -- the one command that moves this worker forward, or `nothing: <why>`.
+#
+# `bin/delegate` grew thirteen verbs, and four of the harness's bugs in one day were the Boss choosing
+# between them by reading a state word in prose: a notice advised `delegate restart` (not a verb), a
+# `tell` refused a worker whose tab was live, a `close` refused one whose decision was already
+# recorded, and a killed worker burnt its slug. The legal combinations lived in the Boss's memory
+# instead of in the tool; this is the tool answering instead, from the state word, the report and
+# state/decisions.jsonl and nothing else.
+#
+# Exit 0 whether it prints a command or `nothing:` -- both are an answer -- and 2 for a slug nothing
+# tracks and nothing names: a reader with 2 has a typo or a finished space, and `delegate list` is the
+# fix. It never sends, never writes, and never asks herdr to change anything.
+cmd_next() {
+	local slug="" json=0 word next line why tracked=0 worker_space
+	while [ "$#" -gt 0 ]; do
+		case $1 in
+		--json) json=1; shift ;;
+		--) shift; break ;;
+		-*) die "unknown option $1 -- usage: delegate next <slug> [--json]" ;;
+		*) slug=$1; shift ;;
+		esac
+	done
+	[ -n "$slug" ] || die 'usage: delegate next <slug> [--json]'
+	DELEGATIONS=$(delegations_all)
+	# The worker's space, the way tell and close find it: the report, the decisions and the closed
+	# history are each per space.
+	worker_space=$(delegation_field "$slug" spaceName)
+	[ -n "$worker_space" ] || worker_space=$(space_of_slug "$slug")
+	if [ -n "$worker_space" ] && space_exists "$worker_space"; then use_space "$worker_space"; fi
+	DELEGATIONS=$(delegations_all)
+	delegation_tracked "$slug" && tracked=1
+	word=$(worker_word "$slug" 2>/dev/null) || word=unknown
+	if [ "$tracked" = 0 ] && [ "$word" = unknown ]; then
+		# Not tracked, and neither a spec nor a report names it: no state word is worth printing about
+		# a slug this harness has never seen.
+		printf "%s: unknown slug '%s' -- nothing tracks it and no spec or report names it.\nWhat is tracked:  %s/delegate list\n" \
+			"$prog" "$slug" "$BIN" >&2
+		[ "$json" = 0 ] || printf '{"slug":"%s","state":"unknown","next":"nothing","why":"no worker and no spec or report names it"}\n' "$slug"
+		return 2
+	fi
+	next=$(worker_next "$slug" "$word")
+	line=${next%%$'\t'*}
+	why=${next#*$'\t'}
+	if [ "$json" = 1 ]; then
+		node -e 'const [s,w,n,y]=process.argv.slice(1);process.stdout.write(JSON.stringify({slug:s,state:w,next:n,why:y})+"\n")' \
+			"$slug" "$word" "$line" "$why"
+	else
+		printf '%s\n' "$line"
+	fi
+	return 0
+}
+
 # cmd_tell <slug> "<text>" -- the one message into a running worker's own terminal.
 #
 # `finish` stops at a failing preflight and leaves the worker open; the fix belongs in that worker's
@@ -3511,13 +3758,15 @@ cmd_status() {
 # report — the old one stays exactly as the worker wrote it — and `worker_state` decides from the
 # record's `toldAt`, the report's mtime and the branch tip.
 #
-# Refused twice, and the word is printed first so the reader sees which one: a slug nothing tracks
-# (there is nothing to send to), and a worker whose terminal is gone — a `gone`, `closed` or
-# `unknown` word, or a `reported` one whose tab herdr no longer lists. A written report alone is no
-# longer a refusal: `land` leaves a worker open exactly so a red check is fixed in place, and the fix
-# has to be said to a worker that has already reported. The tab is what matters, not the report.
+# Refused on the terminal, never on the state word. The probe is the fact -- `live` means a message
+# reaches a reader -- and a slug nothing tracks is the other refusal (there is nothing to send to).
+# Gating on the word refused `discord-summary` while `hc ls --json` listed its tab live, and the
+# words disagree often: `land` leaves a worker open after a red check so the fix goes in place, and a
+# finished worker's tab can outlive its report by minutes. When the probe says absent or finished the
+# refusal prints what herdr said and the one command that moves the worker on, so the reader does not
+# have to guess which verb applies.
 cmd_tell() {
-	local slug=${1:-} text="" word terminal worker_space
+	local slug=${1:-} text="" word terminal worker_space probe probe_word probe_detail
 	[ -n "$slug" ] || die 'usage: delegate tell <slug> "<text>"'
 	shift || true
 	text="$*"
@@ -3531,19 +3780,24 @@ cmd_tell() {
 		die "no such worker: $slug — nothing to tell.
 What is tracked:  $BIN/delegate list"
 	printf '%s\n' "$word"
-	if [ "$word" != working ]; then
-		terminal=$(delegation_field "$slug" terminal)
-		if [ "$word" != reported ] || ! terminal_listed "$terminal"; then
-			printf '%s: refusing to tell %s: its state is %s, so its terminal is not there to read a message.\n' \
-				"$prog" "$slug" "$word" >&2
-			printf 'A tell is for a worker whose terminal is still open; what a finished one said is in its report:\n  %s/delegate wait %s\n' \
-				"$BIN" "$slug" >&2
-			return 1
-		fi
-	fi
 	terminal=$(delegation_field "$slug" terminal)
 	[ -n "$terminal" ] ||
 		die "refusing to tell $slug: its record names no terminal, so there is nowhere to send a message. Start it again, or do the work in the space by hand."
+	# The word is printed as the state this harness knows; the probe decides whether a message can be
+	# read. A probe it could not take (no hc, no list) is not a dead tab, so only an explicit absent
+	# or finished terminal refuses.
+	probe=$(terminal_probe "$terminal")
+	probe_word=${probe%%$'\t'*}
+	probe_detail=${probe#*$'\t'}
+	case $probe_word in
+	absent | finished)
+		printf '%s: refusing to tell %s: herdr says terminal %s is %s%s\n' \
+			"$prog" "$slug" "$terminal" "$probe_word" "${probe_detail:+ — $probe_detail}" >&2
+		printf 'What moves it forward:\n  %s/delegate next %s\n' "$BIN" "$slug" >&2
+		printf 'What a finished worker said is in its report:\n  %s\n' "$(report_of "$slug" || printf 'no report')" >&2
+		return 1
+		;;
+	esac
 	need hc
 	if ! hc send "$terminal" "$text" >/dev/null 2>&1; then
 		printf '%s: refusing to tell %s: hc did not accept a message for terminal %s, so nothing was said to the worker.\n' \
@@ -3637,24 +3891,14 @@ boss_terminal() {
 
 # notify_text <slug> <word> <space> -- the one line the boss is told, no markdown, one line.
 #
-# It names the command that moves the worker forward, and only `reported` gets `finish`: a `gone`
-# worker is not something to publish, so its line carries `status` and then the verb for its state —
-# `close` when its report is written (there is something to close) and `ask` when it is not (the
-# question is whether the task is worth spawning again). `restart` used to be named here and is not
-# a verb: a Boss reading the notice was handed a command that does not exist.
+# The advice is `worker_next`'s, not its own: `<state> — <the line delegate next prints>`, so the
+# notice and `delegate next <slug>` cannot disagree about what to do. They did once -- this function
+# assembled its own advice from the state word and named `delegate restart`, which is not a verb, so a
+# Boss reading the notice was handed a command that fails. The one thing it adds is the report's path,
+# because a notice with no file to open is half the news.
 notify_text() {
 	local slug=${1:-} word=${2:-} space=${3:-} next
-	case $word in
-	reported) next="$BIN/delegate finish $slug" ;;
-	gone)
-		if report_written "$(report_path "$slug")"; then
-			next="$BIN/delegate status $slug  then  $BIN/delegate close $slug"
-		else
-			next="$BIN/delegate status $slug  then  $BIN/delegate ask \"is $slug worth spawning again? its terminal is gone and it wrote no report\""
-		fi
-		;;
-	*) next="$BIN/delegate status $slug" ;;
-	esac
+	next=$(worker_next "$slug" "$word" | cut -f1)
 	printf '%s: %s is %s — %s   (report: %s/reports/%s.md)' \
 		"$prog" "$slug" "$word" "$next" "$(space_dir "$space")" "$slug"
 }
@@ -3887,63 +4131,6 @@ cmd_notify_boss() {
 	[ "$failed" -eq 0 ] || summary="$summary, send failed $failed"
 	say "$summary"
 	return 0
-}
-
-# ask — put a question to Jev before it reaches the user. The question is not the person's to
-# answer until Jev says it is.
-#
-# "Ask jev before you ask the user" is a rule; this makes it checkable instead of remembered.
-# Every question that goes through here leaves the same audit line in state/decisions.jsonl
-# (command "ask"), and the exit code says what to do next: 0 yes, 1 no — act on it, do not
-# interrupt the user — and 3 unsure or model unreachable, the only case that reaches the user,
-# carrying Jev's answer and reason in one line. The user is the tie-breaker, not the first
-# responder.
-cmd_ask() {
-	local question="" json=0 out rc decision reason
-	[ "$#" -ge 1 ] || die 'usage: delegate ask "<question for jev>" [--json]'
-	while [ "$#" -gt 0 ]; do
-		case $1 in
-		--json) json=1; shift ;;
-		--*) die "unknown option $1" ;;
-		*) question="${question:+$question }$1"; shift ;;
-		esac
-	done
-	[ -n "${question// /}" ] || die 'usage: delegate ask "<question for jev>" [--json]'
-	need node
-	out=$(PI_BOSS_CONTEXT="ask" "$(bin_prog jev)" ask "$question" --json 2>&1) && rc=0 || rc=$?
-	decision=$(printf '%s' "$out" | json_field decision)
-	reason=$(printf '%s' "$out" | json_field reason)
-	case $rc in
-	0) decision=yes ;;
-	1) decision=no ;;
-	*) decision=unsure ;;
-	esac
-	# An unreachable model leaves no reason behind, only jev's own complaint. Keep that line:
-	# the one sentence the user sees has to explain itself.
-	if [ -z "$reason" ]; then
-		reason=$(printf '%s' "$out" | head -n 1 | sed 's/^[^:]*: //')
-	fi
-	record_decision ask "$question" "$decision" "$reason" false "-" "$decision"
-	if [ "$json" = 1 ]; then
-		node -e 'const [q,d,r]=process.argv.slice(1);process.stdout.write(JSON.stringify({question:q,decision:d,reason:r||null,ask_user:d==="unsure"})+"\n")' \
-			"$question" "$decision" "$reason"
-		return "$rc"
-	fi
-	case $decision in
-	yes)
-		say "jev: yes${reason:+ — $reason}"
-		say "Act on that answer. Do not ask the user."
-		;;
-	no)
-		say "jev: no${reason:+ — $reason}"
-		say "Act on that answer. Do not ask the user. Overturning jev is the user's call, not yours."
-		;;
-	*)
-		say "jev: unsure${reason:+ — $reason}"
-		say "Now ask the user, and carry that line: \"jev is unsure — $reason\"."
-		;;
-	esac
-	return "$rc"
 }
 
 # cmd_wipe -- the consolidation step between features: five questions, then a line in the log.
@@ -4324,11 +4511,18 @@ cmd_close() {
 	# skip was refused for exactly that report. So the skip asks `report_commit_labeled`, the field
 	# reader, and never the sha reader; that reader keeps its legacy fallback for the reports written
 	# before the label and for publish, which is not this question.
-	local gate_skipped=0 gate_branches="" skip_decision="" skip_no_commit=0
-	skip_decision=$(wipe_skip_reason "$slug") || skip_decision=""
-	# A recorded skip is only an exit from the commit gate for a worker that names no commit: a
-	# worker that did commit keeps every check it had, the skip or not.
-	if [ -n "$skip_decision" ] && [ -z "$(report_commit_sha "$report" "$slug" "${cwd:-}" 2>/dev/null)" ]; then
+	local gate_skipped=0 gate_branches="" ending_decision="" skip_no_commit=0 wipe_row wipe_word wipe_reason
+	# The decision that ends a worker with nothing to certify is a wipe line for it, either half: the
+	# step answered in the report (`done`) or `--skip "<why>"`. Both are somebody deciding its wipe,
+	# which is exactly what the commit gate is asking about, so both open the same path -- and the row
+	# below names whichever it stood on in that decision's own words.
+	wipe_row=$(wipe_decision "$slug") || wipe_row=""
+	wipe_word=${wipe_row%%$'\t'*}
+	wipe_reason=${wipe_row#*$'\t'}
+	[ -z "$wipe_row" ] || ending_decision=$(wipe_decision_line "$wipe_word" "$wipe_reason")
+	# A recorded decision is only an exit from the commit gate for a worker that names no commit: a
+	# worker that did commit keeps every check it had, the decision or not.
+	if [ -n "$ending_decision" ] && [ -z "$(report_commit_sha "$report" "$slug" "${cwd:-}" 2>/dev/null)" ]; then
 		skip_no_commit=1
 	fi
 	if [ -n "$nothing_given" ] && [ -s "$report" ]; then
@@ -4357,11 +4551,12 @@ cmd_close() {
 			printf '%s: closing %s with --nothing: %s names no Commit: line and no branch in %s carries a commit with Agent-Slug: %s, so there is no branch for the gate to check — preflight evidence is not asked for.\n' \
 				"$prog" "$slug" "$report" "${cwd:-$slug}" "$slug" >&2
 		elif [ "$space_git" = true ] && [ "$skip_no_commit" = 1 ]; then
-			# A recorded wipe --skip is the decision that ends this worker, so the checks for work
-			# it never did are not asked for: the report says why, and state/decisions.jsonl
-			# carries the line, so the close leaves a reason rather than an unexplained entry.
-			printf '%s: closing %s with a recorded wipe --skip: %s. No preflight evidence is asked for: the worker landed nothing to check.\n' \
-				"$prog" "$slug" "$skip_decision" >&2
+			# A recorded wipe is the decision that ends this worker, so the checks for work it never
+			# did are not asked for: the report (or the --skip reason) says why, and
+			# state/decisions.jsonl carries the line, so the close leaves a reason rather than an
+			# unexplained entry.
+			printf '%s: closing %s on %s. No preflight evidence is asked for: the worker landed nothing to check.\n' \
+				"$prog" "$slug" "$ending_decision" >&2
 		elif [ "$space_git" = true ] && ! report_has_preflight_evidence "$report" "$slug"; then
 			printf '%s: refusing to close %s: %s names no bin/preflight run under ## Evidence, so the checks CI would run were never proved here.\n' "$prog" "$slug" "$report" >&2
 			printf 'Fix: run the gate, then paste its last lines into the Evidence block and close again:\n' >&2
@@ -4522,11 +4717,11 @@ if [ -z "$nothing_given" ] && [ -z "$rewritten_given" ] && [ -n "$cwd" ] && [ -d
 	local sha msg
 	sha=$(report_commit_sha "$report" "$slug" "$cwd")
 	if [ -z "$sha" ] && [ "$skip_no_commit" = 1 ]; then
-		# The wipe --skip already recorded why this worker ended with nothing to certify. The row
+		# The recorded wipe already said why this worker ended with nothing to certify. The row
 		# naming it is written below, with the close that acts on it, so the refusals for a commit
 		# the worker never made are not asked for a second time.
-		printf '%s: closing %s with a recorded wipe --skip: %s — and it names no commit, so there is nothing for the provenance gate to check.\n' \
-			"$prog" "$slug" "$skip_decision" >&2
+		printf '%s: closing %s on %s — and it names no commit, so there is nothing for the provenance gate to check.\n' \
+			"$prog" "$slug" "$ending_decision" >&2
 	elif [ -z "$sha" ]; then
 		printf '%s: refusing to close %s: %s records no commit sha, so nothing ties the change to this worker.\n' "$prog" "$slug" "$report" >&2
 		printf 'Fix: add a line "Commit: <sha>" to the report naming the commit that carries the work, then close again:\n' >&2
@@ -4583,12 +4778,12 @@ fi
 
 	# A --nothing close is an accepted no-op, and an accepted no-op that leaves no trace is
 	# indistinguishable from a worker somebody forgot: print the reason and put it in the log, so
-	# the space going away is explained by the record rather than by its absence. A recorded wipe
-	# --skip is the same kind of decision and gets the same row, naming the skip that ended the
-	# worker, so a commit-less close is explained by the record it was granted on.
-	if [ -n "$skip_decision" ]; then
-		printf '%s: closing %s with a recorded wipe --skip: %s\n' "$prog" "$slug" "$skip_decision" >&2
-		record_decision provenance "$slug" skipped "$skip_decision" false "$slug"
+	# the space going away is explained by the record rather than by its absence. A recorded wipe is
+	# the same kind of decision and gets the same row, naming the decision that ended the worker, so
+	# a commit-less close is explained by the record it was granted on.
+	if [ -n "$ending_decision" ]; then
+		printf '%s: closing %s on %s\n' "$prog" "$slug" "$ending_decision" >&2
+		record_decision provenance "$slug" "${wipe_word:-skipped}" "$ending_decision" false "$slug"
 	fi
 	if [ -n "$nothing_given" ]; then
 		[ -n "$nothing_reason" ] || nothing_reason=$nothing
@@ -4626,6 +4821,9 @@ fi
 	fi
 	# The tab is closed and confirmed gone; only now is its entry dropped, and the lock covers
 	# the read-modify-write alone (no herdr call, no git, no sleep runs inside it).
+	local closed_attempt
+	closed_attempt=$(delegation_field "$slug" attempt)
+	[ -n "$closed_attempt" ] || closed_attempt=1
 	records_mutate "$DELEGATIONS_WRITE" '
 		const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}
 		delete j[process.argv[2]];
@@ -4635,6 +4833,12 @@ fi
 				"$prog" "$slug" "$DELEGATIONS_WRITE" >&2
 			return 1
 		}
+
+	# The entry is gone and the spec and report stay; the closed history keeps the two facts a later
+	# reader needs and the record cannot hold under one key any more: when it closed, and the attempt
+	# number this slug has reached. `delegate next` prints the date, and a spawn of the same slug
+	# continues the count instead of pretending the slug is new.
+	archive_closed "$slug" "${worker_space:-$SPACE}" "$tab" "${cwd:-}" "$branch" "$closed_attempt" || true
 
 	# Catch a worker that switched the boss's live checkout anyway. Non-fatal in both halves: a
 	# warning plus a best-effort checkout, never a refused close and never a reset or a force.
@@ -5251,10 +5455,10 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 	wait) shift; cmd_wait "$@" ;;
 	list | ls) shift; cmd_list "$@" ;;
 	status) shift; cmd_status "$@" ;;
+	next) shift; cmd_next "$@" ;;
 	tell) shift; cmd_tell "$@" ;;
 	notify-boss) shift; cmd_notify_boss "$@" ;;
 	close) shift; cmd_close "$@" ;;
-	ask) shift; cmd_ask "$@" ;;
 	stats)
 		shift
 		_stats=$(self_bin_stats)
@@ -5264,6 +5468,6 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 	wipe) shift; cmd_wipe "$@" ;;
 	finish) shift; cmd_finish "$@" ;;
 	land) shift; cmd_land "$@" ;;
-	*) die 'usage: delegate spawn|wait|list|status|tell|notify-boss|close|ask|stats|sweep|wipe|finish|land ...' ;;
+	*) die 'usage: delegate spawn|wait|list|status|next|tell|notify-boss|close|stats|sweep|wipe|finish|land ...' ;;
 	esac
 fi

@@ -12,8 +12,8 @@
 #   2. a second `--all` in the same second says nothing and reports the worker as `quiet`;
 #   3. a newer report, or a `delegate tell` after the notice, makes the same word news again;
 #   4. `working` is not news and a `closed` worker is not a record at all;
-#   5. a `gone` worker is offered `status`/`restart`, never `finish` -- a dead worker must not be
-#      presented as something to publish;
+#   5. a `gone` worker is offered the wipe step and its skip reason, never `finish` -- a dead worker
+#      must not be presented as something to publish;
 #   6. a space with no Boss tab is skipped in silence, exit 0, and nothing is written on the record;
 #   7. a Boss terminal that IS the worker's own terminal is never typed into;
 #   8. a failing `hc send` prints the failure, writes nothing, and the sweep still exits 0;
@@ -243,15 +243,15 @@ rec g2 t-g2 ""
 run "$DELEGATE" notify-boss g2
 if [ "$(sent_n)" = 1 ]; then pass 'the dead worker is reported'; else fail 'a dead worker said nothing' "$OUT"; fi
 case $(sent_text) in
-*"delegate status g2"*) pass 'the text offers delegate status' ;;
-*) fail 'the text does not offer delegate status' "$(sent_text)" ;;
+*"delegate wipe"*) pass 'the text offers the wipe step' ;;
+*) fail 'the text does not offer the wipe step' "$(sent_text)" ;;
 esac
 # `restart` is not a verb (`bin/delegate`'s usage line has no such word), so a notice naming it
 # handed the Boss a command that does not exist. This worker has no report, so the line that moves
-# it forward is `ask`: it offers that, and it must never say `delegate restart` again.
+# it forward is `wipe --skip` — the reason nothing landed, recorded, then closed on it.
 case $(sent_text) in
-*"delegate ask"*) pass 'the text offers delegate ask' ;;
-*) fail 'the text does not offer delegate ask' "$(sent_text)" ;;
+*"--skip"*) pass 'the text asks for the skip reason' ;;
+*) fail 'the text does not ask why nothing landed' "$(sent_text)" ;;
 esac
 case $(sent_text) in
 *"delegate restart"*) fail 'the text offers delegate restart, which is not a verb' "$(sent_text)" ;;
