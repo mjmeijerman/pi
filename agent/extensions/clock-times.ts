@@ -9,9 +9,11 @@
  * What it does, and all it does:
  *   - a markdown transformer on `user`, `assistant` and `custom` only. Thinking
  *     is noise when stamped, and a stamped changelog is wrong;
- *   - the prefix is the time and one space — `HH:MM ` on the same local day,
- *     `MM-DD HH:MM ` otherwise — so the message still renders as markdown and
- *     survives a copy-paste into a report;
+ *   - the prefix is the time in the reader's zone and one space — `HH:MM ` on
+ *     the same day, `MM-DD HH:MM ` otherwise — so the message still renders as
+ *     markdown and survives a copy-paste into a report. The zone is the IANA
+ *     name in `state/timezone` (Europe/Amsterdam when that file is missing):
+ *     this box runs UTC, so `TZ` is not the reader's clock;
  *   - the time, in order: the restored entry's own ISO `timestamp`; the
  *     `message_start` of the same role (the live case, Unix ms); `Date.now()`,
  *     memoised per message for three seconds so a re-render at a new terminal
@@ -19,11 +21,17 @@
  *   - never twice: markdown that already starts with a stamp is returned as is;
  *   - skipped while `isStreaming`, and off entirely with `PI_CLOCK_TIMES=0`.
  *
- * Display-only, as the hook is: no session read, no process, no write, no
- * throw. A bad timestamp falls through to the next source, and the last resort
- * is the markdown unchanged.
+ * Display-only, as the hook is: no session read, no process, no write, and one
+ * small file read per process for the zone. A bad timestamp falls through to the next source,
+ * and the last resort is the markdown unchanged.
  */
+import fs from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+/** The reader's zone when `state/timezone` is missing or unreadable. */
+export const DEFAULT_TIMEZONE = "Europe/Amsterdam";
 
 /** The surfaces a stamp belongs on. Thinking, summary and changelog are out. */
 export const MESSAGE_TYPES = ["user", "assistant", "custom"] as const;
@@ -40,6 +48,36 @@ const MEMO_SIZE = 128;
 /** `HH:MM ` or `MM-DD HH:MM ` — the stamp this module puts in front. */
 const STAMPED = /^(\d\d:\d\d|\d\d-\d\d \d\d:\d\d) /;
 
+let cachedZone: string | null = null;
+
+/**
+ * The reader's IANA zone: `state/timezone` under the pi home, else Europe/Amsterdam.
+ *
+ * This box runs UTC, and pi inherits that, so `TZ` is not the answer: the person's
+ * clock is the file's zone. Cache-breaking is `resetClockTimesState()`; a session
+ * that needs a different zone restarts, one file read per process.
+ */
+export function timezone(): string {
+	if (cachedZone) return cachedZone;
+	let name = DEFAULT_TIMEZONE;
+	try {
+		const home = process.env.PI_HOME || join(homedir(), ".pi");
+		const written = fs.readFileSync(join(home, "state", "timezone"), "utf8").trim();
+		if (written) name = written;
+	} catch {
+		name = DEFAULT_TIMEZONE;
+	}
+	try {
+		// Throws for a name Intl does not know, so a typo falls back rather than
+		// printing UTC (Intl's own default) and calling it local.
+		new Intl.DateTimeFormat("sv-SE", { timeZone: name });
+	} catch {
+		name = DEFAULT_TIMEZONE;
+	}
+	cachedZone = name;
+	return name;
+}
+
 /** A markdown transformer's context: only the fields this module reads. */
 export interface RenderingContext {
 	messageType?: string;
@@ -52,10 +90,11 @@ export interface RenderingContext {
 const recentStarts: { role: string; ms: number }[] = [];
 const memo = new Map<string, { at: number; ms: number }>();
 
-/** Drop the recorded arrivals and memoised stamps. For tests, not for pi. */
+/** Drop the recorded arrivals, memoised stamps and the cached zone. For tests, not for pi. */
 export function resetClockTimesState(): void {
 	recentStarts.length = 0;
 	memo.clear();
+	cachedZone = null;
 }
 
 /** Remember when a message of `role` arrived (Unix ms), from `message_start`. */
@@ -74,20 +113,27 @@ function lastStartFor(role: string | undefined): number | undefined {
 	return undefined;
 }
 
-function pad(value: number): string {
-	return value < 10 ? `0${value}` : String(value);
+/** The zone's local wall clock for `ms`, as `YYYY-MM-DD` and `HH:MM`. */
+function localParts(ms: number): { day: string; clock: string } {
+	const written = new Intl.DateTimeFormat("sv-SE", {
+		timeZone: timezone(),
+		year: "numeric",
+		month: "2-digit",
+		day: "2-digit",
+		hour: "2-digit",
+		minute: "2-digit",
+	}).format(new Date(ms));
+	const [day = "", clock = ""] = written.split(" ");
+	return { day, clock };
 }
 
-/** `HH:MM` on the same local day as `nowMs`, else `MM-DD HH:MM`. */
+/** `HH:MM` in the reader's zone on the same local day as `nowMs`, else `MM-DD HH:MM`. */
 export function formatStamp(ms: number, nowMs: number): string {
-	const then = new Date(ms);
-	const now = new Date(nowMs);
-	const clock = `${pad(then.getHours())}:${pad(then.getMinutes())}`;
-	const sameDay =
-		then.getFullYear() === now.getFullYear() &&
-		then.getMonth() === now.getMonth() &&
-		then.getDate() === now.getDate();
-	return sameDay ? clock : `${pad(then.getMonth() + 1)}-${pad(then.getDate())} ${clock}`;
+	const then = localParts(ms);
+	const now = localParts(nowMs);
+	if (then.day === now.day) return then.clock;
+	const [, month = "", date = ""] = then.day.split("-");
+	return `${month}-${date} ${then.clock}`;
 }
 
 function memoKey(markdown: string, ctx: RenderingContext): string {
