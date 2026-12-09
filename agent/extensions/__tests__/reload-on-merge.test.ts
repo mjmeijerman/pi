@@ -1,22 +1,29 @@
 /**
  * reload-on-merge: one line per merged build, and no line when there is no news.
  *
- * `git` is injected (`exec`), so nothing here spawns a child or reads this machine's repo, and
- * the notice/reload/log are recorded rather than shown. The six cases the spec names are the
- * ones below, in its order.
+ * `git` is injected (`exec`) for everything the watcher decides, so those cases spawn nothing; the
+ * three at the bottom («the checkout and the real git») drive the real `gitExec` against a throwaway
+ * repo, because an injected `exec` never sees the argv or the timeout the shipped one passes. The
+ * notice/reload/log are recorded rather than shown. The six cases the spec names are below, in its
+ * order.
  */
 import "./helpers/hooks.ts";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, test } from "node:test";
 import reloadOnMerge, {
+	GIT_TIMEOUT_MS,
 	RELOAD_COMMAND,
 	appendLog,
 	buildLine,
 	createBuildWatch,
+	gitExec,
 	reloadLogPath,
+	repoRoot,
 	settleHook,
 	stateRoot,
 	touchesBuild,
@@ -79,7 +86,10 @@ describe("the line, one per build", () => {
 		await run1.hook({ aborted: false });
 
 		assert.equal(run1.notes.length, 1);
-		assert.equal(run1.notes[0]?.line, "π: new build aaaa111→bbbb222 — extension code changed, reloading extensions");
+		assert.deepEqual(run1.notes[0], {
+			line: "π: new build aaaa111→bbbb222 — extension code changed, reloading extensions",
+			level: "info",
+		});
 		assert.equal(run1.reloads.length, 1);
 		assert.deepEqual(run1.logs, [
 			{
@@ -177,6 +187,177 @@ describe("the line, one per build", () => {
 
 		await run1.hook({ aborted: false });
 		assert.equal(run1.notes.length, 1, "the interrupted settle did not spend the news");
+	});
+
+	test("a settle with no event at all is silence, not a throw", async () => {
+		// `event?.aborted`, not `event.aborted`: the hook is called by a runtime that may hand over
+		// nothing, and a TypeError there would end the turn instead of ending quietly.
+		const { exec } = fakeGit({ heads: ["aaaa111"] });
+		const run1 = run(createBuildWatch({ root: ROOT, exec }));
+		assert.equal(await run1.hook(undefined), null);
+		assert.deepEqual(run1.notes, []);
+	});
+
+	test("with no notify injected the line goes to the context\'s notice, whatever the context is", async () => {
+		// `deps.notify ?? ctx?.ui?.notify?.(...)`: every link is optional, because the settled hook
+		// also runs where there is no TUI. A missing `?` here is a TypeError, not a notice — so each
+		// context shape gets a build of its own to report.
+		const plan = () => {
+			const { exec } = fakeGit({ heads: ["aaaa111", "bbbb222"], diffs: { "aaaa111..bbbb222": "bin/notify\n" } });
+			return settleHook({ watch: createBuildWatch({ root: ROOT, exec }), log: () => {} });
+		};
+		const { ctx, notices } = createFakeCtx();
+
+		assert.equal(
+			await plan()({ aborted: false }, ctx),
+			"π: new build aaaa111→bbbb222 — extension code changed, /reload to load it",
+		);
+		assert.deepEqual(
+			notices.map((notice) => notice.message),
+			["π: new build aaaa111→bbbb222 — extension code changed, /reload to load it"],
+		);
+
+		// No `ui` on the context, a `ui` with no `notify` on it, then no context at all: the notice
+		// is skipped and the line stands. Each shape is a link of `ctx?.ui?.notify?.(…)`.
+		assert.match((await plan()({ aborted: false }, {})) ?? "", /new build/);
+		assert.match((await plan()({ aborted: false }, { ui: {} })) ?? "", /new build/);
+		assert.match((await plan()({ aborted: false }, undefined)) ?? "", /new build/);
+	});
+
+	test("no reload function: the line is returned and nothing is called", async () => {
+		// `deps.reload?.()`: the extension without the programmatic API passes null, and the hook
+		// must end on the line rather than on a TypeError.
+		const { exec } = fakeGit({ heads: ["aaaa111", "bbbb222"], diffs: { "aaaa111..bbbb222": "bin/notify\n" } });
+		const hook = settleHook({
+			watch: createBuildWatch({ root: ROOT, exec }),
+			notify: () => {},
+			reload: null,
+			log: () => {},
+		});
+		assert.match((await hook({ aborted: false })) ?? "", /\/reload to load it/);
+	});
+
+	test("the build is read as git rev-parse --short HEAD, in the watched root", async () => {
+		// The argv is the contract with git, and an injected exec that only looks at `args[0]` would
+		// let "--short" and "HEAD" rot. Both are asserted whole, root included.
+		const seen: { args: string[]; root: string }[] = [];
+		const exec: Exec = async (args, root) => {
+			seen.push({ args, root });
+			return "aaaa111\n";
+		};
+		await createBuildWatch({ root: ROOT, exec }).prepare();
+		assert.deepEqual(seen, [{ args: ["rev-parse", "--short", "HEAD"], root: ROOT }]);
+	});
+
+	test("a HEAD git cannot answer mid-session is silence, and no diff is asked for", async () => {
+		// The branch a moved baseline does not need: `next === null` must not reach the diff with a
+		// literal `null` in the range.
+		const calls: string[][] = [];
+		let reads = 0;
+		const exec: Exec = async (args) => {
+			calls.push(args);
+			if (args[0] !== "rev-parse") return "agent/extensions/x.ts\n";
+			reads += 1;
+			if (reads === 1) return "aaaa111\n";
+			throw new Error("git vanished mid-session");
+		};
+		const watch = createBuildWatch({ root: ROOT, exec });
+		await watch.prepare();
+		const run1 = run(watch);
+
+		await run1.hook({ aborted: false });
+
+		assert.deepEqual(run1.notes, []);
+		assert.deepEqual(
+			calls.filter((args) => args[0] === "diff"),
+			[],
+		);
+	});
+
+	test("an empty diff is no build change, and the baseline still moves", async () => {
+		// A revert-by-merge and a merge commit with no files both answer `diff --name-only` with "".
+		// Reading that as one blank filename would be a line about a build that did not change.
+		const { exec } = fakeGit({
+			heads: ["aaaa111", "bbbb222", "cccc333"],
+			diffs: { "aaaa111..bbbb222": "", "bbbb222..cccc333": "agent/extensions/x.ts\n" },
+		});
+		const watch = createBuildWatch({ root: ROOT, exec });
+		await watch.prepare();
+		const run1 = run(watch);
+
+		await run1.hook({ aborted: false });
+		assert.deepEqual(run1.notes, []);
+
+		await run1.hook({ aborted: false });
+		assert.deepEqual(
+			run1.notes.map((note) => note.line),
+			["π: new build bbbb222→cccc333 — extension code changed, reloading extensions"],
+		);
+	});
+
+	test("a path git prints with a CR still counts: a settings-only merge is a new build", async () => {
+		// `git diff --name-only` on a checkout with `core.autocrlf` hands over \r\n, and
+		// `agent/settings.json\r` is not `agent/settings.json` until the line is trimmed.
+		const { exec } = fakeGit({
+			heads: ["aaaa111", "bbbb222"],
+			diffs: { "aaaa111..bbbb222": "agent/settings.json\r\n" },
+		});
+		const watch = createBuildWatch({ root: ROOT, exec });
+		await watch.prepare();
+		const run1 = run(watch);
+
+		await run1.hook({ aborted: false });
+
+		assert.deepEqual(
+			run1.logs.map((record) => record.files),
+			[["agent/settings.json"]],
+		);
+	});
+});
+
+describe("the checkout and the real git", () => {
+	test("repoRoot is two levels up from agent/extensions, not one", () => {
+		// Two `..` from `agent/extensions/`; a leftover "" there lands on `agent/`, which is not the
+		// checkout. Compared as a resolved path, so this holds inside stryker's sandbox too, where
+		// the file has been copied under `.stryker-tmp/sandbox-*/extensions/` and no `bin/` exists.
+		const root = resolve(repoRoot());
+		const moduleDir = dirname(fileURLToPath(import.meta.resolve("../reload-on-merge.ts")));
+		assert.equal(root, resolve(moduleDir, "..", ".."));
+		assert.notEqual(root, resolve(moduleDir, ".."));
+		assert.notEqual(root, resolve(moduleDir));
+	});
+
+	test("gitExec runs git in the root it is given, and hands back the trimmed answer", async () => {
+		// The real `git` binary against a throwaway repo: the only way to see the `["-C", root]`
+		// argv, and the only way to know stdout arrives without its newline.
+		const repo = mkdtempSync(join(tmpdir(), `reload-on-merge-git-${process.pid}-`));
+		try {
+			execFileSync("git", ["init", "-q", repo]);
+			assert.equal(await gitExec(["rev-parse", "--is-inside-work-tree"], repo), "true");
+		} finally {
+			rmSync(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("gitExec rejects when git refuses the root, instead of waiting forever", { timeout: 5000 }, async () => {
+		const missing = join(tmpdir(), `reload-on-merge-absent-${process.pid}-${Date.now()}`, "nope");
+		await assert.rejects(gitExec(["rev-parse", "HEAD"], missing));
+	});
+
+	test("gitExec kills a git that outlives the deadline it was given", { timeout: 5000 }, async () => {
+		// A `git` that sleeps past a 50 ms deadline: with `{ timeout }` gone the child runs to the
+		// end and resolves, so the test fails instead of hanging on a promise nothing settles.
+		assert.equal(GIT_TIMEOUT_MS, 5000, "the shipped deadline is the documented five seconds");
+		const bin = mkdtempSync(join(tmpdir(), `reload-on-merge-slow-git-${process.pid}-`));
+		writeFileSync(join(bin, "git"), "#!/bin/sh\nsleep 0.3\nexit 0\n", { mode: 0o755 });
+		const path = process.env.PATH;
+		process.env.PATH = `${bin}:${path}`;
+		try {
+			await assert.rejects(gitExec(["--version"], ROOT, 50));
+		} finally {
+			process.env.PATH = path;
+			rmSync(bin, { recursive: true, force: true });
+		}
 	});
 });
 
@@ -283,6 +464,9 @@ describe("the state root", () => {
 		assert.equal(stateRoot({ PI_SPACE_ROOT: "/r" } as any), "/r/state");
 		assert.equal(stateRoot({ PI_HOME: "/h" } as any), "/h/state");
 		assert.equal(reloadLogPath({ PI_HOME: "/h" } as any), "/h/state/reload.log");
+		// Nobody said where the state is: the same `~/.pi` every bin/ tool defaults to.
+		assert.equal(stateRoot({} as any), join(homedir(), ".pi", "state"));
+		assert.equal(stateRoot({} as any).endsWith(join(".pi", "state")), true);
 	});
 
 	test("an unwritable log path is silence, not a throw", () => {
@@ -358,6 +542,21 @@ describe("the extension", () => {
 		);
 	});
 
+	test("with no root option the watch reads the checkout this file lives in", async () => {
+		// `options.root ?? repoRoot()`: without a root the extension must not call git in `false`,
+		// which is what a dropped `??` turns the default into.
+		const roots: string[] = [];
+		const exec: Exec = async (_args, root) => {
+			roots.push(root);
+			return "aaaa111\n";
+		};
+		const fake = createFakePi();
+		reloadOnMerge(fake.pi, { exec, env: { PI_HOME: "/h" } as any, log: () => {} });
+		await new Promise((done) => setTimeout(done, 0));
+
+		assert.deepEqual(roots, [repoRoot()]);
+	});
+
 	test("with the reload API it registers one command, reloads it once, and reloads the session", async () => {
 		const { exec } = fakeGit({ heads: ["aaaa111", "bbbb222"], diffs: { "aaaa111..bbbb222": "bin/notify\n" } });
 		const fake = createFakePi();
@@ -390,10 +589,28 @@ describe("the extension", () => {
 			env: { PI_HOME: "/h" } as any,
 			log: () => {},
 		});
+		assert.deepEqual([...fake.commands.keys()], ["reload-on-merge"], "the name a person types");
 		const command = fake.commands.get(RELOAD_COMMAND);
 		assert.equal(typeof command?.handler, "function");
+		assert.equal(command?.description, "Load a merged harness build into this session", "the /command list is the only place it is read");
 		await command.handler("", { reload: async () => void (reloaded += 1) });
 		assert.equal(reloaded, 1);
+	});
+
+	test("without registerCommand there is no command and no reload, even if sendUserMessage exists", async () => {
+		// Both halves of the API are needed: half of it would send `/${RELOAD_COMMAND}` to a pi that
+		// has no such command, and the model would read it as input.
+		const fake = createFakePi();
+		fake.pi.registerCommand = undefined;
+		const { exec } = fakeGit({ heads: ["aaaa111", "bbbb222"], diffs: { "aaaa111..bbbb222": "bin/notify\n" } });
+		reloadOnMerge(fake.pi, { root: ROOT, exec, env: { PI_HOME: "/h" } as any, log: () => {} });
+		const { ctx, notices } = createFakeCtx();
+
+		await fake.emit("agent_settled", { aborted: false }, ctx);
+
+		assert.equal(fake.commands.size, 0);
+		assert.deepEqual(fake.sentMessages, []);
+		assert.match(notices[0]?.message ?? "", /\/reload to load it/);
 	});
 
 	test("the reload is sent as a command, not as model input", async () => {
@@ -406,7 +623,7 @@ describe("the extension", () => {
 
 		assert.deepEqual(
 			fake.sentMessages.map((sent) => sent.text),
-			[`/${RELOAD_COMMAND}`],
+			["/reload-on-merge"],
 			"one reload per build, dispatched by name",
 		);
 		assert.equal(fake.sentMessages[0]?.opts?.expandPromptTemplates, true, "without this it reaches the model");

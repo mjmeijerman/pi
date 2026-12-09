@@ -50,12 +50,15 @@ export function repoRoot(): string {
 	return join(import.meta.dirname, "..", "..");
 }
 
-/** The real `git`, with a deadline: a hung child must not hold the settled hook open. */
-export function gitExec(args: string[], root: string): Promise<string> {
+/** The deadline a `git` child gets: a hung child must not hold the settled hook open. */
+export const GIT_TIMEOUT_MS = 5000;
+
+/** The real `git`, with a deadline: after `timeoutMs` the child is killed and the promise rejects. */
+export function gitExec(args: string[], root: string, timeoutMs: number = GIT_TIMEOUT_MS): Promise<string> {
 	return new Promise((resolve, reject) => {
-		execFile("git", ["-C", root, ...args], { timeout: 5000 }, (error, stdout) => {
+		execFile("git", ["-C", root, ...args], { timeout: timeoutMs }, (error, stdout) => {
 			if (error) reject(error);
-			else resolve(String(stdout).trim());
+			else resolve(stdout.trim());
 		});
 	});
 }
@@ -101,7 +104,6 @@ export function createBuildWatch(deps: { root: string; exec?: Exec }): Watch {
 	const exec = deps.exec ?? gitExec;
 	let loaded: string | null = null;
 	let prepared: Promise<void> | null = null;
-	let dead = false;
 
 	async function head(): Promise<string | null> {
 		try {
@@ -118,7 +120,6 @@ export function createBuildWatch(deps: { root: string; exec?: Exec }): Watch {
 		if (prepared) return prepared;
 		prepared = (async () => {
 			loaded = await head();
-			if (loaded === null) dead = true;
 		})();
 		return prepared;
 	};
@@ -129,7 +130,7 @@ export function createBuildWatch(deps: { root: string; exec?: Exec }): Watch {
 			// Awaited, not merely started: the factory may not have finished its first read, and a
 			// check that ran beside it would read `null` as "not a repo" and go quiet for good.
 			await prepare();
-			if (dead || loaded === null) return null;
+			if (loaded === null) return null;
 			const next = await head();
 			// A changed HEAD is the only reason to ask git a second question: one `rev-parse` per
 			// settle, and a diff only when the answer moved.
@@ -137,7 +138,8 @@ export function createBuildWatch(deps: { root: string; exec?: Exec }): Watch {
 			let files: string[];
 			try {
 				const out = await exec(["diff", "--name-only", `${loaded}..${next}`], deps.root);
-				files = out === "" ? [] : out.split("\n").map((line) => line.trim()).filter(Boolean);
+				// Paths one per line; a padded path still counts, and an empty diff is no files at all.
+				files = out.split("\n").map((line) => line.trim()).filter(Boolean);
 			} catch {
 				// An unreadable diff says nothing about the build; stay quiet and ask again later.
 				return null;
@@ -190,7 +192,7 @@ export function settleHook(deps: HookDeps) {
 		const notify = deps.notify ?? ((text: string, level: "info" | "warn") => ctx?.ui?.notify?.(text, level));
 		notify(line, "info");
 		// Reload last: it tears this instance down, so nothing may depend on running after it.
-		if (reloading) deps.reload?.();
+		deps.reload?.();
 		return line;
 	};
 }
@@ -219,6 +221,7 @@ export default function (pi: any, options: ExtensionOptions = {}) {
 	if (reload === undefined) {
 		const programmable =
 			typeof pi.registerCommand === "function" && typeof pi.sendUserMessage === "function";
+		let handler: (() => void) | null = null;
 		if (programmable) {
 			pi.registerCommand(RELOAD_COMMAND, {
 				description: "Load a merged harness build into this session",
@@ -227,10 +230,9 @@ export default function (pi: any, options: ExtensionOptions = {}) {
 					return;
 				},
 			});
-			reload = () => pi.sendUserMessage(`/${RELOAD_COMMAND}`, { expandPromptTemplates: true });
-		} else {
-			reload = null;
+			handler = () => pi.sendUserMessage(`/${RELOAD_COMMAND}`, { expandPromptTemplates: true });
 		}
+		reload = handler;
 	}
 
 	const log = options.log ?? ((record: any) => appendLog(reloadLogPath(env), record));
