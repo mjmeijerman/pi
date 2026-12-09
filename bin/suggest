@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# suggest — one line from a worker about what the harness made hard.
+#
+#   bin/suggest "the words 'wait' and 'poll' both appear, and nothing says which one is cancelled"
+#
+# Why it exists (Radar Vol. 35 blip 29, harness quality evaluation): a worker's only channels were
+# its report — which the Boss reads after the fact — and `delegate tell`, which reaches the Boss and
+# not the harness. A worker that found a harness bug mid-flight therefore either worked around it
+# silently or derailed, and the rules that should have been deleted kept being added. The suggestion
+# log (`agent/suggestions.jsonl`) and its clustering (`scripts/retro.mjs`) already existed; only
+# agents' own `/suggest` could write to it. This is the worker's own line in that log.
+#
+# What it writes, one line per call, exactly the keys `scripts/retro.mjs` and
+# `agent/extensions/feedback-flywheel.ts` already read:
+#
+#   {"ts":"<ISO-8601 Z>","kind":"worker-suggest","signature":"<16 hex>","slug":"…","space":"…",
+#    "cwd":"…","context":"<the sentence>","message":"<the sentence>"}
+#
+# `signature` is `sha1(slug + "\n" + sentence)` cut to 16 hex, which is what retro clusters on: a row
+# without a signature is a row retro cannot see. Two identical sentences from one worker cluster
+# together instead of counting twice, so a worker retrying a call cannot inflate the log — a row that
+# is already there is answered `already recorded: <signature>` and exit 0.
+#
+# It writes where the checkout it belongs to lives, resolved from this script's own path, so a worker
+# in a worktree writes to that worktree's `agent/suggestions.jsonl` and never to `~/.pi`'s. It creates
+# no directory chain outside a checkout, appends under the records lock so two workers cannot
+# interleave a line, and prints the absolute path it wrote.
+#
+# Usage: bin/suggest "<one sentence about what the harness made hard>"
+# Exit:  0 written or already recorded, 1 no checkout to write in, 2 nothing to say.
+set -uo pipefail
+
+prog=suggest
+here=$(cd -- "$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")")" && pwd)
+root=$(cd -- "$here/.." && pwd)
+
+# The checkout is the directory this script sits in one level below — a worktree included, because a
+# worktree has its own `agent/`. A copy somewhere else on PATH (an installed `bin/`) has none, so
+# `PI_HOME` is the next answer, and neither is a folder to invent: this refuses instead of creating
+# `agent/` in whatever directory a copy happens to live in.
+if [ ! -d "$root/agent" ]; then
+	if [ -n "${PI_HOME:-}" ] && [ -d "$PI_HOME/agent" ]; then
+		root=$(cd -- "$PI_HOME" && pwd)
+	else
+		printf '%s: no agent/ beside %s — this copy is not in a checkout, and PI_HOME names none\n' \
+			"$prog" "$root" >&2
+		exit 1
+	fi
+fi
+log="$root/agent/suggestions.jsonl"
+
+sentence=$*
+# Leading and trailing blanks are not a sentence: a shell that expanded an empty variable into the
+# argument must be refused the same way as a call with no argument at all.
+sentence=${sentence#"${sentence%%[![:space:]]*}"}
+sentence=${sentence%"${sentence##*[![:space:]]}"}
+if [ -z "$sentence" ]; then
+	printf 'usage: suggest <one sentence>\n' >&2
+	exit 2
+fi
+# 2000 characters is the ceiling, cut at a word boundary: one paste must not be able to fill the log
+# that retro clusters, and a sentence cut mid-word clusters as a different problem than it is.
+if [ "${#sentence}" -gt 2000 ]; then
+	sentence=${sentence:0:2000}
+	case $sentence in
+	*' '*) sentence=${sentence% *} ;;
+	esac
+	printf 'cut to 2000 characters\n' >&2
+fi
+
+slug=${AGENT_SLUG:-${PI_WORKER_SLUG:-}}
+space=${PI_SPACE:-}
+cwd=$PWD
+
+command -v node >/dev/null 2>&1 || {
+	printf '%s: node is not on PATH, so nothing was written\n' "$prog" >&2
+	exit 1
+}
+
+# One node call makes both answers: the signature (which decides whether this is a repeat) and the
+# row itself, JSON-escaped by the only tool in the harness that already does it. Two calls would mean
+# hashing the sentence twice and two chances to disagree about it.
+rows=$(node -e '
+	const crypto = require("crypto");
+	const [slug, space, cwd, sentence] = process.argv.slice(1);
+	const signature = crypto.createHash("sha1").update(slug + "\n" + sentence).digest("hex").slice(0, 16);
+	const row = {
+		ts: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+		kind: "worker-suggest",
+		signature,
+		slug,
+		space,
+		cwd,
+		context: sentence,
+		message: sentence,
+	};
+	process.stdout.write(signature + "\n" + JSON.stringify(row) + "\n");
+' "$slug" "$space" "$cwd" "$sentence") || {
+	printf '%s: the line could not be built, so nothing was written\n' "$prog" >&2
+	exit 1
+}
+signature=${rows%%$'\n'*}
+row=${rows#*$'\n'}
+
+# The lock is taken over the file before it exists, which is why the directory is made first and
+# outside the lock: `records_lock` locks `<file>.lock`, and a lock file in a missing directory is a
+# lock nobody holds.
+mkdir -p "$root/agent" || {
+	printf '%s: cannot make %s/agent\n' "$prog" "$root" >&2
+	exit 1
+}
+# shellcheck source=bin/records-lib.sh
+. "$here/records-lib.sh"
+records_lock "$log" || exit 1
+# Both writes of one signature may not land: the check is inside the lock, because two workers
+# running this sentence at once is exactly the case the lock exists for.
+if [ -f "$log" ] && grep -Fq -- "\"signature\":\"$signature\"" "$log" 2>/dev/null; then
+	records_unlock "$log"
+	printf 'already recorded: %s\n' "$signature"
+	exit 0
+fi
+printf '%s\n' "$row" >>"$log" || {
+	rc=$?
+	records_unlock "$log"
+	printf '%s: %s could not be appended to\n' "$prog" "$log" >&2
+	exit "$rc"
+}
+records_unlock "$log"
+printf '%s\n' "$log"

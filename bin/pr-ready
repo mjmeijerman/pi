@@ -74,6 +74,10 @@
 # reader of a wait needs all of it. Each newly-failed check is announced once as it appears
 # (`check <name> failed; still waiting for <n>`), so a long wait is not silent. An empty rollup is
 # "no check has registered yet", not "no checks": it keeps waiting for up to the same --max. A wait
+# also says how long it has been waiting: one `waiting 2m30s — 3 of 16 checks pending: a, b, c` line
+# on stderr every PI_WAIT_TICK seconds (default 60, `0` for silence), and the last line of the run
+# carries the total (`, waited 2m30s`), because a boss that sees only `pending 0, fail 0` cannot
+# tell a three-second wait from one that has been running for a quarter of an hour.
 # that runs out is not a pass. `--fail-fast` is the impatient mode and the old behaviour: stop at the
 # first failure and name only it.
 #
@@ -88,6 +92,22 @@ die() {
 	exit 2
 }
 say() { printf '%s\n' "$*"; }
+
+# fmt_elapsed <seconds> — the clock a wait prints: `2m30s`, `0m07s`. Always `Xm YYs` with the seconds
+# zero-padded, so a column of ticks lines up and `0m07s` cannot be read as a different unit from
+# `12m07s`.
+fmt_elapsed() {
+	local s=${1:-0}
+	printf '%dm%02ds' "$((s / 60))" "$((s % 60))"
+}
+
+# wait_tick_seconds — how often a blocking wait says it is alive, from PI_WAIT_TICK. `0` is a silent
+# wait; a value that is not a number is the default, not silence.
+wait_tick_seconds() {
+	local t=${PI_WAIT_TICK-60}
+	case $t in '' | *[!0-9]*) t=60 ;; esac
+	printf '%s' "$t"
+}
 
 usage() {
 	cat >&2 <<'EOF'
@@ -110,6 +130,11 @@ appears. --fail-fast is the impatient mode: stop at the first failure and name o
 finding does not wait at all: it is answered by a commit or a reply naming it, and no amount of
 polling writes one.
 
+A wait says how long it has been waiting: `waiting 2m30s — 3 of 16 checks pending: a, b, c` on
+stderr every PI_WAIT_TICK seconds (default 60; `0` silences the ticks), and the last line of every
+--wait run carries the total (`, waited 2m30s`). Nothing goes on stdout for a tick, so a caller
+that captures stdout is unchanged.
+
 --no-prose-review skips rule 5 and says so; every other rule still has to hold.
 
 --json prints `{"pr":<n>,"state":"MERGED","sha":"<short>"}` for a merged pull request and
@@ -118,8 +143,9 @@ prints its usual output: the rollup is the answer, and it is already numbers.
 EOF
 }
 
-# The rollup, as five tab-separated fields: head, total, pending, fail, and the failing names
-# joined on \x01 (a name can hold a space, so not a space). Every spelling gh uses for
+# The rollup, as eight tab-separated fields: head, total, pending, fail, the failing names joined on
+# \x01, those with their conclusion, the pending names joined on \x01 (a tick names what it is waiting
+# for, not only how many), and the superseded names. Every spelling gh uses for
 # "not a verdict yet" is one clause, because the bug that made this file necessary was a check that
 # could only see the word `pending`. `has("status")` is what keeps a StatusContext — which has a
 # `state` and no conclusion at all — from reading as "conclusion is empty, so pending".
@@ -168,6 +194,7 @@ def dupes: (checks_raw | group_by(fname) | map(select(length > 1) | (.[0] | fnam
   (checks | map(select(failed)) | length),
   (checks | map(select(failed)) | map(fname) | join("\u0001")),
   (checks | map(select(failed)) | map(fname + " " + (verdict | ascii_downcase)) | join("\u0001")),
+  (checks | map(select(pending)) | map(fname) | join("\u0001")),
   dupes ] | @tsv'
 
 # The head commit's rollup, in one GraphQL call: the pull request's headRefOid and the contexts of
@@ -430,9 +457,10 @@ head_matches() {
 	return 1
 }
 
-# rollup_fields <line> — the seven tab-separated fields of one rollup line, in F_HEAD, F_TOTAL,
-# F_PEND, F_FAIL, F_NAMES, F_DETAIL and F_DUPES (names joined on \x01, `name conclusion` joined on
-# \x01, and the names that hold a superseded re-run joined on \x01).
+# rollup_fields <line> — the eight tab-separated fields of one rollup line, in F_HEAD, F_TOTAL,
+# F_PEND, F_FAIL, F_NAMES, F_DETAIL, F_PNAMES and F_DUPES (names joined on \x01, `name conclusion`
+# joined on \x01, the pending names joined on \x01, and the names that hold a superseded re-run joined
+# on \x01).
 # `read -d` splits on one byte and assigns no IFS: a global `IFS=` assignment is what
 # `bash.lang.security.ifs-tampering` flags, and it is also how a later expansion splits on the wrong
 # character.
@@ -444,6 +472,7 @@ rollup_fields() {
 		read -r -d $'\t' F_FAIL
 		read -r -d $'\t' F_NAMES
 		read -r -d $'\t' F_DETAIL
+		read -r -d $'\t' F_PNAMES
 		read -r -d '' F_DUPES || true
 	} <<<"$1"
 }
@@ -646,6 +675,48 @@ deadline=$(( $(date +%s) + max_wait ))
 seen_fail=""
 said_unregistered=0
 said_superseded=0
+tick_s=$(wait_tick_seconds)
+last_tick=0
+t0=$SECONDS
+wait_started=0
+
+# wait_total_line — the last line a `--wait` run prints: how long it waited
+# (`waited 2m30s — pr 209: checks 16, pending 0, fail 0`). It goes on stderr on purpose: stdout's
+# `pr 209: head …, checks N, pending N, fail N` line is what callers read, and a wait that names its
+# own clock beside the verdict on stderr cannot break one of them. An EXIT trap and not a line before
+# each exit: a `--wait` run leaves from six places (green, a finding, a complete red rollup, --fail-fast,
+# --max, a gh that cannot answer), and the one that forgot would be the silent one. `wait_started`
+# keeps a MERGED or CLOSED pull request from claiming it waited for nothing.
+wait_total_line() {
+	[ "$wait_for" = 1 ] && [ "$wait_started" = 1 ] || return 0
+	printf 'waited %s — pr %s: checks %d, pending %d, fail %d\n' \
+		"$(fmt_elapsed "$((SECONDS - t0))")" "$pr" "${total:-0}" "${pend:-0}" "${flr:-0}" >&2
+}
+trap wait_total_line EXIT
+
+# wait_tick <pending> <pending-names-on-\x01> <total> — one `waiting 2m30s — 3 of 16 checks pending:
+# a, b` line on stderr per PI_WAIT_TICK seconds. The names and not only the count: `3 of 16 pending`
+# says nothing about which job the wait is on, and that is the question a reader of a long wait asks.
+# Walks the names one \x01 at a time with parameter expansion, so no IFS assignment is made here.
+wait_tick() {
+	local pend=$1 names=$2 total=$3 now elapsed name list=""
+	[ "$tick_s" -gt 0 ] || return 0
+	now=$SECONDS
+	[ $((now - last_tick)) -ge "$tick_s" ] || return 0
+	elapsed=$((now - t0))
+	while [ -n "$names" ]; do
+		name=${names%%$'\x01'*}
+		if [ "$name" = "$names" ]; then names=""; else names=${names#*$'\x01'}; fi
+		[ -n "$name" ] || continue
+		list=${list:+$list, }$name
+	done
+	if [ -n "$list" ]; then
+		printf 'waiting %s — %d of %d checks pending: %s\n' "$(fmt_elapsed "$elapsed")" "$pend" "$total" "$list" >&2
+	else
+		printf 'waiting %s — %d of %d checks pending\n' "$(fmt_elapsed "$elapsed")" "$pend" "$total" >&2
+	fi
+	last_tick=$now
+}
 
 # say_superseded <names-on-\x01> — the re-run choice, once per run and not once per poll: a name
 # that appears twice on the head is judged on its newest run, and a silent choice is one the reader
@@ -683,6 +754,7 @@ announce_failures() {
 	done
 }
 
+	wait_started=1
 while :; do
 	if ! last=$(read_rollup); then
 		printf 'pr %s: not ready: %s\n' "$pr" "$last"
@@ -714,6 +786,7 @@ while :; do
 				say '  no prose review comment yet, and this diff touches a prose path; waiting for it'
 				said_prose_wait=1
 			fi
+			wait_tick "$pend" "${F_PNAMES:-}" "$total"
 			sleep_s=$interval
 			[ "$left" -ge "$sleep_s" ] || sleep_s=$left
 			sleep "$sleep_s"
@@ -750,6 +823,7 @@ while :; do
 		printf '  gave up after --max %ss without a green rollup\n' "$max_wait"
 		exit 1
 	fi
+	wait_tick "$pend" "${F_PNAMES:-}" "$total"
 	sleep_s=$interval
 	[ "$left" -ge "$sleep_s" ] || sleep_s=$left
 	sleep "$sleep_s"
