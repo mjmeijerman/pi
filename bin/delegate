@@ -25,7 +25,7 @@ fi
 #                  [--paths a,b,c] [--acceptance] [--patch FILE] [--updates PR]
 #                  [--allow-matrix --reason TEXT]
 #                  [--override-jev --reason TEXT] "<task>"
-#   delegate wait <slug> [--space SLUG] [--timeout SECONDS] [--forever]
+#   delegate wait <slug> [--space SLUG] [--timeout SECONDS] [--forever] [--json]
 #   delegate list [--space SLUG]
 #   delegate status <slug> [--json]   (one word: working, reported, closed or unknown)
 #   delegate next <slug> [--json]   (the one command that moves this worker forward, or nothing: why)
@@ -87,6 +87,16 @@ fi
 # terminal died before it reported is restarted with the same spec (three restarts, then it gives
 # up naming what it saw), as a fresh tab in the same space. Without --forever, wait keeps today's
 # single timeout.
+#
+# A wait says how long it has been blocked: one `waiting 4m12s — <slug> working (turn 2)` line on
+# stderr every PI_WAIT_TICK seconds (default 60, `0` for a silent wait), and one final line on
+# stdout naming the total (`waited 13m04s — <slug> reported (report: …)`). Before this a wait was
+# silent until the report existed, so a boss could not tell thirteen minutes of model work from a
+# hung worker, and asked a person how long a worker still needed. stdout is untouched apart from
+# that final line, so a script that captures it is unchanged; `--json` prints the same answer as
+# `{"slug":…,"state":…,"waited_seconds":N,"report":…}` instead of the report body. A slug no
+# space records is refused with exit 2 before a poll: a typo is not a worker that is about to
+# start.
 #
 # Spawning does not move the person's view. `tab.new --focus false` adds the tab last in its
 # space and keeps the shown space and the tab selected in it, so the person stays where they were
@@ -3454,19 +3464,39 @@ It is a bash this Windows can spell: install Git for Windows, or set PI_GIT_BASH
 	return 0
 }
 
+# fmt_wait_elapsed <seconds> — the clock a blocking wait prints. Always `Xm YYs`, with the seconds
+# zero-padded: 0m03s, 4m12s, 13m04s. A bare `3s` beside a `4m12s` tick reads as a different unit in a
+# column of ticks, and the wait's own test reads `waited 0m03s`, so the padded form is the only one.
+fmt_wait_elapsed() {
+	local s=${1:-0}
+	printf '%dm%02ds' "$((s / 60))" "$((s % 60))"
+}
+
+# wait_tick_seconds — how often a blocking wait says it is alive, from PI_WAIT_TICK. `0` turns the
+# ticks off for a caller that wants silence; anything that is not a number falls back to the default
+# rather than turning a wait silent because of a typo in an export.
+wait_tick_seconds() {
+	local t=${PI_WAIT_TICK-60}
+	case $t in '' | *[!0-9]*) t=60 ;; esac
+	printf '%s' "$t"
+}
+
 cmd_wait() {
-	local slug=${1:-} timeout=600 forever=0 space_opt="" report
-	[ -n "$slug" ] || die 'usage: delegate wait <slug> [--space SLUG] [--timeout SECONDS] [--forever]'
+	local slug=${1:-} timeout=600 forever=0 space_opt="" report json_out=0
+	local tick_s t0=0 elapsed last_tick=0 turns=0 slice due left known state
+	[ -n "$slug" ] || die 'usage: delegate wait <slug> [--space SLUG] [--timeout SECONDS] [--forever] [--json]'
 	shift || true
 	while [ "$#" -gt 0 ]; do
 		case $1 in
 		--space) space_opt=${2:-}; shift 2 ;;
 		--timeout) timeout=${2:-600}; shift 2 ;;
 		--forever) forever=1; shift ;;
+		--json) json_out=1; shift ;;
 		*) die "unknown option $1" ;;
 		esac
 	done
-	[ -n "$slug" ] || die 'usage: delegate wait <slug> [--space SLUG] [--timeout SECONDS] [--forever]'
+	[ -n "$slug" ] || die 'usage: delegate wait <slug> [--space SLUG] [--timeout SECONDS] [--forever] [--json]'
+	tick_s=$(wait_tick_seconds)
 	# A worker never waits: the only worker under its slug is the one running this command, and the
 	# report it would wait for is the one it has to write. Both refusals happen here, before a poll
 	# and before a restart, because silence is what made this expensive the first time — the tab sat
@@ -3485,12 +3515,24 @@ cmd_wait() {
 	if [ -n "$space_opt" ] && space_exists "$space_opt"; then use_space "$space_opt"; fi
 	DELEGATIONS=$(delegations_all)
 	report=$(report_path "$slug")
+	# A slug no space records has no report to wait for. Before this it polled as a worker that is
+	# always about to start, so a typo became a wait that never ended and never said why; the same
+	# membership check `delegate tell` and `delegate close` make, with exit 2 because this is a usage
+	# answer and not a failure of the wait. Nothing has been polled, so no tick is printed.
+	known=$(node -e 'const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}process.stdout.write(j[process.argv[2]]?"1":"0")' \
+		"$DELEGATIONS" "$slug" 2>/dev/null) || known=0
+	if [ "$known" != 1 ]; then
+		printf '%s: no such worker: %s — no space records it, so there is no report to wait for. %s/delegate list says which slugs exist\n' \
+			"$prog" "$slug" "$BIN" >&2
+		exit 2
+	fi
 
 	# Forever is the boss's loop: poll, say one line, and start the same spec again when the
 	# terminal died without a report. Three restarts is the ceiling; after that the answer is a
 	# report naming what was seen, not a fourth worker.
 	if [ "$forever" = 1 ]; then
-		local restarts=0 state seen="" stamp
+		local restarts=0 seen="" stamp
+		t0=$SECONDS
 		command -v node >/dev/null 2>&1 || die "node is not on PATH"
 		while :; do
 			# herdr's terminal list is cached per run for the one-shot commands; a loop that lives
@@ -3506,6 +3548,13 @@ cmd_wait() {
 				die "$HERDR_REPAIR — then $BIN/delegate wait $slug --forever again. Nothing was waited for: without herdr this loop cannot tell a live worker from a dead one."
 			fi
 			if [ "$state" = reported ]; then
+				elapsed=$((SECONDS - t0))
+				if [ "$json_out" = 1 ]; then
+					printf '{"slug":"%s","state":"reported","waited_seconds":%d,"report":"%s"}\n' \
+						"$slug" "$elapsed" "$report"
+					mark_read "$slug"
+					return 0
+				fi
 				say "== $slug reported (decided by the $(worker_fact "$slug")) =="
 				cat "$report"
 				mark_read "$slug"
@@ -3517,7 +3566,17 @@ cmd_wait() {
 					say "$slug is done. One command publishes it, wipes it and closes it, in that order:"
 					say "  $BIN/delegate finish $slug"
 				fi
+				say "waited $(fmt_wait_elapsed "$elapsed") — $slug reported (report: $report)"
 				return 0
+			fi
+			# The tick is the proof the wait is alive: stderr, once per PI_WAIT_TICK seconds, so a
+			# caller capturing stdout is unchanged. `turn` counts ticks, which is what a reader asks
+			# when the same worker name has been on screen for ten minutes.
+			elapsed=$((SECONDS - t0))
+			if [ "$tick_s" -gt 0 ] && [ $((elapsed - last_tick)) -ge "$tick_s" ]; then
+				turns=$((turns + 1))
+				printf 'waiting %s — %s %s (turn %d)\n' "$(fmt_wait_elapsed "$elapsed")" "$slug" "$state" "$turns" >&2
+				last_tick=$elapsed
 			fi
 			stamp=$(date +%H:%M:%S 2>/dev/null || printf 'poll')
 			# The fact is printed beside the word: `working (tell)` says a told worker is typing, and
@@ -3549,11 +3608,20 @@ Its last terminal was $(delegation_field "$slug" terminal), and $(delegation_fie
 		die "$slug is gone: its recorded herdr terminal $(delegation_field "$slug" terminal) is no longer listed and it never wrote $report — waiting cannot make it report. Check the space, then spawn the task again or write the report by hand (--forever restarts it for you)"
 	fi
 	command -v timeout >/dev/null 2>&1 || die "timeout not found"
-	local waited=0
-	while [ "$waited" -lt "$timeout" ]; do
+	# The clock is `$SECONDS` and not a counter of sleeps: a tick has to land on the second it says
+	# it landed on, and a sleep that is shortened to meet a tick must not shorten the timeout.
+	t0=$SECONDS
+	while :; do
+		elapsed=$((SECONDS - t0))
 		# `worker_reported`, not `report_written`: a told worker's old file is not an answer, and
 		# returning on it is the publish-a-half-finished-branch bug this exists to stop.
 		if worker_reported "$slug"; then
+			if [ "$json_out" = 1 ]; then
+				printf '{"slug":"%s","state":"reported","waited_seconds":%d,"report":"%s"}\n' \
+					"$slug" "$elapsed" "$report"
+				mark_read "$slug"
+				return 0
+			fi
 			say "== $slug reported (decided by the $(worker_fact "$slug")) =="
 			cat "$report"
 			# Printing the report is reading it: the marker clears this cwd's in-flight block.
@@ -3566,17 +3634,37 @@ Its last terminal was $(delegation_field "$slug" terminal), and $(delegation_fie
 				say "$slug is done. One command publishes it, wipes it and closes it, in that order:"
 				say "  $BIN/delegate finish $slug"
 			fi
+			# The last line is the total: a wait that ends says how long it was blocked, so the
+			# next reader of this terminal can tell a two-second report from a thirteen-minute one.
+			say "waited $(fmt_wait_elapsed "$elapsed") — $slug reported (report: $report)"
 			return 0
 		fi
 		herdr_terminals_read=""
 		# The same refusal a --forever run makes: a herdr that does not answer is not a worker
 		# that is slow, so the timeout is not spent on a question nobody is answering.
-		if [ "$(worker_state "$slug")" = unknown ]; then
+		state=$(worker_state "$slug")
+		if [ "$state" = unknown ]; then
 			die "$HERDR_REPAIR — then $BIN/delegate wait $slug again. Nothing was waited for: without herdr this cannot tell a live worker from a dead one."
 		fi
-		sleep 2; waited=$((waited + 2))
+		[ "$elapsed" -lt "$timeout" ] ||
+			die "$slug has not reported after ${timeout}s — ask the user whether to keep waiting (--forever waits and restarts it)"
+		if [ "$tick_s" -gt 0 ] && [ $((elapsed - last_tick)) -ge "$tick_s" ]; then
+			turns=$((turns + 1))
+			printf 'waiting %s — %s %s (turn %d)\n' "$(fmt_wait_elapsed "$elapsed")" "$slug" "$state" "$turns" >&2
+			last_tick=$elapsed
+		fi
+		# Two seconds is a poll and not a spin; the slice is shortened when a tick is due sooner,
+		# so PI_WAIT_TICK=1 ticks every second and PI_WAIT_TICK=60 still polls every two.
+		slice=2
+		if [ "$tick_s" -gt 0 ]; then
+			due=$((tick_s - (elapsed - last_tick)))
+			[ "$due" -ge 2 ] || slice=$due
+		fi
+		left=$((timeout - elapsed))
+		[ "$left" -ge "$slice" ] || slice=$left
+		[ "$slice" -ge 1 ] || slice=1
+		sleep "$slice"
 	done
-	die "$slug has not reported after ${timeout}s — ask the user whether to keep waiting (--forever waits and restarts it)"
 }
 
 # cmd_list_prs <space|""> <prs> -- the pull-request half of `delegate list`. One row per counted
