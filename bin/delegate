@@ -73,6 +73,16 @@ fi
 # pull request instead of opening a second one: `gh pr view` answering for #n is the only proof it
 # needs (a number the caller named is not a claim to corroborate), it is exempt from the count, and
 # the worker's worktree goes on #n's head branch, so publish refreshes that PR.
+#
+# A space sitting on its limit says so, with the age of the queue: `delegate list` ends with one
+# line per such space (`harness: 6 live worker(s), limit 6 — oldest open PR #321 open 52m, no merge
+# since 10:53`) and `spawn` puts the same line above its refusal's advice. The ages come from
+# `gh pr view --json createdAt` per open pull request and the merge time from one `gh pr list
+# --state merged --limit 1`, both cached for a minute under state/cache/ where the open-work probe
+# already caches its own answers; a gh that cannot answer prints `ages unknown` and never a zero,
+# because a made-up age reads as a pull request opened just now. Nothing is printed under
+# PI_QUIET_MERGE_MIN minutes (default 60): a pull request five minutes old is normal, and noise is
+# the thing this line is fixing.
 # `--space X` with a `--cwd` that another space claims is refused naming both, because the work in
 # a space is about that space's project.
 #
@@ -558,6 +568,189 @@ space_open_pr() {
 	return 0
 }
 
+# pr_ages_file — where a pull request's `createdAt` is remembered: state/cache/, the folder
+# agent/extensions/open-work.ts caches its own gh answers in, in a file of its own so neither reader
+# can corrupt the other's shape. A cached age saves a gh call for a minute and is never a fact of its
+# own: the answer is re-asked once it is a minute old.
+pr_ages_file() { printf '%s/cache/pr-created.json' "$STATE"; }
+
+# queue_warn_minutes — how long a space may sit on its limit with no merge before that is said, from
+# PI_QUIET_MERGE_MIN. A value that is not a number is the default (60): a typo must not be able to
+# silence the warning, and 60 minutes is long enough that a pull request opened minutes ago is not
+# news.
+queue_warn_minutes() {
+	local t=${PI_QUIET_MERGE_MIN-60}
+	case $t in '' | *[!0-9]*) t=60 ;; esac
+	printf '%s' "$t"
+}
+
+# fmt_queue_age <minutes> — how long something has been open, short enough for one line: `52m`,
+# `2h10m`.
+fmt_queue_age() {
+	local m=${1:-0}
+	if [ "$m" -lt 60 ]; then printf '%sm' "$m"; return 0; fi
+	printf '%sh%02dm' "$((m / 60))" "$((m % 60))"
+}
+
+# fmt_queue_clock <epoch-seconds> — the time of day a merge happened, in the reader's own timezone
+# (`10:53`), because that is the clock the person at the screen compares against.
+fmt_queue_clock() {
+	node -e '
+		const t = Number(process.argv[1]);
+		if (!Number.isFinite(t)) process.exit(1);
+		const d = new Date(t * 1000);
+		const p = (n) => String(n).padStart(2, "0");
+		process.stdout.write(p(d.getHours()) + ":" + p(d.getMinutes()));' "${1:-}"
+}
+
+# pr_created_epoch <repo> <pr> — when the pull request was opened, as epoch seconds, cached for a
+# minute. Nothing when gh cannot answer: an age this cannot learn is printed as unknown, never as
+# zero.
+pr_created_epoch() {
+	local repo=${1:-} pr=${2:-} file out
+	[ -n "$repo" ] && [ -n "$pr" ] || return 1
+	command -v gh >/dev/null 2>&1 || return 1
+	file=$(pr_ages_file)
+	mkdir -p "$(dirname "$file")" 2>/dev/null || true
+	out=$(PR_FILE="$file" PR_KEY="$repo#$pr" node -e '
+		const fs = require("fs");
+		const { spawnSync } = require("child_process");
+		const file = process.env.PR_FILE, key = process.env.PR_KEY, now = Date.now();
+		let cache = {};
+		try { cache = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
+		const known = cache[key];
+		if (known && typeof known.checkedAt === "number" && typeof known.createdAt === "number"
+			&& now - known.checkedAt < 60000) {
+			process.stdout.write(String(known.createdAt));
+			process.exit(0);
+		}
+		const cut = key.lastIndexOf("#");
+		const r = spawnSync("gh", ["pr", "view", key.slice(cut + 1), "-R", key.slice(0, cut), "--json", "createdAt"], { encoding: "utf8" });
+		if (r.status !== 0) process.exit(1);
+		let at;
+		try { at = Date.parse(JSON.parse(r.stdout).createdAt); } catch { process.exit(1); }
+		if (!Number.isFinite(at)) process.exit(1);
+		cache[key] = { checkedAt: now, createdAt: Math.floor(at / 1000) };
+		try { fs.writeFileSync(file, JSON.stringify(cache) + "\n"); } catch {}
+		process.stdout.write(String(Math.floor(at / 1000)));' 2>/dev/null) || return 1
+	[ -n "$out" ] || return 1
+	printf '%s' "$out"
+}
+
+# repo_last_merge_epoch <repo> — when the repository last merged a pull request, as epoch seconds,
+# cached for the same minute. `gh pr list --state merged --limit 1` is the cheapest answer that is
+# not a guess, and no merge ever is an empty answer rather than a failure.
+repo_last_merge_epoch() {
+	local repo=${1:-} file out
+	[ -n "$repo" ] || return 1
+	command -v gh >/dev/null 2>&1 || return 1
+	file=$(pr_ages_file)
+	mkdir -p "$(dirname "$file")" 2>/dev/null || true
+	out=$(PR_FILE="$file" PR_KEY="$repo#last-merge" node -e '
+		const fs = require("fs");
+		const { spawnSync } = require("child_process");
+		const file = process.env.PR_FILE, key = process.env.PR_KEY, now = Date.now();
+		let cache = {};
+		try { cache = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
+		const known = cache[key];
+		if (known && typeof known.checkedAt === "number" && now - known.checkedAt < 60000) {
+			if (typeof known.mergedAt === "number") process.stdout.write(String(known.mergedAt));
+			process.exit(0);
+		}
+		const repo = key.slice(0, key.lastIndexOf("#"));
+		const r = spawnSync("gh", ["pr", "list", "--repo", repo, "--state", "merged", "--limit", "1", "--json", "mergedAt"], { encoding: "utf8" });
+		if (r.status !== 0) process.exit(1);
+		let at = null;
+		try { const j = JSON.parse(r.stdout); if (Array.isArray(j) && j[0]) at = Date.parse(j[0].mergedAt); } catch { process.exit(1); }
+		if (!Number.isFinite(at)) at = null;
+		cache[key] = { checkedAt: now, mergedAt: at === null ? null : Math.floor(at / 1000) };
+		try { fs.writeFileSync(file, JSON.stringify(cache) + "\n"); } catch {}
+		if (at !== null) process.stdout.write(String(Math.floor(at / 1000)));' 2>/dev/null) || return 1
+	[ -n "$out" ] || return 1
+	printf '%s' "$out"
+}
+
+# space_live_count <space> <delegations-file> <slug=word-table> — the workers of one space that read
+# `working`: the number `max_open_prs` counts. The table is the one `delegate list` already built, so
+# this asks herdr nothing a second time.
+space_live_count() {
+	local space=${1:-} file=${2:-} states=${3:-}
+	[ -f "$file" ] || return 0
+	SPACE_WANT="$space" STATES="$states" node -e '
+		const fs = require("fs");
+		let j = {};
+		try { j = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch {}
+		const want = String(process.env.SPACE_WANT || "");
+		const states = new Map(String(process.env.STATES || "").split("\n").filter(Boolean)
+			.map((l) => { const i = l.indexOf("="); return [l.slice(0, i), l.slice(i + 1)]; }));
+		let n = 0;
+		for (const r of Object.values(j)) {
+			if (!r || String(r.spaceName || "") !== want) continue;
+			const who = r.slug || r.key;
+			if ((states.get(who) || "") === "working") n += 1;
+		}
+		process.stdout.write(String(n));' "$file"
+}
+
+# space_queue_notice <space> <live-n> — the one line a space at its limit owes its reader: how many
+# workers are live, what the limit is, how long the oldest open pull request has been open and when
+# anything last merged. Silence is the answer for a space under its limit, for an `unbounded` one,
+# for one with no open pull request, and for one that merged inside PI_QUIET_MERGE_MIN minutes: a
+# pull request opened five minutes ago is normal, and noise is what this fixes. gh that cannot answer
+# prints `ages unknown` — said, not guessed at.
+space_queue_notice() {
+	local space=${1:-} live=${2:-0} project remote limit prs age_minus=0 prnum=""
+	local merge_epoch="" quiet="" num minutes unknown=0
+	limit=$(space_max_open_prs "$space")
+	[ "$limit" = unbounded ] && return 0
+	[ "${live:-0}" -ge "$limit" ] 2>/dev/null || return 0
+	project=$(space_field "$space" project)
+	remote=$(space_field "$space" remote)
+	# At the limit with no gh at all: the open pull requests cannot be counted, so the line says what
+	# it cannot learn instead of staying silent and leaving the space looking trouble-free.
+	if ! command -v gh >/dev/null 2>&1; then
+		printf '%s: %s live worker(s), limit %s — ages unknown\n' "$space" "$live" "$limit"
+		return 0
+	fi
+	prs=$(space_open_pr "$space" "$project" "$remote")
+	[ -n "$prs" ] || return 0
+	merge_epoch=$(repo_last_merge_epoch "$remote" || true)
+	while read -r num _rest; do
+		[ -n "$num" ] || continue
+		if ! minutes=$(pr_created_epoch "$remote" "$num"); then
+			unknown=1
+			continue
+		fi
+		minutes=$(( ($(date +%s) - minutes) / 60 ))
+		[ "$minutes" -ge 0 ] || minutes=0
+		if [ "$minutes" -gt "$age_minus" ]; then
+			age_minus=$minutes
+			prnum=$num
+		fi
+	done <<<"$prs"
+	# How long this space has been quiet: since the last merge when there is one, else since its
+	# oldest pull request was opened. Both are facts about the queue; neither is a guess.
+	if [ -n "$merge_epoch" ]; then
+		quiet=$(( ($(date +%s) - merge_epoch) / 60 ))
+	elif [ "$unknown" = 0 ]; then
+		quiet=$age_minus
+	fi
+	if [ -n "$quiet" ] && [ "$quiet" -lt "$(queue_warn_minutes)" ]; then
+		return 0
+	fi
+	if [ "$unknown" = 1 ] || [ -z "$prnum" ]; then
+		printf '%s: %s live worker(s), limit %s — ages unknown\n' "$space" "$live" "$limit"
+		return 0
+	fi
+	printf '%s: %s live worker(s), limit %s — oldest open PR #%s open %s' \
+		"$space" "$live" "$limit" "$prnum" "$(fmt_queue_age "$age_minus")"
+	if [ -n "$merge_epoch" ]; then
+		printf ', no merge since %s\n' "$(fmt_queue_clock "$merge_epoch")"
+	else
+		printf ', no merge yet\n'
+	fi
+}
+
 # space_pr_rows <space> — `delegate list`'s pull-request rows: the counted PRs with the marker
 # `space_open_pr` deliberately does not print, so an `unclassified` row is visible instead of
 # arriving as a surprise in the next refusal.
@@ -565,6 +758,12 @@ space_pr_rows() {
 	local space=$1 project remote prs num branch url class
 	project=$(space_field "$space" project)
 	remote=$(space_field "$space" remote)
+	# At the limit with no gh at all: the open pull requests cannot be counted, so the line says what
+	# it cannot learn instead of staying silent and leaving the space looking trouble-free.
+	if ! command -v gh >/dev/null 2>&1; then
+		printf '%s: %s live worker(s), limit %s — ages unknown\n' "$space" "$live" "$limit"
+		return 0
+	fi
 	prs=$(space_open_pr "$space" "$project" "$remote")
 	[ -n "$prs" ] || return 0
 	while read -r num branch url; do
@@ -655,7 +854,7 @@ worker_port_slot() {
 # and the two ways out; a space below it spawns beside its siblings, which is only safe because the
 # spawn also proves its files are disjoint (space_paths_gate) and its ports are its own.
 space_gate() {
-	local space=$1 updates=${2:-0} project git remote live="" live_n=0 limit="" unpublished="" unpublished_report="" s st prs
+	local space=$1 updates=${2:-0} project git remote live="" live_n=0 limit="" unpublished="" unpublished_report="" s st prs queue_notice
 	project=$(space_field "$space" project)
 	git=$(space_field "$space" git)
 	remote=$(space_field "$space" remote)
@@ -674,8 +873,12 @@ space_gate() {
 	fi
 	limit=$(space_max_open_prs "$space")
 	if [ "$limit" != unbounded ] && [ "$live_n" -ge "$limit" ]; then
+		# The queue the refusal is really about: how long this space has been on its limit with
+		# nothing merging, above the advice so the reader sees why before what to do.
+		queue_notice=$(space_queue_notice "$space" "$live_n")
 		die "space '$space' has $live_n live worker(s): $live — its worker limit is $limit (worker_limit = max_open_prs)
-Wait for one to report and publish it, or raise the limit:
+${queue_notice:+$queue_notice
+}Wait for one to report and publish it, or raise the limit:
   $BIN/delegate wait $live --forever
   $BIN/space policy $space --max-open-prs $((limit + 1))"
 	fi
@@ -3770,6 +3973,12 @@ cmd_list() {
 			console.log([String(who).padEnd(22),String(r.spaceName||"-").padEnd(16),String(r.mode||"").padEnd(10),String(level).padEnd(8),state.padEnd(9),jev.padEnd(44),where,"cwd="+String(r.cwd||"-")].join(" "));
 		}' "$DELEGATIONS" "$DECISIONS"
 	cmd_list_prs "$space_opt" "$prs_opt"
+	# The queue, last: one line per space sitting on its limit with nothing merging. `delegate next`
+	# is about one worker and does not carry it; `list` is where a person looks at a space whole.
+	local notice_space
+	for notice_space in ${space_opt:-$(space_slugs)}; do
+		space_queue_notice "$notice_space" "$(space_live_count "$notice_space" "$DELEGATIONS" "$states")"
+	done
 	# One summary line, always, when herdr cannot be asked: the count of rows that read `unknown`
 	# and the command that fixes it. Said here, once, instead of on every row — a row's `unknown` is
 	# a fact about herdr, and the record underneath it is a note, not a live fact.

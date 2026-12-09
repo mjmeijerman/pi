@@ -78,6 +78,20 @@
 # on stderr every PI_WAIT_TICK seconds (default 60, `0` for silence), and the last line of the run
 # carries the total (`, waited 2m30s`), because a boss that sees only `pending 0, fail 0` cannot
 # tell a three-second wait from one that has been running for a quarter of an hour.
+#
+# A pending check is named, not counted. The `not ready:` line and every tick list them the way a
+# reader asks for them — IN_PROGRESS first (running now), then QUEUED (queued behind it), then
+# EXPECTED (not picked up), alphabetically inside a group — up to 20 names and `… and N more` past
+# that. A check pending at least PI_SLOW_CHECK minutes (default 5) carries its age
+# (`mutation on changed files (stryker) (7m)`), which is what tells a six-minute mutation run from
+# a job GitHub never dispatched. The age is the check's `startedAt` and nothing else: a check that
+# reports no start time prints no age rather than an invented one. `PI_SLOW_CHECK=0` ages every
+# pending check, `999` ages none.
+#
+# `--json` on an open pull request appends one object after the human lines (the lines are
+# untouched): `pending` is the same list as `[{"name":…,"status":…,"minutes":n|null}]` and
+# `waited_seconds` is how long a `--wait` blocked, so a caller can act on a name instead of
+# re-asking gh for it.
 # that runs out is not a pass. `--fail-fast` is the impatient mode and the old behaviour: stop at the
 # first failure and name only it.
 #
@@ -109,6 +123,51 @@ wait_tick_seconds() {
 	printf '%s' "$t"
 }
 
+# slow_check_minutes — how long a check may be pending before its age is worth printing, from
+# PI_SLOW_CHECK. `0` ages every pending check and a large number ages none; a value that is not a
+# number is the default (5), because silence about a slow check is the bug this flag is about.
+slow_check_minutes() {
+	local t=${PI_SLOW_CHECK-5}
+	case $t in '' | *[!0-9]*) t=5 ;; esac
+	printf '%s' "$t"
+}
+
+# pending_list <entries-on-\x01> [cap] — the pending checks as one comma-separated line: `name`, or
+# `name (7m)` once it has been pending at least slow_check_minutes, in the order jq sorted them
+# (IN_PROGRESS, QUEUED, EXPECTED, then alphabetically). Past <cap> (20) names the rest are counted:
+# `… and 5 more`, so a 25-check rollup cannot turn one line into twenty-five. Walked one
+# \x01-separated entry at a time with parameter expansion, so no IFS assignment is made here.
+pending_list() {
+	local rest=$1 cap=${2:-20} entry name more=0 shown=0 list="" tail minutes slow
+	slow=$(slow_check_minutes)
+	while [ -n "$rest" ]; do
+		entry=${rest%%$'\x01'*}
+		if [ "$entry" = "$rest" ]; then rest=""; else rest=${rest#*$'\x01'}; fi
+		[ -n "$entry" ] || continue
+		shown=$((shown + 1))
+		if [ "$shown" -gt "$cap" ]; then
+			more=$((more + 1))
+			continue
+		fi
+		name=${entry%%$'\x1f'*}
+		tail=""
+		[ "$name" = "$entry" ] || tail=${entry#*$'\x1f'}
+		# tail is `<status>\x1f<minutes>`: the age is printed only when GitHub said when the
+		# check started and it has been pending at least slow_check_minutes.
+		case $tail in
+		*$'\x1f'*)
+			minutes=${tail#*$'\x1f'}
+			if [ -n "$minutes" ] && [ "$minutes" -ge "$slow" ] 2>/dev/null; then
+				name="$name (${minutes}m)"
+			fi
+			;;
+		esac
+		list=${list:+$list, }$name
+	done
+	[ "$more" -eq 0 ] || list="$list… and $more more"
+	printf '%s' "$list"
+}
+
 usage() {
 	cat >&2 <<'EOF'
 usage: pr-ready <pr-number> [--sha <sha>] [--min-checks N] [--wait [--interval SEC] [--max SEC]] [--fail-fast] [--no-prose-review] [--json]
@@ -135,11 +194,19 @@ stderr every PI_WAIT_TICK seconds (default 60; `0` silences the ticks), and the 
 --wait run carries the total (`, waited 2m30s`). Nothing goes on stdout for a tick, so a caller
 that captures stdout is unchanged.
 
+A pending check is named, not just counted: the `not ready:` line and every tick list them
+IN_PROGRESS first, then QUEUED, then EXPECTED, alphabetically inside a group, 20 names and
+`… and N more` past that. A check pending at least PI_SLOW_CHECK minutes (default 5) carries its
+age, from the `startedAt` GitHub reported and never from a guess: `mutation on changed files
+(stryker) (7m)`. `PI_SLOW_CHECK=0` ages every pending check, `999` ages none.
+
 --no-prose-review skips rule 5 and says so; every other rule still has to hold.
 
 --json prints `{"pr":<n>,"state":"MERGED","sha":"<short>"}` for a merged pull request and
 `{"pr":<n>,"state":"CLOSED"}` for a closed one, instead of the sentence. An open pull request
-prints its usual output: the rollup is the answer, and it is already numbers.
+prints its usual output and then one object: `{"pr":<n>,"state":"OPEN","checks":N,
+"pending":[{"name":…,"status":…,"minutes":n|null}],"fail":N,"ready":<bool>,
+"waited_seconds":N}`, so a caller acts on a check's name instead of asking gh for it again.
 EOF
 }
 
@@ -176,6 +243,17 @@ def pending: ((.conclusion // "") == "")
         or ((has("status") | not) and ((.state // "") == "")) );
 def failed: (pending | not) and (passed | not);
 def fname: (.name // .context // "unnamed");
+# The status a pending check is in, as GitHub spells it: a CheckRun has `status`, a StatusContext a
+# `state`, and which of the two is present is the only difference that matters here.
+def pstatus: if ((.status // "") != "") then (.status | ascii_upcase) else ((.state // "") | ascii_upcase) end;
+# IN_PROGRESS (running now), then QUEUED (behind something else), then EXPECTED (never dispatched),
+# then everything else; alphabetical inside a group, which is what `sort_by` does next.
+def prank: pstatus | if . == "IN_PROGRESS" then 0 elif . == "QUEUED" then 1 elif . == "EXPECTED" then 2 else 3 end;
+# Minutes since the check started, whole, or null when GitHub reported no `startedAt` (a
+# StatusContext never does): an age that is not known is left out of the line, never invented.
+def pminutes: (.startedAt // null) as $s
+  | if $s == null or $s == "" then null
+    else (try ((now - ($s | fromdateiso8601)) / 60 | floor) catch null) end;
 # Two runs of one name on the head commit is a re-run, not two checks: judge the newest and keep the
 # older one out of the counts, so a re-run never turns into a refusal. `stamp` is when a run started
 # (a CheckRun has startedAt/completedAt, a StatusContext has neither), and a tie keeps the later run.
@@ -194,7 +272,10 @@ def dupes: (checks_raw | group_by(fname) | map(select(length > 1) | (.[0] | fnam
   (checks | map(select(failed)) | length),
   (checks | map(select(failed)) | map(fname) | join("\u0001")),
   (checks | map(select(failed)) | map(fname + " " + (verdict | ascii_downcase)) | join("\u0001")),
-  (checks | map(select(pending)) | map(fname) | join("\u0001")),
+  (checks | map(select(pending)) | sort_by([prank, fname])
+     | map(fname + "\u001f" + pstatus + "\u001f" + ((pminutes // "") | tostring)) | join("\u0001")),
+  (checks | map(select(pending)) | sort_by([prank, fname])
+     | map({name: fname, status: pstatus, minutes: pminutes}) | tojson),
   dupes ] | @tsv'
 
 # The head commit's rollup, in one GraphQL call: the pull request's headRefOid and the contexts of
@@ -457,10 +538,10 @@ head_matches() {
 	return 1
 }
 
-# rollup_fields <line> — the eight tab-separated fields of one rollup line, in F_HEAD, F_TOTAL,
-# F_PEND, F_FAIL, F_NAMES, F_DETAIL, F_PNAMES and F_DUPES (names joined on \x01, `name conclusion`
-# joined on \x01, the pending names joined on \x01, and the names that hold a superseded re-run joined
-# on \x01).
+# rollup_fields <line> — the nine tab-separated fields of one rollup line, in F_HEAD, F_TOTAL,
+# F_PEND, F_FAIL, F_NAMES, F_DETAIL, F_PNAMES, F_PJSON and F_DUPES (names joined on \x01, `name
+# conclusion` joined on \x01, the pending checks joined on \x01 as `name\x1fstatus\x1fminutes`, the
+# same list as one JSON array, and the names that hold a superseded re-run joined on \x01).
 # `read -d` splits on one byte and assigns no IFS: a global `IFS=` assignment is what
 # `bash.lang.security.ifs-tampering` flags, and it is also how a later expansion splits on the wrong
 # character.
@@ -473,6 +554,7 @@ rollup_fields() {
 		read -r -d $'\t' F_NAMES
 		read -r -d $'\t' F_DETAIL
 		read -r -d $'\t' F_PNAMES
+		read -r -d $'\t' F_PJSON
 		read -r -d '' F_DUPES || true
 	} <<<"$1"
 }
@@ -510,7 +592,8 @@ report() {
 			"$total" "$min_checks"
 	fi
 	[ "$pend" -eq 0 ] ||
-		printf '  not ready: %d check(s) pending or without a conclusion yet (IN_PROGRESS, QUEUED, EXPECTED)\n' "$pend"
+		printf '  not ready: %d check(s) pending or without a conclusion yet (IN_PROGRESS, QUEUED, EXPECTED): %s\n' \
+			"$pend" "$(pending_list "${F_PNAMES:-}")"
 	[ "$flr" -eq 0 ] || {
 		printf '  not ready: %d check(s) FAILED — SUCCESS, SKIPPED and NEUTRAL are the only passes\n' "$flr"
 		# One line per failing check with the conclusion that failed it, so a reader can tell a
@@ -527,6 +610,7 @@ report() {
 		printf '  not ready: head is %s, asked about %s — green on another commit is not green on this one\n' \
 			"${head:0:12}" "$sha"
 	fi
+	[ "$json_out" != 1 ] || json_open "$1" false
 	return 1
 }
 
@@ -699,23 +783,30 @@ trap wait_total_line EXIT
 # says nothing about which job the wait is on, and that is the question a reader of a long wait asks.
 # Walks the names one \x01 at a time with parameter expansion, so no IFS assignment is made here.
 wait_tick() {
-	local pend=$1 names=$2 total=$3 now elapsed name list=""
+	local pend=$1 names=$2 total=$3 now elapsed list
 	[ "$tick_s" -gt 0 ] || return 0
 	now=$SECONDS
 	[ $((now - last_tick)) -ge "$tick_s" ] || return 0
 	elapsed=$((now - t0))
-	while [ -n "$names" ]; do
-		name=${names%%$'\x01'*}
-		if [ "$name" = "$names" ]; then names=""; else names=${names#*$'\x01'}; fi
-		[ -n "$name" ] || continue
-		list=${list:+$list, }$name
-	done
+	list=$(pending_list "$names")
 	if [ -n "$list" ]; then
 		printf 'waiting %s — %d of %d checks pending: %s\n' "$(fmt_elapsed "$elapsed")" "$pend" "$total" "$list" >&2
 	else
 		printf 'waiting %s — %d of %d checks pending\n' "$(fmt_elapsed "$elapsed")" "$pend" "$total" >&2
 	fi
 	last_tick=$now
+}
+
+# json_open <fields> <ready true|false> — the machine answer for an open pull request under --json:
+# one object after the human lines, carrying the same numbers plus the pending checks by name (with
+# an age when GitHub said when they started) and how long a --wait has blocked. The human lines are
+# untouched, so a caller that reads `pr <n>: head …, checks N, pending N, fail N` keeps working.
+json_open() {
+	local total pend flr pjson
+	rollup_fields "$1"
+	total=$F_TOTAL pend=$F_PEND flr=$F_FAIL pjson=$F_PJSON
+	printf '{"pr":%s,"state":"OPEN","checks":%d,"pending":%s,"fail":%d,"ready":%s,"waited_seconds":%d}\n' \
+		"$pr" "${total:-0}" "${pjson:-[]}" "${flr:-0}" "$2" "$((SECONDS - t0))"
 }
 
 # say_superseded <names-on-\x01> — the re-run choice, once per run and not once per poll: a name
@@ -758,6 +849,8 @@ announce_failures() {
 while :; do
 	if ! last=$(read_rollup); then
 		printf 'pr %s: not ready: %s\n' "$pr" "$last"
+		[ "$json_out" != 1 ] || printf '{"pr":%s,"state":"OPEN","checks":0,"pending":[],"fail":0,"ready":false,"waited_seconds":%d}\n' \
+			"$pr" "$((SECONDS - t0))"
 		exit 1
 	fi
 	rollup_fields "$last"
@@ -792,6 +885,7 @@ while :; do
 			sleep "$sleep_s"
 			continue
 		fi
+		[ "$json_out" != 1 ] || json_open "$last" true
 		exit 0
 	fi
 	if [ "$wait_for" != 1 ]; then

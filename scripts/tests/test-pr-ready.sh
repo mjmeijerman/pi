@@ -650,7 +650,9 @@ run_pr_ready "$WORK/late-fail.json" 209 --sha "$FULL" --wait --fail-fast --inter
 end=$(date +%s)
 expect_rc "--fail-fast refuses on the first failure" nonzero
 out_has "check c12 failed" "it names the check that failed"
-out_lacks "c13" "it names nothing about the checks still running"
+# The still-running check is counted and named, and the run stops anyway: naming it is the new rule
+# (a wait says what it waits for), stopping is --fail-fast's, and this case pins the second.
+out_has "not ready: 1 check(s) pending" "the check still running is counted, and it stopped anyway"
 elapsed=$((end - start))
 if [ "$elapsed" -lt 5 ]; then pass "it stopped before the next interval ($elapsed s)"
 else fail "it waited $elapsed s with a failure on the board"; fi
