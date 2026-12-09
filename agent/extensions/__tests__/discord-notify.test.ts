@@ -7,8 +7,12 @@
  */
 import "./helpers/hooks.ts";
 import assert from "node:assert/strict";
-import { beforeEach, describe, test } from "node:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, beforeEach, describe, test } from "node:test";
 import discordNotify, {
+	actionPart,
 	createNotifier,
 	defaultRun,
 	forgetRememberedMessage,
@@ -25,7 +29,9 @@ import discordNotify, {
 	rememberedAssistantText,
 	settledBody,
 	settledHook,
+	spaceName,
 	spawnRun,
+	stateDir,
 } from "../discord-notify.ts";
 import type { Notifier, Run } from "../discord-notify.ts";
 import { createFakePi } from "./helpers/fake-pi.ts";
@@ -39,6 +45,29 @@ interface Call {
 beforeEach(() => forgetRememberedMessage());
 
 const SCRIPT = "/fake/bin/notify";
+
+/** Every fixture state dir this file made, so the temp dirs do not outlive the run. */
+const fixtures: string[] = [];
+after(() => {
+	for (const dir of fixtures) rmSync(dir, { recursive: true, force: true });
+});
+
+/**
+ * A `<state>` fixture: `spaces/<folder>/space.json`, one entry per record, a string written as-is
+ * so a test can hand in a malformed file on purpose.
+ */
+function fixtureState(records: Record<string, unknown> = {}): string {
+	const state = mkdtempSync(join(tmpdir(), "pi-discord-state-"));
+	fixtures.push(state);
+	for (const [folder, record] of Object.entries(records)) {
+		mkdirSync(join(state, "spaces", folder), { recursive: true });
+		writeFileSync(join(state, "spaces", folder, "space.json"), typeof record === "string" ? record : JSON.stringify(record));
+	}
+	return state;
+}
+
+/** The state dir of a machine with no spaces at all: the folder-name fallback, no real record read. */
+const NO_SPACE_STATE = fixtureState();
 
 /** A notifier whose run records the call, and a clock the test moves by hand. */
 function harness(startAt = 1_000_000) {
@@ -116,18 +145,19 @@ describe("the remembered assistant text", () => {
 	test("agent_settled carries no message, so the recorded one is the body", async () => {
 		forgetRememberedMessage();
 		await messageHook()({ message: { role: "assistant", content: [{ type: "text", text: "Done: 3 checks green." }] } });
-		const message = settledBody({ aborted: false }, { cwd: "/home/mark/.pi", env: {} });
+		const message = settledBody({ aborted: false }, { cwd: "/home/mark/.pi", env: {}, stateDir: NO_SPACE_STATE });
 		assert.deepEqual(message, { title: "π klaar", body: ".pi · Done: 3 checks green." });
 	});
 
 	test("no assistant text at all is the space alone: no empty `·`, no invented third part", () => {
 		forgetRememberedMessage();
-		assert.deepEqual(settledBody({ aborted: false }, { cwd: "/home/mark/.pi", env: {} }), {
+		const noSpace = { cwd: "/home/mark/.pi", env: {}, stateDir: NO_SPACE_STATE };
+		assert.deepEqual(settledBody({ aborted: false }, noSpace), {
 			title: "π klaar",
 			body: ".pi",
 		});
-		assert.equal(settledBody({}, { cwd: "/home/mark/.pi", env: {} })?.body, ".pi");
-		assert.doesNotMatch(settledBody({}, { cwd: "/home/mark/.pi", env: {} })?.body ?? "", /·/, "no trailing `·`");
+		assert.equal(settledBody({}, noSpace)?.body, ".pi");
+		assert.doesNotMatch(settledBody({}, noSpace)?.body ?? "", /·/, "no trailing `·`");
 	});
 
 	test("a real space name still shows both parts", async () => {
@@ -205,6 +235,80 @@ describe("the remembered assistant text", () => {
 			/from the event$/,
 			"an event that does carry a message still beats the remembered one",
 		);
+	});
+});
+
+describe("the Summary: and Do: lines", () => {
+	const HARNESS = { cwd: "/home/mark/.pi", env: { PI_SPACE: "harness" } };
+
+	test("a reply ending in Summary: and Do: is both of those, in that order", () => {
+		const text = "Long answer with several paragraphs.\nAnother paragraph.\n\nSummary: two PRs merged\nDo: gh pr merge 320";
+		assert.deepEqual(settledBody({ lastAssistantMessage: text }, HARNESS), {
+			title: "π klaar",
+			body: "harness · .pi · two PRs merged · gh pr merge 320",
+		});
+	});
+
+	test("Do: nothing asks for nothing, so the action part is absent", () => {
+		assert.equal(
+			settledBody({ lastAssistantMessage: "Summary: all green\nDo: nothing" }, HARNESS)?.body,
+			"harness · .pi · all green",
+		);
+		assert.doesNotMatch(
+			settledBody({ lastAssistantMessage: "Summary: all green\nDo: NOTHING" }, HARNESS)?.body ?? "",
+			/NOTHING/,
+			"the word is the same word in any case",
+		);
+	});
+
+	test("a reply with neither line is byte-identical to the first-sentence body", () => {
+		const text = "All suites pass. The branch is ready to publish.";
+		assert.equal(settledBody({ lastAssistantMessage: text }, HARNESS)?.body, `harness · .pi · ${lastMessageSummary(text)}`);
+		assert.equal(settledBody({ lastAssistantMessage: text }, HARNESS)?.body, "harness · .pi · All suites pass. The branch is ready to publish.");
+	});
+
+	test("the Do: line keeps its inline code and loses only the backticks", () => {
+		assert.equal(
+			settledBody({ lastAssistantMessage: "Summary: green\nDo: /reload" }, HARNESS)?.body,
+			"harness · .pi · green · /reload",
+		);
+		assert.equal(
+			settledBody({ lastAssistantMessage: "Summary: green\nDo: `bin/pr-ready 320 --sha abc`" }, HARNESS)?.body,
+			"harness · .pi · green · bin/pr-ready 320 --sha abc",
+		);
+		assert.equal(actionPart("Do: `bin/preflight --ci` then `Do: nothing`"), "bin/preflight --ci then Do: nothing");
+	});
+
+	test("a Do: part is never cut, however long: half a command is a wrong command", () => {
+		const command = `bin/pr-ready 320 --sha ${"a".repeat(400)}`;
+		const body = settledBody({ lastAssistantMessage: `Summary: green\nDo: ${command}` }, HARNESS)?.body ?? "";
+		assert.equal(body, `harness · .pi · green · ${command}`);
+		assert.ok(body.includes(command), "the command arrives whole");
+		assert.doesNotMatch(body, /…/, "a cut would say so with an ellipsis, and there is none");
+	});
+
+	test("the last Summary: line wins, and markdown around it is stripped", () => {
+		const text = "Summary: the first draft\nmore text\n## Summary: the final line";
+		assert.equal(settledBody({ lastAssistantMessage: text }, HARNESS)?.body, "harness · .pi · the final line");
+	});
+
+	test("a Do: line with no Summary: line does not quote the action twice", () => {
+		const body = settledBody({ lastAssistantMessage: "Everything is green.\nDo: /reload" }, HARNESS)?.body ?? "";
+		assert.equal(body, "harness · .pi · Everything is green. · /reload");
+	});
+
+	test("a Summary: line with no Do: line is the whole sentence part", () => {
+		assert.equal(
+			settledBody({ lastAssistantMessage: "Detail.\nSummary: the suite is green again" }, HARNESS)?.body,
+			"harness · .pi · the suite is green again",
+		);
+	});
+
+	test("a Summary: longer than the limit is cut at a word, like every other summary", () => {
+		const long = "word ".repeat(100);
+		const body = settledBody({ lastAssistantMessage: `Summary: ${long}` }, HARNESS)?.body ?? "";
+		assert.equal(body, `harness · .pi · ${lastMessageSummary(long)}`);
+		assert.ok([...body].length < 260, "the summary half is still cut at the summary limit");
 	});
 });
 
@@ -456,6 +560,85 @@ describe("the mounted extension in a worker environment", () => {
 	});
 });
 
+describe("spaceName", () => {
+	test("PI_SPACE wins, and the filesystem is not touched", () => {
+		// The fixture would answer `other` for this folder: `harness` can only come from the env.
+		const state = fixtureState({ other: { name: "other", project: "/home/mark/.pi" } });
+		assert.equal(spaceName("/home/mark/.pi", { PI_SPACE: "harness" }, state), "harness");
+		assert.equal(spaceName("/home/mark/.pi", { PI_SPACE: "harness" }, "/nonexistent/state"), "harness");
+	});
+
+	test("an unset PI_SPACE is the space whose project is this folder", () => {
+		const state = fixtureState({ harness: { name: "harness", project: "/home/mark/.pi" } });
+		assert.equal(spaceName("/home/mark/.pi", {}, state), "harness", "the record names the space");
+		assert.equal(spaceName("/elsewhere", {}, state), "elsewhere", "a folder no record claims is its own name");
+	});
+
+	test("an empty or non-string PI_SPACE falls through to the record", () => {
+		const state = fixtureState({ harness: { name: "harness", project: "/home/mark/.pi" } });
+		assert.equal(spaceName("/home/mark/.pi", { PI_SPACE: "" }, state), "harness");
+		assert.equal(spaceName("/home/mark/.pi", { PI_SPACE: 42 } as unknown as NodeJS.ProcessEnv, state), "harness");
+	});
+
+	test("a malformed record is skipped silently and the next one still answers", () => {
+		const state = fixtureState({
+			broken: "{ this is not json",
+			empty: "",
+			nulls: "null",
+			"no-name": { project: "/home/mark/.pi" },
+			"no-project": { name: "nothing" },
+			"not-a-string": { name: 42, project: "/home/mark/.pi" },
+			harness: { name: "harness", project: "/home/mark/.pi" },
+		});
+		assert.equal(spaceName("/home/mark/.pi", {}, state), "harness");
+	});
+
+	test("a state dir that cannot be read at all is the basename, not a throw", () => {
+		assert.doesNotThrow(() => spaceName("/home/mark/.pi", {}, "/nonexistent/state"));
+		assert.equal(spaceName("/home/mark/.pi", {}, "/nonexistent/state"), ".pi");
+	});
+
+	test("only a malformed record: the folder names itself and the line is still built", () => {
+		const state = fixtureState({ broken: "{ not json" });
+		assert.equal(spaceName("/home/mark/.pi", {}, state), ".pi");
+		assert.deepEqual(
+			settledBody({ lastAssistantMessage: "Done." }, { cwd: "/home/mark/.pi", env: {}, stateDir: state }),
+			{ title: "π klaar", body: ".pi · Done." },
+		);
+	});
+
+	test("the Boss's own tab now shows both the space and the folder", () => {
+		const state = fixtureState({ harness: { name: "harness", project: "/home/mark/.pi" } });
+		assert.equal(
+			settledBody({ lastAssistantMessage: "Done." }, { cwd: "/home/mark/.pi", env: {}, stateDir: state })?.body,
+			"harness · .pi · Done.",
+		);
+		assert.equal(
+			promptBody({ kind: "confirm" }, { cwd: "/home/mark/.pi", env: {}, stateDir: state }).body,
+			"harness · /home/mark/.pi · confirm",
+		);
+	});
+
+	test("the space dir is read per turn, never carried across one", () => {
+		const state = fixtureState();
+		assert.equal(spaceName("/home/mark/.pi", {}, state), ".pi", "no record yet");
+		mkdirSync(join(state, "spaces", "harness"), { recursive: true });
+		writeFileSync(join(state, "spaces", "harness", "space.json"), JSON.stringify({ name: "harness", project: "/home/mark/.pi" }));
+		assert.equal(spaceName("/home/mark/.pi", {}, state), "harness", "the same process sees the record on the next turn");
+	});
+
+	test("the default state dir is the harness root's state", () => {
+		const saved = process.env.PI_HOME;
+		process.env.PI_HOME = "/opt/pi-home";
+		try {
+			assert.equal(stateDir(), "/opt/pi-home/state");
+		} finally {
+			if (saved === undefined) delete process.env.PI_HOME;
+			else process.env.PI_HOME = saved;
+		}
+	});
+});
+
 describe("the script path", () => {
 	test("is the harness bin/notify, from PI_HOME when it is set", () => {
 		const saved = process.env.PI_HOME;
@@ -526,10 +709,24 @@ describe("lastMessageSummary", () => {
 		assert.equal(lastMessageSummary("before\n```\ncode with no closing fence"), "before");
 	});
 
-	test("inline code is not a sentence", () => {
-		assert.equal(lastMessageSummary("Use `a` and `b` here."), "Use and here.");
-		assert.equal(lastMessageSummary("`only code`"), "");
-		assert.equal(lastMessageSummary("path`/x`next"), "path next", "a dropped code span leaves a space, not a gap");
+	test("inline code loses its backticks and keeps its text: the text is the fact", () => {
+		assert.equal(lastMessageSummary("Use `a` and `b` here."), "Use a and b here.");
+		assert.equal(lastMessageSummary("`only code`"), "only code", "a code-only message is still a message");
+		assert.equal(lastMessageSummary("path`/x`next"), "path/xnext", "the span is joined, not blanked");
+	});
+
+	test("a timestamp inside inline code survives, which is the whole point", () => {
+		assert.equal(lastMessageSummary("sent at `10:00:14Z` — before"), "sent at 10:00:14Z — before");
+		assert.equal(
+			lastMessageSummary("The message you saw was sent at `10:00:14Z` — before your reload."),
+			"The message you saw was sent at 10:00:14Z — before your reload.",
+		);
+	});
+
+	test("a command inside inline code survives, and a fence beside it is still dropped", () => {
+		assert.equal(lastMessageSummary("`bin/preflight --ci` runs every job"), "bin/preflight --ci runs every job");
+		const text = ["The check is `bin/preflight`.", "```", "$ bin/preflight --ci", "ok 43 suite(s)", "```", "All green."].join("\n");
+		assert.equal(lastMessageSummary(text), "The check is bin/preflight. All green.", "the fence went, the sentence around it stayed");
 	});
 
 	test("leading markdown is stripped from every line", () => {
@@ -554,7 +751,7 @@ describe("lastMessageSummary", () => {
 
 	test("a fence or a code span touching a word still leaves the words apart", () => {
 		assert.equal(lastMessageSummary("before```\ncode\n```after"), "before after");
-		assert.equal(lastMessageSummary("before`x`after"), "before after");
+		assert.equal(lastMessageSummary("before`x`after"), "beforexafter", "an inline span keeps its text, fence or not");
 	});
 
 	test("a message that is only a pull request URL is still that PR", () => {
