@@ -36,7 +36,9 @@ fi
 #   delegate close <slug> --space SLUG --nothing "<why nothing landed>"   (a worker whose change never landed)
 #   delegate close <slug> --rewritten <sha> "<why the tip is another worker's, rewritten>"
 #                  (a worker whose only commit is another worker's branch, rebased)
-#   delegate finish <slug> [--cwd DIR] [--skip "<reason>"] [--skip ci "<reason>"]   (publish, wipe, close)
+#   delegate finish <slug> [--cwd DIR] [--skip "<reason>"] [--skip ci "<reason>"]   (publish, wipe, close, clean)
+#   delegate clean <slug> [--space SLUG] [--force] [--volumes]   (its worktree, branch, stack, logs)
+#   delegate clean --all [--space SLUG] [--force] [--volumes]   (every space's project, and $TMPDIR/pi-ci)
 #   delegate stats [--since DURATION] [--json]
 #   delegate sweep
 #   delegate wipe <slug> [--skip "<reason>"]
@@ -5210,6 +5212,7 @@ cmd_finish() {
 			printf '%s: finish stopped at step 4 of 4 (close) for %s: nothing was published, and the worker is still open.\n' "$prog" "$slug" >&2
 			return 1
 		fi
+		say "finish: $slug — clean: none, a space without git has no worktree and no branch"
 		say "finish: $slug — preflighted, recorded, no PR, closed"
 		return 0
 	fi
@@ -5287,7 +5290,18 @@ cmd_finish() {
 		printf '  %s finish %s\n' "$BIN/delegate" "$slug" >&2
 		return 1
 	fi
-	say "finish: $slug — preflighted, $publish_word, wiped, closed"
+
+	# 5/5. The debris, which no step above ever removed: a finished worker's worktree, its merged
+	# branch, the stack that ran inside it. Best-effort on purpose — the report is published and the
+	# worker is closed, so a worktree that will not go is a line to read, not an open worker; the
+	# refused item is named by clean itself and `clean --all` sweeps it later.
+	say "finish: $slug — clean"
+	if ! ( SPACE=$SPACE REPORTS=$REPORTS DELEGATIONS=$DELEGATIONS DECISIONS=$DECISIONS cmd_clean "$slug" ); then
+		printf '%s: warning: %s is published and closed, but its debris was not all removed (above). The worker stays closed; the sweep is:\n' \
+			"$prog" "$slug" >&2
+		printf '  %s/delegate clean --all\n' "$BIN" >&2
+	fi
+	say "finish: $slug — preflighted, $publish_word, wiped, closed, cleaned"
 }
 
 # --- land: the loop a boss types by hand, in one command -----------------------------------------
@@ -5483,7 +5497,464 @@ cmd_land() {
 		printf 'fix in place: bin/delegate tell %s %s\n' "$slug" "'the close refusal above says what the report still needs; then run bin/delegate land <slug> again'"
 		return 1
 	fi
+	# The debris goes with the worker, in the same turn: `close` drops the record, so this reads the
+	# project from the archive. Best-effort, like finish's step — a closed worker is closed.
+	say "land: $slug — clean"
+	( cmd_clean "$slug" ) || printf '%s: warning: %s is closed and its debris was not all removed (above); the sweep is: %s/delegate clean --all\n' "$prog" "$slug" "$BIN" >&2
 	say "ready: #$pr $sha, merge it"
+}
+
+# --- clean: a finished worker takes its debris with it ----------------------------------------------
+#
+# `finish` was four steps — preflight, publish, wipe, close — and not one of them removed anything
+# from disk. Measured 2026-12-09 on one project a space names: 51 worker worktrees, 863 MB, 49 local
+# branches already merged into main, and 79 directories under `$TMPDIR/pi-ci`. So the person cleaned
+# by hand, twice in one day, because `AGENTS.md` told them to — a rule standing in for a missing
+# verb. This is the verb: it removes the debris of a worker whose record is closed and whose
+# terminal is not live, keeps a branch main does not have, and touches no docker stack whose
+# working_dir is outside the worktree it removes (the person's own clone runs one, and it survives
+# every sweep).
+
+# clean_main_branch <project> — the local branch a space's main is called: the one branch -D never
+# deletes, and the one a worker's branch is measured against.
+clean_main_branch() {
+	local project=${1:-} b
+	[ -n "$project" ] || return 1
+	for b in main trunk; do
+		if git -C "$project" show-ref --verify --quiet "refs/heads/$b"; then
+			printf '%s' "$b"
+			return 0
+		fi
+	done
+	b=$(fresh_trunk_branch "$project" 2>/dev/null) || b=""
+	printf '%s' "${b:-main}"
+}
+
+# clean_worktree <project> <slug> — the worktree this worker cut, if git still lists it: the
+# convention every spec carries (`.worktrees/<slug>`) first, then any listed worktree whose folder
+# is named after the slug. The record names a project and a branch, never a path, so the path is
+# read from git rather than invented.
+clean_worktree() {
+	local project=${1:-} slug=${2:-} line path="" wt="${1:-}/.worktrees/${2:-}"
+	[ -n "$project" ] && [ -n "$slug" ] || return 1
+	if [ -d "$wt" ]; then
+		printf '%s' "$wt"
+		return 0
+	fi
+	while IFS= read -r line; do
+		case $line in
+		worktree\ *)
+			path=${line#worktree }
+			if [ "${path##*/}" = "$slug" ] && [ -d "$path" ]; then
+				printf '%s' "$path"
+				return 0
+			fi
+			;;
+		esac
+	done <<<"$(git -C "$project" worktree list --porcelain 2>/dev/null || true)"
+	return 1
+}
+
+# clean_wt_list <project> — one "<path>\t<branch>" line per worktree git lists, main first and the
+# branch empty for a detached one. Read from git, so a worktree moved by hand is still found.
+clean_wt_list() {
+	git -C "${1:-}" worktree list --porcelain 2>/dev/null | awk '
+		/^worktree / { p = substr($0, 10); b = ""; next }
+		/^branch refs\/heads\// { b = substr($0, 19); print p "\t" b; p = ""; next }
+		/^detached$/ { print p "\t"; p = ""; next }
+		END { if (p != "") print p "\t" }' || true
+}
+
+# clean_wt_branch <project> <worktree> — the branch that worktree is on, empty when it is detached.
+clean_wt_branch() {
+	local want=${2:-} path branch
+	while IFS=$'\t' read -r path branch; do
+		[ -n "$want" ] && [ "$path" = "$want" ] || continue
+		printf '%s' "$branch"
+		return 0
+	done <<<"$(clean_wt_list "${1:-}")"
+	return 0
+}
+
+# clean_ahead <project> <branch> — how many commits <branch> has that main does not, or empty when
+# git cannot say. 0 is the answer for a branch that never left main, which is why it must not be
+# read as "absent".
+clean_ahead() {
+	local project=${1:-} branch=${2:-} main
+	[ -n "$project" ] && [ -n "$branch" ] || return 0
+	main=$(clean_main_branch "$project")
+	git -C "$project" rev-list --count "refs/heads/$main..refs/heads/$branch" 2>/dev/null || true
+}
+
+# clean_branch <project> <branch> <force> — delete a branch main already has, keep one it does not.
+# `main` and `trunk` are never candidates, and neither is a branch a worktree has checked out: a
+# worktree is a checkout, not the branch's debris.
+clean_branch() {
+	local project=${1:-} branch=${2:-} force=${3:-0} main ahead
+	[ -n "$project" ] && [ -n "$branch" ] || return 0
+	case $branch in main | trunk | HEAD | "" ) return 0 ;; esac
+	main=$(clean_main_branch "$project")
+	[ "$branch" = "$main" ] && return 0
+	if git -C "$project" worktree list --porcelain 2>/dev/null | grep -qx "branch refs/heads/$branch"; then
+		say "kept branch $branch: checked out in a worktree"
+		CLEAN_KEPT=$((CLEAN_KEPT + 1))
+		return 0
+	fi
+	ahead=$(clean_ahead "$project" "$branch")
+	case $ahead in
+	'' | *[!0-9]*)
+		printf '%s: warning: kept branch %s: git could not count its commits beyond %s\n' "$prog" "$branch" "$main" >&2
+		return 0
+		;;
+	esac
+	if [ "$ahead" = 0 ] || [ "$force" = 1 ]; then
+		if git -C "$project" branch -D "$branch" >/dev/null 2>&1; then
+			if [ "$ahead" = 0 ]; then
+				say "deleted branch $branch (merged into $main)"
+			else
+				say "deleted branch $branch ($ahead commits not in $main, forced)"
+			fi
+			CLEAN_BRANCHES=$((CLEAN_BRANCHES + 1))
+			return 0
+		fi
+		printf '%s: warning: kept branch %s: git branch -D was refused\n' "$prog" "$branch" >&2
+		CLEAN_KEPT=$((CLEAN_KEPT + 1))
+		return 0
+	fi
+	say "kept branch $branch: $ahead commits not in $main (--force deletes it)"
+	CLEAN_KEPT=$((CLEAN_KEPT + 1))
+	CLEAN_KEPT_UNMERGED=$((CLEAN_KEPT_UNMERGED + 1))
+	return 0
+}
+
+# clean_stacks — one "<project>\t<working_dir>" line per compose stack docker knows, deduplicated.
+# Matched on the label, never on the project name: a stack is debris only because of where it runs.
+clean_stacks() {
+	command -v docker >/dev/null 2>&1 || return 1
+	docker ps -a --format '{{.Label "com.docker.compose.project"}}	{{.Label "com.docker.compose.project.working_dir"}}' 2>/dev/null |
+		awk -F'\t' 'NF >= 2 && $1 != "" && $2 != "" && !seen[$1 "\t" $2]++' || true
+}
+
+# clean_docker_in <worktree> <volumes 0|1> — take down only the stacks that ran inside that
+# worktree, down and never `down -v` unless asked: volumes stay, and the command that removes them
+# is printed. A network goes only when its name starts with the stack's project, docker still lists
+# it, and nothing is attached to it; bridge, host and none are never touched.
+clean_docker_in() {
+	local wt=${1:-} volumes=${2:-0} stacks proj wd vols nets n attached rc
+	[ -n "$wt" ] || return 0
+	stacks=$(clean_stacks) || return 0
+	[ -n "$stacks" ] || return 0
+	while IFS=$'\t' read -r proj wd; do
+		[ -n "$proj" ] || continue
+		case $wd in
+		"$wt" | "$wt"/*) ;;
+		*) continue ;;
+		esac
+		# Run from the directory the stack was started in: `compose -p X down` still needs the
+		# project's compose file, and the label names the folder that holds it.
+		rc=0
+		if [ "$volumes" = 1 ]; then
+			(cd "$wd" 2>/dev/null && docker compose -p "$proj" down --volumes) || rc=$?
+		else
+			(cd "$wd" 2>/dev/null && docker compose -p "$proj" down) || rc=$?
+		fi
+		if [ "$rc" -ne 0 ]; then
+			printf '%s: warning: docker compose -p %s down was refused in %s, so its worktree is kept\n' "$prog" "$proj" "$wd" >&2
+			return 1
+		fi
+		say "down stack $proj (working_dir $wd)"
+		vols=$(docker volume ls --filter "label=com.docker.compose.project=$proj" --format '{{.Name}}' 2>/dev/null | tr '\n' ' ' || true)
+		vols=${vols% }
+		if [ -n "$vols" ]; then
+			say "volumes left: $vols"
+			say "remove: docker volume rm $vols"
+		fi
+		nets=$(docker network ls --format '{{.Name}}' 2>/dev/null || true)
+		for n in $nets; do
+			case $n in bridge | host | none) continue ;; esac
+			case $n in "$proj"*) ;; *) continue ;; esac
+			attached=$(docker network inspect -f '{{len .Containers}}' "$n" 2>/dev/null || true)
+			case $attached in '' | *[!0-9]*) continue ;; esac
+			if [ "$attached" = 0 ]; then
+				if docker network rm "$n" >/dev/null 2>&1; then
+					say "removed network $n"
+				else
+					printf '%s: warning: docker network rm %s was refused\n' "$prog" "$n" >&2
+				fi
+			else
+				say "kept network $n: $attached container attached"
+			fi
+		done
+	done <<<"$stacks"
+	return 0
+}
+
+# clean_docker_kept <removed worktree>... — name every stack that lives outside all of them and make
+# no other docker call: the person's own stack is not debris, and this is the line that proves it
+# was looked at and left alone.
+clean_docker_kept() {
+	[ "$#" -gt 0 ] || return 0
+	local stacks proj wd wt outside
+	stacks=$(clean_stacks) || return 0
+	[ -n "$stacks" ] || return 0
+	while IFS=$'\t' read -r proj wd; do
+		[ -n "$proj" ] || continue
+		outside=1
+		for wt in "$@"; do
+			case $wd in "$wt" | "$wt"/*) outside=0 ;; esac
+		done
+		[ "$outside" = 1 ] && say "kept stack $proj (working_dir $wd, not a worktree)"
+	done <<<"$stacks"
+	return 0
+}
+
+# clean_remove_worktree <project> <worktree> <volumes> — one worktree, in the order that leaves
+# nothing behind: the stack that ran inside it, then the directory, then what it held on disk.
+clean_remove_worktree() {
+	local project=${1:-} wt=${2:-} volumes=${3:-0} size=0
+	[ -d "$wt" ] || return 0
+	# The durable notes are never debris: a worktree holding them is kept and named, so the person
+	# moves them out and decides, rather than reading a report about notes that no longer exist.
+	if [ -d "$wt/.memory" ]; then
+		say "kept worktree $wt (.memory/ holds the durable notes; move it out and run this again)"
+		CLEAN_KEPT=$((CLEAN_KEPT + 1))
+		return 1
+	fi
+	if ! clean_docker_in "$wt" "$volumes"; then
+		say "kept worktree $wt: its compose stack would not come down"
+		CLEAN_KEPT=$((CLEAN_KEPT + 1))
+		return 1
+	fi
+	size=$(du -sk "$wt" 2>/dev/null | awk '{print $1}') || size=0
+	if ! git -C "$project" worktree remove --force "$wt" 2>/dev/null; then
+		printf '%s: warning: git worktree remove --force %s was refused; it stays\n' "$prog" "$wt" >&2
+		CLEAN_KEPT=$((CLEAN_KEPT + 1))
+		return 1
+	fi
+	git -C "$project" worktree prune >/dev/null 2>&1 || true
+	CLEAN_WT=$((CLEAN_WT + 1))
+	CLEAN_FREED_KB=$((CLEAN_FREED_KB + ${size:-0}))
+	CLEAN_REMOVED="$CLEAN_REMOVED${CLEAN_REMOVED:+$'\n'}$wt"
+	say "removed worktree $wt"
+	return 0
+}
+
+# clean_worker_open <slug> — true when this worker must not be touched: herdr lists a live terminal
+# for it, or its record is not closed. Sets CLEAN_OPEN_WHY for the line that keeps it. A herdr that
+# cannot be asked is not a live terminal: `terminal_probe` says `unasked`, and the record decides.
+clean_worker_open() {
+	local slug=${1:-} terminal
+	CLEAN_OPEN_WHY=""
+	[ -n "$slug" ] || return 1
+	terminal=$(delegation_field "$slug" terminal)
+	case $(terminal_probe "$terminal" | cut -f1) in
+	live)
+		CLEAN_OPEN_WHY="its terminal $terminal is live"
+		return 0
+		;;
+	esac
+	if delegation_tracked "$slug"; then
+		CLEAN_OPEN_WHY="its record is not closed"
+		return 0
+	fi
+	return 1
+}
+
+# clean_tmp — the CI logs under $TMPDIR/pi-ci: what is older than a week goes, the newest five always
+# stay. One line says what it cost: `tmp: freed N MB (kept M)`.
+clean_tmp() {
+	local dir="${TMPDIR:-/tmp}/pi-ci" now cutoff mtime path i=0 kept=0 removed=0 size kb=0
+	if [ ! -d "$dir" ]; then
+		printf 'tmp: freed 0 MB (kept 0)\n'
+		return 0
+	fi
+	now=$(date +%s)
+	cutoff=$((now - 604800))
+	while IFS=$'\t' read -r mtime path; do
+		[ -n "$path" ] || continue
+		i=$((i + 1))
+		mtime=${mtime%%.*}
+		if [ "$i" -le 5 ] || [ "${mtime:-0}" -ge "$cutoff" ]; then
+			kept=$((kept + 1))
+			continue
+		fi
+		size=$(du -sk "$path" 2>/dev/null | awk '{print $1}') || size=0
+		kb=$((kb + ${size:-0}))
+		rm -rf -- "$path" 2>/dev/null || true
+		removed=$((removed + 1))
+	done <<<"$(find "$dir" -mindepth 1 -maxdepth 1 -type d -printf '%T@\t%p\n' 2>/dev/null | sort -rn || true)"
+	printf 'tmp: freed %d MB (kept %d)\n' "$((kb / 1024))" "$kept"
+	CLEAN_TMP=$removed
+	CLEAN_FREED_KB=$((CLEAN_FREED_KB + kb))
+	return 0
+}
+
+# clean_summary — the one line that says what the sweep cost and what it left: effort counts are
+# cost, not progress, so the numbers are sizes and counts and never a claim of work done.
+clean_summary() {
+	local why=""
+	[ "${CLEAN_KEPT_UNMERGED:-0}" -eq 0 ] || why=", unmerged"
+	[ "$CLEAN_KEPT" -eq 0 ] && why=""
+	printf 'cleaned %d worktrees, %d branches, %d tmp dirs: %d MB freed; %d kept%s\n' \
+		"$CLEAN_WT" "$CLEAN_BRANCHES" "$CLEAN_TMP" "$((CLEAN_FREED_KB / 1024))" "$CLEAN_KEPT" "$why"
+}
+
+# closed_field <slug> <field> — one value from the closed archive. `clean <slug>` runs after `close`,
+# which drops the live entry, so the archive is the only thing left that names the project.
+closed_field() {
+	local json
+	json=$(closed_record "${1:-}" 2>/dev/null) || json=""
+	[ -n "$json" ] || return 0
+	printf '%s' "$json" | CLEAN_KEY=${2:-} node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{let j={};try{j=JSON.parse(d)}catch{}const v=j[process.env.CLEAN_KEY];if(v!==undefined&&v!==null)process.stdout.write(String(v))})'
+}
+
+# clean_slug <slug> <force> <volumes> — one worker's debris, and nothing else: its worktree when the
+# branch it is on is merged or has no commits main lacks (or --force says so anyway), its branch, its
+# stack. The record, the report and the spec stay: they are the history.
+clean_slug() {
+	local slug=${1:-} force=${2:-0} volumes=${3:-0} cwd wt branch main ahead
+	cwd=$(delegation_field "$slug" cwd)
+	[ -n "$cwd" ] || cwd=$(closed_field "$slug" cwd)
+	if [ -z "$cwd" ] || [ ! -d "$cwd" ]; then
+		printf '%s: nothing to clean for %s: %s\n' "$prog" "$slug" \
+			"${cwd:+$cwd no longer exists}${cwd:-no record and no closed entry names a project for it}"
+		return 0
+	fi
+	if ! git -C "$cwd" rev-parse --git-dir >/dev/null 2>&1; then
+		printf '%s: nothing to clean for %s: %s has no .git\n' "$prog" "$slug" "$cwd"
+		return 0
+	fi
+	if clean_worker_open "$slug"; then
+		say "kept everything for $slug: $CLEAN_OPEN_WHY"
+		CLEAN_KEPT=$((CLEAN_KEPT + 1))
+		return 0
+	fi
+	main=$(clean_main_branch "$cwd")
+	wt=$(clean_worktree "$cwd" "$slug") || wt=""
+	branch=""
+	if [ -n "$wt" ]; then branch=$(clean_wt_branch "$cwd" "$wt"); fi
+	if [ -z "$branch" ]; then branch=$(branches_carrying_slug "$cwd" "$slug" | head -n 1) || branch=""; fi
+	ahead=$(clean_ahead "$cwd" "$branch")
+	if [ -n "$wt" ] && [ -n "$branch" ] && [ "${ahead:-0}" != 0 ] && [ "$force" != 1 ]; then
+		say "kept worktree $wt: its branch is not merged"
+		say "kept branch $branch: $ahead commits not in $main (--force deletes it)"
+		CLEAN_KEPT=$((CLEAN_KEPT + 2))
+		CLEAN_KEPT_UNMERGED=$((CLEAN_KEPT_UNMERGED + 1))
+		return 0
+	fi
+	if [ -n "$wt" ]; then clean_remove_worktree "$cwd" "$wt" "$volumes" || true; fi
+	if [ -n "$branch" ]; then clean_branch "$cwd" "$branch" "$force"; fi
+	return 0
+}
+
+# clean_project <project> <force> <volumes> — one space's project: every worktree a closed worker
+# left, then every local branch main already has. The first worktree git lists is the person's own
+# clone and is never a candidate, whatever branch it is on.
+clean_project() {
+	local project=${1:-} force=${2:-0} volumes=${3:-0} path branch slug main first=1 ahead cleanable
+	[ -n "$project" ] && [ -d "$project" ] || return 0
+	git -C "$project" rev-parse --git-dir >/dev/null 2>&1 || return 0
+	main=$(clean_main_branch "$project")
+	while IFS=$'\t' read -r path branch; do
+		[ -n "$path" ] || continue
+		if [ "$first" = 1 ]; then
+			first=0
+			continue
+		fi
+		slug=${path##*/}
+		if clean_worker_open "$slug"; then
+			say "kept worktree $path (worker $slug is still open: $CLEAN_OPEN_WHY)"
+			CLEAN_KEPT=$((CLEAN_KEPT + 1))
+			continue
+		fi
+		cleanable=0
+		ahead=$(clean_ahead "$project" "$branch")
+		case $branch in '' | main | trunk) ;; *) [ "${ahead:-1}" = 0 ] && cleanable=1 ;; esac
+		[ -n "$(closed_record "$slug" 2>/dev/null || true)" ] && cleanable=1
+		if [ "$cleanable" = 1 ]; then
+			clean_remove_worktree "$project" "$path" "$volumes" || true
+		else
+			say "kept worktree $path: branch ${branch:-detached} has ${ahead:-unknown} commits not in $main"
+			CLEAN_KEPT=$((CLEAN_KEPT + 1))
+			CLEAN_KEPT_UNMERGED=$((CLEAN_KEPT_UNMERGED + 1))
+		fi
+	done <<<"$(clean_wt_list "$project")"
+	for branch in $(git -C "$project" for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null || true); do
+		clean_branch "$project" "$branch" "$force"
+	done
+	return 0
+}
+
+# cmd_clean -- the debris of a finished worker, removed for good: `clean <slug>` for one worker,
+# `clean --all` for every space's project and the CI logs. It never removes what a live terminal or
+# an open record holds, and it keeps any branch main does not have unless --force says otherwise.
+cmd_clean() {
+	local slug="" all=0 space="" force=0 volumes=0 spaces="" s project git_flag
+	CLEAN_WT=0
+	CLEAN_BRANCHES=0
+	CLEAN_TMP=0
+	CLEAN_FREED_KB=0
+	CLEAN_KEPT=0
+	CLEAN_KEPT_UNMERGED=0
+	CLEAN_REMOVED=""
+	while [ "$#" -gt 0 ]; do
+		case $1 in
+		--all) all=1; shift ;;
+		--space)
+			[ "$#" -ge 2 ] && [ -n "$2" ] || die "--space needs a space name"
+			space=$2
+			shift 2
+			;;
+		--force) force=1; shift ;;
+		--volumes) volumes=1; shift ;;
+		-*) die "unknown option $1 — usage: delegate clean <slug>|--all [--space SLUG] [--force] [--volumes]" ;;
+		*)
+			[ -z "$slug" ] || die "clean takes one slug, not '$slug' and '$1' — usage: delegate clean <slug>|--all"
+			slug=$1
+			shift
+			;;
+		esac
+	done
+	if [ -n "$slug" ] && [ "$all" = 1 ]; then
+		die "clean takes a slug or --all, not both"
+	fi
+	if [ -z "$slug" ] && [ "$all" = 0 ]; then
+		die 'usage: delegate clean <slug>|--all [--space SLUG] [--force] [--volumes]'
+	fi
+	if [ -n "$slug" ]; then
+		valid_slug "$slug" || die "clean takes a worker slug, not '$slug'"
+	fi
+	DELEGATIONS=$(delegations_all)
+	if [ -n "$slug" ]; then
+		# The space a closed worker belonged to is where its record lives, so it is read from the
+		# archive when the live entry is gone — not resolved from the current directory, which is
+		# the workspace and not the worker's project.
+		space=$(delegation_field "$slug" spaceName)
+		[ -n "$space" ] || space=$(closed_field "$slug" spaceName)
+		[ -n "$space" ] && space_exists "$space" && use_space "$space"
+		DELEGATIONS=$(delegations_all)
+		clean_slug "$slug" "$force" "$volumes"
+	else
+		if [ -n "$space" ]; then
+			space_exists "$space" || die "no such space: $space — bin/space list"
+			spaces=$space
+		else
+			spaces=$(space_slugs)
+		fi
+		for s in $spaces; do
+			project=$(space_field "$s" project)
+			git_flag=$(space_field "$s" git)
+			[ -n "$project" ] || continue
+			[ "$git_flag" = false ] && continue
+			clean_project "$project" "$force" "$volumes"
+		done
+		clean_tmp
+	fi
+	# Every stack left standing outside a worktree this run removed is named once, and no other
+	# docker call is made for it: the person's own stack is not debris.
+	# shellcheck disable=SC2086 # one path per removed worktree, none of them holds a space
+	clean_docker_kept $CLEAN_REMOVED
+	clean_summary
 }
 
 # sweep_close_gone <slug> — drop the record of a worker whose terminal is finished and which never
@@ -5593,7 +6064,8 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 	sweep) shift; cmd_sweep "$@" ;;
 	wipe) shift; cmd_wipe "$@" ;;
 	finish) shift; cmd_finish "$@" ;;
+	clean) shift; cmd_clean "$@" ;;
 	land) shift; cmd_land "$@" ;;
-	*) die 'usage: delegate spawn|wait|list|status|next|tell|notify-boss|close|stats|sweep|wipe|finish|land ...' ;;
+	*) die 'usage: delegate spawn|wait|list|status|next|tell|notify-boss|close|stats|sweep|wipe|finish|clean|land ...' ;;
 	esac
 fi
