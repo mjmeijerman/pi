@@ -7,7 +7,7 @@ This repository is the pi coding-agent configuration for this machine: skills, a
 | Path | What |
 |---|---|
 | `agent/skills/` | 8 pi skills: `achterhoek-agenda`, `cost-optimizer`, `ethical-hacker`, `gh-repo-scan`, `github-workflow`, `questionnaire`, `secret-guard`, `ui-ux` |
-| `agent/extensions/` | 15 always-on extensions: `cost-optimizer`, `desktop-notify`, `dictation`, `discord-notify`, `feedback-flywheel`, `herdr-agent-state` (installed by herdr), `herdr-resume-map`, `local-llm`, `merge-guard`, `om-autostart`, `sandbox-badge`, `secret-guard`, `self-learn`, `session-nudge`, `usage-footer` |
+| `agent/extensions/` | 16 always-on extensions: `clock-times`, `cost-optimizer`, `desktop-notify`, `dictation`, `discord-notify`, `feedback-flywheel`, `herdr-agent-state` (installed by herdr), `herdr-resume-map`, `local-llm`, `merge-guard`, `om-autostart`, `sandbox-badge`, `secret-guard`, `self-learn`, `session-nudge`, `usage-footer` |
 | `agent/prompts/` | prompt templates: `/grill` (interview the plan before coding, blip 13) |
 | `git-hooks/` | global secret-scan hooks (`pre-commit`, `commit-msg`, `pre-push`) + installer |
 | `git-vuln-scan` | pre-push agent vulnerability scan (GitHub pushes) |
