@@ -149,6 +149,12 @@ Practical review habits:
 - Force one failing case: "break this test on purpose, show me it fails, then revert."
 - Never approve a diff you cannot explain in one sentence to yourself.
 
+A UI change needs one more check than the suite: a page that renders. `bin/preflight` runs tests,
+not the product, so a worker that changes a UI runs `bin/preview-check <url> --steps <file.json>`
+against its own dev server — `goto`, `click`, `expect`, `shot` — and pastes the one summary line
+under `## Evidence`, next to the tests. It is localhost-only unless `--allow-host`, and a missing
+playwright is exit 3, never a pass. Blip 3: the path from diff to the screen a person sees.
+
 ## 7. Land it
 
 Non-negotiable, enforced by `merge-guard.ts`:
