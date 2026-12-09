@@ -59,7 +59,8 @@
 //                               billed: the cap is money, not just a safety rail.
 //   PROSE_REVIEW_RETRY_DELAY_MS default 2000; 0 in the tests so they stay fast
 
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { appendFileSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { join, relative, sep } from "node:path";
 
 export const MAX_CHANGED_LINES = 400;
@@ -286,6 +287,15 @@ export function systemPrompt({ maxTokens = MAX_OUTPUT_TOKENS } = {}) {
 		'  {"question": <1-5>, "finding": "<answer>"}.',
 		`- A finding is either a citation of the form path:line followed by the`,
 		`  problem in one sentence, or the exact words "no finding".`,
+		"- The citation is the first token and it must resolve: a file that is in",
+		"  the tree, at a line that file has. A citation that does not resolve is",
+		"  dropped, and the review says so.",
+		"- Question 2 needs two citations: the line that names the command, and",
+		"  the evidence it is gone. A finding that calls a path missing while the",
+		"  tree lists it is dropped as false.",
+		"- Question 4 needs two citations, in two different files, each quoting",
+		"  the sentence that states the same claim — same subject, same obligation.",
+		"  Two sentences about one topic are not a duplicated rule.",
 		"- Never answer with a verdict about the quality of the writing.",
 		"- Only report what the diff and the supplied files support. If the",
 		'  evidence is not in front of you, answer "no finding".',
@@ -368,7 +378,7 @@ export function parseAnswer(text) {
  * The PR comment. One line per question, a citation or "no finding", and no
  * overall verdict anywhere in it.
  */
-export function renderComment(answers, { model = MODEL_DEFAULT } = {}) {
+export function renderComment(answers, { model = MODEL_DEFAULT, warnings = [] } = {}) {
 	const lines = [
 		"<!-- prose-review -->",
 		`**prose-review** — five questions about the instruction prose in this diff (\`${model}\`).`,
@@ -377,7 +387,284 @@ export function renderComment(answers, { model = MODEL_DEFAULT } = {}) {
 			(a) => `${a.question}. **${a.label}** — ${/^no finding/i.test(a.finding) ? "no finding" : a.finding}`,
 		),
 	];
+	// A dropped finding is said here as well as in the workflow summary: the
+	// comment is what a person reads, and a silently dropped finding reads as a
+	// clean review.
+	if (warnings.length > 0) lines.push("", ...warnings.map((w) => `_${w}_`));
 	return `${lines.join("\n")}\n`;
+}
+
+// --- citations: a finding is only a finding when it can be checked ---------
+//
+// Measured on #302 and #303: three review rounds on one 38-line skill file, and
+// two of the three findings were false — one called `bin/publish` missing (it is
+// in the tree) and one called two unrelated rules duplicated. A finding nobody
+// can check costs a round trip each time, so every kept finding now carries a
+// `path:line` that resolves against the tree being reviewed, and the absences it
+// asserts are checked against the tree and the command list the request carried.
+
+/** Every `path:line` in a finding, in the order it appears. */
+export function citationsIn(text) {
+	const out = [];
+	for (const m of String(text ?? "").matchAll(/([A-Za-z0-9_./-]+):(\d+)/g)) {
+		out.push({ path: m[1], line: Number(m[2]), raw: m[0] });
+	}
+	return out;
+}
+
+/** The first token of a finding, with markdown wrapping taken off it. */
+export function firstToken(finding) {
+	const first = String(finding ?? "").trim().split(/\s+/)[0] ?? "";
+	return first.replace(/^[`*_'"(\[]+/, "").replace(/[`*_'"),;:.!?\]]+$/, "");
+}
+
+/** Lines a file has, counting a trailing newline as the end of the last line. */
+export function lineCount(text) {
+	if (!text) return 0;
+	const parts = String(text).split("\n");
+	return parts[parts.length - 1] === "" ? parts.length - 1 : parts.length;
+}
+
+/**
+ * Every file in the checkout being reviewed. `git ls-files` is the answer the
+ * spec names, so it is read first; a fixture tree that is not a git checkout
+ * falls back to walking the directory, which is the same list for a clean tree.
+ */
+export function listTreeFiles(root) {
+	try {
+		const res = spawnSync("git", ["-C", root, "ls-files", "-z"], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+		if (res.status === 0 && typeof res.stdout === "string" && res.stdout.trim() !== "") {
+			return res.stdout.split("\0").filter(Boolean).map(posix).sort();
+		}
+	} catch {
+		/* not git, or no git: the walk below is the same list for a clean tree */
+	}
+	return walkTree(root);
+}
+
+function walkTree(root) {
+	const out = [];
+	const skip = new Set([".git", "node_modules", ".worktrees", "dist", "coverage"]);
+	const walk = (dir) => {
+		let entries;
+		try {
+			entries = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const entry of entries) {
+			if (skip.has(entry.name)) continue;
+			const abs = join(dir, entry.name);
+			if (entry.isDirectory()) walk(abs);
+			else if (entry.isFile()) out.push(posix(relative(root, abs)));
+		}
+	};
+	walk(root);
+	return out.sort();
+}
+
+/** A citation that resolves: the path is in the tree and the line is in the file. */
+export function resolveCitation(citation, { root, files }) {
+	if (!files.has(citation.path)) {
+		return { ok: false, reason: `${citation.path} is not a path in the tree` };
+	}
+	let text;
+	try {
+		text = readFileSync(join(root, citation.path), "utf8");
+	} catch {
+		return { ok: false, reason: `${citation.path} could not be read` };
+	}
+	if (citation.line < 1 || citation.line > lineCount(text)) {
+		return { ok: false, reason: `${citation.raw} is past the end of the file` };
+	}
+	return { ok: true, reason: "", text };
+}
+
+/** True when a name a finding mentions is in the tree, or among the commands. */
+export function existsInTree(name, { files, commands }) {
+	const clean = String(name ?? "").replace(/:\d+$/, "").replace(/^\.\//, "").replace(/[`'"(),;.]+$/, "");
+	if (!clean) return false;
+	if (files.has(clean) || commands.includes(clean)) return true;
+	return [...files].some((f) => f.endsWith(`/${clean}`));
+}
+
+/**
+ * The names a finding says are missing, from the phrasing that says it. A
+ * finding about a deleted command says "does not exist" or "is missing" or
+ * "no such"; anything else is not an absence claim and is left alone.
+ */
+export function missingNames(text) {
+	const names = [];
+	const push = (raw) => {
+		const clean = String(raw ?? "").replace(/^[`'"(*_]+/, "").replace(/[`'"*_,;.]+$/, "").replace(/:\d+$/, "");
+		if (clean && !/^(the|a|an|it|that|this|which|and|or|to)$/i.test(clean)) names.push(clean);
+	};
+	const before = /([A-Za-z0-9_./-]+(?::\d+)?)[`'"*]?\s+(?:does not exist|doesn't exist|is missing|are missing|is absent|absent from|is not in the tree)/gi;
+	for (const m of String(text ?? "").matchAll(before)) push(m[1]);
+	for (const m of String(text ?? "").matchAll(/(?:no such|missing)\s+(?:command|script|file|path|target|make)?[`'"*\s]*([A-Za-z0-9_./-]+)/gi)) push(m[1]);
+	for (const m of String(text ?? "").matchAll(/(?:does not have|do not have|has no|have no)\s+[`'"*]?([A-Za-z0-9_./-]+)/gi)) push(m[1]);
+	return [...new Set(names)];
+}
+
+/** Quoted sentences in a finding, in order: "…", '…', “…” or `…`. */
+export function quotedSentences(text) {
+	const out = [];
+	for (const m of String(text ?? "").matchAll(/["“]([^"“”]{12,400})["”]|'([^']{12,400})'|`([^`]{12,400})`/g)) {
+		const s = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+		if (s) out.push(s);
+	}
+	return out;
+}
+
+const STOPWORDS = new Set(
+	("a an the of in on at to for with and or but if when then than that this these those it its is are be been was were " +
+		"do does did so as by from into over under after before any every each one two your you we our they their only must always")
+		.split(" "),
+);
+const NEGATION = /\b(?:never|not|no|without|do not|does not|don't|doesn't|must not)\b/i;
+
+const contentTokens = (sentence) =>
+	String(sentence)
+		.toLowerCase()
+		.replace(/[^a-z0-9_./-]+/g, " ")
+		.split(" ")
+		.filter((t) => t && !STOPWORDS.has(t));
+
+/**
+ * Two sentences state the same claim when they share their obligation, not only
+ * their topic. "never merge without permission" and "never push to main without
+ * permission" are one claim; "run preflight before a PR" and "run preflight
+ * with --ci in CI" cite one command for two different jobs and are not.
+ */
+export function sameClaim(a, b) {
+	const ta = contentTokens(a);
+	const tb = contentTokens(b);
+	if (ta.length === 0 || tb.length === 0) return false;
+	if (NEGATION.test(a) !== NEGATION.test(b)) return false;
+	const shared = ta.filter((t) => tb.includes(t));
+	if (shared.length === 0) return false;
+	// Both forbid: the object they both forbid is the claim.
+	if (NEGATION.test(a)) return true;
+	// Both state a duty: the subject may be shared, the obligation must be.
+	return shared.length >= 2 && ta[ta.length - 1] === tb[tb.length - 1];
+}
+
+/**
+ * The answers the review may stand behind, and one diagnosis line per finding it
+ * threw away. Nothing is dropped silently: a dropped finding is replaced by
+ * "no finding" and named, here and in the workflow summary.
+ */
+export function verifyFindings(answers, { root = process.cwd(), files = null, commands = [], diff = "" } = {}) {
+	const tree = files instanceof Set ? files : new Set(files ?? listTreeFiles(root));
+	const ctx = { root, files: tree, commands };
+	const dropped = [];
+
+	const drop = (answer, kind, reason) => {
+		dropped.push({ question: answer.question, label: answer.label, finding: answer.finding, kind, reason });
+		return { ...answer, finding: "no finding" };
+	};
+
+	const kept = answers.map((answer) => {
+		const text = answer.finding;
+		if (/^no finding/i.test(text)) return answer;
+		const cites = citationsIn(text);
+		const claims = missingNames(text);
+
+		// An absence claim about something the tree lists is false, whatever the
+		// citations say: this is the #302 case, and it is named as false rather
+		// than as unresolvable because the difference is what a reader acts on.
+		const falseClaims = claims.filter((name) => existsInTree(name, ctx));
+		if (falseClaims.length > 0) {
+			return drop(answer, "false", `${falseClaims.join(", ")} exists in the tree`);
+		}
+
+		if (answer.question === 2) {
+			if (cites.length < 2) {
+				return drop(answer, "unchecked", "a missing-command finding needs two citations: the line that names it, and the evidence it is gone");
+			}
+			for (const cite of cites.slice(0, 2)) {
+				const got = resolveCitation(cite, ctx);
+				if (!got.ok) return drop(answer, "unresolved", got.reason);
+			}
+			if (!claims.some((name) => !existsInTree(name, ctx))) {
+				return drop(answer, "unchecked", "a missing-command finding must name something the tree and the command list do not have");
+			}
+			return answer;
+		}
+
+		if (answer.question === 4) {
+			const byPath = new Map();
+			for (const cite of cites) if (!byPath.has(cite.path)) byPath.set(cite.path, cite);
+			if (byPath.size < 2) {
+				return drop(answer, "unchecked", "a duplicated rule needs two citations in two different files");
+			}
+			const quotes = quotedSentences(text);
+			if (quotes.length < 2) {
+				return drop(answer, "unchecked", "a duplicated rule must quote both sentences that state the claim");
+			}
+			const perFile = [];
+			for (const [path, cite] of [...byPath].slice(0, 2)) {
+				const got = resolveCitation(cite, ctx);
+				if (!got.ok) return drop(answer, "unresolved", got.reason);
+				const flat = got.text.replace(/\s+/g, " ");
+				const quote = quotes.find((q) => flat.includes(q.replace(/\s+/g, " ")));
+				if (!quote) return drop(answer, "unchecked", `${path} does not hold the sentence quoted from it`);
+				perFile.push({ path, quote });
+			}
+			if (!sameClaim(perFile[0].quote, perFile[1].quote)) {
+				return drop(answer, "unchecked", "the two quoted sentences share a topic, not a claim — they do not state the same obligation");
+			}
+			return answer;
+		}
+
+		// Questions 1, 3 and 5: the first token is the citation, and it resolves.
+		const first = citationsIn(firstToken(text))[0];
+		if (!first) return drop(answer, "unresolved", `${firstToken(text) || "the finding"} is not a path:line citation`);
+		const got = resolveCitation(first, ctx);
+		if (!got.ok) return drop(answer, "unresolved", got.reason);
+		return answer;
+	});
+
+	return { answers: kept, dropped, warnings: diagnosisLines(dropped) };
+}
+
+/** The diagnosis lines a reader gets, one per kind of drop. */
+export function diagnosisLines(dropped) {
+	const lines = [];
+	const many = (n) => (n === 1 ? "finding" : "findings");
+	const group = (kind) => dropped.filter((d) => d.kind === kind);
+
+	const unresolved = group("unresolved");
+	if (unresolved.length > 0) {
+		const reasons = [...new Set(unresolved.map((d) => d.reason))].join("; ");
+		lines.push(`prose-review: dropped ${unresolved.length} ${many(unresolved.length)} whose citation does not resolve (${reasons})`);
+	}
+	const falsy = group("false");
+	if (falsy.length > 0) {
+		const names = [...new Set(falsy.map((d) => d.reason))].join("; ");
+		lines.push(`prose-review: dropped ${falsy.length} false ${many(falsy.length)} — ${names}`);
+	}
+	const unchecked = group("unchecked");
+	if (unchecked.length > 0) {
+		const reasons = [...new Set(unchecked.map((d) => d.reason))].join("; ");
+		lines.push(`prose-review: dropped ${unchecked.length} ${many(unchecked.length)} that could not be checked (${reasons})`);
+	}
+	return lines;
+}
+
+/** Say a dropped finding where a reader looks: stderr, and the job summary. */
+export function announceWarnings(warnings, { log = (line) => console.error(line), summaryPath = process.env.GITHUB_STEP_SUMMARY } = {}) {
+	for (const warning of warnings) {
+		log(`::warning::${warning}`);
+		log(warning);
+		if (summaryPath) {
+			try {
+				appendFileSync(summaryPath, `${warning}\n\n`);
+			} catch {
+				/* a summary that cannot be written is not a reason to fail a review */
+			}
+		}
+	}
 }
 
 /** Raw body echoed back to a reader, never longer than this. */
@@ -589,7 +876,19 @@ async function main() {
 
 	const endpoint = process.env.PROSE_REVIEW_ENDPOINT || ENDPOINT_DEFAULT;
 	const answer = await askEndpoint({ endpoint, apiKey, request });
-	process.stdout.write(renderComment(parseAnswer(answer.text), { model }));
+	const parsed = parseAnswer(answer.text);
+	// Every finding a reader is shown has been checked against the tree: a
+	// citation that does not resolve, an absence the tree contradicts, and a
+	// "duplicated rule" with two topics and no shared claim are dropped with the
+	// reason named, never quietly.
+	const { answers, warnings } = verifyFindings(parsed, {
+		root: opts.root,
+		files: listTreeFiles(opts.root),
+		commands: collectCommands(opts.root),
+		diff,
+	});
+	announceWarnings(warnings);
+	process.stdout.write(renderComment(answers, { model, warnings }));
 }
 
 const invokedDirectly = process.argv[1] && import.meta.url === `file://${process.argv[1]}`;
