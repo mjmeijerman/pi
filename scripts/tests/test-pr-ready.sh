@@ -70,6 +70,14 @@ out_has_once() { # <why> <text> — exactly one line, so a per-poll announcement
 	fi
 }
 
+out_is() { # <why> <exact text>
+	if [ "$OUT" = "$2" ]; then
+		pass "$1"
+	else
+		fail "$1" "expected: $2" "got:      $OUT"
+	fi
+}
+
 # A gh stub. pr-ready makes two calls for the rollup — `gh repo view --json nameWithOwner` and
 # `gh api graphql` — and `gh pr view` only for the changed files and the comments. A numbered sibling
 # ($GH_FIXTURE.1, .2, ...) is used when it exists, so --wait can be given one fixture per poll.
@@ -138,6 +146,20 @@ pr)
 	f=$GH_FIXTURE
 	for arg in "$@"; do
 		case $arg in
+		state*)
+			# The state read: one `gh pr view <n> --json state,headRefOid` answer, pre-split as
+			# real gh's -q would deliver it (`STATE <sha>`). GH_VIEW_FAIL stands in for a gh that
+			# cannot answer at all.
+			[ -z "${GH_VIEW_FAIL:-}" ] || {
+				printf 'gh: Not Found\n' >&2
+				exit 1
+			}
+			f=${GH_STATE:-}
+			if [ -z "$f" ] || [ ! -f "$f" ]; then
+				printf 'OPEN\n'
+				exit 0
+			fi
+			;;
 		*comments*) f=$GH_COMMENTS ;;
 		*statusCheckRollup*) f=$GH_PR_FIXTURE ;;
 		*files*) f=$GH_FILES ;;
@@ -278,6 +300,8 @@ run_pr_ready() { # <fixture> [args...]
 		GH_FIXTURE="$fixture" GH_COMMENTS="${COMMENTS_FIXTURE:-$WORK/comments-none.json}" \
 		GH_FILES="${FILES_FIXTURE:-$WORK/files-code.json}" \
 		GH_PR_FIXTURE="${PR_FIXTURE:-$fixture}" \
+		GH_STATE="${STATE_FIXTURE:-$WORK/state-open}" \
+		GH_VIEW_FAIL="${VIEW_FAIL:-}" \
 		GH_GRAPHQL_ERROR="${GRAPHQL_ERROR:-}" \
 		GH_COUNT="$WORK/count" \
 		bash "$PR_READY" "$@" 2>&1)
@@ -304,6 +328,11 @@ write_files() {
 write_comments "$WORK/comments-none.json"
 write_files "$WORK/files-code.json" bin/ci scripts/ci-offline.sh
 write_files "$WORK/files-prose.json" agent/AGENTS.md
+# The pull request's state, as `gh pr view <n> --json state,headRefOid -q ...` prints it: `STATE <sha>`.
+# OPEN is the default, so every case below that predates the state read is judged exactly as before.
+printf 'OPEN %s\n' "$FULL" >"$WORK/state-open"
+printf 'MERGED %s\n' "$FULL" >"$WORK/state-merged"
+printf 'CLOSED %s\n' "$FULL" >"$WORK/state-closed"
 
 # ---------------------------------------------------------------------------
 case_start "an empty rollup is not a green one"
@@ -909,6 +938,72 @@ FILES_FIXTURE=""
 COMMENTS_FIXTURE=""
 expect_rc "a label-only finding is answered by its label" 0
 out_has "prose review: 1 finding(s) answered by octocat" "the label route still answers a finding with no citation"
+
+# ---------------------------------------------------------------------------
+# The pull request's state, read before its checks. Measured on 2026-12-09: #318 had been merged
+# minutes when `bin/pr-ready 318` printed `checks 16, pending 0, fail 0` and the Boss said "green,
+# merge it". `gh pr view 318 --json state` said MERGED and nothing here did. A merged pull request has
+# no checks to wait for; the answer is the cleanup after it.
+case_start "a merged pull request says so, and stops"
+STATE_FIXTURE=$WORK/state-merged
+run_pr_ready "$WORK/green.json" 318
+STATE_FIXTURE=""
+	expect_rc "a merged pull request exits 0" 0
+out_is "it prints one line, and it is the cleanup" \
+	"pr 318: MERGED ${SHORT} — nothing to do; pull main and remove the worker's worktree"
+out_lacks "fail" "no rollup count is printed"
+out_lacks "checks" "no check list is printed"
+
+# ---------------------------------------------------------------------------
+case_start "a closed pull request names the branch as the only copy"
+state_closed=$WORK/state-closed
+STATE_FIXTURE=$state_closed
+run_pr_ready "$WORK/green.json" 318
+STATE_FIXTURE=""
+expect_rc "a closed pull request exits 4" 4
+out_is "the one line says the branch is the only copy" \
+	"pr 318: CLOSED without merging — the branch is the only copy"
+
+# ---------------------------------------------------------------------------
+case_start "an open pull request is judged exactly as before, byte for byte"
+STATE_FIXTURE=$WORK/state-open
+run_pr_ready "$WORK/green.json" 209 --sha "$FULL"
+STATE_FIXTURE=""
+	expect_rc "an open, green pull request still exits 0" 0
+out_is "the green output carries no state line" \
+	"pr 209: head ${SHORT}, checks 12, pending 0, fail 0
+prose review: not expected — this diff touches no prose path"
+
+# ---------------------------------------------------------------------------
+case_start "--json on a merged pull request is one object, with the state and no checks"
+STATE_FIXTURE=$WORK/state-merged
+run_pr_ready "$WORK/green.json" 318 --json
+STATE_FIXTURE=""
+expect_rc "--json on a merged pull request exits 0" 0
+out_is "the object is the state and the sha" "{\"pr\":318,\"state\":\"MERGED\",\"sha\":\"$SHORT\"}"
+if printf '%s' "$OUT" | jq -e 'has("state") and (has("checks") | not)' >/dev/null 2>&1; then
+	pass "it parses, and holds no checks key"
+else
+	fail "it parses, and holds no checks key" "$OUT"
+fi
+
+# ---------------------------------------------------------------------------
+case_start "--json on a closed pull request is the state alone"
+STATE_FIXTURE=$WORK/state-closed
+run_pr_ready "$WORK/green.json" 318 --json
+STATE_FIXTURE=""
+expect_rc "--json on a closed pull request exits 4" 4
+out_is "the object names the state" "{\"pr\":318,\"state\":\"CLOSED\"}"
+
+# ---------------------------------------------------------------------------
+case_start "a gh that cannot read the state is a refusal, never a green"
+VIEW_FAIL=1
+run_pr_ready "$WORK/green.json" 209 --sha "$FULL"
+VIEW_FAIL=""
+expect_rc "an unreadable state is refused" nonzero
+out_has "pr 209: not ready: gh could not read PR 209" "the existing refusal shape is kept"
+out_has "gh: Not Found" "gh's own error is quoted"
+out_lacks "checks 12" "no rollup is read after the state failed"
 
 printf '\n%d passed, %d failed in %d cases\n'  "$PASS_N" "$FAIL_N" "$CASE_N"
 [ "$FAIL_N" -eq 0 ]

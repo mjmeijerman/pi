@@ -1,7 +1,23 @@
 #!/usr/bin/env bash
 # pr-ready — one answer to "is this pull request green", read from the rollup and never from prose.
 #
-#   pr-ready <pr-number> [--sha <sha>] [--min-checks N] [--wait [--interval SEC] [--max SEC] [--fail-fast] [--no-prose-review]]
+#   pr-ready <pr-number> [--sha <sha>] [--min-checks N] [--wait [--interval SEC] [--max SEC]] [--fail-fast] [--no-prose-review] [--json]
+#
+# What the pull request *is* comes before what its checks are. One `gh pr view --json state` call
+# decides it, and two of the three answers end the run before any rollup is read:
+#
+#   MERGED — `pr <n>: MERGED <short-sha> — nothing to do; pull main and remove the worker's
+#     worktree`, exit 0. Measured on 2026-12-09: #318 was merged minutes before the Boss read
+#     `pr 318: head 60b5bfc, checks 16, pending 0, fail 0` from this file and told the person
+#     "green, merge it". A merged pull request has no checks left to wait for, and its answer is
+#     the cleanup that comes after it, not a count.
+#   CLOSED — `pr <n>: CLOSED without merging — the branch is the only copy`, exit 4. Nothing here
+#     can be green on a pull request nobody can merge, and the branch is not to be deleted.
+#   OPEN — every rule below, byte for byte as before. The state read costs nothing on that path.
+#
+# `--json` is the machine-readable spelling of the two terminal states: one object on stdout, no
+# sentence. An OPEN pull request prints exactly what it always printed, because its answer is the
+# rollup and the rollup is already numbers.
 #
 # Why it exists: `gh pr checks | grep -c pending` matches the word "pending" and nothing else, so a
 # rollup of `IN_PROGRESS`, `QUEUED` or not-yet-registered checks reads as zero pending — a "green"
@@ -75,7 +91,11 @@ say() { printf '%s\n' "$*"; }
 
 usage() {
 	cat >&2 <<'EOF'
-usage: pr-ready <pr-number> [--sha <sha>] [--min-checks N] [--wait [--interval SEC] [--max SEC]] [--fail-fast] [--no-prose-review]
+usage: pr-ready <pr-number> [--sha <sha>] [--min-checks N] [--wait [--interval SEC] [--max SEC]] [--fail-fast] [--no-prose-review] [--json]
+
+The pull request's state is read first. A MERGED one prints one line and exits 0 (nothing to do;
+pull main and remove the worktree), a CLOSED one exits 4 (the branch is the only copy), and only an
+OPEN one is judged by its rollup.
 
 Exit 0 only when the rollup holds at least --min-checks checks, none is pending, none failed, the
 head is --sha when one was given, and the prose review on the PR has no finding left to answer.
@@ -91,6 +111,10 @@ finding does not wait at all: it is answered by a commit or a reply naming it, a
 polling writes one.
 
 --no-prose-review skips rule 5 and says so; every other rule still has to hold.
+
+--json prints `{"pr":<n>,"state":"MERGED","sha":"<short>"}` for a merged pull request and
+`{"pr":<n>,"state":"CLOSED"}` for a closed one, instead of the sentence. An open pull request
+prints its usual output: the rollup is the answer, and it is already numbers.
 EOF
 }
 
@@ -483,6 +507,7 @@ min_checks=12
 prose_review=1
 wait_for=0
 fail_fast=0
+json_out=0
 interval=15
 max_wait=900
 while [ "$#" -gt 0 ]; do
@@ -536,6 +561,10 @@ while [ "$#" -gt 0 ]; do
 		prose_review=0
 		shift
 		;;
+	--json)
+		json_out=1
+		shift
+		;;
 	-h | --help)
 		usage
 		exit 0
@@ -568,6 +597,50 @@ command -v jq >/dev/null 2>&1 || {
 	printf 'pr %s: jq is not installed, so the rollup cannot be read and nothing is green\n' "$pr"
 	exit 1
 }
+
+# What the pull request *is*, before what its checks are: one gh call, the same failure shape as
+# read_rollup's (a gh that cannot answer is a refusal, never a green). The head sha rides along in the
+# same call because the MERGED line names it, and a second call to learn it would be a second thing
+# that can fail. STATE_SHA is empty for an answer this cannot split, which only happens on an OPEN
+# pull request — the one state that ignores it.
+read_state() {
+	local out
+	STATE_ERR=""
+	out=$("$gh_cmd" pr view "$pr" --json state,headRefOid -q '.state + " " + (.headRefOid // "")' 2>&1) || {
+		STATE_ERR=$(printf 'gh could not read PR %s: %s' \
+			"$pr" "$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-200)")
+		return 1
+	}
+	STATE=${out%% *}
+	if [ "$STATE" = "$out" ]; then STATE_SHA=""; else STATE_SHA=${out#* }; fi
+	return 0
+}
+
+if ! read_state; then
+	printf 'pr %s: not ready: %s\n' "$pr" "$STATE_ERR"
+	exit 1
+fi
+
+case ${STATE:-} in
+MERGED)
+	if [ "$json_out" = 1 ]; then
+		printf '{"pr":%s,"state":"MERGED","sha":"%s"}\n' "$pr" "${STATE_SHA:0:7}"
+	else
+		printf "pr %s: MERGED %s — nothing to do; pull main and remove the worker's worktree\n" \
+			"$pr" "${STATE_SHA:0:7}"
+	fi
+	exit 0
+	;;
+CLOSED)
+	if [ "$json_out" = 1 ]; then
+		printf '{"pr":%s,"state":"CLOSED"}\n' "$pr"
+	else
+		printf 'pr %s: CLOSED without merging — the branch is the only copy\n' "$pr"
+	fi
+	exit 4
+	;;
+esac
+# OPEN, or a state this does not know: today's behaviour, unchanged.
 
 deadline=$(( $(date +%s) + max_wait ))
 seen_fail=""
