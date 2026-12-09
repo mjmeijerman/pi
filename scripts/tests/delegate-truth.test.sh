@@ -198,6 +198,10 @@ new_case 'close accepts a worker whose record carries a wipe --skip'
 rm -f "$SD/state/decisions.jsonl"
 spawn_worker skip1 skip1.txt
 if [ "$RC" -eq 0 ]; then pass 'the worker spawned'; else fail "the spawn failed (exit $RC)" "$OUT"; fi
+# The word the Boss acts on, against a herdr whose answer names the terminal `address`: a live
+# worker reads `working`. Before the probe fix this printed `gone` for a worker that was typing.
+both "$DELEGATE" status skip1
+if [ "$OUT" = working ]; then pass 'delegate status says working for a live worker'; else fail "status said '$OUT'" "$OUT"; fi
 write_nocommit_report skip1
 # The other half of the gone line: once the report is written there is something to close, so the
 # notification hands over `close` and never `ask` (and never a verb that does not exist).
