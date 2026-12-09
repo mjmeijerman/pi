@@ -12,6 +12,7 @@
 // looking at, one channel for the phone when you are not.
 
 import { execFile } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -119,8 +120,12 @@ export function lastMessageLine(event: any): string {
 
 /** A fenced block, closed or (when the model was cut off) open to the end of the message. */
 const FENCE_RE = /(?:```|~~~)[\s\S]*?(?:```|~~~|$)/g;
-/** Inline `code`, which is a name rather than a sentence. */
-const INLINE_CODE_RE = /`[^`\n]*`/g;
+/**
+ * Inline `code`: the backticks go, the text stays. The text is the fact — `10:00:14Z` and
+ * `bin/preflight --ci` are what the sentence is about, and replacing the span with a space left a
+ * hole where a value the reader needed used to be.
+ */
+const INLINE_CODE_RE = /`([^`\n]+)`/g;
 /** A pull request URL, which the channel renders as a link either way. */
 const PULL_URL_RE = /https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/(\d+)/;
 /** `<your-message>…`: the last space at or before the cut, so no word is cut in half. */
@@ -131,17 +136,17 @@ const TRAILING_PUNCT_RE = /[\s,;:.!?—-]+$/;
  * says nothing about *what* finished, and the first line alone is usually a heading.
  *
  * Deterministic on purpose — no model call and no network, because this runs on every settled turn.
- * Fenced blocks and inline code are dropped (a diff or a path is not a sentence), leading markdown is
- * stripped, whitespace is collapsed, whole sentences are kept while they fit `limit`, and one
- * over-long sentence is cut at a word boundary with `…`. A pull request URL adds ` · #<n>` so the
- * channel links it.
+ * Fenced blocks are dropped (a diff is not a sentence) while inline code keeps its text and loses only
+ * its backticks, leading markdown is stripped, whitespace is collapsed, whole sentences are kept while
+ * they fit `limit`, and one over-long sentence is cut at a word boundary with `…`. A pull request URL
+ * adds ` · #<n>` so the channel links it.
  */
 export function lastMessageSummary(text: unknown, limit = 200): string {
 	if (typeof text !== "string" || !text) return "";
 	const pulled = PULL_URL_RE.exec(text);
 	const plain = text
 		.replace(FENCE_RE, " ")
-		.replace(INLINE_CODE_RE, " ")
+		.replace(INLINE_CODE_RE, "$1")
 		.split(/\r?\n/)
 		.map((line) => line.replace(/^[\s>*#+-]+/, ""))
 		.join("\n")
@@ -167,15 +172,64 @@ export function lastMessageSummary(text: unknown, limit = 200): string {
 	return pulled ? `${summary} · #${pulled[1]}` : summary;
 }
 
-function spaceName(cwd: string, env: NodeJS.ProcessEnv): string {
+/** Where a space's own record lives: `<~/.pi>/state`, the same root `bin/space` writes to. */
+export function stateDir(): string {
+	return join(harnessRoot(), "state");
+}
+
+/** One space's `name` and `project`, or `null` when the record is unreadable or malformed. */
+function spaceRecord(spaces: string, folder: string): { name: string; project: string } | null {
+	try {
+		const record = JSON.parse(readFileSync(join(spaces, folder, "space.json"), "utf8"));
+		const name = record?.name;
+		const project = record?.project;
+		if (typeof name !== "string" || !name || typeof project !== "string" || !project) return null;
+		return { name, project };
+	} catch {
+		// A notification never throws: a half-written or corrupt record is one space fewer.
+		return null;
+	}
+}
+
+/**
+ * The name of the space whose `project` is this folder, or `""` when no record claims it. Read fresh
+ * on every call — the space dir is read once per settled turn and never cached across turns, so a
+ * space created mid-session is named on the turn after it exists.
+ */
+function spaceForProject(state: string, cwd: string): string {
+	const spaces = join(state, "spaces");
+	let folders: string[];
+	try {
+		folders = readdirSync(spaces).sort();
+	} catch {
+		return "";
+	}
+	for (const folder of folders) {
+		const record = spaceRecord(spaces, folder);
+		if (record && record.project === cwd) return record.name;
+	}
+	return "";
+}
+
+/**
+ * The space this process belongs to. `PI_SPACE` wins when it is set, and nothing is read then.
+ *
+ * A Boss tab carries no `PI_SPACE`, so the one word that says *which* space finished was missing: the
+ * body said `.pi`, the folder. A space's record under `<state>/spaces/` knows — its `project` is the
+ * folder and its `name` is the space — so it is read, and only a folder no record claims falls back
+ * to its own basename.
+ */
+export function spaceName(cwd: string, env: NodeJS.ProcessEnv, state: string = stateDir()): string {
 	const slug = env.PI_SPACE;
-	return typeof slug === "string" && slug ? slug : basename(cwd) || cwd;
+	if (typeof slug === "string" && slug) return slug;
+	return spaceForProject(state, cwd) || basename(cwd) || cwd;
 }
 
 /**
  * Join the body's parts with ` · `, dropping an entry equal to the one before it: a Boss with no
- * `PI_SPACE` names its folder once (`.pi`), not twice, while a real space name still shows both
- * (`harness · .pi`).
+ * `PI_SPACE` names its folder once (`.pi`), not twice, while a resolved space name still shows both
+ * (`harness · .pi`) — and after this change an unset `PI_SPACE` resolves to the space, so the Boss's
+ * own tab shows both parts instead of the folder alone.
  */
 function joinParts(parts: string[]): string {
 	const kept: string[] = [];
@@ -231,30 +285,80 @@ function summaryTextOf(event: any): string {
 	return rememberedAssistantText();
 }
 
-/** The body for `agent_settled`: where, who, and what it last said. */
+/** The last line of `text` that starts with `label`, its text after the colon, or `""`. */
+function labelledLine(text: string, label: string): string {
+	let found = "";
+	for (const line of (typeof text === "string" ? text : "").split(/\r?\n/)) {
+		// The leading markdown markers go first, so `## Summary:` is the same line as `Summary:`.
+		const trimmed = line.replace(/^[\s>*#+-]+/, "");
+		if (trimmed.startsWith(`${label}:`)) found = trimmed.slice(label.length + 1).trim();
+	}
+	return found;
+}
+
+/**
+ * The message without its trailing `Summary:`/`Do:` lines, so a reply that has a `Do:` line and no
+ * `Summary:` line never quotes the action twice: once in the first sentences, once as the action.
+ */
+function withoutTrailerLines(text: string): string {
+	return text
+		.split(/\r?\n/)
+		.filter((line) => {
+			const trimmed = line.replace(/^[\s>*#+-]+/, "");
+			return !trimmed.startsWith("Summary:") && !trimmed.startsWith("Do:");
+		})
+		.join("\n");
+}
+
+/**
+ * The `Do:` part of a body: the text after the last `Do:` line, backticks gone, everything else kept
+ * as the Boss wrote it. Never cut: the spec's 300-character ceiling loses to the rule under it, because
+ * a command cut in half (`gh pr merge 3` for `gh pr merge 320`) is a command that does the wrong thing.
+ * `Do: nothing` is not an action, so the caller drops it rather than posting the word.
+ */
+export function actionPart(text: string): string {
+	return labelledLine(text, "Do")
+		.replace(INLINE_CODE_RE, "$1")
+		.replace(/`/g, "")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+/**
+ * The body for `agent_settled`: where, the space's folder, what the reply said, and what to do about
+ * it. `Summary:` and `Do:` are the two lines the Boss ends a reply with, and they are the body when
+ * they are there; a reply that carries neither is summarised from its first sentences, byte for byte
+ * as before.
+ */
 export function settledBody(
 	event: any,
-	options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
+	options: { cwd?: string; env?: NodeJS.ProcessEnv; stateDir?: string } = {},
 ): { title: string; body: string } | null {
 	if (event?.aborted) return null;
 	const env = options.env ?? process.env;
 	const cwd = options.cwd ?? process.cwd();
 	// No worker slug here: this body is only built by a Boss, and a Boss never carries one.
-	const parts = [spaceName(cwd, env), basename(cwd) || cwd];
-	const summary = lastMessageSummary(summaryTextOf(event));
-	if (summary) parts.push(summary);
+	const parts = [spaceName(cwd, env, options.stateDir), basename(cwd) || cwd];
+	const text = summaryTextOf(event);
+	const summary = labelledLine(text, "Summary");
+	const action = actionPart(text);
+	const said = summary ? lastMessageSummary(summary) : lastMessageSummary(withoutTrailerLines(text));
+	if (said) parts.push(said);
+	// `Do: nothing` asks for nothing, and "nothing" as an action reads like a missing field.
+	if (action && action.toLowerCase() !== "nothing") parts.push(action);
 	return { title: "π klaar", body: joinParts(parts) };
 }
 
 /** The body for `ui_prompt_start`: where, and what kind of prompt is blocking. */
 export function promptBody(
 	event: any,
-	options: { cwd?: string; env?: NodeJS.ProcessEnv } = {},
+	options: { cwd?: string; env?: NodeJS.ProcessEnv; stateDir?: string } = {},
 ): { title: string; body: string } {
 	const env = options.env ?? process.env;
 	const cwd = options.cwd ?? process.cwd();
 	const kind = typeof event?.kind === "string" && event.kind ? event.kind : "prompt";
-	return { title: "π wacht op input", body: joinParts([spaceName(cwd, env), cwd, kind]) };
+	const space = spaceName(cwd, env, options.stateDir);
+	return { title: "π wacht op input", body: joinParts([space, cwd, kind]) };
 }
 
 /** Every marker a delegate worker, a learner or a worker tab carries. */
@@ -292,10 +396,15 @@ export function isBoss(env: NodeJS.ProcessEnv = process.env): boolean {
  * The `agent_settled` hook body, with its dependencies injected so a test drives it without a
  * child process and without a clock (`self-learn.ts` does the same).
  */
-export function settledHook(deps: { notifier: Notifier; cwd?: string; env?: NodeJS.ProcessEnv }) {
+export function settledHook(deps: {
+	notifier: Notifier;
+	cwd?: string;
+	env?: NodeJS.ProcessEnv;
+	stateDir?: string;
+}) {
 	return async (event: any) => {
 		if (!isBoss(deps.env ?? process.env)) return null;
-		const message = settledBody(event, { cwd: deps.cwd, env: deps.env });
+		const message = settledBody(event, { cwd: deps.cwd, env: deps.env, stateDir: deps.stateDir });
 		if (message) deps.notifier.post(message.title, message.body);
 		return null;
 	};
@@ -310,10 +419,15 @@ export function messageHook() {
 }
 
 /** The `ui_prompt_start` hook body, the same way. */
-export function promptHook(deps: { notifier: Notifier; cwd?: string; env?: NodeJS.ProcessEnv }) {
+export function promptHook(deps: {
+	notifier: Notifier;
+	cwd?: string;
+	env?: NodeJS.ProcessEnv;
+	stateDir?: string;
+}) {
 	return async (event: any) => {
 		if (!isBoss(deps.env ?? process.env)) return null;
-		const message = promptBody(event, { cwd: deps.cwd, env: deps.env });
+		const message = promptBody(event, { cwd: deps.cwd, env: deps.env, stateDir: deps.stateDir });
 		deps.notifier.post(message.title, message.body);
 		return null;
 	};
