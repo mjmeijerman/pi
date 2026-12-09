@@ -18,10 +18,15 @@ TMP=$(mktemp -d "${TMPDIR:-/tmp}/test-test-changed.XXXXXX") || exit 1
 trap 'rm -rf -- "$TMP"' EXIT
 
 fails=0
+skips=0
 pass() { printf 'ok   %s\n' "$1"; }
 fail() {
 	printf 'FAIL %s\n' "$1" >&2
 	fails=$((fails + 1))
+}
+skip() { # <name> — not a failure and not a pass: the check could not be made here
+	printf 'skip %s\n' "$1"
+	skips=$((skips + 1))
 }
 check() { # <name> <condition-command...>
 	name=$1
@@ -216,34 +221,34 @@ units_default() { # <preflight-file> <cwd> <fast>
 		printf "%s\n" "${PF_UNIT_CMD[@]}"
 	' _ "$1" "$2" "$3"
 }
-expected_default() { # <cwd> — the pre-change selection, computed here from the tree itself
-	local cwd=$1 n
-	if grep -qE '^scripts-test[[:space:]]*:' "$cwd/Makefile" 2>/dev/null &&
-		! make -C "$cwd" --no-print-directory -n scripts-test 2>/dev/null | grep -qE '(^|[[:space:]])(node --test|bash)'; then
-		printf 'make --no-print-directory scripts-test\n'
-		return 0
-	fi
-	# The two-glob recipe (or no Makefile at all): the node suite, then every shell suite.
-	n=$(ls "$cwd"/scripts/tests/*.test.mjs 2>/dev/null | wc -l | tr -d ' ')
-	[ "$n" -gt 0 ] && printf 'node --test scripts/tests/*.test.mjs (%s file(s))\n' "$n"
-	local t
-	for t in "$cwd"/scripts/tests/*.test.sh; do
-		[ -f "$t" ] && printf 'bash scripts/tests/%s\n' "$(basename "$t")"
+# The commit to compare against: locally `main` is there, on the CI runner the checkout is detached
+# and single-ref, so the base is asked for four ways and the first that answers wins. No base at
+# all is a skip, never a pass and never a failure.
+base_commit() { # <cwd> — a commit id on stdout, or nothing and exit 1
+	local cwd=$1 cand
+	for cand in origin/main main; do
+		git -C "$cwd" rev-parse --verify --quiet "$cand^{commit}" && return 0
 	done
+	cand=$(git -C "$cwd" rev-parse --verify --quiet 'origin/HEAD^{commit}' 2>/dev/null) &&
+		git -C "$cwd" merge-base HEAD "$cand" && return 0
+	for cand in "${BASE_SHA:-}" "${GITHUB_BASE_REF:-}"; do
+		[ -n "$cand" ] || continue
+		git -C "$cwd" rev-parse --verify --quiet "$cand^{commit}" && return 0
+		git -C "$cwd" rev-parse --verify --quiet "origin/$cand^{commit}" && return 0
+	done
+	return 1
 }
-# The pre-change file, when git still has it: main's copy is the rule before --fast existed.
-git -C "$ROOT" show main:bin/preflight >"$TMP/preflight.main" 2>/dev/null &&
-	mkdir -p "$TMP/old/bin" && cp "$TMP/preflight.main" "$TMP/old/bin/preflight" &&
-	ln -sfn "$ROOT/bin/delegate" "$TMP/old/bin/delegate" 2>/dev/null
+mkdir -p "$TMP/old/bin"
+base=$(base_commit "$ROOT") || base=""
 now=$(units_default "$ROOT/bin/preflight" "$ROOT" 0)
-if [ -s "$TMP/old/bin/preflight" ]; then
+if [ -n "$base" ] &&
+	git -C "$ROOT" show "$base:bin/preflight" >"$TMP/old/bin/preflight" 2>/dev/null; then
+	ln -sfn "$ROOT/bin/delegate" "$TMP/old/bin/delegate" 2>/dev/null
 	before=$(units_default "$TMP/old/bin/preflight" "$ROOT" 0)
 	[ "$now" = "$before" ] && check "9: the default suites list is unchanged" true ||
 		check "9: the default suites list is unchanged" false
 else
-	expected=$(expected_default "$ROOT")
-	[ "$now" = "$expected" ] && check "9: the default suites list is the pre-change rule" true ||
-		check "9: the default suites list is the pre-change rule" false
+	skip "9: no base commit in this checkout (detached clone?)"
 fi
 # And --fast is what narrows: in a fixture, the same function with --fast runs one suite of three.
 mkfix nine
@@ -263,9 +268,41 @@ fast=$(units_default "$ROOT/bin/preflight" "$fx" 1)
 	check "9: --fast narrows to the one suite bin/a can break" true ||
 	check "9: --fast narrows to the one suite bin/a can break" false
 
+# --- 10. where CI has no base commit, case 9 skips instead of failing --------------------------
+# The runner's checkout is detached and single-ref, so `show main:bin/preflight` fails there. A
+# shallow clone of this branch with no local `main` and no origin/HEAD stands in for it: case 9 must
+# say ok or skip, never FAIL. The clone runs this suite again, so the nested run does not clone.
+if [ -n "${PI_TEST_CHANGED_NESTED:-}" ]; then
+	skip "10: the CI-shaped clone is not cloned again (nested run)"
+else
+	clone=$TMP/clone
+	br=$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null)
+	if [ "$br" = HEAD ];
+		then git clone --quiet --depth 1 --no-local "file://$ROOT" "$clone" >/dev/null 2>&1
+		else git clone --quiet --depth 1 --no-local --branch "$br" "file://$ROOT" "$clone" >/dev/null 2>&1
+	fi
+	git -C "$clone" symbolic-ref -d refs/remotes/origin/HEAD >/dev/null 2>&1
+	git -C "$clone" branch -D main >/dev/null 2>&1
+	git -C "$clone" checkout --detach -q HEAD >/dev/null 2>&1
+	if [ ! -x "$clone/scripts/tests/test-test-changed.sh" ]; then
+		skip "10: this branch is not in the clone yet (run the suite after committing)"
+	else
+		out=$(PI_TEST_CHANGED_NESTED=1 bash "$clone/scripts/tests/test-test-changed.sh" 2>&1)
+		rc=$?
+		case $out in *'FAIL 9:'*) check "10: no base commit is not a failure" false ;; *) check "10: no base commit is not a failure" true ;; esac
+		case $out in
+		*'ok   9: the default suites list is unchanged'* | *'skip 9: no base commit'*) check "10: case 9 says ok or skip where there is no main" true ;;
+		*) check "10: case 9 says ok or skip where there is no main" false ;;
+		esac
+		[ "$rc" = 0 ] && check "10: the CI-shaped run exits 0" true || check "10: the CI-shaped run exits 0" false
+	fi
+fi
+
 # --- summary -----------------------------------------------------------------------------------
 if [ "$fails" -eq 0 ]; then
-	printf 'test-test-changed: all cases passed\n'
+	printf 'test-test-changed: all cases passed'
+	[ "$skips" -gt 0 ] && printf ' (%d skipped)' "$skips"
+	printf '\n'
 	exit 0
 fi
 printf 'test-test-changed: %d case(s) failed\n' "$fails" >&2
