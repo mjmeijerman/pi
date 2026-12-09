@@ -831,9 +831,12 @@ terminal_probe() {
 			if (!Array.isArray(j.terminals)) { process.stdout.write("unasked\t"); return; }
 			if (!j.terminals.length) { process.stdout.write("empty\t"); return; }
 			const id = String(process.env.ID || "");
-			// herdr names a terminal under `id` in `hc ls --json` and under `terminal` in the list the
-			// tab bookkeeping reads; both are the same terminal, so both are matched.
-			const t = j.terminals.find((x) => x && String(x.id ?? x.terminal ?? "") === id);
+			// herdr names a terminal under `address` in `hc ls --json` ("address":"t1p7"), under
+			// `id` in some answers and under `terminal` in the list the tab bookkeeping reads; all
+			// three are the same terminal, so all three are matched — address first, because that is
+			// the field the real answer carries, and matching only `id` read every live worker as
+			// `gone`, the regression reported as #311.
+			const t = j.terminals.find((x) => x && String(x.address ?? x.id ?? x.terminal ?? "") === id);
 			if (!t) { process.stdout.write("absent\t"); return; }
 			const reason = t.reason === undefined || t.reason === null ? "" : String(t.reason);
 			const exit = t.exit_code !== undefined && t.exit_code !== null ? String(t.exit_code) :
@@ -1740,6 +1743,27 @@ wipe_recorded() {
 			if(d.command==="wipe"&&d.slug===process.argv[2])process.exit(0);
 		}
 		process.exit(1);' "$DECISIONS" "$1"
+}
+
+# wipe_skip_reason <slug> — the reason `delegate wipe <slug> --skip "<reason>"` recorded, or
+# nothing. A recorded skip is a decision somebody made, and a decision ends the worker: `cmd_close`
+# asks this before the commit gate, because a worker killed mid-turn wrote a report naming no sha
+# and no skip means it stays tracked forever (measured on `retro-clusters`, twice). Only a skip row
+# this reader returns is such a decision; a worker with no commit and no skip has neither.
+wipe_skip_reason() {
+	[ -f "$DECISIONS" ] || return 1
+	node -e '
+		const fs=require("fs");
+		let lines=[];
+		try{lines=fs.readFileSync(process.argv[1],"utf8").split("\n")}catch{process.exit(1)}
+		let reason=null;
+		for(const line of lines){
+			if(!line)continue;
+			let d;try{d=JSON.parse(line)}catch{continue}
+			if(d.command==="wipe"&&d.slug===process.argv[2]&&d.decision==="skipped")reason=d.reason||"no reason recorded";
+		}
+		if(reason===null)process.exit(1);
+		process.stdout.write(reason);' "$DECISIONS" "$1"
 }
 
 # wipe_answers_present <report> — true when the report carries the answers the wipe asks for: a
@@ -3614,12 +3638,21 @@ boss_terminal() {
 # notify_text <slug> <word> <space> -- the one line the boss is told, no markdown, one line.
 #
 # It names the command that moves the worker forward, and only `reported` gets `finish`: a `gone`
-# worker is not something to publish, so its line carries `status` and `restart` instead.
+# worker is not something to publish, so its line carries `status` and then the verb for its state —
+# `close` when its report is written (there is something to close) and `ask` when it is not (the
+# question is whether the task is worth spawning again). `restart` used to be named here and is not
+# a verb: a Boss reading the notice was handed a command that does not exist.
 notify_text() {
 	local slug=${1:-} word=${2:-} space=${3:-} next
 	case $word in
 	reported) next="$BIN/delegate finish $slug" ;;
-	gone) next="$BIN/delegate status $slug  then  $BIN/delegate restart $slug" ;;
+	gone)
+		if report_written "$(report_path "$slug")"; then
+			next="$BIN/delegate status $slug  then  $BIN/delegate close $slug"
+		else
+			next="$BIN/delegate status $slug  then  $BIN/delegate ask \"is $slug worth spawning again? its terminal is gone and it wrote no report\""
+		fi
+		;;
 	*) next="$BIN/delegate status $slug" ;;
 	esac
 	printf '%s: %s is %s — %s   (report: %s/reports/%s.md)' \
@@ -4291,7 +4324,13 @@ cmd_close() {
 	# skip was refused for exactly that report. So the skip asks `report_commit_labeled`, the field
 	# reader, and never the sha reader; that reader keeps its legacy fallback for the reports written
 	# before the label and for publish, which is not this question.
-	local gate_skipped=0 gate_branches=""
+	local gate_skipped=0 gate_branches="" skip_decision="" skip_no_commit=0
+	skip_decision=$(wipe_skip_reason "$slug") || skip_decision=""
+	# A recorded skip is only an exit from the commit gate for a worker that names no commit: a
+	# worker that did commit keeps every check it had, the skip or not.
+	if [ -n "$skip_decision" ] && [ -z "$(report_commit_sha "$report" "$slug" "${cwd:-}" 2>/dev/null)" ]; then
+		skip_no_commit=1
+	fi
 	if [ -n "$nothing_given" ] && [ -s "$report" ]; then
 		gate_branches=$(branches_carrying_slug "$cwd" "$slug")
 		[ -n "$gate_branches" ] || [ -n "$(report_commit_labeled "$report")" ] || gate_skipped=1
@@ -4317,6 +4356,12 @@ cmd_close() {
 		if [ "$space_git" = true ] && [ "$gate_skipped" = 1 ]; then
 			printf '%s: closing %s with --nothing: %s names no Commit: line and no branch in %s carries a commit with Agent-Slug: %s, so there is no branch for the gate to check — preflight evidence is not asked for.\n' \
 				"$prog" "$slug" "$report" "${cwd:-$slug}" "$slug" >&2
+		elif [ "$space_git" = true ] && [ "$skip_no_commit" = 1 ]; then
+			# A recorded wipe --skip is the decision that ends this worker, so the checks for work
+			# it never did are not asked for: the report says why, and state/decisions.jsonl
+			# carries the line, so the close leaves a reason rather than an unexplained entry.
+			printf '%s: closing %s with a recorded wipe --skip: %s. No preflight evidence is asked for: the worker landed nothing to check.\n' \
+				"$prog" "$slug" "$skip_decision" >&2
 		elif [ "$space_git" = true ] && ! report_has_preflight_evidence "$report" "$slug"; then
 			printf '%s: refusing to close %s: %s names no bin/preflight run under ## Evidence, so the checks CI would run were never proved here.\n' "$prog" "$slug" "$report" >&2
 			printf 'Fix: run the gate, then paste its last lines into the Evidence block and close again:\n' >&2
@@ -4476,41 +4521,52 @@ cmd_close() {
 if [ -z "$nothing_given" ] && [ -z "$rewritten_given" ] && [ -n "$cwd" ] && [ -d "$cwd" ] && git -C "$cwd" rev-parse --git-dir >/dev/null 2>&1; then
 	local sha msg
 	sha=$(report_commit_sha "$report" "$slug" "$cwd")
-	if [ -z "$sha" ]; then
+	if [ -z "$sha" ] && [ "$skip_no_commit" = 1 ]; then
+		# The wipe --skip already recorded why this worker ended with nothing to certify. The row
+		# naming it is written below, with the close that acts on it, so the refusals for a commit
+		# the worker never made are not asked for a second time.
+		printf '%s: closing %s with a recorded wipe --skip: %s — and it names no commit, so there is nothing for the provenance gate to check.\n' \
+			"$prog" "$slug" "$skip_decision" >&2
+	elif [ -z "$sha" ]; then
 		printf '%s: refusing to close %s: %s records no commit sha, so nothing ties the change to this worker.\n' "$prog" "$slug" "$report" >&2
 		printf 'Fix: add a line "Commit: <sha>" to the report naming the commit that carries the work, then close again:\n' >&2
 		printf '  git -C %q log -1 --format=%%H\n' "$cwd" >&2
 		printf '  %s close %s\n' "$BIN/delegate" "$slug" >&2
 		return 1
 	fi
-	msg=$(commit_message "$cwd" "$sha" || true)
-	if [ -z "$msg" ]; then
-		printf '%s: refusing to close %s: %s records commit %s, and it does not resolve in %s, so nobody can check it.\n' "$prog" "$slug" "$report" "$sha" "$cwd" >&2
-		printf 'Fix: record the sha of the commit that carries the work, then close again:\n' >&2
-		printf '  git -C %q log -1 --format=%%H\n' "$cwd" >&2
-		printf '  %s close %s\n' "$BIN/delegate" "$slug" >&2
-		report_provenance_note "$report" "$slug" "$cwd" "$sha"
-		return 1
+	if [ "$skip_no_commit" = 1 ]; then
+		sha=""
 	fi
-	# The trailer has to name THIS worker. A commit carrying another worker's Agent-Slug is a sha
-	# the report quotes, not provenance: it ties the change to that worker and says nothing about
-	# this one. merged_escape stays what it is — the path for a commit that landed with no trailer
-	# at all — so a wrong-slug commit is refused here with its own message rather than routed
-	# through a permission that exists for a different problem.
-	if ! printf '%s\n' "$msg" | grep -qE '^Agent-Slug:[[:space:]]*[^[:space:]]'; then
-		if ! merged_escape "$slug" "$sha" "$cwd" "$merged"; then
+	if [ "$skip_no_commit" = 0 ]; then
+		msg=$(commit_message "$cwd" "$sha" || true)
+		if [ -z "$msg" ]; then
+			printf '%s: refusing to close %s: %s records commit %s, and it does not resolve in %s, so nobody can check it.\n' "$prog" "$slug" "$report" "$sha" "$cwd" >&2
+			printf 'Fix: record the sha of the commit that carries the work, then close again:\n' >&2
+			printf '  git -C %q log -1 --format=%%H\n' "$cwd" >&2
+			printf '  %s close %s\n' "$BIN/delegate" "$slug" >&2
 			report_provenance_note "$report" "$slug" "$cwd" "$sha"
 			return 1
 		fi
-	elif ! commit_carries_slug "$cwd" "$sha" "$slug"; then
-		printf '%s: refusing to close %s: %s records commit %s, and that commit carries %s, not Agent-Slug: %s — it ties the change to another worker.\n' \
-			"$prog" "$slug" "$report" "$sha" \
-			"$(printf '%s\n' "$msg" | sed -nE 's/^Agent-Slug:[[:space:]]*([^[:space:]]+).*/Agent-Slug: \1/p' | head -n 1)" "$slug" >&2
-		printf 'Fix: name the commit that carries this worker\047s own work on a "Commit: <sha>" line, then close again:\n' >&2
-		printf '  git -C %q log --format=%%h%%x09%%s -20\n' "$cwd" >&2
-		printf '  %s close %s\n' "$BIN/delegate" "$slug" >&2
-		report_provenance_note "$report" "$slug" "$cwd" "$sha"
-		return 1
+		# The trailer has to name THIS worker. A commit carrying another worker's Agent-Slug is a sha
+		# the report quotes, not provenance: it ties the change to that worker and says nothing about
+		# this one. merged_escape stays what it is — the path for a commit that landed with no trailer
+		# at all — so a wrong-slug commit is refused here with its own message rather than routed
+		# through a permission that exists for a different problem.
+		if ! printf '%s\n' "$msg" | grep -qE '^Agent-Slug:[[:space:]]*[^[:space:]]'; then
+			if ! merged_escape "$slug" "$sha" "$cwd" "$merged"; then
+				report_provenance_note "$report" "$slug" "$cwd" "$sha"
+				return 1
+			fi
+		elif ! commit_carries_slug "$cwd" "$sha" "$slug"; then
+			printf '%s: refusing to close %s: %s records commit %s, and that commit carries %s, not Agent-Slug: %s — it ties the change to another worker.\n' \
+				"$prog" "$slug" "$report" "$sha" \
+				"$(printf '%s\n' "$msg" | sed -nE 's/^Agent-Slug:[[:space:]]*([^[:space:]]+).*/Agent-Slug: \1/p' | head -n 1)" "$slug" >&2
+			printf 'Fix: name the commit that carries this worker\047s own work on a "Commit: <sha>" line, then close again:\n' >&2
+			printf '  git -C %q log --format=%%h%%x09%%s -20\n' "$cwd" >&2
+			printf '  %s close %s\n' "$BIN/delegate" "$slug" >&2
+			report_provenance_note "$report" "$slug" "$cwd" "$sha"
+			return 1
+		fi
 	fi
 fi
 
@@ -4527,7 +4583,13 @@ fi
 
 	# A --nothing close is an accepted no-op, and an accepted no-op that leaves no trace is
 	# indistinguishable from a worker somebody forgot: print the reason and put it in the log, so
-	# the space going away is explained by the record rather than by its absence.
+	# the space going away is explained by the record rather than by its absence. A recorded wipe
+	# --skip is the same kind of decision and gets the same row, naming the skip that ended the
+	# worker, so a commit-less close is explained by the record it was granted on.
+	if [ -n "$skip_decision" ]; then
+		printf '%s: closing %s with a recorded wipe --skip: %s\n' "$prog" "$slug" "$skip_decision" >&2
+		record_decision provenance "$slug" skipped "$skip_decision" false "$slug"
+	fi
 	if [ -n "$nothing_given" ]; then
 		[ -n "$nothing_reason" ] || nothing_reason=$nothing
 		printf '%s: closing %s with --nothing: %s\n' "$prog" "$slug" "$nothing_reason" >&2

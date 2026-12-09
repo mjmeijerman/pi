@@ -246,9 +246,20 @@ case $(sent_text) in
 *"delegate status g2"*) pass 'the text offers delegate status' ;;
 *) fail 'the text does not offer delegate status' "$(sent_text)" ;;
 esac
+# `restart` is not a verb (`bin/delegate`'s usage line has no such word), so a notice naming it
+# handed the Boss a command that does not exist. This worker has no report, so the line that moves
+# it forward is `ask`: it offers that, and it must never say `delegate restart` again.
 case $(sent_text) in
-*"delegate restart g2"*) pass 'the text offers delegate restart' ;;
-*) fail 'the text does not offer delegate restart' "$(sent_text)" ;;
+*"delegate ask"*) pass 'the text offers delegate ask' ;;
+*) fail 'the text does not offer delegate ask' "$(sent_text)" ;;
+esac
+case $(sent_text) in
+*"delegate restart"*) fail 'the text offers delegate restart, which is not a verb' "$(sent_text)" ;;
+*) pass 'the text never says delegate restart' ;;
+esac
+case $(sent_text) in
+*"delegate close"*) fail 'a dead worker with no report is offered close' "$(sent_text)" ;;
+*) pass 'the text offers no close for a worker that did not report' ;;
 esac
 case $(sent_text) in
 *finish*) fail 'a dead worker is offered up for publishing' "$(sent_text)" ;;
