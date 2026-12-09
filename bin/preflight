@@ -28,8 +28,10 @@
 #             rebase"): GitHub merges it, the extra commits are history. It never rebases for you,
 #             and an unreachable origin is a named pass, because a gate that blocks on a flaky
 #             network gets bypassed
-#   syntax    bash -n on the changed shell files, node --check on the changed .mjs/.js, and the
-#             checkout's own `tsc --noEmit` on a changed .ts/.tsx — a project with no type checker
+#   syntax    bash -n on the changed shell files, node --check on the changed .mjs/.js and on any
+#             file under bin/ whose first line says node, and the checkout's own `tsc --noEmit` on a
+#             changed .ts/.tsx — a bin/ file with an interpreter this gate has no parser for is a
+#             printed skip naming that interpreter, never a silent pass and never a wrong-parser red — a project with no type checker
 #             gets one named skip line per file and a summary that counts it as skipped, never as
 #             passed, because node --check cannot parse types either and a green TS diff used to be
 #             un-publishable on a "line 60: syntax error near unexpected token `('" from bash -n
@@ -682,13 +684,38 @@ pf_ts_checker() {
 	printf '%s' 'npx --no-install tsc --noEmit -p .'
 }
 
+# Which parser a file under bin/ needs, read from its own first line rather than assumed: PF_INTERP
+# becomes `bash`, `node`, `other` (an interpreter this gate has no parser for), or empty when the
+# file has no shebang at all. The raw first line stays in PF_SHEBANG so a skip can name what it read.
+# Both are globals on purpose: a command substitution would set them in a subshell and lose them.
+# `#!/usr/bin/env node` is node, because the token after `env` is the one that runs; `env -S …` is a
+# flag, not an interpreter, so it falls to `other` and is named rather than guessed at.
+PF_SHEBANG=""
+PF_INTERP=""
+pf_shebang_read() {
+	local line="" first="" second=""
+	PF_SHEBANG=""
+	PF_INTERP=""
+	IFS= read -r line <"$1" 2>/dev/null || line=""
+	PF_SHEBANG=$line
+	case $line in '#!'*) ;; *) return 0 ;; esac
+	read -r first second _ <<<"${line#??}" || true
+	first=${first##*/}
+	[ "$first" != env ] || first=${second##*/}
+	case $first in
+	sh | bash) PF_INTERP=bash ;;
+	node | nodejs) PF_INTERP=node ;;
+	*) PF_INTERP=other ;;
+	esac
+}
+
 # Three parsers, and every file goes to the one that can read it. A .ts/.tsx file fed to bash -n is
 # the bug this check carried: bash said "line 60: syntax error near unexpected token `('" about
 # valid TypeScript, so a green TS diff could never publish. node --check cannot read types either,
 # so the only honest verdict for a TS file is the checkout's own compiler, or a skip named per file.
 pf_check_syntax() {
-	local f rc=0 nb=0 nm=0 nts=0 nts_skip=0 nunk=0 out tsc_cmd="" path tstree=""
-	local tsfiles=() unk=() missing=()
+	local f rc=0 nb=0 nm=0 nts=0 nts_skip=0 nunk=0 nchecked nskip out tsc_cmd="" path tstree=""
+	local tsfiles=() unk=() missing=() unksb=() unksb_line=() i interp="" other=""
 	# The tree these files are read from, named on the output: a verdict that does not say which
 	# checkout it read is a verdict a reader has to guess about.
 	printf 'tree: %s\n' "$PF_READ"
@@ -713,10 +740,42 @@ pf_check_syntax() {
 			[ -n "$tstree" ] || tstree=${path%/*}
 			;;
 		*.sh | *.bash | bin/*)
-			nb=$((nb + 1))
-			if ! out=$(bash -n "$path" 2>&1); then
-				rc=1
-				printf '%s:\n%s\n' "$f" "$(printf '%s\n' "$out" | head -n 3 | sed 's/^/  /')"
+			# A file under bin/ is read by the parser its own first line names: the first node tool
+			# in bin/ was linted with bash -n and the local gate went red on a file CI was green on.
+			# bash for a sh/bash shebang or for no shebang at all (a shell script without one must
+			# not silently stop being checked), node --check for a node shebang, and a printed skip
+			# naming the interpreter for anything else — never a silent pass.
+			interp=""
+			other=""
+			case $f in
+			bin/*)
+				pf_shebang_read "$path"
+				case $PF_INTERP in
+				"") interp=bash ;;
+				other) other=$PF_SHEBANG ;;
+				*) interp=$PF_INTERP ;;
+				esac
+				;;
+			esac
+			if [ -n "$other" ]; then
+				nunk=$((nunk + 1))
+				unksb+=("$f")
+				unksb_line+=("$other")
+				continue
+			fi
+			[ -n "$interp" ] || interp=bash
+			if [ "$interp" = node ]; then
+				nm=$((nm + 1))
+				if ! out=$(node --check "$path" 2>&1); then
+					rc=1
+					printf '%s (node): node --check:\n%s\n' "$f" "$(printf '%s\n' "$out" | head -n 3 | sed 's/^/  /')"
+				fi
+			else
+				nb=$((nb + 1))
+				if ! out=$(bash -n "$path" 2>&1); then
+					rc=1
+					printf '%s (bash): bash -n:\n%s\n' "$f" "$(printf '%s\n' "$out" | head -n 3 | sed 's/^/  /')"
+				fi
 			fi
 			;;
 		*)
@@ -743,13 +802,21 @@ pf_check_syntax() {
 			done
 		fi
 	fi
+	for i in "${!unksb[@]}"; do
+		printf 'skip %s: no syntax check for %s\n' "${unksb[i]}" "${unksb_line[i]}"
+	done
 	for f in "${unk[@]}"; do
 		printf 'syntax in %s: no parser for this extension here — skipped, not checked\n' "$f"
 	done
 	printf 'bash -n: %d file(s), node --check: %d file(s), TypeScript: %d file(s) type-checked, %d skipped (no type check in this checkout)' \
 		"$nb" "$nm" "$((nts - nts_skip))" "$nts_skip"
-	[ "$nunk" -eq 0 ] || printf ', %d unknown extension(s) skipped' "$nunk"
+	[ "$nunk" -eq 0 ] || printf ', %d file(s) skipped (no parser here)' "$nunk"
 	printf '\n'
+	# Skipped is not green: the count of files that got a parser and the count that did not are both
+	# printed, so a run that quietly stopped checking a file says so on the line a reader scans.
+	nchecked=$((nb + nm + nts - nts_skip))
+	nskip=$((nunk + nts_skip))
+	printf 'checked: %d file(s), skipped: %d file(s)\n' "$nchecked" "$nskip"
 	# The linter, on the changed shell files, when it is installed. Absence is said out loud rather
 	# than read as clean — the same line scripts/ci-local.sh prints — but it is not a failure: the
 	# gate refuses work, and a missing linter is not the work's fault.
@@ -758,6 +825,18 @@ pf_check_syntax() {
 		case $f in
 		*.sh | bin/*)
 			path=$(pf_read_path "$f") || continue
+			# The same first line decides whether this file is shell at all. shellcheck on a node
+			# script under bin/ is the wrong-parser bug in the linter: it reports JavaScript as if it
+			# were shell. Only a sh/bash shebang, or none, goes to the linter.
+			case $f in
+			bin/*)
+				pf_shebang_read "$path"
+				case $PF_INTERP in
+				bash) ;;
+				*) continue ;;
+				esac
+				;;
+			esac
 			shells+=("$f")
 			shell_abs+=("$path")
 			case $path in "$PF_READ"/*) [ -n "$PF_READ" ] || shell_in_read=0 ;; *) shell_in_read=0 ;; esac
