@@ -802,16 +802,71 @@ herdr_unavailable() {
 	return 1
 }
 
-# terminal_listed <id> — true when herdr still names that terminal. An answer that lists no
-# terminal at all is a herdr this side cannot see (another core, a socket from inside a sandbox),
-# not a dead tab, so it counts as listed: guessing "gone" from silence is how a live worker gets
-# told nothing. Only a list that holds terminals and omits this one means herdr closed it.
-terminal_listed() {
+# terminal_probe <id> — what herdr's one answer says about a terminal, as `word<TAB>detail`:
+#
+#   live      it is listed and can still be written to
+#   finished  it is listed but cannot: `state: finished`, or a reason/exit code on it
+#   absent    the answer lists terminals and none of them is this one
+#   empty     the answer lists no terminal at all (a herdr this side cannot see)
+#   unasked   hc is missing, refused, or answered something that is not a terminal list
+#   none      the record names no terminal to look for
+#
+# One parse of one answer, so "listed" and "alive" can never be read from two greps that disagree.
+# The detail is herdr's own words for a finished terminal, for the decision line that records it.
+terminal_probe() {
 	local id=${1:-} terms
+	[ -n "$id" ] || {
+		printf 'none\t'
+		return 0
+	}
+	if ! terms=$(herdr_terminals); then
+		printf 'unasked\t'
+		return 0
+	fi
+	printf '%s' "$terms" | ID=$id node -e '
+		let raw = "";
+		process.stdin.on("data", (c) => (raw += c)).on("end", () => {
+			let j = {};
+			try { j = JSON.parse(raw); } catch { process.stdout.write("unasked\t"); return; }
+			if (!Array.isArray(j.terminals)) { process.stdout.write("unasked\t"); return; }
+			if (!j.terminals.length) { process.stdout.write("empty\t"); return; }
+			const id = String(process.env.ID || "");
+			// herdr names a terminal under `id` in `hc ls --json` and under `terminal` in the list the
+			// tab bookkeeping reads; both are the same terminal, so both are matched.
+			const t = j.terminals.find((x) => x && String(x.id ?? x.terminal ?? "") === id);
+			if (!t) { process.stdout.write("absent\t"); return; }
+			const reason = t.reason === undefined || t.reason === null ? "" : String(t.reason);
+			const exit = t.exit_code !== undefined && t.exit_code !== null ? String(t.exit_code) :
+				(t.exitCode !== undefined && t.exitCode !== null ? String(t.exitCode) : "");
+			const state = String(t.state || "").toLowerCase();
+			const dead = state === "finished" || state === "killed" || state === "exited" ||
+				state === "dead" || state === "crashed" || (state === "" && (reason !== "" || exit !== ""));
+			if (!dead) { process.stdout.write("live\t"); return; }
+			const why = [reason, exit !== "" ? "exit " + exit : ""].filter(Boolean).join(", ");
+			process.stdout.write("finished\t" + why);
+		});'
+}
+
+# terminal_listed <id> — true when herdr still names that terminal *and* it can still be written to.
+#
+# `hc ls --all` lists finished terminals too, and this used to accept any id it found there: three
+# workers whose tabs were killed (`hc get t1y8` → `state: "finished"`, `reason: "killed"`,
+# `exit_code: 1`) kept reading `working` in their records, `delegate close` refused them as "still
+# working", `delegate sweep` kept them, and their three slots locked the space out of `spawn` until
+# a person edited the record by hand. A finished terminal is not a worker, and printing it as one is
+# how a boss waits minutes for a worker that does not exist.
+#
+# An answer that lists no terminal at all is a herdr this side cannot see (another core, a socket
+# from inside a sandbox), not a dead tab, so it counts as listed: guessing "gone" from silence is how
+# a live worker gets told nothing. Only a list that holds terminals and omits this one, or holds it
+# finished, means this side can no longer write to it.
+terminal_listed() {
+	local id=${1:-}
 	[ -n "$id" ] || return 1
-	terms=$(herdr_terminals) || return 0
-	printf '%s' "$terms" | grep -qE '"terminals"[[:space:]]*:[[:space:]]*\[[[:space:]]*[{"]' || return 0
-	printf '%s' "$terms" | grep -qF "\"$id\""
+	case $(terminal_probe "$id" | cut -f1) in
+	absent | finished) return 1 ;;
+	*) return 0 ;;
+	esac
 }
 
 # reap_finished_learners — close the `learn-*` spaces a compaction leaves behind.
@@ -1014,7 +1069,7 @@ worker_reported() {
 # terminal, so a reopened worker whose terminal is gone now is not working, it is gone. The three
 # facts have to agree before the word is `reported`.
 worker_state() {
-	local slug=${1:-} report terminal terms
+	local slug=${1:-} report terminal
 	report=$(report_path "$slug")
 	if report_written "$report"; then
 		if worker_reopened "$slug"; then
@@ -1035,26 +1090,14 @@ worker_state() {
 	# last thing written, not as a fact, and printing it as one is how a boss waits minutes for a
 	# worker that does not exist. An answer of `[]` while the record names terminals is not "every
 	# worker died" either: it is a herdr this side cannot see — another core, a socket from inside a
-	# sandbox — so it is `unknown` with the repair, not `gone` and not `working`.
-	if ! terms=$(herdr_terminals); then
-		printf 'unknown'
-		return 0
-	fi
-	if printf '%s' "$terms" | grep -qE '"terminals"[[:space:]]*:[[:space:]]*\[[[:space:]]*\]' &&
-		{ [ -n "$terminal" ] || { [ -n "${DELEGATIONS:-}" ] && [ -f "$DELEGATIONS" ] && grep -q '"terminal"' "$DELEGATIONS"; }; }; then
-		printf 'unknown'
-		return 0
-	fi
-	# The state is only decided when herdr names at least one terminal.
-	if [ -n "$terminal" ] && printf '%s' "$terms" | grep -qE '"terminals"[[:space:]]*:[[:space:]]*\[[[:space:]]*[{"]'; then
-		# The id is matched as a JSON token, not parsed out of a shape this side does not own:
-		# `"t16r"` in herdr's answer means herdr knows the terminal, whatever else is in there.
-		if ! printf '%s' "$terms" | grep -qF "\"$terminal\""; then
-			printf 'gone'
-			return 0
-		fi
-	fi
-	printf 'working'
+	# sandbox — so it is `unknown` with the repair, not `gone` and not `working`. A terminal herdr
+	# lists as finished is a tab that is gone, not a worker still typing: same word, `gone`.
+	case $(terminal_probe "$terminal" | cut -f1) in
+	live) printf 'working' ;;
+	finished | absent) printf 'gone' ;;
+	none) printf 'working' ;;
+	*) printf 'unknown' ;;
+	esac
 }
 
 # worker_word <slug> -- the one word a reader acts on: `reported`, `working`, `gone`, `closed` or
@@ -5051,6 +5094,37 @@ cmd_land() {
 	say "ready: #$pr $sha, merge it"
 }
 
+# sweep_close_gone <slug> — drop the record of a worker whose terminal is finished and which never
+# wrote a report. There is nothing to publish and no tab to close, so the normal `close` path is the
+# wrong tool: it refuses a worker with no report and asks a tab that herdr has already ended. The
+# decision line lands in the space's state/decisions.jsonl naming the terminal and herdr's own reason,
+# the entry is removed under the records lock, and the spec and the report stay on disk — the same
+# three things `close` leaves behind, in the order a reader can check them.
+sweep_close_gone() {
+	local slug=${1:-} terminal probe why record_file decision_file space
+	terminal=$(delegation_field "$slug" terminal)
+	probe=$(terminal_probe "$terminal")
+	why=$(printf '%s' "$probe" | cut -f2 -)
+	record_file=$(delegation_file "$slug") || record_file=$DELEGATIONS_WRITE
+	decision_file=$DECISIONS
+	space=$(delegation_field "$slug" spaceName)
+	if [ -n "$space" ] && [ -d "$SPACES_DIR/$space" ]; then
+		decision_file=$SPACES_DIR/$space/state/decisions.jsonl
+	fi
+	if ! records_mutate "$record_file" '
+		const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}
+		if(!j[process.argv[2]]) process.exit(1);
+		delete j[process.argv[2]];
+		process.stdout.write(JSON.stringify(j,null,2)+"\n");' "$slug"; then
+		say "keep   $slug (gone: its record in $record_file would not be rewritten, so the entry stays)"
+		return 1
+	fi
+	DECISIONS=$decision_file record_decision close-gone "$slug" gone \
+		"gone: terminal $terminal finished${why:+ ($why)}" false "$slug"
+	say "close  $slug (gone: terminal $terminal finished${why:+ ($why)} — no report was written, so the entry is dropped; its spec and report stay on disk)"
+	return 0
+}
+
 # cmd_sweep -- close every worker whose report exists and does not need a user decision.
 # Kept: no report yet (still working), and a report carrying the DECISION NEEDED marker.
 cmd_sweep() {
@@ -5069,10 +5143,20 @@ cmd_sweep() {
 		report=$(report_path "$slug")
 		if ! report_written "$report"; then
 			case $(worker_state "$slug") in
-			gone) say "keep   $slug (gone: its herdr terminal is no longer listed and it never reported — nothing to publish, nothing to close)" ;;
-			*) say "keep   $slug (still working)" ;;
+			gone)
+				# A worker whose terminal is finished and which never wrote a report can never
+				# report: keeping it held the space's slots for a tab that does not exist.
+				if sweep_close_gone "$slug"; then
+					closed=$((closed + 1))
+				else
+					kept=$((kept + 1))
+				fi
+				;;
+			*)
+				say "keep   $slug (still working)"
+				kept=$((kept + 1))
+				;;
 			esac
-			kept=$((kept + 1))
 			continue
 		fi
 		if report_needs_decision "$report"; then
