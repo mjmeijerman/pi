@@ -102,6 +102,80 @@ describe("clock-times", () => {
 		assert.equal(stamp("same text", { messageType: "user" }, t0), "10:00 same text");
 		assert.equal(stamp("same text", { messageType: "user" }, t0 + 1000), "10:00 same text");
 		assert.equal(stamp("same text", { messageType: "user" }, t0 + 4000), "10:01 same text");
+		// Exactly three seconds is no longer memoised; 2999 ms still is.
+		resetClockTimesState();
+		assert.equal(stamp("edge", { messageType: "user" }, t0), "10:00 edge");
+		assert.equal(stamp("edge", { messageType: "user" }, t0 + 2999), "10:00 edge");
+		assert.equal(stamp("edge", { messageType: "user" }, t0 + 3000), "10:01 edge");
+	});
+
+	test("a restored entry of another day gets the date, whatever fits", () => {
+		// Same day of the month, another year: not today.
+		assert.equal(stamp("old", { messageType: "user", timestamp: "2023-03-05T10:21:00.000Z" }, NOW), "03-05 10:21 old");
+		// Same year and day, another month: also not today.
+		assert.equal(stamp("old", { messageType: "user", timestamp: "2024-04-05T10:21:00.000Z" }, NOW), "04-05 10:21 old");
+	});
+
+	test("a stamp without a trailing space, or a bad timestamp, never throws", () => {
+		// `10:21x` is not a stamped message: the prefix needs its space.
+		assert.equal(stamp("10:21x no space", { messageType: "user", timestamp: "2024-03-03T12:07:00.000Z" }, NOW), "03-03 12:07 10:21x no space");
+		// An unparseable context timestamp falls through to the render clock.
+		assert.equal(stamp("bad", { messageType: "user", timestamp: "not a date" }, NOW), "18:00 bad");
+	});
+
+	test("junk on message_start is ignored, not recorded", async () => {
+		await fake.emit("message_start", { message: { role: undefined, timestamp: 1234 } });
+		await fake.emit("message_start", { message: { role: "", timestamp: 1234 } });
+		await fake.emit("message_start", { message: { role: "user", timestamp: "1234" } });
+		await fake.emit("message_start", { message: { role: "user", timestamp: Number.NaN } });
+		await fake.emit("message_start", {});
+		// Nothing was recorded, so the render clock is the only source left.
+		assert.equal(stamp("nothing recorded", { messageType: "user" }, NOW), "18:00 nothing recorded");
+	});
+
+	test("the newest message_start of the role wins, and another role is another source", async () => {
+		await fake.emit("message_start", { message: { role: "user", timestamp: todayAt("08:00:00") } });
+		await fake.emit("message_start", { message: { role: "assistant", timestamp: todayAt("08:30:00") } });
+		await fake.emit("message_start", { message: { role: "user", timestamp: todayAt("09:45:00") } });
+		assert.equal(stamp("second ask", { messageType: "user" }, NOW), "09:45 second ask");
+		assert.equal(stamp("the reply", { messageType: "assistant" }, NOW), "08:30 the reply");
+		// A role that never started falls through to the render clock.
+		assert.equal(stamp("a note", { messageType: "custom" }, NOW), "18:00 a note");
+	});
+
+	test("the memo is per message, not per transcript", () => {
+		// Ten to the minute: 59 s and 01 s are 2 s apart, so both are memoised —
+		// but they are different messages, so each gets its own render time.
+		assert.equal(stamp("first", { messageType: "user", messageId: "m1" }, todayAt("10:00:59")), "10:00 first");
+		assert.equal(stamp("first", { messageType: "user", messageId: "m2" }, todayAt("10:01:01")), "10:01 first");
+		// Without a message ID the key is the role and the first 64 characters:
+		// the tail of a longer message does not open a second key.
+		resetClockTimesState();
+		const long = "x".repeat(64);
+		assert.equal(stamp(`${long}a`, { messageType: "user" }, todayAt("10:00:59")), `10:00 ${long}a`);
+		assert.equal(stamp(`${long}b`, { messageType: "user" }, todayAt("10:01:01")), `10:00 ${long}b`);
+		// Different roles with the same text are different keys.
+		resetClockTimesState();
+		assert.equal(stamp("echo", { messageType: "user" }, todayAt("10:00:59")), "10:00 echo");
+		assert.equal(stamp("echo", { messageType: "assistant" }, todayAt("10:01:01")), "10:01 echo");
+	});
+
+	test("an empty markdown, a missing context and an empty event are all harmless", async () => {
+		assert.equal(stamp("", { messageType: "user" }, NOW), "");
+		assert.equal(stamp(undefined as any, { messageType: "user" }, NOW), undefined);
+		// No context at all: the render clock, from Date.now().
+		assert.match(stamp("no ctx", undefined as any), /^\d\d:\d\d no ctx$/);
+		await fake.emit("message_start", undefined);
+	});
+
+	test("reset drops the memo and the recorded arrivals", async () => {
+		const t0 = Date.parse("2024-03-05T10:00:58.000Z");
+		assert.equal(stamp("kept", { messageType: "user" }, t0), "10:00 kept");
+		resetClockTimesState();
+		assert.equal(stamp("kept", { messageType: "user" }, t0 + 4000), "10:01 kept");
+		await fake.emit("message_start", { message: { role: "user", timestamp: todayAt("08:00:00") } });
+		resetClockTimesState();
+		assert.equal(stamp("forgotten", { messageType: "user" }, NOW), "18:00 forgotten");
 	});
 
 	test("only user, assistant and custom are registered", () => {
