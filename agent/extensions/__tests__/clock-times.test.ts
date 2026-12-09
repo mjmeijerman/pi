@@ -119,6 +119,20 @@ describe("clock-times", () => {
 		);
 	});
 
+	test("a time inside a sentence is not a stamp: the anchor is what stops a double stamp", () => {
+		// `STAMPED` is anchored: only a *prefix* counts. Without the `^` a message
+		// that merely mentions a time is read as already stamped and left bare.
+		const ctx = { messageType: "user", timestamp: "2024-12-09T12:00:00.000Z" };
+		assert.match(
+			stamp("we deployed at 10:21 and nothing broke", ctx, WINTER),
+			/^13:00 we deployed at 10:21 and nothing broke$/,
+		);
+		assert.match(stamp("on 12-09 10:21 we shipped", ctx, WINTER), /^13:00 on 12-09 10:21 we shipped$/);
+		// Both halves of the guard, one test: a real prefix stamp is left alone.
+		assert.equal(stamp("10:21 already stamped", ctx, WINTER), "10:21 already stamped");
+		assert.equal(stamp("12-09 10:21 already stamped", ctx, WINTER), "12-09 10:21 already stamped");
+	});
+
 	test("PI_CLOCK_TIMES=0 turns every surface off", () => {
 		process.env.PI_CLOCK_TIMES = "0";
 		const surfaces = [
