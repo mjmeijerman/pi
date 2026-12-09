@@ -8,8 +8,8 @@
 #
 #   1. `terminal_probe` matches the field herdr actually sends — `address` — so a live terminal reads
 #      `live`, another address reads `absent`, and a killed one reads `finished` with its reason;
-#   2. `notify_text` names only verbs the usage line lists: `close` for a worker whose report is
-#      written, `ask` for one that is not, `finish` for a reported one;
+#   2. `notify_text` names only verbs the usage line lists, and names the same line `delegate next`
+#      prints: `wipe` (then `close`) for a dead worker, `finish` for a reported one;
 #   3. `close` accepts a worker whose record carries a `wipe --skip` decision and no commit sha, and
 #      records the decision; a worker with neither a commit nor a skip still refuses;
 #   4. three spawns on a space with no other live worker take 3400-3409, 3410-3419, 3420-3429.
@@ -148,8 +148,11 @@ working_text=$(notify gone working)
 case $reported_text in *restart*) fail 'a notification still names restart' "$reported_text" ;; *) pass 'no notification names restart' ;; esac
 case $gone_text in *restart*) fail 'gone still names restart' "$gone_text" ;; *) pass 'gone no longer names restart' ;; esac
 case $reported_text in *finish*) pass 'a reported worker is handed finish' ;; *) fail 'a reported worker is not handed finish' "$reported_text" ;; esac
-# No report on disk for this slug, so the gone line must hand over `ask`, never `close`.
-case $gone_text in *'delegate ask'*) pass 'a gone worker with no written report is handed ask' ;; *) fail 'gone does not hand over ask' "$gone_text" ;; esac
+# No report on disk for this slug, so the gone line hands over the wipe step and the skip that ends
+# it -- never `close`, which the wipe has not earned yet.
+case $gone_text in *'delegate wipe'*) pass 'a gone worker with no written report is handed wipe' ;; *) fail 'gone does not hand over wipe' "$gone_text" ;; esac
+case $gone_text in *'--skip'*) pass 'the gone line asks for the skip reason' ;; *) fail 'the gone line does not ask why nothing landed' "$gone_text" ;; esac
+case $gone_text in *'delegate ask'*) fail 'gone still hands over a verb that was deleted' "$gone_text" ;; *) pass 'gone offers no deleted verb' ;; esac
 case $gone_text in *'delegate close'*) fail 'gone hands close to a worker whose report is not written' "$gone_text" ;; *) pass 'gone does not hand close to an unreported worker' ;; esac
 check_verbs reported reported "$reported_text"
 check_verbs reported gone "$gone_text"
@@ -203,10 +206,13 @@ if [ "$RC" -eq 0 ]; then pass 'the worker spawned'; else fail "the spawn failed 
 both "$DELEGATE" status skip1
 if [ "$OUT" = working ]; then pass 'delegate status says working for a live worker'; else fail "status said '$OUT'" "$OUT"; fi
 write_nocommit_report skip1
-# The other half of the gone line: once the report is written there is something to close, so the
-# notification hands over `close` and never `ask` (and never a verb that does not exist).
+# The other half of the gone line: once the report is written there is a consolidation to answer,
+# so the notification hands over the `wipe` step itself -- and never `finish`, or a verb that was
+# deleted.
 gone_written=$(bash -c '{ . "$1" >/dev/null 2>&1; }; use_space gitdemo >/dev/null 2>&1; notify_text "$2" gone gitdemo' _ "$DELEGATE" skip1)
-case $gone_written in *'delegate close'*) pass 'a gone worker whose report is written is handed close' ;; *) fail 'gone does not hand close to a worker that reported' "$gone_written" ;; esac
+case $gone_written in *'delegate wipe'*) pass 'a gone worker whose report is written is handed wipe' ;; *) fail 'gone does not hand over wipe to a worker that reported' "$gone_written" ;; esac
+case $gone_written in *'--skip'*) fail 'a written report is offered --skip, which says there is nothing to answer' "$gone_written" ;; *) pass 'a written report is not skipped over' ;; esac
+case $gone_written in *finish*) fail 'a dead worker is offered up for publishing' "$gone_written" ;; *) pass 'a dead worker is never offered finish' ;; esac
 check_verbs reported gone_written "$gone_written"
 both "$DELEGATE" close skip1
 if [ "$RC" -ne 0 ]; then pass 'close refuses it while no skip is recorded'; else fail 'close accepted it with no commit and no skip' "$OUT"; fi
