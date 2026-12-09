@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # preflight — the checks CI would run, run here first, on the branch about to be published.
 #
-#   bin/preflight [--cwd DIR] [--slug SLUG] [--space SLUG] [--only NAME]... [--list] [--fresh] [BRANCH]
+#   bin/preflight [--cwd DIR] [--slug SLUG] [--space SLUG] [--only NAME]... [--list] [--fresh] [--fast] [BRANCH]
 #   bin/preflight --ci [--timeout SECONDS] [--pr N] [--body FILE]   bin/ci as the run's only check
 #
 # The space is where state lives: `--space <slug>` names the space this run belongs to, else it is
@@ -40,6 +40,11 @@
 #             node suite cannot run twice (it used to: `node --test` and then a target that begins
 #             with it, 30 extra seconds on a five-file diff); a target that does more than those
 #             two globs is run whole, once, and a checkout with neither is named
+#             --fast is opt-in and changes nothing by default: it asks bin/test-changed for the
+#             suites the branch's changed paths can break and runs those instead of the globs. A
+#             checkout without bin/test-changed, or a selection it cannot read, prints that fact
+#             and runs every suite — never a silent narrowing. The default run is untouched on
+#             purpose: flipping it is a later decision, taken with the measurement --fast produces
 #   harness   the checkout's own scripts/harness-check.sh, the same script the harness-check job
 #             runs — a blip cited that is not in docs/radar-blips.tsv, a doc whose review date went
 #             by, a test that builds a RegExp from a value: each was a red pull request, and each
@@ -915,6 +920,64 @@ pf_pi_superset_is_globs() {
 # pi: the two globs the target runs, or the target itself when its recipe is not those globs.
 # boss: scripts/ci-local.sh's own jobs, one each — the script declares them (`job_ids=(...)`), and a
 # script that declares none is run whole instead. Never both halves: that is the double run again.
+# pf_fast_units — the `--fast` half: ask the checkout's bin/test-changed for the suites this
+# branch's changed paths can break, and hand them to the same unit runner. It is the selection only
+# (`--dry-run --json`), never the run: preflight keeps its own logs, its own cap and its receipts.
+# Returns 1 — and the caller runs everything, saying so — when there is no tool, no readable JSON,
+# or an empty selection, because a narrowed run that cannot say what it narrowed to is a skip.
+pf_fast_units() {
+	local tc="" cand json cmd name
+	# The checkout being checked first, then the tree this preflight sits in (a worker worktree may
+	# hold the branch while bin/test-changed is only on main), then PATH.
+	for cand in "$PF_CWD/bin/test-changed" "$PBIN/test-changed"; do
+		if [ -n "$cand" ] && [ -x "$cand" ]; then
+			tc=$cand
+			break
+		fi
+	done
+	[ -n "$tc" ] || tc=$(command -v test-changed 2>/dev/null || true)
+	[ -n "$tc" ] && [ -x "$tc" ] || return 1
+	json=$(cd "$PF_CWD" && PI_CHANGED_ROOT=$PF_CWD "$tc" --dry-run --json 2>/dev/null) || return 1
+	case $json in
+	'{'*) ;;
+	*) return 1 ;;
+	esac
+	local -a lines=()
+	while IFS= read -r line; do [ -n "$line" ] && lines+=("$line"); done < <(
+		printf '%s' "$json" | node -e '
+			let raw = "";
+			process.stdin.on("data", (d) => (raw += d));
+			process.stdin.on("end", () => {
+				let j;
+				try { j = JSON.parse(raw); } catch { process.exit(1); }
+				const shell = [], mjs = [], ts = [];
+				for (const f of j.ran || []) {
+					if (f.endsWith(".sh")) shell.push(f);
+					else if (f.startsWith("agent/")) ts.push(f.slice("agent/".length));
+					else mjs.push(f);
+				}
+				for (const f of shell) process.stdout.write("bash " + f + "\tbash " + f + "\n");
+				if (mjs.length)
+					process.stdout.write(
+						"node --test " + mjs.join(" ") + "\tnode --test (" + mjs.length + " file(s))\n",
+					);
+				if (ts.length)
+					process.stdout.write(
+						"cd agent && node --test " + ts.join(" ") +
+							"\tagent node --test (" + ts.length + " file(s))\n",
+					);
+			});
+		' 2>/dev/null
+	) || return 1
+	[ "${#lines[@]}" -gt 0 ] || return 1
+	for cmd in "${lines[@]}"; do
+		name=${cmd#*$'\t'}
+		cmd=${cmd%%$'\t'*}
+		pf_unit_add "$name" "$cmd"
+	done
+	return 0
+}
+
 pf_suite_units() {
 	local cwd=$PF_CWD t n=0 id ids=""
 	local -a ids_a=()
@@ -922,6 +985,13 @@ pf_suite_units() {
 	PF_UNIT_CMD=()
 	case $PF_SHAPE in
 	pi)
+		# The opt-in narrowing is asked first and answers for the whole check: what it selects are
+		# the same files the target's two globs hand out, and a recipe that also does something
+		# else is the reason this stays opt-in rather than becoming the default.
+		if [ "$PF_FAST" = 1 ]; then
+			pf_fast_units || printf 'fast: no selection from %s/bin/test-changed — running every suite\n' "$cwd"
+			[ "${#PF_UNIT_CMD[@]}" -gt 0 ] && return 0
+		fi
 		if pf_pi_superset_is_globs "$cwd"; then
 			if compgen -G "$cwd/scripts/tests/*.test.mjs" >/dev/null 2>&1; then
 				for t in "$cwd"/scripts/tests/*.test.mjs; do [ -f "$t" ] && n=$((n + 1)); done
@@ -1816,7 +1886,7 @@ pf_check_mutation() {
 
 usage() {
 	local id
-	printf 'usage: %s [--cwd DIR] [--slug SLUG] [--space SLUG] [--only NAME]... [--ci [--timeout SECONDS] [--pr N] [--body FILE]] [--list] [--fresh] [BRANCH]\n' "$prog" >&2
+	printf 'usage: %s [--cwd DIR] [--slug SLUG] [--space SLUG] [--only NAME]... [--ci [--timeout SECONDS] [--pr N] [--body FILE]] [--list] [--fresh] [--fast] [BRANCH]\n' "$prog" >&2
 	# The same words `--list` prints, so help and the list cannot drift apart: what a check is
 	# called is the only place its verdict is explained before it runs.
 	printf 'checks:\n' >&2
@@ -1870,6 +1940,9 @@ preflight_main() {
 	# The one opt-in check: set when `--only` really names it, so the default run prints its skip
 	# line without paying for the run.
 	PF_MUTATION_REQUESTED=0
+	# `--fast`: the suites check asks bin/test-changed which suites the diff can break. Opt-in, so
+	# a plain run discovers and runs exactly what it ran before this flag existed.
+	PF_FAST=0
 	# `--ci`: bin/ci as the run's only check, carrying the flags preflight was given for it.
 	PF_CI_REQUESTED=0
 	PF_CI_TIMEOUT=""
@@ -1952,6 +2025,7 @@ preflight_main() {
 			return 0
 			;;
 		--fresh) fresh=1; shift ;;
+		--fast) PF_FAST=1; shift ;;
 		-h | --help | help) usage ;;
 		-*) die "unknown option $1" ;;
 		*)

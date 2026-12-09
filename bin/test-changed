@@ -1,0 +1,332 @@
+#!/usr/bin/env bash
+# test-changed — run the suites a diff can break, and say how many it skipped.
+#
+#   bin/test-changed [--base <ref>] [--dry-run] [--json] [--timeout N]
+#
+# Why it exists: every worker verified with the whole suite, and almost none of that run could be
+# broken by its diff. Measured on 2026-12-09 on this box: the full `agent/package.json test` is
+# 12+ minutes, `bin/ci` per `delegate finish` 130-220 s, and a worker that verifies, fixes and
+# verifies again spends 25-40 min in tests. `prose-review` changed `bin/pr-ready` and still ran the
+# `agent/` extension tests.
+#
+# The mapping was already in the tree — every test names the paths it exercises (`grep -c
+# bin/delegate` over scripts/tests/* is 122, `bin/space` 87, `bin/pr-ready` in
+# scripts/tests/test-pr-ready.sh). This tool reads that map instead of guessing:
+#
+#   map       for every test file (scripts/tests/*.test.sh, *.sh, *.test.mjs, *.mjs,
+#             agent/extensions/__tests__/*.test.ts) the repo paths it names, extracted with
+#             \b(bin|lib|scripts|agent|docs|sandbox|git-hooks)/[A-Za-z0-9._/-]+
+#   change    `git diff --name-only <base>...HEAD` plus uncommitted files from `git status
+#             --porcelain`; a deleted file is still a changed file
+#   select    a test runs when it names at least one changed path (exact path, so `bin/pr-ready` is
+#             not covered by `bin/pr-ready-second`); a changed test file runs itself
+#   fallback  never a silent skip: a changed path no test names prints
+#             `fallback: <path> is named by no test — running all M suites` and runs everything,
+#             and so does a diff that touches the gate itself (bin/preflight, bin/ci,
+#             scripts/scripts-test.sh, agent/package.json, .github/workflows/**)
+#
+# Order: the shell suites first, one at a time, then the `node --test` suites in one call each,
+# because `node --test` startup is the expensive part. Always exactly one summary line:
+#
+#   test-changed: ran 6 of 71 suites for 2 changed paths in 38s (skipped 65)
+#
+# Exit: 0 every selected suite passed; 1 a suite failed, and the failing tail is printed, never
+# swallowed; 2 bad usage. `--json` prints {"ran":[…],"skipped":[…],"unmapped":[…],"seconds":N}.
+#
+# Radar blip 35 — tests as data over tests as code: the map is data in the tree, not a hand-kept
+# list; and blip 29, harness quality evaluation, for the before/after it measures.
+set -uo pipefail
+
+self_root=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd)
+ROOT=${PI_CHANGED_ROOT:-$self_root}
+cd "$ROOT" 2>/dev/null || { printf 'test-changed: %s is not a directory\n' "$ROOT" >&2; exit 2; }
+
+prog=test-changed
+die() {
+	printf '%s: %s\n' "$prog" "$*" >&2
+	exit 2
+}
+usage() {
+	cat >&2 <<'EOF'
+usage: test-changed [--base <ref>] [--dry-run] [--json] [--timeout N]
+
+  --base <ref>   the ref to diff against (default: main, else HEAD)
+  --dry-run      print the map and the selection, run nothing, exit 0
+  --json         the selection as JSON on one line
+  --timeout N    seconds a suite may run before it is killed (0 disables, default 1800)
+EOF
+	exit 2
+}
+
+BASE=""
+DRY=0
+JSON=0
+TIMEOUT=1800
+while [ "$#" -gt 0 ]; do
+	case $1 in
+	--base)
+		[ "$#" -ge 2 ] && [ -n "$2" ] || usage
+		BASE=$2
+		shift 2
+		;;
+	--base=*)
+		BASE=${1#--base=}
+		[ -n "$BASE" ] || usage
+		shift
+		;;
+	--dry-run) DRY=1; shift ;;
+	--json) JSON=1; shift ;;
+	--timeout)
+		[ "$#" -ge 2 ] || usage
+		TIMEOUT=$2
+		shift 2
+		;;
+	--timeout=*) TIMEOUT=${1#--timeout=}; shift ;;
+	-h | --help | help) usage ;;
+	*) die "unknown option $1" ;;
+	esac
+done
+case $TIMEOUT in '' | *[!0-9]*) die "--timeout needs seconds, got '$TIMEOUT'" ;; esac
+
+git rev-parse --git-dir >/dev/null 2>&1 || die "$ROOT is not a git repository"
+
+# --- the suites ---------------------------------------------------------------------------------
+# One array, one line per file, the run kind in front: shell runs itself with bash, node files are
+# gathered into a single `node --test` call per directory because startup dominates.
+SUITES=()
+while IFS= read -r f; do [ -n "$f" ] && SUITES+=("$f"); done < <(
+	{
+		compgen -G 'scripts/tests/*.test.sh' >/dev/null && printf '%s\n' scripts/tests/*.test.sh
+		compgen -G 'scripts/tests/*.sh' >/dev/null && printf '%s\n' scripts/tests/*.sh
+		compgen -G 'scripts/tests/*.test.mjs' >/dev/null && printf '%s\n' scripts/tests/*.test.mjs
+		compgen -G 'scripts/tests/*.mjs' >/dev/null && printf '%s\n' scripts/tests/*.mjs
+		compgen -G 'agent/extensions/__tests__/*.test.ts' >/dev/null && printf '%s\n' agent/extensions/__tests__/*.test.ts
+	} | sort -u
+)
+
+# --- the map ------------------------------------------------------------------------------------
+# PATH_RE is the one extraction rule the spec names; the trailing strip drops a path that ended in
+# sentence punctuation (`bin/delegate.`) or a glob tail, so `bin/a` and `bin/a-second` stay apart.
+PATH_RE='\b(bin|lib|scripts|agent|docs|sandbox|git-hooks)/[A-Za-z0-9._/-]+'
+
+declare -A NAMES # test file -> "path path path"
+declare -A COVERS # changed path -> "test test"
+mapped_paths=()
+for t in "${SUITES[@]}"; do
+	[ -f "$t" ] || continue
+	names=$(grep -ohE "$PATH_RE" "$t" 2>/dev/null | sed -E 's#[/.]+$##' | sort -u | tr '\n' ' ')
+	NAMES[$t]=${names% }
+done
+
+# --- the change ---------------------------------------------------------------------------------
+if [ -z "$BASE" ]; then
+	if git rev-parse --verify --quiet refs/heads/main >/dev/null; then
+		BASE=main
+	else
+		BASE=HEAD
+	fi
+fi
+git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null || die "no such base ref: $BASE"
+
+CHANGED=()
+mapfile -t CHANGED < <(
+	{
+		git diff --name-only "$BASE...HEAD" 2>/dev/null
+		# Uncommitted work: added, modified and deleted all count; a rename is two paths.
+		git status --porcelain 2>/dev/null | while IFS= read -r line; do
+			entry=${line:3}
+			case $entry in
+			*' -> '*)
+				printf '%s\n' "${entry%% -> *}"
+				printf '%s\n' "${entry##* -> }"
+				;;
+			*) printf '%s\n' "$entry" ;;
+			esac
+		done
+	} | sed -E 's#^"(.*)"$#\1#' | grep -E . | sort -u
+)
+# A path this tool is about (a changed test file) is never dropped for being unmapped.
+
+# --- the gate itself ----------------------------------------------------------------------------
+# Those five shapes are the gate, not a file under test: a change to any of them can move what every
+# suite does, so the whole suite runs and the reason says which shape it was.
+gate_hit=""
+for p in "${CHANGED[@]}"; do
+	case $p in
+	bin/preflight | bin/ci | scripts/scripts-test.sh | agent/package.json | .github/workflows/*)
+		gate_hit=$p
+		break
+		;;
+	esac
+done
+
+# --- the selection ------------------------------------------------------------------------------
+declare -A RAN=()
+unmapped=()
+fallback_reason=""
+if [ -n "$gate_hit" ]; then
+	fallback_reason="gate: $gate_hit is the gate itself — running all ${#SUITES[@]} suites"
+else
+	for p in "${CHANGED[@]}"; do
+		covered=0
+		for t in "${SUITES[@]}"; do
+			# A changed test file runs itself.
+			[ "$t" = "$p" ] && { RAN[$t]=1; covered=1; }
+			# Covered when a test names it exactly: `bin/pr-ready` never matches `bin/pr-ready-second`.
+			case " ${NAMES[$t]:-} " in
+			*" $p "*) RAN[$t]=1; covered=1 ;;
+			esac
+		done
+		[ "$covered" = 1 ] || unmapped+=("$p")
+	done
+	if [ "${#unmapped[@]}" -gt 0 ]; then
+		fallback_reason="fallback: ${unmapped[0]} is named by no test — running all ${#SUITES[@]} suites"
+	fi
+fi
+
+if [ -n "$fallback_reason" ]; then
+	RAN=()
+	for t in "${SUITES[@]}"; do [ -f "$t" ] && RAN[$t]=1; done
+fi
+
+RAN_LIST=()
+SKIPPED_LIST=()
+for t in "${SUITES[@]}"; do
+	[ -f "$t" ] || continue
+	if [ -n "${RAN[$t]:-}" ]; then
+		RAN_LIST+=("$t")
+	else
+		SKIPPED_LIST+=("$t")
+	fi
+done
+
+json_array() { # <item...>
+	local i first=1
+	printf '['
+	for i in "$@"; do
+		[ "$first" = 1 ] || printf ','
+		first=0
+		printf '"%s"' "${i//\"/\\\"}"
+	done
+	printf ']'
+}
+
+# --- dry run ------------------------------------------------------------------------------------
+if [ "$DRY" = 1 ]; then
+	if [ "$JSON" = 1 ]; then
+		printf '{"ran":'
+		json_array "${RAN_LIST[@]}"
+		printf ',"skipped":'
+		json_array "${SKIPPED_LIST[@]}"
+		printf ',"unmapped":'
+		json_array "${unmapped[@]}"
+		printf ',"seconds":0}\n'
+	else
+		printf '%s\n' '--- map ---'
+		for t in "${SUITES[@]}"; do
+			[ -n "${NAMES[$t]:-}" ] || continue
+			printf '%s: %s\n' "$t" "${NAMES[$t]}"
+		done
+		printf '%s\n' '--- selection ---'
+		[ -z "$fallback_reason" ] || printf '%s\n' "$fallback_reason"
+		printf 'ran:\n'
+		for t in "${RAN_LIST[@]}"; do printf '  %s\n' "$t"; done
+		printf 'skipped:\n'
+		for t in "${SKIPPED_LIST[@]}"; do printf '  %s\n' "$t"; done
+		printf 'unmapped:'
+		if [ "${#unmapped[@]}" -eq 0 ]; then
+			printf ' none\n'
+		else
+			printf '\n'
+			for p in "${unmapped[@]}"; do printf '  %s\n' "$p"; done
+		fi
+		printf 'test-changed: would run %d of %d suites for %d changed path(s) (skipped %d)\n' \
+			"${#RAN_LIST[@]}" "${#SUITES[@]}" "${#CHANGED[@]}" "${#SKIPPED_LIST[@]}"
+	fi
+	exit 0
+fi
+
+# --- run ----------------------------------------------------------------------------------------
+start=$(date +%s)
+fails=()
+run_one() { # <label> <output-log> <command...>
+	local label=$1 log=$2
+	shift 2
+	if [ "$TIMEOUT" -gt 0 ] && command -v timeout >/dev/null 2>&1; then
+		timeout "$TIMEOUT" "$@" >"$log" 2>&1
+	else
+		"$@" >"$log" 2>&1
+	fi
+	local rc=$?
+	[ "$rc" = 0 ] || fails+=("$label|$rc|$log")
+	return 0
+}
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/test-changed.XXXXXX") || die "cannot make a temporary directory"
+trap 'rm -rf -- "$work"' EXIT
+
+# Shell suites first, one at a time: they are the cheap half and their output names the suite.
+i=0
+for t in "${RAN_LIST[@]}"; do
+	case $t in *.sh) run_one "$t" "$work/$i.log" bash "$t"; i=$((i + 1)) ;; esac
+done
+
+# Then `node --test`, one call per directory, in a single process per directory.
+node_mjs=()
+node_ts=()
+for t in "${RAN_LIST[@]}"; do
+	case $t in
+	*.test.ts | *.ts) node_ts+=("${t#agent/}") ;;
+	*.mjs) node_mjs+=("$t") ;;
+	esac
+done
+if [ "${#node_mjs[@]}" -gt 0 ]; then
+	run_one "node --test ${#node_mjs[@]} file(s)" "$work/node-mjs.log" node --test "${node_mjs[@]}"
+fi
+if [ "${#node_ts[@]}" -gt 0 ]; then
+	# The agent suites run from agent/ on purpose: `agent/package.json test` runs them there, and a
+	# test that reads process.cwd() must see the directory CI gives it.
+	(
+		cd agent || exit 127
+		if [ "$TIMEOUT" -gt 0 ] && command -v timeout >/dev/null 2>&1; then
+			timeout "$TIMEOUT" node --test "${node_ts[@]}" >"$work/node-ts.log" 2>&1
+		else
+			node --test "${node_ts[@]}" >"$work/node-ts.log" 2>&1
+		fi
+		rc=$?
+		# A subshell cannot append to the parent's array: the verdict comes back through a file.
+		[ "$rc" = 0 ] || printf 'agent node --test|%s|%s\n' "$rc" "$work/node-ts.log" >"$work/fails.txt"
+	)
+	if [ -s "$work/fails.txt" ]; then
+		while IFS='|' read -r label rc log; do fails+=("$label|$rc|$log"); done <"$work/fails.txt"
+		rm -f "$work/fails.txt"
+	fi
+fi
+
+end=$(date +%s)
+seconds=$((end - start))
+
+for entry in "${fails[@]}"; do
+	label=${entry%%|*}
+	rest=${entry#*|}
+	rc=${rest%%|*}
+	log=${rest#*|}
+	printf 'FAILED (exit %s): %s\n' "$rc" "$label"
+	tail -n 20 "$log" 2>/dev/null | sed 's/^/  /'
+done
+
+if [ "$JSON" = 1 ]; then
+	printf '{"ran":'
+	json_array "${RAN_LIST[@]}"
+	printf ',"skipped":'
+	json_array "${SKIPPED_LIST[@]}"
+	printf ',"unmapped":'
+	json_array "${unmapped[@]}"
+	printf ',"seconds":%s}\n' "$seconds"
+else
+	printf 'test-changed: ran %d of %d suites for %d changed paths in %ss (skipped %d)\n' \
+		"${#RAN_LIST[@]}" "${#SUITES[@]}" "${#CHANGED[@]}" "$seconds" "${#SKIPPED_LIST[@]}"
+fi
+
+[ "${#fails[@]}" -eq 0 ] && exit 0
+exit 1
