@@ -31,7 +31,9 @@
 #      touches an instruction file (`agent/AGENTS.md`, `agent/prompts/**`, `agent/skills/**`), and
 #      that comment is green in CI whether it names five findings or five "no finding" lines. The
 #      rule enforced here is the one `AGENTS.md` states — *answer every finding in the diff or in a
-#      reply* — so a finding is answered when a later, non-bot comment names it. The **latest**
+#      reply* — so a finding is answered when a later, non-bot comment names it. A finding that
+#      carries a citation is answered only by a reply quoting that citation, so a rebuttal says what
+#      it is a rebuttal of. The **latest**
 #      marked comment is the review, so a newer clean one supersedes an older one that had findings.
 #      A PR green on 1-4 with a finding nobody answered is still a PR someone has to edit, so it is
 #      not handed over: one line per finding, quoting the review's own words. A review this reads as
@@ -239,6 +241,11 @@ PROSE_MARK='<!-- prose-review -->'
 # its exact label. That is the rule `AGENTS.md` states — answered in the diff *or in a reply* — and
 # it is what makes this passable at all: a review comment is posted by CI, so the only way to answer
 # one is a comment, and the gate that read only the review could never be satisfied.
+#
+# A finding that carries a citation (`path:line`) is answered only by a reply that quotes that same
+# citation. `2. rebutted` is not an answer to `2. **missing command** — bin/publish:12 does not exist`:
+# on #302 a rebuttal of a false finding left the reader nothing to check, and the round was spent on
+# it. A finding written before this rule (no citation) is still answered by its label alone.
 PROSE_JQ='
 def norm: if . == null then "" else . end;
 [ .comments[]? | {at: (.createdAt | norm), a: (.author.login | norm), b: (.body | norm)} ] as $all
@@ -258,24 +265,26 @@ def norm: if . == null then "" else . end;
             | (.tail | sub("^[[:space:]]*[-\u2014][[:space:]]*"; "")) as $text
             | select(($text | ascii_downcase | .[0:10]) != "no finding")
             | {n: $n, label: $label,
-               text: (if $text == "" then "(the model left this answer blank)" else $text end)} ] as $findings
+               text: (if $text == "" then "(the model left this answer blank)" else $text end),
+               cite: ($text | [ scan("[A-Za-z0-9_./-]+:[0-9]+") ] | .[0] // "")} ] as $findings
         | [ $findings[]
             | . as $f
             | ( [ $replies[]
                   | .b as $b
                   | .a as $who
                   | select(
-                      ( (($b | ascii_downcase | test("(^|[^0-9])#?" + ($f.n | tostring) + "\\.?([^0-9]|$)")))
-                        and ($b | ascii_downcase | test("finding|answer|rebutted|fixed")) )
-                      or ($b | ascii_downcase | contains($f.label | ascii_downcase)) )
+                      ( ( (($b | ascii_downcase | test("(^|[^0-9])#?" + ($f.n | tostring) + "\\.?([^0-9]|$)")))
+                          and ($b | ascii_downcase | test("finding|answer|rebutted|fixed")) )
+                        or ($b | ascii_downcase | contains($f.label | ascii_downcase)) )
+                      and ( ($f.cite == "") or ($b | ascii_downcase | contains($f.cite | ascii_downcase)) ) )
                   | $who ] | .[0] // null) as $by
-            | {n: $f.n, label: $f.label, text: $f.text, by: $by} ] as $judged
+            | {n: $f.n, label: $f.label, text: $f.text, cite: $f.cite, by: $by} ] as $judged
         | ([ $judged[] | select(.by == null) ]) as $open
         | ([ $judged[] | select(.by != null) ]) as $done
         | [ (if ($open | length) == 0
              then "ok\u001f\($questions | length)\u001f\([ $done[].by ] | unique | join(", "))"
              else "open\u001f\($open | length)\u001f\([ $done[].by ] | unique | join(", "))" end),
-            ( $open[] | "open\u001f\(.label)\u001f\(.text)" ),
+            ( $open[] | "open\u001f\(.label)\u001f\(if .cite == "" then .text else .text + " (answer it by quoting " + .cite + ")" end)" ),
             ( $done[] | "answered\u001f\(.label)\u001f\(.by)" ) ]
         | join("\n")
       end

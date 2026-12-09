@@ -12,8 +12,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -34,6 +35,8 @@ import {
 	parseMaxTokens,
 	redact,
 	renderComment,
+	sameClaim,
+	verifyFindings,
 } from "../../.github/scripts/prose-review.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -458,4 +461,123 @@ test("the workflow forwards the cap variable and says why a reasoning model need
 	assert.match(workflow, /PROSE_REVIEW_MAX_TOKENS: \$\{\{ vars\.PROSE_REVIEW_MAX_TOKENS \}\}/);
 	assert.match(workflow, /reasoning/i);
 	assert.match(workflow, /billed/);
+});
+
+// --- a finding cites two lines, or it is not a finding ---------------------
+//
+// Measured on #302 and #303: three review rounds on one 38-line skill file, and
+// two of the three findings were false — one called `bin/publish` missing (it is
+// in the tree, 59 kB) and one called two unrelated rules duplicated. A finding
+// nobody can check costs a round trip, so every kept finding now carries a
+// citation that resolves against the tree, and the absences it asserts are
+// checked. Dropped findings are named, never silently rewritten to "no finding".
+
+const AGENTS_MD = [
+	"# Global rules",
+	"Never merge without permission.",
+	"Keep the docs under the budget.",
+	...Array.from({ length: 37 }, (_, i) => `rule ${i + 4}`),
+].join("\n");
+
+const SKILL_MD = ["# a skill", "Never push to main without permission.", "Then stop."].join("\n");
+const GRILL_MD = ["# grill", "Run preflight before a PR.", "Ask one question at a time."].join("\n");
+const OTHER_MD = ["# other", "Run preflight with --ci in CI.", "Nothing else."].join("\n");
+const PUBLISH = "#!/bin/sh\n# publish: the boss's job\necho publish\n";
+
+// A checkout with four instruction files and one bin/ entry: the tree a finding
+// has to make sense against.
+function fixtureTree() {
+	const root = mkdtempSync(join(tmpdir(), "prose-cites-"));
+	const write = (path, body) => {
+		mkdirSync(dirname(join(root, path)), { recursive: true });
+		writeFileSync(join(root, path), body);
+	};
+	write("agent/AGENTS.md", AGENTS_MD);
+	write("agent/skills/demo/SKILL.md", SKILL_MD);
+	write("agent/prompts/grill.md", GRILL_MD);
+	write("agent/prompts/other.md", OTHER_MD);
+	write("bin/publish", PUBLISH);
+	return root;
+}
+
+const FIXTURE = fixtureTree();
+const FILES = ["agent/AGENTS.md", "agent/skills/demo/SKILL.md", "agent/prompts/grill.md", "agent/prompts/other.md", "bin/publish"];
+const COMMANDS = ["make pr-check", "publish", "delegate"];
+
+function answersFrom(findings) {
+	return findings.map((finding, i) => ({ question: i + 1, label: `label ${i + 1}`, finding }));
+}
+
+function verify(findings) {
+	return verifyFindings(answersFrom(findings), { root: FIXTURE, files: FILES, commands: COMMANDS });
+}
+
+const NO_FINDING = ["no finding", "no finding", "no finding", "no finding", "no finding"];
+
+test("1. a finding citing a path outside the tree becomes no finding, and the diagnosis names it", () => {
+	const { answers, warnings } = verify(["agent/nope.md:3 contradicts agent/AGENTS.md:2", ...NO_FINDING.slice(1)]);
+	assert.equal(answers[0].finding, "no finding");
+	assert.equal(warnings.length, 1, warnings.join("\n"));
+	assert.match(warnings[0], /dropped 1 finding whose citation does not resolve/);
+	assert.match(warnings[0], /agent\/nope\.md is not a path in the tree/);
+});
+
+test("2. a citation past the end of the file is dropped with the same diagnosis shape", () => {
+	const { answers, warnings } = verify(["agent/AGENTS.md:9999 makes the budget rule false", ...NO_FINDING.slice(1)]);
+	assert.equal(answers[0].finding, "no finding");
+	assert.match(warnings[0], /dropped 1 finding whose citation does not resolve/);
+	assert.match(warnings[0], /agent\/AGENTS\.md:9999 is past the end of the file/);
+});
+
+test("3. a missing-command finding with one citation only becomes no finding", () => {
+	const finding = 'agent/AGENTS.md:2 names `make gone-target`, which the Makefile does not have';
+	const { answers, warnings } = verify(['no finding', finding, ...NO_FINDING.slice(2)]);
+	assert.equal(answers[1].finding, "no finding");
+	assert.match(warnings[0], /needs two citations/);
+});
+
+test("4. a missing-command finding that calls an existing path absent is dropped as false", () => {
+	const finding = 'bin/publish:12 does not exist in the tree, so agent/AGENTS.md:2 is uncheckable';
+	const { answers, warnings } = verify(["no finding", finding, ...NO_FINDING.slice(2)]);
+	assert.equal(answers[1].finding, "no finding");
+	assert.match(warnings[0], /dropped 1 false finding — bin\/publish exists in the tree/);
+});
+
+test("5. a duplicated rule quoting two files that state the same claim survives", () => {
+	const finding =
+		'agent/AGENTS.md:2 duplicates agent/skills/demo/SKILL.md:2 — "Never merge without permission." and "Never push to main without permission." forbid the same act without the same permission';
+	const { answers, warnings } = verify([...NO_FINDING.slice(0, 3), finding, ...NO_FINDING.slice(4)]);
+	assert.deepEqual(warnings, []);
+	assert.equal(answers[3].finding, finding);
+});
+
+test("6. a duplicated rule quoting two files that share only a topic becomes no finding", () => {
+	const finding =
+		'agent/prompts/grill.md:2 duplicates agent/prompts/other.md:2 — "Run preflight before a PR." and "Run preflight with --ci in CI." say the same thing';
+	const { answers, warnings } = verify([...NO_FINDING.slice(0, 3), finding, ...NO_FINDING.slice(4)]);
+	assert.equal(answers[3].finding, "no finding");
+	assert.match(warnings[0], /share a topic, not a claim/);
+});
+
+test("sameClaim reads the obligation, not the topic", () => {
+	assert.equal(sameClaim("Never merge without permission.", "Never push to main without permission."), true);
+	assert.equal(sameClaim("Run preflight before a PR.", "Run preflight with --ci in CI."), false);
+	assert.equal(sameClaim("Never merge without permission.", "Run preflight before a PR."), false);
+});
+
+test("the request asks for a citation the gate can check", () => {
+	const { stdout } = run(["--dry-run", "--root", ROOT], DIFF);
+	const system = JSON.parse(stdout).messages[0].content;
+	assert.match(system, /citation is the first token/);
+	assert.match(system, /must resolve/);
+	assert.match(system, /Question 2 needs two citations/);
+	assert.match(system, /Question 4 needs two citations/);
+	assert.match(system, /dropped as false/);
+});
+
+test("the comment says what it dropped, so a drop never reads as a clean review", () => {
+	const { answers, warnings } = verify(["agent/nope.md:3 contradicts agent/AGENTS.md:2", ...NO_FINDING.slice(1)]);
+	const comment = renderComment(answers, { warnings });
+	assert.equal(comment.split("\n").filter((line) => /^\d\. /.test(line)).length, 5);
+	assert.match(comment, /dropped 1 finding whose citation does not resolve/);
 });

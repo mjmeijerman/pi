@@ -760,7 +760,7 @@ T3=2026-01-01T00:20:00Z
 case_start "a finding a person answered in a later reply is answered"
 write_thread "$WORK/thread-answered.json" \
 	github-actions "$T1" "$(prose_comment "agent/AGENTS.md:16 makes --wait required" "no finding" "no finding" "no finding" "no finding")" \
-	octocat "$T2" "Finding 1: fixed in cff5699, --wait is optional again."
+	octocat "$T2" "Finding 1: fixed in cff5699 — agent/AGENTS.md:16 says --wait is optional again."
 COMMENTS_FIXTURE=$WORK/thread-answered.json
 run_pr_ready "$WORK/prose-green.json" 209 --sha "$FULL"
 COMMENTS_FIXTURE=""
@@ -853,7 +853,7 @@ case_start "the same prose diff with a posted review keeps the existing verdicts
 write_comments "$WORK/prose-clean.json" "$(prose_comment "no finding" "no finding" "no finding" "no finding" "no finding")"
 write_thread "$WORK/thread-prose-answered.json" \
 	github-actions "$T1" "$(prose_comment "agent/AGENTS.md:16 makes --wait required" "no finding" "no finding" "no finding" "no finding")" \
-	octocat "$T2" "Finding 1: fixed in cff5699, --wait is optional again."
+	octocat "$T2" "Finding 1: fixed in cff5699 — agent/AGENTS.md:16 says --wait is optional again."
 FILES_FIXTURE=$WORK/files-prose.json
 COMMENTS_FIXTURE=$WORK/prose-clean.json
 run_pr_ready "$WORK/prose-green.json" 209 --sha "$FULL"
@@ -863,6 +863,52 @@ FILES_FIXTURE=""
 COMMENTS_FIXTURE=""
 expect_rc "an answered finding is a pass" 0
 out_has "prose review: 1 finding(s) answered by octocat" "the answered verdict is unchanged"
+
+# ---------------------------------------------------------------------------
+# A finding carries the citation that makes it checkable, so a rebuttal has to quote that citation.
+# On #302 a finding claimed `bin/publish` did not exist (it does, 59 kB) and the reply "2. rebutted"
+# read as an answer: nothing in it could be checked, and the round was spent on it. The number or the
+# label still says which finding is meant; the citation says what was checked.
+
+case_start "a finding with a citation is not answered by its number alone"
+CITE_FINDING="bin/publish:12 does not exist, so the rule it cites is uncheckable"
+write_thread "$WORK/thread-cite-number.json" \
+	github-actions "$T1" "$(prose_comment "$CITE_FINDING" "no finding" "no finding" "no finding" "no finding")" \
+	octocat "$T2" "1. rebutted"
+FILES_FIXTURE=$WORK/files-prose.json
+COMMENTS_FIXTURE=$WORK/thread-cite-number.json
+run_pr_ready "$WORK/prose-green.json" 209 --sha "$FULL"
+FILES_FIXTURE=""
+COMMENTS_FIXTURE=""
+expect_rc "a number and 'rebutted' without the citation is not an answer" nonzero
+out_has "prose review: 1 finding(s) open — contradiction" "the finding stays open"
+out_has "(answer it by quoting bin/publish:12)" "the open line names the citation an answer needs"
+
+# ---------------------------------------------------------------------------
+case_start "a finding with a citation is answered by a reply quoting it"
+write_thread "$WORK/thread-cite-quoted.json" \
+	github-actions "$T1" "$(prose_comment "$CITE_FINDING" "no finding" "no finding" "no finding" "no finding")" \
+	octocat "$T2" "1. rebutted — bin/publish:12 exists, the file is 59 kB"
+FILES_FIXTURE=$WORK/files-prose.json
+COMMENTS_FIXTURE=$WORK/thread-cite-quoted.json
+run_pr_ready "$WORK/prose-green.json" 209 --sha "$FULL"
+FILES_FIXTURE=""
+COMMENTS_FIXTURE=""
+expect_rc "a reply quoting the citation answers the finding" 0
+out_has "prose review: 1 finding(s) answered by octocat" "the verdict names who answered it"
+
+# ---------------------------------------------------------------------------
+case_start "a finding written before citations existed is still answered by its label"
+write_thread "$WORK/thread-label-only.json" \
+	github-actions "$T1" "$(prose_comment "The rule contradicts the global rules without saying which" "no finding" "no finding" "no finding" "no finding")" \
+	octocat "$T2" "contradiction: fixed in cff5699"
+FILES_FIXTURE=$WORK/files-prose.json
+COMMENTS_FIXTURE=$WORK/thread-label-only.json
+run_pr_ready "$WORK/prose-green.json" 209 --sha "$FULL"
+FILES_FIXTURE=""
+COMMENTS_FIXTURE=""
+expect_rc "a label-only finding is answered by its label" 0
+out_has "prose review: 1 finding(s) answered by octocat" "the label route still answers a finding with no citation"
 
 printf '\n%d passed, %d failed in %d cases\n'  "$PASS_N" "$FAIL_N" "$CASE_N"
 [ "$FAIL_N" -eq 0 ]
