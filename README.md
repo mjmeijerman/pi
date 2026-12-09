@@ -127,7 +127,19 @@ bin/space new --name myproject --project ~/projects/myproject   # or --clone <ur
 bin/space list                                                  # slug, kind, project, git, tabs, open|closed
 bin/space show myproject
 bin/space rules                       # the space's rules; a slug unless you are in the project
+bin/space rules --render --all        # re-render every space's rules from agent/space-rules.md
+bin/space ask other "does gate x hold?"   # one question, on the record, into that space's Boss tab
+bin/space answer 2026-12-08-a1b2c3 "it does"   # the asked space answers, back into the asker's tab
 ```
+
+`bin/space ask` writes the question to *this* space's `asks/<id>.json`, sends
+`ask <id> from <space>: <question>` into the other space's Boss tab, and prints
+`ask <id> → <slug>`; a space with no live Boss tab is refused and the file is removed
+again. `bin/space ask --list` prints the open ones, newest first, and
+`bin/space answer <id> "<reply>"` flips that same file to `answered` and sends the
+reply to the asking space's tab. A template change in `agent/space-rules.md` reaches
+every existing space with `bin/space rules --render --all` (`--dry-run` prints the
+diff, `unchanged` means it already matched) instead of editing 14 files by hand.
 
 `space new` opens the Herdr space, writes `~/.pi/state/spaces/<slug>/space.json`, and
 renders the space's rules into `~/.pi/state/spaces/<slug>/space-rules.md`: one project

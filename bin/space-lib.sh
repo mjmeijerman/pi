@@ -335,6 +335,18 @@ space_merge_delegations() {
 # The block was space-specific and a space lives on one machine, so it lives with the record.
 space_rules_file() { printf '%s/%s/space-rules.md' "$SPACES_DIR" "${1:-}"; }
 
+# space_rules_render <slug> <project> — the rules text on stdout, and no file touched.
+#
+# The one substitution there is: {{SPACE}} and {{PROJECT}} filled from the record. `space new`,
+# `space move`, `space rules` and `space rules --render` all render through this function, so a
+# re-rendered file is byte-for-byte what a new space gets, and `--render --dry-run` diffs exactly
+# what `--render` would write. It may never invent a line: the template is the whole document.
+space_rules_render() {
+	local slug=$1 project=$2
+	[ -n "${SPACE_RULES_TEMPLATE:-}" ] && [ -f "$SPACE_RULES_TEMPLATE" ] || return 1
+	sed -e "s|{{SPACE}}|$slug|g" -e "s|{{PROJECT}}|$project|g" "$SPACE_RULES_TEMPLATE"
+}
+
 # space_rules_write <slug> <project> — render agent/space-rules.md into the space's own folder,
 # with {{SPACE}} and {{PROJECT}} substituted.
 #
@@ -347,11 +359,149 @@ space_rules_write() {
 	[ -n "${SPACE_RULES_TEMPLATE:-}" ] && [ -f "$SPACE_RULES_TEMPLATE" ] || return 1
 	mkdir -p "$(space_dir "$slug")" || return 1
 	tmp=$out.tmp.$$
-	sed -e "s|{{SPACE}}|$slug|g" -e "s|{{PROJECT}}|$project|g" "$SPACE_RULES_TEMPLATE" >"$tmp" || {
+	space_rules_render "$slug" "$project" >"$tmp" || {
 		rm -f "$tmp"
 		return 1
 	}
 	mv "$tmp" "$out"
+}
+
+# space_asks_dir <slug> — where a space keeps the questions it asked other spaces.
+#
+# One file per question, `<id>.json`, because the question is a record with a life: open until the
+# asked space answers it, and readable by a later reader who was not in either terminal. `space ask`
+# writes it into the *asking* space, so the asker's own folder holds what it is waiting on.
+space_asks_dir() { printf '%s/%s/asks' "$SPACES_DIR" "${1:-}"; }
+
+# space_ask_id — `YYYY-MM-DD-<6 hex>`, the name of one ask file and the word both terminals use.
+#
+# The date first, so a plain `ls` reads as a diary and `space ask --list` sorts without parsing;
+# six hex after it, so two questions in the same second from the same space are still two records.
+space_ask_id() {
+	local day hex
+	day=$(date -u +%Y-%m-%d)
+	hex=$(od -An -N3 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n') || hex=""
+	case $hex in
+	[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) hex=$(printf '%06x' "$((RANDOM * RANDOM % 16777216))") ;; esac
+	printf '%s-%s' "$day" "$hex"
+}
+
+# space_self <dir> — the space a command is running in, by the three answers `space` already has.
+#
+# PI_SPACE_SLUG first (a worker's session knows its space and a worktree is in no project), then the
+# record whose project is the longest one containing <dir> (`space_resolve`, the rule `bin/delegate`
+# uses), then the folder's own name — the last one for the case `space ask` is most useful in, a
+# checkout no record claims yet. It prints, so the caller can say which answer it got.
+space_self() {
+	local dir=${1:-$PWD} slug
+	if [ -n "${PI_SPACE_SLUG:-}" ]; then
+		printf '%s' "$PI_SPACE_SLUG"
+		return 0
+	fi
+	slug=$(space_resolve "$dir")
+	if [ -n "$slug" ]; then
+		printf '%s' "$slug"
+		return 0
+	fi
+	slug=$(cd -- "$dir" 2>/dev/null && pwd) || slug=$dir
+	printf '%s' "${slug##*/}"
+}
+
+# space_herdr_terminals — herdr's own list of terminals (`hc ls --all --json`), read once per run.
+#
+# Copied from `bin/delegate`'s resolver, not re-invented: same `hc` call, same "an empty answer is
+# not an answer" rule, so `space ask` reaches a Boss tab exactly where `delegate notify-boss` would.
+# Nonzero when hc is missing or refuses, and the caller then sends nothing.
+space_herdr_terminals_read=""
+space_herdr_terminals_out=""
+space_herdr_terminals_ok=""
+space_herdr_terminals() {
+	if [ -z "$space_herdr_terminals_read" ]; then
+		space_herdr_terminals_read=1
+		space_herdr_terminals_out=""
+		space_herdr_terminals_ok=""
+		if command -v hc >/dev/null 2>&1 && space_herdr_terminals_out=$(hc ls --all --json 2>/dev/null) && [ -n "$space_herdr_terminals_out" ]; then
+			space_herdr_terminals_ok=1
+		else
+			space_herdr_terminals_out=""
+		fi
+	fi
+	[ -n "$space_herdr_terminals_ok" ] || return 1
+	printf '%s' "$space_herdr_terminals_out"
+}
+
+# space_boss_terminal <slug> — the terminal the space's Boss tab holds right now, or nothing.
+#
+# This is `boss_terminal` in `bin/delegate` (itself `bossTerminal` in herdr-mods/prs/route.mjs),
+# read against `hc ls` here because bin/space cannot source bin/delegate: the record's `uberboss_tab`
+# matched against what herdr lists, else the tab named after the record's `boss` (default "Boss"),
+# else the first terminal the record remembers. A space with no Boss tab answers nothing and the
+# caller sends nothing: a space nobody sits in is not broken.
+#
+# stdin is `hc ls --all --json`, or nothing when herdr cannot be asked. A herdr that says nothing at
+# all is not a herdr that says the tab is gone, so an empty answer falls back to the record, while a
+# list that holds terminals and omits the remembered one means that tab is gone.
+space_boss_terminal() {
+	local record
+	record=$(space_record "${1:-}")
+	[ -f "$record" ] || return 0
+	RECORD=$record node -e '
+		const fs = require("fs");
+		let raw = "";
+		process.stdin.on("data", (c) => (raw += c)).on("end", () => {
+			let r = {};
+			try { r = JSON.parse(fs.readFileSync(process.env.RECORD, "utf8")); } catch { return; }
+			let j = {};
+			if (raw) { try { j = JSON.parse(raw); } catch {} }
+			const boss = String(r.boss || "Boss").trim() || "Boss";
+			const want = String(r.uberboss_tab || "").trim();
+			const entries = [], listed = [];
+			const push = (e) => { if (e && typeof e === "object" && !entries.includes(e)) entries.push(e); };
+			for (const k of ["tabs", "spaces"]) if (Array.isArray(j[k])) for (const e of j[k]) push(e);
+			if (Array.isArray(j.terminals)) for (const e of j.terminals) push(e);
+			const own = (e) => [e.id, e.tab, e.terminal, e.name, e.title]
+				.filter((v) => typeof v === "string" && v.trim()).map((v) => v.trim());
+			const termsOf = (e) => {
+				const list = [];
+				if (typeof e.terminal === "string" && e.terminal.trim()) list.push(e.terminal.trim());
+				if (Array.isArray(e.terminals)) for (const t of e.terminals) {
+					const id = typeof t === "string" ? t.trim() : String(t?.terminal ?? t?.id ?? "").trim();
+					if (id) list.push(id);
+				}
+				return list;
+			};
+			for (const e of entries) for (const t of termsOf(e)) if (!listed.includes(t)) listed.push(t);
+			// 1. the tab the record remembers, whatever it is called now.
+			if (want) for (const e of entries) if (own(e).includes(want)) {
+				const t = termsOf(e);
+				if (t.length) { process.stdout.write(t[0]); return; }
+			}
+			// 2. the name the record keeps, for a herdr that hands names and no ids.
+			for (const e of entries) if (own(e).includes(boss)) {
+				const t = termsOf(e);
+				if (t.length) { process.stdout.write(t[0]); return; }
+			}
+			// 3. the first terminal the record remembers, unless a live list contradicts it.
+			const remembered = (Array.isArray(r.terminals) ? r.terminals : [])
+				.map((t) => String(t || "").trim()).filter(Boolean)[0] || "";
+			if (!remembered) return;
+			if (!listed.length || listed.includes(remembered)) process.stdout.write(remembered);
+		});'
+}
+
+# space_boss_send <slug> <text> — one line typed into that space's Boss tab, and whether it went.
+#
+# The only send path either verb uses: resolve the terminal through `space_boss_terminal`, then
+# `hc send`, the same two steps `delegate notify-boss` takes. Prints the terminal on success and
+# nothing when there is none, so the caller words its own refusal.
+space_boss_send() {
+	local slug=$1 text=$2 terms terminal
+	command -v hc >/dev/null 2>&1 || return 1
+	terms=$(space_herdr_terminals) || terms=""
+	terminal=$(printf '%s' "$terms" | space_boss_terminal "$slug")
+	[ -n "$terminal" ] || return 1
+	hc send "$terminal" "$text" >/dev/null 2>&1 || return 1
+	printf '%s' "$terminal"
 }
 
 # space_writable <dir> — a project this person can actually work in.
