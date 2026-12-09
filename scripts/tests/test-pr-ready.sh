@@ -352,6 +352,63 @@ out_has "c12 cancelled" "the failing name is printed with its conclusion, not ju
 out_has "pending 0" "it is not counted as pending"
 
 # ---------------------------------------------------------------------------
+# A conclusion outranks a lagging status.
+#
+# Why these exist: GitHub served PR #308 a CheckRun for `mission stated` with `completedAt` set,
+# `conclusion: SUCCESS` and `status: IN_PROGRESS` five hours after the five-second job finished
+# (`gh run view --json jobs` said success), so `bin/pr-ready` refused with `not ready: 1 check(s)
+# pending` while `gh pr view --json mergeable` already said MERGEABLE. The same hole in the other
+# direction hides a real failure behind a status that never updates.
+case_start "a SUCCESS whose status still lags is not pending"
+write_rollup "$WORK/stale-success.json" "$FULL" "$(repeat_spec run:COMPLETED:SUCCESS 11)" "run:IN_PROGRESS:SUCCESS:mission stated"
+run_pr_ready "$WORK/stale-success.json" 308 --sha "$FULL"
+expect_rc "a conclusion of SUCCESS is a pass whatever the status says" 0
+out_has "checks 12, pending 0, fail 0" "it is counted as a pass, not as pending"
+out_lacks "not ready" "there is nothing to refuse"
+
+# ---------------------------------------------------------------------------
+case_start "a FAILURE whose status still lags is a failure, not pending"
+# Before this rule this fixture read `pending 1`: a real failure could wait forever behind a status
+# GitHub never updated.
+write_rollup "$WORK/stale-failure.json" "$FULL" "$(repeat_spec run:COMPLETED:SUCCESS 11)" "run:IN_PROGRESS:FAILURE:mission stated"
+run_pr_ready "$WORK/stale-failure.json" 308 --sha "$FULL"
+expect_rc "a conclusion of FAILURE is refused whatever the status says" nonzero
+out_has "fail 1" "the status line counts it as a failure"
+out_has "pending 0" "it is not counted as pending"
+out_has "mission stated failure" "the failing check is named with its conclusion"
+
+# ---------------------------------------------------------------------------
+case_start "a CANCELLED check with a COMPLETED status is still a failure"
+write_rollup "$WORK/cancelled-completed.json" "$FULL" "$(repeat_spec run:COMPLETED:SUCCESS 11)" run:COMPLETED:CANCELLED
+run_pr_ready "$WORK/cancelled-completed.json" 308 --sha "$FULL"
+expect_rc "no regression: CANCELLED is refused" nonzero
+out_has "c12 cancelled" "it is named with its conclusion"
+out_has "pending 0" "it is not counted as pending"
+
+# ---------------------------------------------------------------------------
+case_start "a status context that is PENDING is still pending"
+write_rollup "$WORK/ctx-pending-stale.json" "$FULL" "$(repeat_spec ctx:SUCCESS 11)" ctx:PENDING
+run_pr_ready "$WORK/ctx-pending-stale.json" 308 --sha "$FULL"
+expect_rc "a StatusContext has no conclusion, so PENDING still refuses" nonzero
+out_has "pending 1" "it is counted as pending"
+
+# ---------------------------------------------------------------------------
+case_start "no conclusion and a QUEUED status is still pending"
+write_rollup "$WORK/ctx-success-queued.json" "$FULL" "$(repeat_spec ctx:SUCCESS 11)" run:QUEUED:
+run_pr_ready "$WORK/ctx-success-queued.json" 308 --sha "$FULL"
+expect_rc "an empty conclusion is pending, not a pass" nonzero
+out_has "pending 1" "the queued run is counted as pending"
+
+# ---------------------------------------------------------------------------
+case_start "a re-run whose newest attempt concludes SUCCESS behind a lagging status"
+write_rollup "$WORK/rerun-stale.json" "$FULL" "$(repeat_spec run:COMPLETED:SUCCESS 11)" \
+	"run:COMPLETED:SUCCESS:mission stated:2026-12-08T10:00:00Z" "run:IN_PROGRESS:SUCCESS:mission stated:2026-12-08T10:05:00Z"
+run_pr_ready "$WORK/rerun-stale.json" 308 --sha "$FULL"
+expect_rc "the newest run's conclusion is the verdict" 0
+out_has "checks 12, pending 0, fail 0" "the superseded run is not counted and nothing is pending"
+out_has_once "superseded: judging the newest run of mission stated" "the choice is printed once, not per poll"
+
+# ---------------------------------------------------------------------------
 case_start "timed_out, action_required and stale are failures too"
 for conclusion in TIMED_OUT ACTION_REQUIRED STALE STARTUP_FAILURE ERROR; do
 	write_rollup "$WORK/$conclusion.json" "$FULL" "$(repeat_spec run:COMPLETED:SUCCESS 11)" "run:COMPLETED:$conclusion"
