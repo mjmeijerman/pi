@@ -124,7 +124,7 @@ if [ "$(wc -l <"$LOG")" -eq 1 ]; then pass 'nothing was written'; else fail 'a b
 
 new_case 'three thousand characters'
 ERR="$WORK/err-long"
-LONG=$(printf 'word %.0s' $(seq 1 700))
+LONG=$(printf 'word %.0s' {1..700})
 if [ "${#LONG}" -le 2000 ]; then fail "the fixture is only ${#LONG} characters" "the case cannot test the cut"; fi
 OUT=$("$REPO/bin/suggest" "$LONG" 2>"$ERR")
 RC=$?
