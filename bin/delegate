@@ -2541,6 +2541,40 @@ Push it, or move it onto a branch, then spawn again:  git -C $cwd log --oneline 
 	say "main: fast-forwarded $branch in $cwd by $behind commit(s) to origin/$branch" >&2
 }
 
+# ensure_settings_packages <cwd> — a worker session is only as good as the settings file it starts
+# with, and that file is live, untracked state (see `check_settings_live`: pi writes it). Found emptied
+# to {"lastChangelogVersion": "1.8.0"} — no `packages`, so no pi-observational-memory, no `/om`
+# command — while three workers were spawned the same evening: each spent its whole turn on the
+# literal text "/om on" arriving after its task (19, 32 and 9 tool calls, zero commits). The gate is
+# two small JSON reads, and it runs before a tab exists. A cwd with no agent/settings.default.json is
+# a project space: it has no such file, so it has no such rule, and it is unaffected.
+ensure_settings_packages() {
+	local cwd=$1 def="$1/agent/settings.default.json" live="$1/agent/settings.json" answer n want missing
+	[ -f "$def" ] || return 0
+	command -v node >/dev/null 2>&1 || return 0
+	answer=$(node -e '
+		const fs = require("fs");
+		const load = (file) => {
+			try { return { value: JSON.parse(fs.readFileSync(file, "utf8")) }; } catch (error) { return { code: error.code || "invalid" }; }
+		};
+		const def = load(process.argv[1]);
+		const live = load(process.argv[2]);
+		if (def.code) { console.log(`default\t${def.code}`); process.exit(0); }
+		const want = Array.isArray(def.value && def.value.packages) ? def.value.packages : [];
+		const have = live.code ? [] : (Array.isArray(live.value.packages) ? live.value.packages : []);
+		const gone = want.filter((one) => !have.includes(one));
+		console.log(gone.length ? `missing\t${gone.length}\t${want.length}\t${gone.join(" ")}` : `ok\t${want.length}`);
+	' "$def" "$live" 2>/dev/null)
+	case ${answer:-} in
+	ok* | "" | default*) return 0 ;;
+	esac
+	IFS=$'\t' read -r _ n want missing <<<"$answer"
+	if [ "${n:-0}" = "${want:-0}" ]; then
+		die "refusing to spawn: agent/settings.json declares none of the $want packages agent/settings.default.json does, so a worker session starts without its extensions — fix: cp agent/settings.default.json agent/settings.json"
+	fi
+	die "refusing to spawn: agent/settings.json lacks $n of the $want packages agent/settings.default.json declares ($missing), so a worker session starts without them — fix: cp agent/settings.default.json agent/settings.json"
+}
+
 # acceptance_source_spec <task> <cwd> — the spec file an acceptance-test worker reads.
 #
 # The task is the path itself, or text that names one ("specs/login.md, the magic-link flow"),
@@ -3043,6 +3077,10 @@ Forcing a second worker in the same area needs --override-jev --reason '<why the
 			base_branch=$(git -C "$cwd" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
 		fi
 	fi
+	# Cheap, and it is about this cwd rather than about git: a harness checkout whose live settings
+	# lost its packages starts a worker with no extensions at all. Before the tab is opened, so a
+	# refusal costs nothing and reads in one line.
+	ensure_settings_packages "$cwd"
 
 	mkdir -p "$SPECS" "$REPORTS" "$STATE"
 	# --patch: the change already exists. It is copied into the space beside the spec, so the bytes
