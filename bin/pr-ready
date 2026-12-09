@@ -97,6 +97,17 @@ EOF
 # "not a verdict yet" is one clause, because the bug that made this file necessary was a check that
 # could only see the word `pending`. `has("status")` is what keeps a StatusContext — which has a
 # `state` and no conclusion at all — from reading as "conclusion is empty, so pending".
+#
+# A conclusion outranks a status. GitHub can serve a CheckRun that finished — `completedAt` set,
+# `conclusion: SUCCESS` — with `status: IN_PROGRESS` still on it: PR #308's `mission stated` job ran
+# five seconds and read as pending five hours later, so `bin/pr-ready` refused `not ready: 1 check(s)
+# pending` on a pull request `gh pr view --json mergeable` already called MERGEABLE (same for #307).
+# So `pending` needs an empty conclusion *and* a not-yet-verdict: a check that says how it ended is
+# judged by that, never counted pending. Both directions matter, and the other one is the dangerous
+# one: before this, `conclusion: FAILURE` with `status: IN_PROGRESS` read as pending too, so a real
+# failure could wait forever behind a status that never updated. Now it is a FAIL and named in the
+# refusal line. A check with no conclusion at all and no verdict status is still pending, so
+# `pending 0` on a rollup that is genuinely still running stays impossible to fake.
 JQ_FILTER='def checks_raw: (.statusCheckRollup // []);
 # A check is PASSED only when it says so: SUCCESS, SKIPPED or NEUTRAL. Every other completed
 # conclusion — FAILURE, CANCELLED, TIMED_OUT, ACTION_REQUIRED, STALE, STARTUP_FAILURE, and an
@@ -105,11 +116,12 @@ JQ_FILTER='def checks_raw: (.statusCheckRollup // []);
 # `install (macos-latest)` was cancelled after 15m1s.
 def verdict: if (.conclusion // null) != null then .conclusion elif (.state // null) != null then .state else "" end;
 def passed: (verdict | ascii_upcase | test("^(SUCCESS|SKIPPED|NEUTRAL)$"));
-def pending: ((.status // "") | test("^(PENDING|IN_PROGRESS|QUEUED|WAITING|REQUESTED)$"))
-  or ((.state // "") | test("^(PENDING|EXPECTED|IN_PROGRESS|QUEUED)$"))
-  or (has("status") and ((.status // "") != "COMPLETED"))
-  or (has("status") and ((.conclusion // "") == ""))
-  or ((has("status") | not) and ((.state // "") == ""));
+def pending: ((.conclusion // "") == "")
+  and ( ((.status // "") | test("^(PENDING|IN_PROGRESS|QUEUED|WAITING|REQUESTED)$"))
+        or ((.state // "") | test("^(PENDING|EXPECTED|IN_PROGRESS|QUEUED)$"))
+        or (has("status") and ((.status // "") != "COMPLETED"))
+        or (has("status") and ((.conclusion // "") == ""))
+        or ((has("status") | not) and ((.state // "") == "")) );
 def failed: (pending | not) and (passed | not);
 def fname: (.name // .context // "unnamed");
 # Two runs of one name on the head commit is a re-run, not two checks: judge the newest and keep the
