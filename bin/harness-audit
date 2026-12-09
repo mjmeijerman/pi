@@ -1,0 +1,543 @@
+#!/usr/bin/env node
+/**
+ * harness-audit — how much structure the rule files carry, and which of it is dead weight.
+ *
+ *   bin/harness-audit [--root DIR] [--only KIND]... [--json] [--help]
+ *
+ * Why it exists: the instruction files this harness runs on have never been read as a body of
+ * rules. `AGENTS.md` was 8962 B against an 8192 B budget on main, and nothing noticed, because the
+ * budget is only checked by `bin/preflight` on a diff, and the number was raised by hand once.
+ * Radar blip 30 (Harness quality evaluation, Assess) is the measured problem: no rule in this repo
+ * is ever retired for being unmeasured. This prints the measurement instead of the opinion.
+ *
+ * It is an audit, never a gate: exit 0 whatever it finds, exit 2 only for a usage error. Five
+ * checks, all of them readable by a person with the file open beside them:
+ *
+ *   boosters      `MUST`, `NEVER`, `CRITICAL`, `always`, `never`, `no exception` — a rule that
+ *                 shouts is a rule that failed to be checkable
+ *   steps         a numbered list of three or more items, or a sentence saying `in that order` —
+ *                 a procedure in a rules file that no command runs
+ *   uncheckable   a line that states an obligation and names no command, path or file, so nobody
+ *                 can run anything to see whether it was kept
+ *   duplicated    the same normalised claim in two files, with a verb that is not be/have
+ *   budget        each file's bytes against its budget (`AGENTS_MD_LIMIT`, then 3840, then none)
+ *
+ * Inputs, each skipped silently when absent: `AGENTS.md`, `agent/AGENTS.md`, `agent/space-rules.md`,
+ * `README.md`, and every `state/spaces/<slug>/space-rules.md`. Read-only over the rule files:
+ * writes only `state/audit/last.json` and its dated report. No network, no model call.
+ *
+ * `--root` points it at another tree (the fixture trees in `scripts/tests/test-harness-audit.sh`
+ * are smaller than this checkout); the default is the checkout this script lives in.
+ *
+ * Output, one summary line and the two paths it wrote:
+ *
+ *   harness-audit: 14 findings in 5 files — 6 boosters, 4 uncheckable, 2 duplicated, 2 over budget
+ *   harness-audit: report state/spaces/harness/reports/audit-2026-12-09.md, state state/audit/last.json
+ */
+'use strict'
+
+const fs = require('node:fs')
+const path = require('node:path')
+
+const FIXED_INPUTS = ['AGENTS.md', 'agent/AGENTS.md', 'agent/space-rules.md', 'README.md']
+
+/** `agent/AGENTS.md` has its own budget; every other file is information, not a finding. */
+const AGENT_MD_LIMIT = 3840
+/** Default for `AGENTS.md`; `AGENTS_MD_LIMIT` overrides it, the same variable preflight reads. */
+const AGENTS_MD_DEFAULT_LIMIT = 8192
+
+const KINDS = ['boosters', 'steps', 'uncheckable', 'duplicated', 'budget']
+const KIND_LABEL = {
+  boosters: ['booster', 'boosters'],
+  steps: ['prescribed step', 'prescribed steps'],
+  uncheckable: ['uncheckable', 'uncheckable'],
+  duplicated: ['duplicated', 'duplicated'],
+  budget: ['over budget', 'over budget'],
+}
+
+/** `3 boosters`, `1 booster` — a count and its own word, never "1 boosters". */
+function label(kind, n) {
+  return KIND_LABEL[kind][n === 1 ? 0 : 1]
+}
+
+const HELP = `harness-audit — audit the rule files this harness runs on.
+
+  bin/harness-audit [--root DIR] [--only KIND]... [--json] [--help]
+
+  --root DIR    audit that tree instead of this checkout
+  --only KIND   run one check: boosters, steps, uncheckable, duplicated, budget (repeatable)
+  --json        print the findings as one JSON object
+  --help        this line
+
+Exit 0 whatever it finds (an audit, not a gate); exit 2 on a usage error.
+It writes state/audit/last.json and state/.../reports/audit-<date>.md under the root.`
+
+/** The tokens that make a line different from a topic: a rule that shouts. */
+const BOOSTER_RE = /\b(MUST|NEVER|CRITICAL|always|never)\b|\bno exception\b/gi
+
+/**
+ * A rule that states an obligation. `always` is deliberately absent: in a document it is almost
+ * always a description (`always-on extensions`, `never posts`), and an obligation that cannot be
+ * told from a description is not one this check can judge.
+ */
+const OBLIGATION_RE = /\b(must|must not|never|no exception|shall|should|do not|don't|required)\b/i
+
+/** A numbered item, as markdown writes it: `1.`, `2)` and their indented forms. */
+const ITEM_RE = /^\s{0,4}\d+[.)]\s+\S/
+
+/** Anything a reader could run or open to see whether a rule was kept. */
+const CHECKABLE_RES = [
+  /\b[\w@.-]+\/[\w@./-]+/, // bin/preflight, scripts/tests, agent/AGENTS.md — a path
+  /\bmake\s+\S/, // make scripts-test
+  /\bgit\s+\w+/, // git pull --ff-only
+  /\bgh\s+\w+/, // gh pr view
+  /\bnode\s+\S/, // node --test
+  /\bbash\s+\S/, // bash scripts/tests/…
+  /:\d+\b/, // path:line
+  /\b[\w@.-]+\.(md|sh|ts|mjs|cjs|js|json|py|toml|tsv|txt|lock|yml|yaml)\b/, // a file
+]
+
+/** Verbs that make two identical sentences an obligation rather than a topic. be/have excluded. */
+const VERBS = new Set(
+  ('add answer ask audit block call check clean close commit compare copy count delete delete' +
+    ' decide drop end ensure fail fetch find fix follow get give go keep land leave let list' +
+    ' look make merge move name open pass point post print publish pull push put read record' +
+    ' refuse remove rename report require resolve restart return run say send set show spawn' +
+    ' split start stay stop switch tell trim try turn use wait wipe work write')
+    .split(/\s+/)
+    .filter(Boolean),
+)
+
+function plural(n, one, many) {
+  return `${n} ${n === 1 ? one : many || `${one}s`}`
+}
+
+function toRelPosix(root, abs) {
+  return path.relative(root, abs).split(path.sep).join('/')
+}
+
+function exists(abs) {
+  try {
+    return fs.statSync(abs).isFile()
+  } catch {
+    return false
+  }
+}
+
+/** The inputs, in the order the spec names them; absent ones are skipped silently. */
+function inputs(root) {
+  const files = []
+  for (const rel of FIXED_INPUTS) {
+    if (exists(path.join(root, rel))) files.push(rel)
+  }
+  const spaces = path.join(root, 'state', 'spaces')
+  let entries = []
+  try {
+    entries = fs.readdirSync(spaces, { withFileTypes: true })
+  } catch {
+    entries = []
+  }
+  for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+    if (!entry.isDirectory()) continue
+    const rel = `state/spaces/${entry.name}/space-rules.md`
+    if (exists(path.join(root, rel))) files.push(rel)
+  }
+  return files
+}
+
+function lines(abs) {
+  return fs.readFileSync(abs, 'utf8').split(/\r?\n/)
+}
+
+/**
+ * The file as *rules*, not as lines. Every rule file here is written to a width, so half of
+ * `AGENTS.md`'s obligations continue on the next line — counting raw lines reports half a rule with
+ * the wrong line number, and reports the second half as a second rule. A block is a bullet or
+ * paragraph with its wrapped continuation, starting at its own `path:line`; a fence, a blank line,
+ * a heading and a table row end it, because none of those are rules.
+ */
+function blocks(rows) {
+  const out = []
+  let current = null
+  let fence = false
+  rows.forEach((raw, index) => {
+    const line = raw.trim()
+    if (/^```/.test(line)) {
+      fence = !fence
+      current = null
+      return
+    }
+    if (fence) return
+    if (!line || /^#/.test(line) || /^\|/.test(line)) {
+      current = null
+      return
+    }
+    if (ITEM_RE.test(raw) || /^\s{0,4}[-*+]\s+/.test(raw)) {
+      current = { line: index + 1, text: line }
+      out.push(current)
+      return
+    }
+    if (current) {
+      current.text = `${current.text} ${line}`
+      return
+    }
+    current = { line: index + 1, text: line }
+    out.push(current)
+  })
+  return out
+}
+
+const BLOCKS = new Map()
+
+function rulesOf(root, rel) {
+  const key = `${root}\u0000${rel}`
+  const cached = BLOCKS.get(key)
+  if (cached) return cached
+  const rows = blocks(lines(path.join(root, rel)))
+  BLOCKS.set(key, rows)
+  return rows
+}
+
+/** check: boosters — one finding per rule that shouts, with every match in it counted. */
+function checkBoosters(root, files) {
+  const findings = []
+  for (const rel of files) {
+    for (const rule of rulesOf(root, rel)) {
+      const matches = rule.text.match(BOOSTER_RE) || []
+      if (!matches.length) continue
+      findings.push({
+        kind: 'boosters',
+        file: rel,
+        line: rule.line,
+        matches: matches.length,
+        match: matches.map((word) => word.toLowerCase()).join(', '),
+        text: rule.text.slice(0, 160),
+      })
+    }
+  }
+  return findings
+}
+
+/** check: steps — a numbered list of three or more items, or a rule saying `in that order`. */
+function checkSteps(root, files) {
+  const findings = []
+  for (const rel of files) {
+    const rules = rulesOf(root, rel)
+    for (let index = 0; index < rules.length; index++) {
+      if (!ITEM_RE.test(rules[index].text)) continue
+      let count = 0
+      while (index + count < rules.length && ITEM_RE.test(rules[index + count].text)) count++
+      if (count >= 3) {
+        findings.push({ kind: 'steps', file: rel, line: rules[index].line, items: count, text: rules[index].text.slice(0, 160) })
+      }
+      index += count - 1
+    }
+    for (const rule of rules) {
+      if (/\bin that order\b/i.test(rule.text)) {
+        findings.push({ kind: 'steps', file: rel, line: rule.line, items: 0, text: rule.text.slice(0, 160) })
+      }
+    }
+  }
+  return findings
+}
+
+function isCheckable(text) {
+  return CHECKABLE_RES.some((re) => re.test(text))
+}
+
+/**
+ * check: uncheckable — an obligation with nothing to run. A heading, a blank line and a table row
+ * are not rules; a line naming a path, a command or a `path:line` is checkable by construction.
+ */
+function checkUncheckable(root, files) {
+  const findings = []
+  // One rule, one finding. Fourteen spaces that ship the same templated sentence do not state
+  // fourteen separate problems, and listing them fourteen times buries the four that are unique.
+  const byClaim = new Map()
+  for (const rel of files) {
+    for (const rule of rulesOf(root, rel)) {
+      if (!OBLIGATION_RE.test(rule.text)) continue
+      if (isCheckable(rule.text)) continue
+      const key = normalise(rule.text)
+      const row = byClaim.get(key)
+      if (row) {
+        row.others += 1
+        continue
+      }
+      const finding = { kind: 'uncheckable', file: rel, line: rule.line, others: 0, text: rule.text.slice(0, 200) }
+      byClaim.set(key, finding)
+      findings.push(finding)
+    }
+  }
+  return findings
+}
+
+/**
+ * The sentence with paths, punctuation and whitespace collapsed, so two files that say the same
+ * thing in different wrappers are comparable. `must run bin/preflight` and `must run
+ * `bin/preflight`` normalise to the same text; two sentences that merely share a topic do not.
+ */
+function normalise(text) {
+  return text
+    .toLowerCase()
+    .replace(/`[^`]*`/g, (token) => (/\w+\/[\w/.-]*/.test(token) ? ' <path> ' : ` ${token.replace(/`/g, '')} `))
+    .replace(/\b[\w@.-]+\/[\w@./-]+/g, ' <path> ')
+    .replace(/\b[\w@.-]+\.(md|sh|ts|mjs|cjs|js|json|py|toml|tsv|txt|lock|yml|yaml)\b/g, ' <path> ')
+    .replace(/:\d+\b/g, ' <line> ')
+    .replace(/[^a-z0-9 _<>-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '')
+    .trim()
+}
+
+/** The verbs a line agrees on. Empty means the line only says what something is. */
+function verbsOf(normalised) {
+  return normalised.split(' ').filter((token) => VERBS.has(token))
+}
+
+/**
+ * check: duplicated — the same normalised claim in two different files. Same topic is not enough:
+ * the sentences must be identical once normalised, state an obligation, and agree on a verb that
+ * is not be/have (`is`/`has` sentences say what a thing is, twice, which is how a file grows).
+ */
+function checkDuplicated(root, files) {
+  const byText = new Map()
+  for (const rel of files) {
+    for (const rule of rulesOf(root, rel)) {
+      if (rule.text.length < 12) continue
+      if (!OBLIGATION_RE.test(rule.text)) continue
+      const key = normalise(rule.text)
+      if (!key || !verbsOf(key).length) continue
+      const rows = byText.get(key) || []
+      rows.push({ file: rel, line: rule.line, text: rule.text.slice(0, 200) })
+      byText.set(key, rows)
+    }
+  }
+  const findings = []
+  for (const [key, rows] of byText) {
+    // One claim, one finding: fourteen spaces that ship the same sentence is one duplicated rule,
+    // not the ninety-one pairs the arithmetic would print. The first file names itself, the second
+    // names the other path:line, and the rest are counted.
+    const perFile = []
+    const seenFiles = new Set()
+    for (const row of rows) {
+      if (seenFiles.has(row.file)) continue
+      seenFiles.add(row.file)
+      perFile.push(row)
+    }
+    if (perFile.length < 2) continue
+    findings.push({
+      kind: 'duplicated',
+      file: perFile[0].file,
+      line: perFile[0].line,
+      other: `${perFile[1].file}:${perFile[1].line}`,
+      others: perFile.length - 1,
+      text: perFile[0].text,
+      normalised: key,
+    })
+  }
+  return findings
+}
+
+/** check: budget — bytes against the file's own budget; the unbudgeted files are information. */
+function checkBudget(root, files) {
+  const findings = []
+  const information = []
+  const envLimit = Number.parseInt(process.env.AGENTS_MD_LIMIT || '', 10)
+  for (const rel of files) {
+    const bytes = fs.statSync(path.join(root, rel)).size
+    let limit = 0
+    if (rel === 'AGENTS.md') limit = Number.isFinite(envLimit) && envLimit > 0 ? envLimit : AGENTS_MD_DEFAULT_LIMIT
+    else if (rel === 'agent/AGENTS.md') limit = AGENT_MD_LIMIT
+    if (limit === 0) {
+      information.push({ file: rel, bytes, limit: 0, over: false })
+      continue
+    }
+    const over = bytes > limit
+    const row = { kind: 'budget', file: rel, line: 0, bytes, limit, over, text: `${bytes} B / ${limit} B` }
+    if (over) findings.push(row)
+    else information.push(row)
+  }
+  findings.information = information
+  return findings
+}
+
+const CHECKS = {
+  boosters: checkBoosters,
+  steps: checkSteps,
+  uncheckable: checkUncheckable,
+  duplicated: checkDuplicated,
+  budget: checkBudget,
+}
+
+/** The space whose project is this root, so the report lands in that space's `reports/`. */
+function spaceDir(root) {
+  const spaces = path.join(root, 'state', 'spaces')
+  let entries = []
+  try {
+    entries = fs.readdirSync(spaces, { withFileTypes: true })
+  } catch {
+    return null
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const record = path.join(spaces, entry.name, 'space.json')
+    let data
+    try {
+      data = JSON.parse(fs.readFileSync(record, 'utf8'))
+    } catch {
+      continue
+    }
+    if (!data || typeof data.project !== 'string') continue
+    const project = path.resolve(data.project)
+    if (project === path.resolve(root)) return path.join(spaces, entry.name)
+  }
+  return null
+}
+
+function reportPath(root, iso) {
+  const dir = spaceDir(root) || path.join(root, 'state', 'audit')
+  return { abs: path.join(dir, 'reports', `audit-${iso.slice(0, 10)}.md`), dir }
+}
+
+function renderReport({ iso, root, files, findings, byKind, findingsByKind, ran }) {
+  const information = findingsByKind.budget.information || []
+  const out = []
+  out.push(`# harness audit — ${iso.slice(0, 10)}`, '')
+  out.push(`Root: \`${root}\``, '')
+  out.push(
+    `Findings: **${findings}** in ${plural(files, 'file')} — ` +
+      KINDS.map((kind) => `${byKind[kind]} ${label(kind, byKind[kind])}`).join(', '),
+    '',
+  )
+  out.push('This is an audit, not a gate: nothing here is a verdict on a diff. A person decides what', 'to retire.', '')
+
+  const skipped = (kind) => !ran.has(kind)
+
+  out.push(`## Boosters — ${byKind.boosters}`, '')
+  for (const rel of new Set(findingsByKind.boosters.map((row) => row.file))) {
+    const rows = findingsByKind.boosters.filter((row) => row.file === rel)
+    const count = rows.reduce((sum, row) => sum + row.matches, 0)
+    const first = rows.slice(0, 3).map((row) => `${row.file}:${row.line}`)
+    out.push(`- \`${rel}\` — ${count}: ${first.join(', ')}${rows.length > 3 ? ` (+${rows.length - 3} more)` : ''}`)
+  }
+  if (skipped('boosters')) out.push('- not run (`--only`)')
+  else if (!byKind.boosters) out.push('- none: no line shouts a rule')
+  out.push('')
+
+  out.push(`## Prescribed steps — ${byKind.steps}`, '')
+  for (const row of findingsByKind.steps) {
+    const what = row.items ? `a ${row.items}-item list` : 'says `in that order`'
+    out.push(`- \`${row.file}:${row.line}\` — ${what}: ${row.text}`)
+  }
+  if (skipped('steps')) out.push('- not run (`--only`)')
+  else if (!byKind.steps) out.push('- none: no rule contains a procedure')
+  out.push('')
+
+  out.push(`## Uncheckable — ${byKind.uncheckable}`, '')
+  out.push('An obligation with no command, path or file: nothing can be run to see whether it was kept.', '')
+  for (const row of findingsByKind.uncheckable) {
+    const more = row.others ? ` (and ${row.others} more cop${row.others === 1 ? 'y' : 'ies'})` : ''
+    out.push(`- \`${row.file}:${row.line}\`${more} — ${row.text}`)
+  }
+  if (skipped('uncheckable')) out.push('- not run (`--only`)')
+  else if (!byKind.uncheckable) out.push('- none: every obligation names something to run')
+  out.push('')
+
+  out.push(`## Duplicated — ${byKind.duplicated}`, '')
+  for (const row of findingsByKind.duplicated) {
+    out.push(`- \`${row.file}:${row.line}\` and \`${row.other}\`${row.others > 1 ? ` (and ${row.others - 1} more file${row.others - 1 === 1 ? '' : 's'})` : ''} — ${row.text}`)
+  }
+  if (skipped('duplicated')) out.push('- not run (`--only`)')
+  else if (!byKind.duplicated) out.push('- none: no claim is made twice in two files')
+  out.push('')
+
+  out.push(`## Byte budget — ${byKind.budget} over`, '')
+  for (const row of information) {
+    const verdict = row.limit === 0 ? 'unbudgeted' : row.over ? 'OVER' : 'within'
+    out.push(`- \`${row.file}\` — ${row.bytes} B${row.limit ? ` / ${row.limit} B` : ''} (${verdict})`)
+  }
+  if (skipped('budget')) out.push('- not run (`--only`)')
+  out.push('')
+  return `${out.join('\n')}\n`
+}
+
+function usage(stream, code) {
+  stream.write(`${HELP}\n`)
+  process.exit(code)
+}
+
+function main(argv) {
+  let root = null
+  let json = false
+  let only = []
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]
+    if (arg === '--help' || arg === '-h') usage(process.stdout, 0)
+    else if (arg === '--json') json = true
+    else if (arg === '--root') {
+      root = argv[++i]
+      if (!root) usage(process.stderr, 2)
+    } else if (arg === '--only') {
+      const kind = argv[++i]
+      if (!kind || !KINDS.includes(kind)) {
+        process.stderr.write(`harness-audit: unknown check ${kind ? `'${kind}'` : '(none given)'}; one of ${KINDS.join(', ')}\n`)
+        process.exit(2)
+      }
+      only.push(kind)
+    } else usage(process.stderr, 2)
+  }
+  const base = root
+    ? path.resolve(root)
+    : path.dirname(path.dirname(fs.realpathSync(__filename)))
+  if (!fs.existsSync(base)) {
+    process.stderr.write(`harness-audit: no such root: ${base}\n`)
+    process.exit(2)
+  }
+
+  const wanted = only.length ? only : KINDS.slice()
+  const scanned = inputs(base)
+  const findingsByKind = { boosters: [], steps: [], uncheckable: [], duplicated: [], budget: [] }
+  for (const kind of wanted) findingsByKind[kind] = CHECKS[kind](base, scanned)
+
+  const byKind = {}
+  for (const kind of KINDS) byKind[kind] = findingsByKind[kind].length
+  // A booster is a match, not a rule: one rule that shouts three times is three.
+  byKind.boosters = findingsByKind.boosters.reduce((sum, row) => sum + (row.matches || 0), 0)
+  const total = KINDS.reduce((sum, kind) => sum + byKind[kind], 0)
+
+  const iso = new Date().toISOString()
+  const target = reportPath(base, iso)
+  const reportRel = toRelPosix(base, target.abs)
+  const report = renderReport({
+    iso,
+    root: base,
+    files: scanned.length,
+    findings: total,
+    byKind,
+    findingsByKind,
+    ran: new Set(wanted),
+  })
+  fs.mkdirSync(path.dirname(target.abs), { recursive: true })
+  fs.writeFileSync(target.abs, report)
+
+  const stateRel = 'state/audit/last.json'
+  const stateAbs = path.join(base, stateRel)
+  const last = { ts: iso, files: scanned.length, findings: total, byKind, report: reportRel }
+  fs.mkdirSync(path.dirname(stateAbs), { recursive: true })
+  fs.writeFileSync(stateAbs, `${JSON.stringify(last, null, 2)}\n`)
+
+  if (json) {
+    process.stdout.write(`${JSON.stringify({ ...last, root: base, scanned, detail: findingsByKind }, null, 2)}\n`)
+    return
+  }
+
+  const parts = KINDS.filter((kind) => byKind[kind] > 0).map((kind) => `${byKind[kind]} ${label(kind, byKind[kind])}`)
+  process.stdout.write(
+    `harness-audit: ${plural(total, 'finding')} in ${plural(scanned.length, 'file')}` +
+      `${parts.length ? ` — ${parts.join(', ')}` : ' — nothing to report'}\n`,
+  )
+  process.stdout.write(`harness-audit: report ${reportRel}, state ${stateRel}\n`)
+}
+
+main(process.argv.slice(2))
