@@ -7,7 +7,7 @@
  */
 import "./helpers/hooks.ts";
 import assert from "node:assert/strict";
-import { rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
@@ -294,6 +294,44 @@ describe("the state root", () => {
 			assert.doesNotThrow(() => appendLog(join(blocker, "state", "reload.log"), { ts: 1 }));
 		} finally {
 			rmSync(blocker, { force: true });
+		}
+	});
+});
+
+describe("the default log writer", () => {
+	test("no injected log: every merged build appends one JSON line to reload.log", async () => {
+		// The writer the extension ships, with nobody's `log` in front of it: a no-op default would
+		// leave the file missing and nobody able to answer "did it reload?"
+		const home = mkdtempSync(join(tmpdir(), `reload-on-merge-log-${process.pid}-`));
+		const env = { PI_HOME: home } as any;
+		const logPath = reloadLogPath(env);
+		const { exec } = fakeGit({
+			heads: ["aaaa111", "bbbb222", "cccc333"],
+			diffs: {
+				"aaaa111..bbbb222": "agent/extensions/x.ts\n",
+				"bbbb222..cccc333": "agent/extensions/y.ts\n",
+			},
+		});
+		const fake = createFakePi();
+		reloadOnMerge(fake.pi, { root: ROOT, exec, env, reload: null });
+		const { ctx } = createFakeCtx();
+		try {
+			assert.equal(existsSync(logPath), false, "nothing written before a build settles");
+			await fake.emit("agent_settled", { aborted: false }, ctx);
+			await fake.emit("agent_settled", { aborted: false }, ctx);
+			const lines = readFileSync(logPath, "utf8").trimEnd().split("\n");
+			assert.equal(lines.length, 2, "one line per build, not one for the process");
+			const records = lines.map((line) => JSON.parse(line));
+			assert.equal(typeof records[0].ts, "number");
+			assert.deepEqual(
+				records.map(({ ts: _ts, ...rest }) => rest),
+				[
+					{ old: "aaaa111", next: "bbbb222", files: ["agent/extensions/x.ts"] },
+					{ old: "bbbb222", next: "cccc333", files: ["agent/extensions/y.ts"] },
+				],
+			);
+		} finally {
+			rmSync(home, { recursive: true, force: true });
 		}
 	});
 });
