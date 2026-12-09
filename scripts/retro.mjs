@@ -54,6 +54,22 @@ const { aggregate, renderReport } = await import(
   new URL("../agent/extensions/feedback-flywheel.ts", import.meta.url).href
 );
 
+// The learner queue is swept by the same weekly timer, from the extension that owns
+// the queue: `learn gc` archives the evidence files whose outcome row is older than a
+// fortnight, keeps the ones still open or still recent, and never deletes a row. It is
+// here and not in a second timer because this is the only sweep a fresh install gets,
+// and a gc nobody schedules is the same as no gc.
+const { learnGc } = await import(
+  new URL("../agent/extensions/self-learn.ts", import.meta.url).href
+).catch(() => ({ learnGc: null }));
+let queueLine = "skipped: the learner extension could not be loaded";
+try {
+  if (learnGc) queueLine = (await learnGc({ now: now.getTime() })).line;
+} catch (error) {
+  // A queue that cannot be swept is never a reason to lose the retro record.
+  queueLine = `skipped: ${error instanceof Error ? error.message : String(error)}`;
+}
+
 function readEntries() {
   let raw;
   try {
@@ -115,9 +131,14 @@ const lines = [
   `entries_new=${entriesNew}`,
   `digest=${digest}`,
   `note=${note}`,
+  // The queue half of the same weekly sweep: `agent/proposals/queue/` holds the
+  // evidence file a learner read and, after the run, a finished log that nothing
+  // pruned (97 files on 2026-12-08). Archive, never delete.
+  `queue=${queueLine}`,
 ];
 fs.writeFileSync(recordPath, `${lines.join("\n")}\n`);
 console.log(
   `retro: ${note} → ${path.relative(process.cwd(), recordPath)}`,
 );
 if (digest !== "none") console.log(`retro: digest ${path.relative(process.cwd(), digest)}`);
+console.log(`retro: proposal queue — ${queueLine}`);

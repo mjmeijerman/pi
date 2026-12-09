@@ -275,6 +275,10 @@ export interface DiedLearner {
 	 * stderr), clipped and redacted. Null for a learner that ran.
 	 */
 	detail: string | null;
+	/** The exit status its `died` row recorded, when the row has one. */
+	exitCode?: number | null;
+	/** The signal that stopped it, when it was killed rather than exiting. */
+	signal?: string | null;
 }
 
 /** One line where the person named a repetition, with the phrase that matched. */
@@ -394,6 +398,13 @@ export interface Signal {
 	key: string;
 	count: number;
 	sample: string;
+	/**
+	 * The part of the repetition that only the raw rows carry, appended to the
+	 * one-line reason: for died learners, `exits 1,1,137`. A 137 (killed) stops
+	 * reading like a 1 (refused), which is the whole difference between "the
+	 * machine ran out of memory" and "the learner declined to start".
+	 */
+	detail?: string;
 }
 
 /**
@@ -412,11 +423,19 @@ export function firedSignals(input: Evidence): Signal[] {
 	const out: Signal[] = [];
 	const died = input.diedLearners ?? [];
 	if (died.length >= MIN_REPEATS) {
+		// The reason is what a person reads before deciding whether to spend a
+		// learner: a list of slugs says *that* they died, never *why*. Codes are
+		// named once they differ, so `1,1,1` stays quiet and `1,1,137` does not.
+		const exits = died.map((learner) =>
+			typeof learner.exitCode === "number" ? String(learner.exitCode) : learner.signal ? String(learner.signal) : "",
+		).filter((code) => code !== "");
+		const differing = new Set(exits).size > 1;
 		out.push({
 			kind: "died-learner",
 			key: died.map((learner) => learner.slug).join(", "),
 			count: died.length,
 			sample: died[0]?.queue ?? "",
+			...(differing ? { detail: `exits ${exits.join(",")}` } : {}),
 		});
 	}
 	for (const ci of input.ciFailures ?? []) {
@@ -445,7 +464,7 @@ export function describeSignal(signal: Signal): string {
 		case "worker-failure":
 			return `${signal.count}× workers recorded "${signal.key}"`;
 		case "died-learner":
-			return `${signal.count} learners died without a proposal (${signal.key})`;
+			return `${signal.count} learners died without a proposal (${signal.key})${signal.detail ? `; ${signal.detail}` : ""}`;
 	}
 }
 
@@ -615,7 +634,32 @@ const SLUG_SHAPE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
  * learner that finished, and its tab would be closed as a success.
  */
 export function exitStatusOf(value: unknown): number | null {
-	return typeof value === "number" ? value : null;
+	if (typeof value === "number") return value;
+	// A launcher killed by a signal exits with `code: null` and a name, and the
+	// launcher reports both; a status is still a status. A missing report and a
+	// report without a numeric code are the same answer, so the two branches are
+	// the only ones: a guard that reads a `code` off a string cannot change it.
+	if (value === null || value === undefined) return null;
+	const code = (value as { code?: unknown }).code;
+	if (typeof code === "number") return code;
+	return null;
+}
+
+/**
+ * Why a launcher stopped, in the two spellings `runs.jsonl` keeps apart.
+ *
+ * `exitCode` when it exited itself, `signal` when something killed it. The pair
+ * is what makes a death readable: 137 and SIGKILL both say "the kernel took it",
+ * and neither is the 1 of a learner that refused to start.
+ */
+export function exitReasonOf(value: unknown): { exitCode?: number; signal?: string } {
+	if (typeof value === "number") return { exitCode: value };
+	if (value === null || value === undefined) return {};
+	const object = value as { code?: unknown; signal?: unknown };
+	if (typeof object.code === "number") return { exitCode: object.code };
+	const signal = typeof object.signal === "string" ? object.signal.trim() : "";
+	if (signal) return { signal };
+	return {};
 }
 
 export function parsePublishRequest(raw: string): PublishParse {
@@ -842,6 +886,130 @@ export async function publishQueue(dir: string = QUEUE_DIR): Promise<string[]> {
 		.filter((entry) => entry.isFile() && entry.name.endsWith(PUBLISH_SUFFIX))
 		.map((entry) => join(dir, entry.name))
 		.sort();
+}
+
+/** Subdirectory the evidence files are moved to, never deleted. */
+export const QUEUE_ARCHIVE = "archive";
+/** How long a finished run's evidence file stays in the live queue. */
+export const GC_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+/** The `/learn` verb that sweeps the queue, spelled once. */
+export const GC_VERB = "gc";
+/** The flag that makes that sweep a listing. */
+export const GC_DRY_RUN = "--dry-run";
+
+export interface GcDeps {
+	/** The queue directory; `PI_PROPOSAL_DIR`'s `queue/` by default. */
+	dir?: string;
+	/** The run log the answers are read from. */
+	log?: string;
+	now?: number;
+	/** List what would move and move nothing. */
+	dryRun?: boolean;
+	ageMs?: number;
+}
+
+export interface GcResult {
+	/** The evidence files that moved (or, on a dry run, would have). */
+	archived: string[];
+	/** The ones left where they are, with the reason they are still there. */
+	kept: string[];
+	/** One line for a person: `archived 3, kept 94`. */
+	line: string;
+}
+
+/**
+ * Move answered, fortnight-old evidence files out of the live queue. Never delete.
+ *
+ * `agent/proposals/queue/` is both the inbox a learner reads and, after the run,
+ * a log nobody prunes: 97 evidence files on 2026-12-08, newest 2026-12-06, so
+ * every listing of the queue was 95 lines of history around the two that
+ * mattered. The drain publishes proposals and leaves the evidence; this
+ * is the sweep that puts the finished ones in `archive/`, where a person can
+ * still read them and nothing has to scroll past them.
+ *
+ * Three rules keep it safe. A file with no `outcome` row is not answered — a
+ * learner that is still running has no row yet, and moving its evidence out from
+ * under it is the one mistake that costs a run. A file whose publish request is
+ * still in the queue is not finished either, however old its row: the proposal
+ * exists and nobody has published it. And a file younger than `ageMs` stays,
+ * because it is still the thing a person would open first.
+ *
+ * `runs.jsonl` is append-only: this reads rows and writes none.
+ */
+export async function learnGc(deps: GcDeps = {}): Promise<GcResult> {
+	const dir = deps.dir ?? QUEUE_DIR;
+	const log = deps.log ?? LOG;
+	const now = deps.now ?? Date.now();
+	const ageMs = deps.ageMs ?? GC_AGE_MS;
+	const dryRun = deps.dryRun === true;
+
+	let entries;
+	try {
+		entries = await readdir(dir, { withFileTypes: true });
+	} catch {
+		// No queue directory at all is an empty queue, not an error: `make retro`
+		// runs on machines where no learner has ever started.
+		return { archived: [], kept: [], line: "archived 0, kept 0" };
+	}
+	const evidence: string[] = [];
+	for (const entry of entries) {
+		if (!entry.isFile()) continue;
+		if (!entry.name.endsWith(".md")) continue;
+		evidence.push(entry.name);
+	}
+	evidence.sort();
+
+	// One `outcome` row per queue file, newest wins: a re-run of the same stamp is
+	// the answer, not the earlier attempt.
+	const answered = new Map<string, { at: number; slug: string }>();
+	// A log nobody can read is a log with no answers, not a crash in `make retro`.
+	for (const row of parseRuns(await readFile(log, "utf8").catch(() => String()))) {
+		if (!row) continue;
+		const entry = row as { kind?: unknown; queue?: unknown; slug?: unknown; ts?: unknown };
+		if (entry.kind !== "outcome") continue;
+		const queue = typeof entry.queue === "string" ? entry.queue : "";
+		if (!queue) continue;
+		const at = Date.parse(entry.ts as string);
+		if (!Number.isFinite(at)) continue;
+		answered.set(basename(queue), { at, slug: entry.slug as string });
+	}
+
+	// A publish request still in the queue — claimed or not — is an open hand-off.
+	const open = new Set<string>();
+	for (const entry of entries) {
+		if (!entry.isFile()) continue;
+		if (entry.name.endsWith(PUBLISH_SUFFIX)) open.add(entry.name.slice(0, -PUBLISH_SUFFIX.length));
+		else if (entry.name.endsWith(`${PUBLISH_SUFFIX}.claimed`)) open.add(entry.name.slice(0, -(PUBLISH_SUFFIX.length + ".claimed".length)));
+	}
+
+	const archived: string[] = [];
+	const kept: string[] = [];
+	for (const name of evidence) {
+		const answer = answered.get(name);
+		if (!answer) {
+			kept.push(name);
+			continue;
+		}
+		if (now - answer.at < ageMs) {
+			kept.push(name);
+			continue;
+		}
+		if (answer.slug && open.has(answer.slug)) {
+			kept.push(name);
+			continue;
+		}
+		archived.push(name);
+	}
+
+	if (!dryRun) {
+		// `mkdir` per file, not once up front: an empty `archived` writes nothing, so
+		// a dry run and a queue with nothing to move never leave an empty folder.
+		for (const name of archived) {
+			await mkdir(join(dir, QUEUE_ARCHIVE), { recursive: true });
+			await rename(join(dir, name), join(dir, QUEUE_ARCHIVE, name)).catch(() => undefined);
+		}
+	}
+	return { archived, kept, line: `archived ${archived.length}, kept ${kept.length}` };
 }
 
 /**
@@ -1606,6 +1774,8 @@ export function diedLearnersFrom(
 			ts?: string;
 			elapsedMs?: number;
 			stderr?: string;
+			exitCode?: number;
+			signal?: string;
 		};
 		if (entry.kind !== "died" && entry.kind !== "spawned" && entry.kind !== "spawn-failed") continue;
 		if (!entry.slug || seen.has(entry.slug)) continue;
@@ -1640,6 +1810,11 @@ export function diedLearnersFrom(
 			at,
 			elapsedMs: typeof entry.elapsedMs === "number" ? entry.elapsedMs : null,
 			detail: neverStarted && entry.stderr ? clipDetail(entry.stderr) || null : null,
+			// Only a `died` row can carry these: a `spawn-failed` row's `status` is the
+			// launcher's own exit, and reading it as the learner's would say a learner
+			// died with code 1 when no learner ever started.
+			...(!neverStarted && typeof entry.exitCode === "number" ? { exitCode: entry.exitCode } : {}),
+			...(!neverStarted && typeof entry.signal === "string" && entry.signal ? { signal: entry.signal } : {}),
 		});
 	}
 	return out;
@@ -2662,7 +2837,7 @@ export interface LaunchResult {
 	 * "the learner died" from "the learner is still working" — a confirmed launch
 	 * that never writes its proposal used to leave no trace at all.
 	 */
-	exited?: Promise<number | null>;
+	exited?: Promise<number | { code: number | null; signal: string | null } | null>;
 }
 
 /** agent-pane.sh waits up to 40 s for pi's banner before it sends the spec. */
@@ -2777,8 +2952,10 @@ export function verifyLaunch(
 			finish({ ok: false, status: null, detail: clipDetail(String(error)) });
 			return;
 		}
-		exited = new Promise<number | null>((settle) => {
-			child.once("exit", (code: number | null) => settle(code));
+		// Both halves are kept: a signal kill has `code: null`, and the name is the
+		// only thing that says SIGKILL instead of "exited with nothing".
+		exited = new Promise<{ code: number | null; signal: string | null }>((settle) => {
+			child.once("exit", (code: number | null, signal: string | null) => settle({ code, signal }));
 		});
 		child.stdout?.on("data", (chunk: unknown) => {
 			if (!settled) stdout = (stdout + String(chunk ?? "")).slice(-MAX_CAPTURE);
@@ -3213,6 +3390,8 @@ export async function watchOutcome(input: {
 	exited?: Promise<unknown> | null;
 	/** The learner's session file, when the turn was confirmed by one. */
 	session?: string | null;
+	/** The herdr terminal the learner runs in, when the launcher named one. */
+	terminal?: string | null;
 	exists: (path: string) => boolean;
 	onDied: (row: Record<string, unknown>) => Promise<void> | void;
 	pollMs?: number;
@@ -3228,16 +3407,27 @@ export async function watchOutcome(input: {
 	// session file is the only witness; a launcher we hold an exit for answers directly.
 	let left = false;
 	let exitStatus: number | null = null;
+	/** Why the launcher stopped: the exit code, or the signal that killed it. */
+	let exitReason: { exitCode?: number; signal?: string } = {};
 	if (input.exited) {
 		const stopped = (value: unknown) => {
 			left = true;
 			exitStatus = exitStatusOf(value);
+			exitReason = exitReasonOf(value);
 		};
 		void input.exited.then(stopped, () => stopped(null));
 	}
 	let lastMtime = 0;
 	let lastChange = Date.now();
 	const died = async (): Promise<"died"> => {
+		// Everything here is an optional field on purpose: a row that names the
+		// reason is worth more than one that fails to write. The learner's output
+		// lives in its herdr tab, which this extension cannot read from inside its
+		// sandbox — so no `tail` is invented. What is knowable is written: the exit
+		// code or signal, how long before dying the learner last touched anything
+		// ("never started" and "died mid-work" look identical without it), its
+		// session file when the launcher knew it, and the terminal to read by hand
+		// when it did not.
 		await input.onDied({
 			ts: new Date(input.at).toISOString(),
 			kind: "died",
@@ -3246,6 +3436,10 @@ export async function watchOutcome(input: {
 			queue: input.queue,
 			proposal: input.proposal,
 			elapsedMs: Date.now() - input.at,
+			...exitReason,
+			lastChangeMs: Math.max(0, Date.now() - lastChange),
+			...(typeof input.session === "string" && input.session ? { session: input.session } : {}),
+			...(typeof input.terminal === "string" && input.terminal ? { hint: `hc read ${input.terminal}` } : {}),
 		});
 		return "died";
 	};
@@ -4015,6 +4209,9 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 			// judged by its session file going quiet, never by a launcher exit status.
 			exited: null,
 			session: ran.turn?.source === "session" ? (ran.turn.detail ?? null) : null,
+			// The terminal is the only place the learner's output still exists once
+			// this process is gone, so a `died` row names how to read it.
+			terminal: ran.space.detail,
 			exists: proposalExists,
 			onDied: (row) => record(row),
 			pollMs: deps.outcomePollMs,
@@ -4422,8 +4619,19 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 	pi.on("before_agent_start", onBoundary);
 
 	pi.registerCommand("learn", {
-		description: "Judge the harness from this session's evidence in a separate pi session",
-		handler: async (_args: string, ctx: any) => {
+		description:
+			"Judge the harness from this session's evidence in a separate pi session (`/learn gc [--dry-run]` archives answered evidence files)",
+		handler: async (args: string, ctx: any) => {
+			// `gc` is the maintenance half of the same command: the queue holds both
+			// the inbox a learner reads and the log of every run it ever read. The verb
+			// and its flag are module constants so a typo in either is one place.
+			const verb = args.trim();
+			if (verb === GC_VERB || verb.startsWith(`${GC_VERB} `)) {
+				const dryRun = verb.split(" ").includes(GC_DRY_RUN);
+				const result = await learnGc({ dryRun });
+				ctx.ui.notify(`learn gc${dryRun ? " (dry run)" : ""}: ${result.line}`, "info");
+				return;
+			}
 			const decision = await learn("manual", ctx);
 			if (!decision.spawn && decision.reason.startsWith("already")) {
 				ctx.ui.notify(`learner not started: ${decision.reason}`, "warning");
@@ -4567,12 +4775,20 @@ export function evidenceMarkdown(input: {
 	else {
 		for (const learner of external.diedLearners) {
 			const elapsed = learner.elapsedMs === null ? "" : ` after ${Math.round(learner.elapsedMs / 1000)} s`;
+			// Why it stopped, in the row's own words: an exit code and a signal are
+			// different repairs, and a learner with neither says so by omission.
+			const how =
+				typeof learner.exitCode === "number"
+					? ` — exited ${learner.exitCode}`
+					: learner.signal
+						? ` — stopped by ${learner.signal}`
+						: "";
 			// A launch that never made a space has no queue a learner could read, so the
 			// launcher's own words are the whole finding: "herdr-app is not on PATH" is
 			// a different repair from "the learner stopped after 40 s".
 			const where = learner.queue ? ` — queue \`${learner.queue}\`` : "";
 			const why = learner.detail ? ` — ${learner.detail.slice(0, 200)}` : "";
-			lines.push(`- \`${learner.slug}\` (${learner.launcher ?? "unknown launcher"})${elapsed}${why}${where}`);
+			lines.push(`- \`${learner.slug}\` (${learner.launcher ?? "unknown launcher"})${elapsed}${how}${why}${where}`);
 		}
 	}
 
