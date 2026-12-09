@@ -51,6 +51,9 @@
 #                                         # and the WSL2 sandbox section present
 #   scripts/harness-check.sh --verify-mise-pins
 #                                         # only the mise.toml projections, for tests
+#   scripts/harness-check.sh --verify-settings-packages
+#                                         # only the live settings package list, for
+#                                         # tests; exit status is the answer
 #   scripts/harness-check.sh --verify-test-regex
 #                                         # only the literal-regex rule, for tests
 #   scripts/harness-check.sh --help
@@ -76,6 +79,7 @@ WRITE_PACKAGES_LOCK=0
 VERIFY_PACKAGES_LOCK=0
 VERIFY_MISE_PINS=0
 VERIFY_TEST_REGEX=0
+VERIFY_SETTINGS_PACKAGES=0
 
 PASS_N=0
 WARN_N=0
@@ -1754,6 +1758,99 @@ check_settings_live() {
 	fi
 }
 
+# ------------------------------------ settings — the live file's package list --
+# Radar blip 84 (Pi) again, from the other side: `settings-live` above guards the
+# *tracking* of agent/settings.json, not its *contents*, and the live copy was
+# found emptied to `{"lastChangelogVersion": "1.8.0"}` — no `packages`, so no
+# `pi-observational-memory`, so no `/om` command. Measured the same evening: three
+# workers were spawned and all three spent the turn on `/om on` arriving as plain
+# user text after their task (19, 32 and 9 tool calls, no commits). Nothing
+# compared the live file to the tracked default, so the emptied file was invisible
+# until the workers paid for it. This is that comparison, and it is the check that
+# would have caught the regression before a worker existed.
+#
+# Extra packages are a PASS: the person's own additions are theirs to make, and a
+# check that forbade them would be a check about a different claim.
+# The harness root that owns *live* pi state: `$PI_HOME` when the installer wrote one, `$HOME/.pi`
+# otherwise. A worktree and a fresh CI clone are neither, and that difference matters below.
+harness_live_root() {
+	local root=${PI_HOME:-${HOME:-}/.pi}
+	[ -n "${PI_HOME:-${HOME:-}}" ] || return 1
+	(cd "$root" 2>/dev/null && pwd)
+}
+
+check_settings_packages_live() {
+	local live="agent/settings.json" def="agent/settings.default.json"
+	local liveFile="$ROOT/$live" defFile="$ROOT/$def"
+	# No tracked default means this is not a harness checkout (a project space):
+	# there is nothing to compare against, so this says nothing rather than
+	# inventing a rule for somebody else's folder.
+	[ -f "$defFile" ] || return 0
+	if ! command -v node >/dev/null 2>&1; then
+		record WARN settings-packages-live "$live" \
+			"node absent — the live package list was not compared to the default"
+		return
+	fi
+	# A checkout that never ran pi has no live file at all: a worktree, or the
+	# clone a CI job checks out. That is not a regression and it is not a pass on
+	# the harness's own state, so it is said as one WARN — and as a FAIL only in
+	# the one tree whose live state it is, the harness root itself.
+	if [ ! -f "$liveFile" ] && [ "$ROOT" != "$(harness_live_root)" ]; then
+		record WARN settings-packages-live "$live" \
+			"absent — this checkout never ran pi, so it has no live settings (the harness root is ${PI_HOME:-$HOME/.pi}); a live harness seeds one with: cp $def $live"
+		return
+	fi
+	local answer missing n
+	answer=$(node -e '
+		const fs = require("fs");
+		const load = (file) => {
+			try { return { value: JSON.parse(fs.readFileSync(file, "utf8")) }; }
+			catch (error) { return { code: error.code === "ENOENT" ? "missing" : "invalid" }; }
+		};
+		const def = load(process.argv[1]);
+		const live = load(process.argv[2]);
+		if (live.code) { console.log(live.code); process.exit(0); }
+		const want = def.value && Array.isArray(def.value.packages) ? def.value.packages : [];
+		const have = live.value && Array.isArray(live.value.packages) ? live.value.packages : [];
+		const gone = want.filter((one) => !have.includes(one));
+		console.log(gone.length ? `missing\t${gone.length}\t${want.length}\t${gone.join(" ")}` : `ok\t${want.length}`);
+	' "$defFile" "$liveFile" 2>/dev/null)
+	[ -n "$answer" ] || {
+		verdict settings-packages-live "$live" 0 \
+			"could not be compared to $def — the package guard is blind, not green"
+		return
+	}
+	case $answer in
+	ok*)
+		n=${answer#ok$'\t'}
+		verdict settings-packages-live "$live" 1 \
+			"carries all $n package(s) $def declares (extra packages are the person's own)"
+		;;
+	missing)
+		verdict settings-packages-live "$live" 0 \
+			"missing — a session here loads no packages at all, so /om, the skills and web access are gone; fix: cp $def $live (then re-add lastChangelogVersion)"
+		;;
+	invalid)
+		verdict settings-packages-live "$live" 0 \
+			"does not parse as JSON — a session here loads no extensions; fix: cp $def $live (then re-add lastChangelogVersion)"
+		;;
+	missing$'\t'*)
+		local want
+		IFS=$'\t' read -r _ n want missing <<<"$answer"
+		if [ "$n" = "$want" ]; then
+			verdict settings-packages-live "$live" 0 \
+				"declares none of the $want packages $def does, so a session here loads no extensions; fix: cp $def $live (then re-add lastChangelogVersion)"
+		else
+			verdict settings-packages-live "$live" 0 \
+				"lacks $n of the $want packages $def declares ($missing), so a session here loads fewer extensions; fix: cp $def $live (then re-add lastChangelogVersion)"
+		fi
+		;;
+	*)
+		verdict settings-packages-live "$live" 0 "unexpected answer from the comparison: $answer"
+		;;
+	esac
+}
+
 # ----------------------------------------------------------- sandbox marker --
 # A sandbox nobody can see becomes a sandbox nobody checks: once `install.sh`
 # wraps `pi`, the contained session and the one launched with PI_BARE=1 look
@@ -1966,6 +2063,7 @@ while [ $# -gt 0 ]; do
 	--verify-packages-lock) VERIFY_PACKAGES_LOCK=1 ;;
 	--verify-mise-pins) VERIFY_MISE_PINS=1 ;;
 	--verify-test-regex) VERIFY_TEST_REGEX=1 ;;
+	--verify-settings-packages) VERIFY_SETTINGS_PACKAGES=1 ;;
 	--root)
 		[ $# -ge 2 ] || die "--root needs a directory"
 		ROOT="$2"
@@ -2067,6 +2165,21 @@ if [ "$VERIFY_RELEASE_AGE" = 1 ]; then
 	exit $?
 fi
 
+# One check, on demand, for the live settings package list alone: a test plants a
+# default and a live file in a throwaway tree and reads the exit status (blip 84).
+if [ "$VERIFY_SETTINGS_PACKAGES" = 1 ]; then
+	section "settings — the live package list (blip 84)"
+	check_settings_packages_live
+	if [ "$JSON" = 1 ]; then
+		printf '{"pass":%d,"warn":%d,"fail":%d,"results":[%s]}\n' \
+			"$PASS_N" "$WARN_N" "$FAIL_N" "${JSON_ITEMS[*]}"
+	else
+		printf '\n%d passed, %d warn, %d failed\n' "$PASS_N" "$WARN_N" "$FAIL_N"
+	fi
+	[ "$FAIL_N" -eq 0 ]
+	exit $?
+fi
+
 # One check, on demand, for the config shapes alone: the whole report is the
 # schema verdict and its exit status is the answer, so a broken file can be
 # shown to someone without the other twenty lines in the way (blip 102).
@@ -2139,6 +2252,9 @@ check_packages_lock
 # One git ls-files and one parse: the live settings file must stay out of the index,
 # and a commit that re-adds it is exactly when someone is looking.
 check_settings_live
+# Same cost (two small JSON reads), and the half that has no other warning: an
+# emptied live file costs every worker a turn, so it is checked at commit time too.
+check_settings_packages_live
 # Reading a handful of small docs costs milliseconds, and a sentence that names
 # the wrong transport is exactly the rot that survives review: this runs in
 # --quick so the commit hook says so, not a reader three months later.
