@@ -51,15 +51,8 @@ described. The boss starts workers, reads reports, and publishes branches.
 A worker commits on its branch and stops. The boss publishes it with
 `bin/delegate finish <slug>` — preflight, publish, wipe, close, in that order — and when it
 stops, the step it stopped at is named, never guessed. `bin/publish` is what `finish` calls:
-one PR, that branch, its report as the body. Before it goes out, `make pr-check BODY=<file>`
-is the body gate, and its tier goes in the body as `Review tier: low|medium|high`:
-
-- low — docs, comments, formatting: CI green, skim.
-- medium — code, tests, migrations: read the diff, tests green.
-- high — `agent/`, `.github/`, `git-hooks/`, `sandbox/`, auth, secrets, money,
-  deletion: read every line, never auto-merged.
-
-A harness path in the diff is high whatever the body says.
+one PR, that branch, its report as the body. `make pr-check BODY=<file>` gates the body and its
+`Review tier` first.
 
 ## A merged PR is not the last step
 
@@ -87,10 +80,8 @@ checked, the byte count, the command's output — rebut a false one in a reply c
 reword the diff to fit it. False findings have claimed a file that exists was missing and a command
 that is in the tree did not exist; both were answered, neither changed the change.
 
-The local gate is the pipeline, not a sample of it: `bin/preflight --ci` runs `bin/ci`, which runs
-every job `gh pr checks` prints — in parallel, so it costs the slowest job. `delegate finish` refuses
-to publish while any of them is red. Jobs that cannot run here (`install-matrix`'s Windows and macOS
-runners, `prose-review`'s model call) are reported `skipped` with the reason and never counted green.
+Jobs `bin/preflight --ci` cannot run here (`install-matrix`'s Windows and macOS runners,
+`prose-review`'s model call) are reported `skipped` with the reason and never counted green.
 
 The loop, in that order: `bin/delegate wait <slug> --forever` until the report exists,
 `bin/delegate finish <slug>` to publish, `bin/pr-ready <n> --sha <sha> --wait` until the
@@ -125,12 +116,6 @@ In a git project the report back is the pull request, and it goes back only when
 to do on it: `bin/pr-ready <n> --sha <sha>` exits 0, `gh pr view <n> --json mergeable` says
 `MERGEABLE`, and every prose finding is answered in the diff or in a reply. "CI green but the PR is
 not mergeable" is not a report, it is the middle of one; say which check is still out and keep going.
-
-## The person merges
-
-Never merge, push to main, or commit on main without the person's explicit permission
-in this session. Ask, wait for a yes, then `/mergeguard allow` and run that one command.
-`merge-guard` blocks all of that; green CI is not permission.
 
 ## Files and tooling
 

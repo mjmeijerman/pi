@@ -7,18 +7,22 @@
  */
 import "./helpers/hooks.ts";
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { beforeEach, describe, test } from "node:test";
 import discordNotify, {
 	createNotifier,
 	defaultRun,
+	forgetRememberedMessage,
 	harnessRoot,
 	isBoss,
 	lastMessageLine,
 	lastMessageSummary,
+	messageHook,
 	notABossMarker,
 	notifyScript,
 	promptBody,
 	promptHook,
+	rememberMessage,
+	rememberedAssistantText,
 	settledBody,
 	settledHook,
 	spawnRun,
@@ -30,6 +34,9 @@ interface Call {
 	script: string;
 	args: string[];
 }
+
+// The remembered assistant text is process state: one test must not inherit another's.
+beforeEach(() => forgetRememberedMessage());
 
 const SCRIPT = "/fake/bin/notify";
 
@@ -65,12 +72,12 @@ describe("settledBody", () => {
 	test("a Boss body carries no worker slug: a Boss never has one", () => {
 		assert.equal(
 			settledBody({}, { cwd: "/x/y", env: { PI_SELF_LEARN_SLUG: "learn-1", PI_DELEGATE_SLUG: "w" } })?.body,
-			"y · y",
+			"y",
 		);
 	});
 
 	test("an empty slug is not a worker", () => {
-		assert.equal(settledBody({}, { cwd: "/x/y", env: { PI_SELF_LEARN_SLUG: "", PI_DELEGATE_SLUG: "" } })?.body, "y · y");
+		assert.equal(settledBody({}, { cwd: "/x/y", env: { PI_SELF_LEARN_SLUG: "", PI_DELEGATE_SLUG: "" } })?.body, "y");
 	});
 
 	test("an aborted run is nothing: the user pressed Escape and is already looking", () => {
@@ -78,30 +85,126 @@ describe("settledBody", () => {
 	});
 
 	test("an event with no fields at all is still a message, not a crash", () => {
-		assert.equal(settledBody(undefined, { cwd: "/x/y", env: {} })?.body, "y · y");
+		assert.equal(settledBody(undefined, { cwd: "/x/y", env: {} })?.body, "y");
 	});
 
 	test("a field of the wrong type never becomes \"[object Object]\"", () => {
 		const message = settledBody({ lastAssistantMessage: { content: 42 } }, { cwd: "/x/y", env: {} });
-		assert.equal(message?.body, "y · y");
+		assert.equal(message?.body, "y");
 	});
 
 	test("no space variable falls back to the folder name, once", () => {
-		assert.equal(settledBody({}, { cwd: "/home/mark/projects/x", env: {} })?.body, "x · x");
+		assert.equal(settledBody({}, { cwd: "/home/mark/projects/x", env: {} })?.body, "x");
 	});
 
 	test("an empty PI_SPACE is no space, not an empty prefix", () => {
-		assert.equal(settledBody({}, { cwd: "/home/mark/projects/x", env: { PI_SPACE: "" } })?.body, "x · x");
+		assert.equal(settledBody({}, { cwd: "/home/mark/projects/x", env: { PI_SPACE: "" } })?.body, "x");
 	});
 
 	test("a PI_SPACE that is not a string is no space", () => {
 		const env = { PI_SPACE: 42 } as unknown as NodeJS.ProcessEnv;
-		assert.equal(settledBody({}, { cwd: "/home/mark/projects/x", env })?.body, "x · x");
+		assert.equal(settledBody({}, { cwd: "/home/mark/projects/x", env })?.body, "x");
 	});
 
 	test("a worker slug that is not a string is not a worker", () => {
 		const env = { PI_DELEGATE_SLUG: 42 } as unknown as NodeJS.ProcessEnv;
-		assert.equal(settledBody({}, { cwd: "/x/y", env })?.body, "y · y");
+		assert.equal(settledBody({}, { cwd: "/x/y", env })?.body, "y");
+	});
+});
+
+describe("the remembered assistant text", () => {
+	test("agent_settled carries no message, so the recorded one is the body", async () => {
+		forgetRememberedMessage();
+		await messageHook()({ message: { role: "assistant", content: [{ type: "text", text: "Done: 3 checks green." }] } });
+		const message = settledBody({ aborted: false }, { cwd: "/home/mark/.pi", env: {} });
+		assert.deepEqual(message, { title: "π klaar", body: ".pi · Done: 3 checks green." });
+	});
+
+	test("no assistant text at all is the space alone: no empty `·`, no invented third part", () => {
+		forgetRememberedMessage();
+		assert.deepEqual(settledBody({ aborted: false }, { cwd: "/home/mark/.pi", env: {} }), {
+			title: "π klaar",
+			body: ".pi",
+		});
+		assert.equal(settledBody({}, { cwd: "/home/mark/.pi", env: {} })?.body, ".pi");
+		assert.doesNotMatch(settledBody({}, { cwd: "/home/mark/.pi", env: {} })?.body ?? "", /·/, "no trailing `·`");
+	});
+
+	test("a real space name still shows both parts", async () => {
+		forgetRememberedMessage();
+		await messageHook()({ message: { role: "assistant", content: [{ type: "text", text: "All green." }] } });
+		assert.equal(
+			settledBody({}, { cwd: "/home/mark/.pi", env: { PI_SPACE: "harness" } })?.body,
+			"harness · .pi · All green.",
+		);
+	});
+
+	test("a long recorded message is cut at a word boundary with an ellipsis", async () => {
+		forgetRememberedMessage();
+		const long = `${"word ".repeat(200)}end`;
+		await messageHook()({ message: { role: "assistant", content: [{ type: "text", text: long }] } });
+		assert.equal(rememberedAssistantText(), long, "the buffer holds the whole text: one string, never a list");
+		const body = settledBody({}, { cwd: "/x/y", env: {} })?.body ?? "";
+		const summary = body.slice("y · ".length);
+		assert.ok(summary.endsWith("…"), `a cut message ends with an ellipsis: ${summary.slice(-10)}`);
+		assert.ok([...summary].length <= 201, "the summary is at most 200 characters plus the ellipsis");
+		assert.equal(summary, lastMessageSummary(long), "the recorded text is summarised exactly like an event's");
+	});
+
+	test("only the text parts of a message are kept, in order, one per line", () => {
+		forgetRememberedMessage();
+		rememberMessage({
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: "a thought is not the answer" },
+				{ type: "text", text: "first" },
+				null,
+				{ type: "text", text: 42 },
+				{ type: "text", text: "second" },
+			],
+		});
+		assert.equal(rememberedAssistantText(), "first\nsecond");
+	});
+
+	test("a message of nothing but whitespace is nothing to remember", () => {
+		rememberMessage({ role: "assistant", content: [{ type: "text", text: "   " }] });
+		assert.equal(rememberedAssistantText(), "");
+		rememberMessage({ role: "assistant", content: [{ type: "text", text: "  padded  " }] });
+		assert.equal(rememberedAssistantText(), "padded", "the remembered text is trimmed, not padded");
+	});
+
+	test("no message, no role, or no text is not news: the last real one stands", () => {
+		forgetRememberedMessage();
+		assert.doesNotThrow(() => rememberMessage(undefined), "a missing message is not a crash");
+		rememberMessage({ role: "assistant", content: [{ type: "text", text: "Done." }] });
+		rememberMessage(undefined);
+		rememberMessage({ content: [{ type: "text", text: "no role at all" }] });
+		rememberMessage({ role: "assistant", content: [{ type: "thinking", thinking: "only a thought" }] });
+		assert.equal(rememberedAssistantText(), "Done.", "nothing that is not assistant text overwrites it");
+	});
+
+	test("a message_end event with no message does not throw", async () => {
+		await assert.doesNotReject(messageHook()(undefined));
+	});
+
+	test("an aborted run is still not news, recorded text or not", async () => {
+		forgetRememberedMessage();
+		await messageHook()({ message: { role: "assistant", content: [{ type: "text", text: "Half a thought" }] } });
+		assert.equal(settledBody({ aborted: true }, { cwd: "/home/mark/.pi", env: {} }), null);
+	});
+
+	test("a user or tool message is not the assistant speaking, and an event field still wins", async () => {
+		forgetRememberedMessage();
+		await messageHook()({ message: { role: "user", content: [{ type: "text", text: "my prompt" }] } });
+		await messageHook()({ message: { role: "toolResult", content: [{ type: "text", text: "a tool" }] } });
+		assert.equal(rememberedAssistantText(), "", "neither role is remembered");
+		await messageHook()({ message: { role: "assistant", content: "plain text" } });
+		assert.equal(rememberedAssistantText(), "plain text", "a plain string message is remembered too");
+		assert.match(
+			settledBody({ lastAssistantMessage: "from the event" }, { cwd: "/x/y", env: {} })?.body ?? "",
+			/from the event$/,
+			"an event that does carry a message still beats the remembered one",
+		);
 	});
 });
 
@@ -272,12 +375,12 @@ describe("the default extension", () => {
 		const fake = createFakePi();
 		discordNotify(fake.pi, clock.notifier);
 		await asBoss(async () => {
-		assert.deepEqual([...fake.handlers.keys()], ["agent_settled", "ui_prompt_start"]);
+		assert.deepEqual([...fake.handlers.keys()], ["agent_settled", "message_end", "ui_prompt_start"]);
 
 			await fake.emit("agent_settled", { aborted: false, lastAssistantMessage: { text: "Done." } });
 			assert.deepEqual(clock.calls[0]?.args, [
 				"π klaar",
-				`${process.cwd().split(/[\\/]/).pop()} · ${process.cwd().split(/[\\/]/).pop()} · Done.`,
+				`${process.cwd().split(/[\\/]/).pop()} · Done.`,
 			]);
 
 			clock.advance(3_000);
@@ -475,7 +578,7 @@ describe("lastMessageSummary", () => {
 		for (const lastAssistantMessage of ["", undefined, 42, {}, { text: null }]) {
 			assert.deepEqual(settledBody({ lastAssistantMessage }, { cwd: "/x/y", env: {} }), {
 				title: "π klaar",
-				body: "y · y",
+				body: "y",
 			});
 		}
 		assert.equal(lastMessageSummary("```\nonly code\n```"), "", "a message of code alone has no summary");

@@ -172,6 +172,65 @@ function spaceName(cwd: string, env: NodeJS.ProcessEnv): string {
 	return typeof slug === "string" && slug ? slug : basename(cwd) || cwd;
 }
 
+/**
+ * Join the body's parts with ` · `, dropping an entry equal to the one before it: a Boss with no
+ * `PI_SPACE` names its folder once (`.pi`), not twice, while a real space name still shows both
+ * (`harness · .pi`).
+ */
+function joinParts(parts: string[]): string {
+	const kept: string[] = [];
+	for (const part of parts) {
+		if (kept.length && kept[kept.length - 1] === part) continue;
+		kept.push(part);
+	}
+	return kept.join(" · ");
+}
+
+/** The text of a message's own content parts, when it carries an array of them. */
+function contentText(message: any): string {
+	if (!Array.isArray(message?.content)) return "";
+	return message.content
+		.filter((part: any) => part && typeof part.text === "string")
+		.map((part: any) => part.text as string)
+		.join("\n")
+		.trim();
+}
+
+/**
+ * The last assistant text this process has seen, in one string. `agent_settled` carries only
+ * `aborted` (docs/extensions.md), so the extension remembers the message itself: the settled body
+ * reads `event.lastAssistantMessage`-style fields first and falls back to this. One string, never
+ * a list, and no size cap: `lastMessageSummary` is where a long message is cut down.
+ */
+let rememberedText: string | undefined;
+
+/** Remember one finalized message, when it is the assistant speaking. */
+export function rememberMessage(message: any): void {
+	if (message?.role !== "assistant") return;
+	const text = contentText(message) || textOf(message);
+	if (!text) return;
+	rememberedText = text;
+}
+
+/** The remembered text, or "" when no assistant message was seen in this process. */
+export function rememberedAssistantText(): string {
+	return rememberedText ?? "";
+}
+
+/** Forget it: one string, and a test needs a clean one. */
+export function forgetRememberedMessage(): void {
+	rememberedText = undefined;
+}
+
+/** Every field a settled event may carry the last assistant message in, then the remembered one. */
+function summaryTextOf(event: any): string {
+	for (const candidate of [event?.lastAssistantMessage, event?.lastMessage, event?.assistantMessage, event?.message]) {
+		const text = contentText(candidate) || textOf(candidate);
+		if (text) return text;
+	}
+	return rememberedAssistantText();
+}
+
 /** The body for `agent_settled`: where, who, and what it last said. */
 export function settledBody(
 	event: any,
@@ -182,9 +241,9 @@ export function settledBody(
 	const cwd = options.cwd ?? process.cwd();
 	// No worker slug here: this body is only built by a Boss, and a Boss never carries one.
 	const parts = [spaceName(cwd, env), basename(cwd) || cwd];
-	const summary = lastMessageSummary(textOf(event?.lastAssistantMessage));
+	const summary = lastMessageSummary(summaryTextOf(event));
 	if (summary) parts.push(summary);
-	return { title: "π klaar", body: parts.join(" · ") };
+	return { title: "π klaar", body: joinParts(parts) };
 }
 
 /** The body for `ui_prompt_start`: where, and what kind of prompt is blocking. */
@@ -195,7 +254,7 @@ export function promptBody(
 	const env = options.env ?? process.env;
 	const cwd = options.cwd ?? process.cwd();
 	const kind = typeof event?.kind === "string" && event.kind ? event.kind : "prompt";
-	return { title: "π wacht op input", body: [spaceName(cwd, env), cwd, kind].join(" · ") };
+	return { title: "π wacht op input", body: joinParts([spaceName(cwd, env), cwd, kind]) };
 }
 
 /** Every marker a delegate worker, a learner or a worker tab carries. */
@@ -242,6 +301,14 @@ export function settledHook(deps: { notifier: Notifier; cwd?: string; env?: Node
 	};
 }
 
+/** The `message_end` hook body: the only place the assistant's text reaches this extension. */
+export function messageHook() {
+	return async (event: any) => {
+		rememberMessage(event?.message);
+		return null;
+	};
+}
+
 /** The `ui_prompt_start` hook body, the same way. */
 export function promptHook(deps: { notifier: Notifier; cwd?: string; env?: NodeJS.ProcessEnv }) {
 	return async (event: any) => {
@@ -255,6 +322,9 @@ export function promptHook(deps: { notifier: Notifier; cwd?: string; env?: NodeJ
 export default function (pi: any, notifier: Notifier = createNotifier()) {
 	// Run fully settled: no retries, no compaction retry, no queued follow-ups left.
 	pi.on("agent_settled", settledHook({ notifier }));
+
+	// The last thing the assistant said, because `agent_settled` carries only `aborted`.
+	pi.on("message_end", messageHook());
 
 	// Blocking prompts: confirm/select/input/editor/custom.
 	pi.on("ui_prompt_start", promptHook({ notifier }));
