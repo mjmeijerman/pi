@@ -7,7 +7,7 @@
  */
 import "./helpers/hooks.ts";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, beforeEach, describe, test } from "node:test";
@@ -591,6 +591,44 @@ describe("spaceName", () => {
 			harness: { name: "harness", project: "/home/mark/.pi" },
 		});
 		assert.equal(spaceName("/home/mark/.pi", {}, state), "harness");
+	});
+
+	test("a space reached through a renamed folder's old symlink keeps its new name", (t) => {
+		// `project-x` was renamed to `vakproef` and left a symlink behind; a tab opened through the old
+		// name still has that string as its cwd. The record holds the real folder, so only a resolved
+		// compare names the space `vakproef` instead of stamping the old basename on the body.
+		const root = mkdtempSync(join(tmpdir(), "pi-discord-rename-"));
+		fixtures.push(root);
+		const real = join(root, "vakproef");
+		const old = join(root, "project-x");
+		mkdirSync(real, { recursive: true });
+		try {
+			symlinkSync(real, old, "dir");
+		} catch (error) {
+			t.skip(`this system does not allow symlinks: ${(error as Error).message}`);
+			return;
+		}
+		const state = fixtureState({ vakproef: { name: "vakproef", project: real } });
+		assert.equal(spaceName(old, {}, state), "vakproef", "the record's name, not the old folder's");
+		assert.equal(spaceName(`${real}/`, {}, state), "vakproef", "a trailing slash is the same folder");
+		assert.equal(spaceName(real, {}, state), "vakproef");
+	});
+
+	test("a folder no record claims is still its own basename, symlink or not", (t) => {
+		const root = mkdtempSync(join(tmpdir(), "pi-discord-unclaimed-"));
+		fixtures.push(root);
+		const real = join(root, "vakproef");
+		const link = join(root, "elsewhere");
+		mkdirSync(real, { recursive: true });
+		try {
+			symlinkSync(real, link, "dir");
+		} catch (error) {
+			t.skip(`this system does not allow symlinks: ${(error as Error).message}`);
+			return;
+		}
+		const state = fixtureState({ vakproef: { name: "vakproef", project: real } });
+		assert.equal(spaceName(join(root, "nowhere"), {}, state), "nowhere", "an unclaimed folder names itself");
+		assert.equal(spaceName(`${join(root, "nowhere")}/`, {}, state), "nowhere", "and a trailing slash changes nothing");
 	});
 
 	test("a state dir that cannot be read at all is the basename, not a throw", () => {
