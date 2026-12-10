@@ -197,18 +197,20 @@ function spaceRecord(spaces: string, folder: string): { name: string; project: s
  * space created mid-session is named on the turn after it exists.
  */
 /**
- * A folder as the same identity however it was written: `~` expanded, trailing slashes dropped, and
- * a symlink followed. `realpathSync` does most of it; a folder that is gone (a deleted project, a
- * cwd of a process whose directory was removed) cannot be resolved and keeps its literal spelling,
- * so it still compares — and never throws.
+ * A folder as the same identity however it was written: a symlink followed and trailing slashes
+ * dropped. `realpathSync` does the resolving; a folder that is gone (a deleted project, a cwd of a
+ * process whose directory was removed) cannot be resolved and keeps its literal spelling, so it
+ * still compares — and never throws.
+ *
+ * Nothing here expands `~` or turns an all-slash spelling into `/`: `bin/space` records a real path
+ * as its `project` and a cwd never carries a `~`, the shell having expanded it, so both arms were
+ * branches real input could not reach — and mutation testing said so, one survivor per arm.
  */
 function resolveFolder(folder: string): string {
-	const expanded = folder === "~" ? homedir() : folder.startsWith("~/") ? join(homedir(), folder.slice(2)) : folder;
 	try {
-		return realpathSync(expanded);
+		return realpathSync(folder);
 	} catch {
-		const trimmed = expanded.replace(/\/+$/, "");
-		return trimmed || "/";
+		return folder.replace(/\/+$/, "");
 	}
 }
 

@@ -614,6 +614,42 @@ describe("spaceName", () => {
 		assert.equal(spaceName(real, {}, state), "vakproef");
 	});
 
+	test("a folder that is gone is still the same folder with or without a trailing slash", () => {
+		// A project folder that was deleted (or a cwd whose directory is already gone) cannot be
+		// resolved, so both sides keep their literal spelling and only the trailing slashes go:
+		// `/tmp/x/vakproef/` in the record is the cwd `/tmp/x/vakproef`. The record's name differs from
+		// the folder's basename on purpose — a miss falls back to the basename and would look like a hit.
+		const root = mkdtempSync(join(tmpdir(), "pi-discord-gone-"));
+		fixtures.push(root);
+		const gone = join(root, "vakproef");
+		const state = fixtureState({ vakproef: { name: "deleted-project", project: `${gone}/` } });
+		assert.equal(spaceName(gone, {}, state), "deleted-project", "a trailing slash is the same folder, resolved or not");
+		assert.equal(spaceName(`${gone}//`, {}, state), "deleted-project", "and so is a doubled one");
+	});
+
+	test("two unresolvable records are told apart by their spelling, not their order", () => {
+		// Both folders are gone, so neither side resolves; comparing `undefined` to `undefined` would
+		// name whichever record was read first (folders are sorted, so `aardbei`). The literal spelling
+		// is the only thing left to compare, and only the record that matches may be named.
+		const root = mkdtempSync(join(tmpdir(), "pi-discord-two-gone-"));
+		fixtures.push(root);
+		const mine = join(root, "vakproef");
+		const state = fixtureState({
+			aardbei: { name: "aardbei", project: join(root, "aardbei") },
+			vakproef: { name: "mine", project: mine },
+		});
+		assert.equal(spaceName(mine, {}, state), "mine", "the record that matches, not the first unreadable one");
+	});
+
+	test("the root folder is `/`, never an empty name", () => {
+		// `basename("/")` is `""`, so the root is the one cwd whose own name cannot come from that
+		// basename; it is the resolved path whatever spelling it arrived in.
+		const state = fixtureState({ root: { name: "root-space", project: "/" } });
+		assert.equal(spaceName("/", {}, state), "root-space", "a record whose project is the root claims it");
+		assert.equal(spaceName("///", {}, state), "root-space", "however the root was spelled");
+		assert.equal(spaceName("/", {}, NO_SPACE_STATE), "/", "an unclaimed root is still the root, not nothing");
+	});
+
 	test("a folder no record claims is still its own basename, symlink or not", (t) => {
 		const root = mkdtempSync(join(tmpdir(), "pi-discord-unclaimed-"));
 		fixtures.push(root);
