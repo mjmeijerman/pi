@@ -13,8 +13,16 @@
 #   4. a space under its limit prints nothing, whatever the ages;
 #   5. with gh off PATH the line says `ages unknown` and the command still exits 0 — a page that
 #      cannot read the ages must not fail the table a person asked for;
-#   6. `delegate spawn`'s refusal carries the same line above its advice, because that refusal is
+#   6. a gh that is present but cannot read the PRs (exit 1, `error: could not read`) leaves the same
+#      `ages unknown` line and the same exit 0 — the state CI's own gh most often reaches, and the one
+#      case here that cannot be skipped;
+#   7. `delegate spawn`'s refusal carries the same line above its advice, because that refusal is
 #      where the Boss actually met the limit.
+#
+# Case 5 removes gh from PATH by dropping the directories that hold a gh, never by writing a PATH by
+# hand: that fixture once deleted node with it, and on the runner (node under
+# /opt/hostedtoolcache/node/**/bin, not in /usr/bin:/bin) the command died with 127 before it could
+# print the line the case is about. A test whose fixture deletes the interpreter tests nothing.
 #
 # Run it directly, or through scripts/ci-offline.sh, which globs scripts/tests/test-*.sh.
 set -uo pipefail
@@ -133,6 +141,7 @@ export PATH="$WORK/gh:$WORK/stub:$WORK:$PI_SPACE_ROOT/bin:$PATH"
 
 PASS_N=0
 FAIL_N=0
+SKIP_N=0
 CASE=""
 OUT=""
 ERR=""
@@ -146,6 +155,7 @@ fail() {
 	shift
 	[ "$#" -eq 0 ] || printf '%s\n' "$@" | sed 's/^/     /'
 }
+skip() { SKIP_N=$((SKIP_N + 1)); printf 'skip %s: %s\n' "$CASE" "$1"; }
 has() { case $OUT in *"$1"*) return 0 ;; esac; return 1; }
 run() { OUT=$("$@" 2>"$WORK/err"); RC=$?; ERR=$(cat "$WORK/err"); }
 run_both() { OUT=$("$@" 2>&1); RC=$?; ERR=$OUT; }
@@ -205,17 +215,46 @@ if has 'demo: '; then fail 'a space with one live worker of two printed the queu
 new_case 'with gh off PATH the line says ages unknown and still succeeds'
 reset
 rm -rf "$WORK/gh"
-# A PATH with no gh at all — the case the line is about. The real gh is on the person's PATH, so
-# this cannot lean on it being absent from the parent environment.
-NOGH_PATH="$WORK/stub:$WORK:$PI_SPACE_ROOT/bin:/usr/bin:/bin"
-OUT=$(PATH="$NOGH_PATH" "$DELEGATE" list 2>"$WORK/err"); RC=$?; ERR=$(cat "$WORK/err")
-if [ "$RC" -eq 0 ]; then pass 'it exits 0 without gh'; else fail "it exited $RC without gh" "$OUT" "$ERR"; fi
-if has 'ages unknown'; then pass 'the line says the ages are unknown instead of inventing one'; else fail 'no ages-unknown line' "$OUT"; fi
-if has 'demo: 2 live worker(s), limit 2'; then pass 'the count and the limit are still named'; else fail 'the count or the limit went missing' "$OUT"; fi
+# A PATH with no gh at all — the case the line is about, and only the gh is removed: every other
+# directory the parent has (node, jq, git, and whatever else the runner put there) is kept, so this
+# tests a missing gh rather than a broken machine.
+NOGH_PATH=$(printf '%s' "$PATH" | tr ':' '\n' | while read -r d; do
+	[ -n "$d" ] || continue
+	[ -x "$d/gh" ] || printf '%s:' "$d"
+done)
+NOGH_PATH=${NOGH_PATH%:}
+if PATH="$NOGH_PATH" command -v gh >/dev/null 2>&1; then
+	# gh is baked into something unremovable here: say so and count neither a pass nor a failure,
+	# rather than report a case that never ran as green.
+	skip 'gh could not be removed from PATH on this machine'
+else
+	OUT=$(PATH="$NOGH_PATH" "$DELEGATE" list 2>"$WORK/err"); RC=$?; ERR=$(cat "$WORK/err")
+	if [ "$RC" -eq 0 ]; then pass 'it exits 0 without gh'; else fail "it exited $RC without gh" "$OUT" "$ERR"; fi
+	if has 'ages unknown'; then pass 'the line says the ages are unknown instead of inventing one'; else fail 'no ages-unknown line' "$OUT"; fi
+	if has 'demo: 2 live worker(s), limit 2'; then pass 'the count and the limit are still named'; else fail 'the count or the limit went missing' "$OUT"; fi
+fi
 mkdir -p "$WORK/gh"
 write_gh 52 120
 
-# ---------------------------------------- 6. spawn's refusal carries the line --
+# ---------------------------------------- 6. a gh that cannot read: same line, exit 0 --
+new_case 'a gh that cannot read the PRs leaves the ages unknown and still succeeds'
+reset
+mkdir -p "$WORK/gh"
+# No PATH surgery at all: gh is right there and answers with a failure, which is what CI's gh does
+# when the token, the network or the repository is not what it expects.
+cat >"$WORK/gh/gh" <<'STUB'
+#!/usr/bin/env bash
+printf 'error: could not read\n' >&2
+exit 1
+STUB
+chmod +x "$WORK/gh/gh"
+run "$DELEGATE" list
+if [ "$RC" -eq 0 ]; then pass 'it exits 0 with a gh that cannot read'; else fail "it exited $RC with a broken gh" "$OUT" "$ERR"; fi
+if has 'ages unknown'; then pass 'the line says the ages are unknown instead of a wrong age'; else fail 'no ages-unknown line' "$OUT" "$ERR"; fi
+if has 'demo: 2 live worker(s), limit 2'; then pass 'the count and the limit are still named'; else fail 'the count or the limit went missing' "$OUT"; fi
+write_gh 52 120
+
+# ---------------------------------------- 7. spawn's refusal carries the line --
 new_case "spawn's refusal carries the queue line above its advice"
 reset
 run_both "$DELEGATE" spawn w3 --space demo --cwd "$WORK/proj" --paths w3.txt "do one thing and stop"
@@ -227,5 +266,5 @@ else
 	fail 'the queue line is not above the advice' "$OUT"
 fi
 
-printf '\n%d passed, %d failed\n' "$PASS_N" "$FAIL_N"
+printf '\n%d passed, %d failed, %d skipped\n' "$PASS_N" "$FAIL_N" "$SKIP_N"
 [ "$FAIL_N" -eq 0 ]

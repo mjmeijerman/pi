@@ -706,9 +706,13 @@ space_queue_notice() {
 	[ "${live:-0}" -ge "$limit" ] 2>/dev/null || return 0
 	project=$(space_field "$space" project)
 	remote=$(space_field "$space" remote)
-	# At the limit with no gh at all: the open pull requests cannot be counted, so the line says what
-	# it cannot learn instead of staying silent and leaving the space looking trouble-free.
-	if ! command -v gh >/dev/null 2>&1; then
+	# At the limit with a gh that cannot answer — absent, or present and failing (a bad token, no
+	# network, a repository it cannot read) — the open pull requests cannot be counted, so the line
+	# says what it cannot learn instead of staying silent and leaving the space looking
+	# trouble-free. A gh that exits 1 and prints nothing is indistinguishable from "no open pull
+	# requests" further in, so it is asked once here, where the failure is still visible.
+	if ! command -v gh >/dev/null 2>&1 ||
+		! gh pr list --repo "${remote:-none}" --state open --limit 1 --json number >/dev/null 2>&1; then
 		printf '%s: %s live worker(s), limit %s — ages unknown\n' "$space" "$live" "$limit"
 		return 0
 	fi
