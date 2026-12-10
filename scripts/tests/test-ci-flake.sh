@@ -30,6 +30,10 @@ export PI_SPACE_ROOT="$WORK/pi-root"
 mkdir -p "$PI_RECEIPT_DIR" "$PI_SPACE_ROOT"
 unset PI_RECEIPT_NOCACHE
 FLAKES="$PI_SPACE_ROOT/state/flakes.jsonl"
+# The two places a flake must never land: next to bin/ci itself. The check is "did not grow", not
+# "does not exist" — this checkout records real flakes, and an absence assertion is a red gate for
+# every branch from the first entry on.
+CHECKOUT_FLAKES=("$BIN/../state/flakes.jsonl" "$BIN/../../state/flakes.jsonl")
 
 PASS_N=0
 FAIL_N=0
@@ -102,10 +106,22 @@ run_ci() { # <table> [args...] — one case's run, ledger bypassed
 flake_lines() { if [ -f "$FLAKES" ]; then grep -c . "$FLAKES" 2>/dev/null || printf '0'; else printf '0'; fi; }
 reset_flakes() { rm -f -- "$FLAKES"; }
 
+flake_size() { if [ -f "$1" ]; then wc -c <"$1" | tr -d '[:space:]'; else printf '0'; fi; }
+# One snapshot of both candidate paths, as "<bytes> <bytes>", so a case can compare before and after.
+flakes_sizes() { local f out=""; for f in "${CHECKOUT_FLAKES[@]}"; do out="$out $(flake_size "$f")"; done; printf '%s' "${out# }"; }
+checkout_grew() { # <before> — prints the growth, returns 1 when the checkout flakes file changed
+	local before=$1 after
+	after=$(flakes_sizes)
+	[ "$before" = "$after" ] && return 0
+	printf 'state/flakes.jsonl grew: %s -> %s bytes' "$before" "$after"
+	return 1
+}
+
 # --- 1. a job that fails once then passes: green, said, and recorded -----------------------------
 case_start "flake-passes"
 reset_flakes
 fake_job "$WORK/flaky" 1
+checkout_before=$(flakes_sizes)
 run_ci "$(one_job_table "$WORK/flaky" flaky)"
 expect_rc 0 "a job that passes on its retry is green"
 out_has 'flake: flaky — passed on retry 1' "the flake is said on stdout, not only written down"
@@ -116,7 +132,7 @@ out_has 'flakes: 1 (last 7 days: 1 for ' "the summary counts it"
 if grep -Fq '"job":"flaky"' "$FLAKES" 2>/dev/null; then pass 'the record names its job'; else fail 'the record names its job' "$(cat "$FLAKES" 2>/dev/null)"; fi
 if grep -Fq 'not ok 1' "$FLAKES" 2>/dev/null; then pass 'the signature is the test line the job printed'; else fail 'the signature is the test line the job printed' "$(cat "$FLAKES" 2>/dev/null)"; fi
 if grep -Fq '"attempts":2' "$FLAKES" 2>/dev/null; then pass 'the record says two attempts'; else fail 'the record says two attempts' "$(cat "$FLAKES" 2>/dev/null)"; fi
-if [ ! -e "$BIN/../state/flakes.jsonl" ] && [ ! -e "$BIN/../../state/flakes.jsonl" ]; then pass "nothing was written into the checkout"; else fail "nothing was written into the checkout" "state/flakes.jsonl exists"; fi
+if grew=$(checkout_grew "$checkout_before"); then pass "nothing was written into the checkout"; else fail "nothing was written into the checkout" "$grew"; fi
 
 # --- 2. the same job failing twice is still a FAIL ------------------------------------------------
 case_start "fails-twice"
@@ -180,6 +196,39 @@ expect_rc 0 "a passing job passes"
 [ "$(runs_of "$WORK/clean")" = 1 ] && pass "it was not started twice" || fail "it was not started twice" "runs: $(runs_of "$WORK/clean")"
 out_lacks 'flake:' "a green job is not a flake"
 [ "$(flake_lines)" = 0 ] && pass "no flake object was written" || fail "no flake object was written" "$(cat "$FLAKES" 2>/dev/null)"
+
+# --- 7. the check bites: a ci that writes into the checkout must fail it -------------------------
+# Without this the assertion above is a claim, not a measurement: the file it compares exists in a
+# checkout that records real flakes, so "it did not grow" has to be shown able to say "it grew".
+case_start "checkout-bite"
+reset_flakes
+real_ci="$CI_BIN"
+stub="$WORK/ci-bites"
+target="$BIN/../state/flakes.jsonl"
+backup="$WORK/checkout-flakes.bak"
+had_target=0
+checkout_before=$(flakes_sizes)
+if [ -e "$target" ]; then cp -p -- "$target" "$backup" && had_target=1; fi
+mkdir -p -- "$(dirname "$target")"
+{
+	printf '#!/usr/bin/env bash\n'
+	printf 'printf bx >>%q || exit 1\n' "$target"
+	printf 'exec %q "$@"\n' "$real_ci"
+} >"$stub"
+chmod +x -- "$stub"
+fake_job "$WORK/bite" 0
+CI_BIN="$stub" run_ci "$(one_job_table "$WORK/bite" bite)"
+CI_BIN="$real_ci"
+if grew=$(checkout_grew "$checkout_before"); then fail "a byte written into the checkout fails the check" "the check stayed green: $grew"; else pass "a byte written into the checkout fails the check"; fi
+# Put the checkout back exactly as it was: the flake history stays, and a stray file goes.
+if [ "$had_target" = 1 ]; then cp -p -- "$backup" "$target"; else rm -f -- "$target"; fi
+restored=0
+if [ "$had_target" = 1 ]; then cmp -s -- "$backup" "$target" && restored=1; else [ ! -e "$target" ] && restored=1; fi
+if [ "$restored" = 1 ] && [ "$(flakes_sizes)" = "$checkout_before" ]; then
+	pass "the checkout is back byte for byte ($checkout_before)"
+else
+	fail "the checkout is back byte for byte" "$(flakes_sizes) != $checkout_before (restored=$restored)"
+fi
 
 # --- the suite is in the offline glob ------------------------------------------------------------
 case_start "picked-up"
