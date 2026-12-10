@@ -17,6 +17,8 @@
 #      `~/.pi` is untouched;
 #   5. `scripts/retro.mjs`'s aggregation returns the row under its signature, which is what "retro can
 #      see it" means.
+#   6. that check survives a long aggregate: `grep -q` quitting early kills `tr` with SIGPIPE, and under
+#      `pipefail` the match reads as a failure — the runner was red 5/5 on exactly that, green here.
 #
 # The suites never write in the checkout: `bin/suggest` and `bin/records-lib.sh` are copied into
 # throwaway "checkouts" under $WORK, which is also the only honest way to test the rule that the log
@@ -72,8 +74,17 @@ fail() {
 	shift
 	[ "$#" -eq 0 ] || printf '%s\n' "$@" | sed 's/^/     /'
 }
-has_stdout() { printf '%s\n' "$OUT" | grep -Fq -- "$1"; }
+# A here-string, never a pipe: `grep -q` quits at the first match and the writer dies of SIGPIPE,
+# which `set -o pipefail` then reports as a failed match.
+has_stdout() { grep -Fq -- "$1" <<<"$OUT"; }
 has_stderr() { grep -Fq -- "$1" "$ERR" 2>/dev/null; }
+
+# carries <comma-separated list> <word> — is the word one of the list's fields?
+# `awk` reads the whole stream and decides at its END; no reader here quits early, so no writer can
+# be killed by SIGPIPE and the verdict cannot depend on buffer sizes.
+carries() {
+	printf '%s' "$1" | awk -v want="$2" 'BEGIN { RS = "," } $0 == want { found = 1 } END { exit !found }'
+}
 
 # ------------------------------------------- 1. one call, one retro-able row ----
 new_case 'one sentence'
@@ -166,7 +177,8 @@ OUT=$(RETRO_SUGGESTIONS="$LOG" PI_RETRO_REPO="$REPO" node "$ROOT/scripts/retro.m
 RC=$?
 if [ "$RC" -eq 0 ]; then pass 'retro --json reads the log'; else fail "exit $RC" "$OUT" "$(cat "$ERR")"; fi
 if printf '%s' "$OUT" | jq -e '.total >= 1' >/dev/null 2>&1; then pass 'the rows are counted'; else fail 'the rows are not counted' "$OUT"; fi
-if printf '%s' "$OUT" | jq -re '.clusters[0].kind' 2>/dev/null | grep -qx 'worker-suggest'; then
+KIND=$(printf '%s' "$OUT" | jq -re '.clusters[0].kind' 2>/dev/null)
+if [ "$KIND" = worker-suggest ]; then
 	pass 'the cluster carries the kind a worker writes'
 else
 	fail 'no cluster came back with kind worker-suggest' "$OUT"
@@ -185,10 +197,36 @@ AGG=$(node --input-type=module -e '
 ' "file://$ROOT/agent/extensions/feedback-flywheel.ts" "$LOG" 2>"$WORK/err-agg")
 RC=$?
 if [ "$RC" -eq 0 ]; then pass 'the aggregation runs over the log'; else fail "the aggregation did not run (exit $RC)" "$(cat "$WORK/err-agg")"; fi
-if printf '%s' "$AGG" | tr ',' '\n' | grep -qx "$SIG"; then
+if carries "$AGG" "$SIG"; then
 	pass "the row comes back under $SIG"
 else
 	fail 'the signature retro groups on is not there' "aggregated: $AGG"
+fi
+
+# ------------------------- 6. a match at the end of a long aggregate -------
+# The old `printf | tr ',' '\n' | grep -qx` passed here 5/5 and failed on the runner: `grep -q` left as
+# soon as it matched, `tr` still had a megabyte buffered, and SIGPIPE plus `pipefail` turned the match
+# into exit 141. A list long enough for `tr` to still have work after the match is the only fixture
+# that shows it: measured here, 5000 fields (~39 KB) never reproduced it, 200000 fields (~1.9 MB) does
+# 5/5 with the wanted signature at position 4999.
+new_case 'a match in a long aggregate'
+AGG_LONG=$(awk -v want="$SIG" 'BEGIN { for (i = 1; i <= 200000; i++) printf "%s%s", (i > 1 ? "," : ""), (i == 4999 ? want : "sig" i) }')
+if [ "${#AGG_LONG}" -ge 1000000 ]; then
+	pass "the aggregate is ${#AGG_LONG} characters"
+else
+	fail "the aggregate is only ${#AGG_LONG} characters, too short to race"
+fi
+for attempt in 1 2 3; do
+	if carries "$AGG_LONG" "$SIG"; then
+		pass "attempt $attempt finds the signature at position 4999"
+	else
+		fail "attempt $attempt missed the signature at position 4999"
+	fi
+done
+if carries "$AGG_LONG" 'sig5000x-not-there'; then
+	fail 'a word the aggregate does not hold matched it'
+else
+	pass 'a word the aggregate does not hold does not match'
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS_N" "$FAIL_N"
