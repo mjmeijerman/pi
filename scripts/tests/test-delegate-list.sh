@@ -19,10 +19,11 @@
 #   7. `delegate spawn`'s refusal carries the same line above its advice, because that refusal is
 #      where the Boss actually met the limit.
 #
-# Case 5 removes gh from PATH by dropping the directories that hold a gh, never by writing a PATH by
-# hand: that fixture once deleted node with it, and on the runner (node under
-# /opt/hostedtoolcache/node/**/bin, not in /usr/bin:/bin) the command died with 127 before it could
-# print the line the case is about. A test whose fixture deletes the interpreter tests nothing.
+# Case 5 removes gh from PATH by name, never by dropping the directory that holds it: that fixture
+# once deleted node with it, and on the runner gh is /usr/bin/gh while bash is also in /usr/bin, so
+# the command died with 127 before it could print the line the case is about. gh's neighbours are
+# symlinked into their own directory there, gh alone is left out, and the fixture asserts bash still
+# resolves before it blames the tool. A test whose fixture deletes the interpreter tests nothing.
 #
 # Run it directly, or through scripts/ci-offline.sh, which globs scripts/tests/test-*.sh.
 set -uo pipefail
@@ -215,23 +216,56 @@ if has 'demo: '; then fail 'a space with one live worker of two printed the queu
 new_case 'with gh off PATH the line says ages unknown and still succeeds'
 reset
 rm -rf "$WORK/gh"
-# A PATH with no gh at all — the case the line is about, and only the gh is removed: every other
-# directory the parent has (node, jq, git, and whatever else the runner put there) is kept, so this
-# tests a missing gh rather than a broken machine.
-NOGH_PATH=$(printf '%s' "$PATH" | tr ':' '\n' | while read -r d; do
+# A PATH with no gh at all, and every other tool kept. Hiding gh by name, never by dropping the
+# directory it lives in: on GitHub's runner gh is /usr/bin/gh and /usr/bin also holds bash, so
+# dropping the directory deleted the interpreter `bin/delegate`'s shebang needs and the case died
+# with 127 before reaching the line it is about. A fixture that removes the interpreter proves
+# nothing about the tool, so every neighbour of gh is symlinked into $WORK/nogh/bin and only gh
+# itself is left out.
+# Every directory on PATH that holds a gh, because a gh in two places (a wrapper in ~/.local/bin,
+# another in /usr/bin) is still a gh on PATH after one of them goes.
+GHDIRS=""
+for d in ${PATH//:/ }; do
 	[ -n "$d" ] || continue
-	[ -x "$d/gh" ] || printf '%s:' "$d"
-done)
-NOGH_PATH=${NOGH_PATH%:}
-if PATH="$NOGH_PATH" command -v gh >/dev/null 2>&1; then
-	# gh is baked into something unremovable here: say so and count neither a pass nor a failure,
-	# rather than report a case that never ran as green.
-	skip 'gh could not be removed from PATH on this machine'
+	[ -x "$d/gh" ] || continue
+	GHDIRS="$GHDIRS $d"
+done
+if [ -z "$GHDIRS" ]; then
+	# Nothing to hide: say so and count neither a pass nor a failure, rather than report a case
+	# that never ran as green.
+	skip 'no gh on PATH to remove'
 else
-	OUT=$(PATH="$NOGH_PATH" "$DELEGATE" list 2>"$WORK/err"); RC=$?; ERR=$(cat "$WORK/err")
-	if [ "$RC" -eq 0 ]; then pass 'it exits 0 without gh'; else fail "it exited $RC without gh" "$OUT" "$ERR"; fi
-	if has 'ages unknown'; then pass 'the line says the ages are unknown instead of inventing one'; else fail 'no ages-unknown line' "$OUT"; fi
-	if has 'demo: 2 live worker(s), limit 2'; then pass 'the count and the limit are still named'; else fail 'the count or the limit went missing' "$OUT"; fi
+	mkdir -p "$WORK/nogh/bin"
+	for ghdir in $GHDIRS; do
+		for f in "$ghdir"/*; do
+			[ -x "$f" ] || continue
+			[ "${f##*/}" = gh ] && continue
+			ln -sf "$f" "$WORK/nogh/bin/${f##*/}" 2>/dev/null || true
+		done
+	done
+	# gh's directory is left out, not the rest of it: every kept directory stays where it was, and
+	# the symlinked neighbours go last, so a stub this fixture wrote earlier still wins over the real
+	# tool. Only a name nothing else on PATH answers — bash on the runner — comes from the symlinks.
+	NOGH_PATH=""
+	for d in ${PATH//:/ }; do
+		[ -n "$d" ] || continue
+		case " $GHDIRS " in *" $d "*) continue ;; esac
+		NOGH_PATH="${NOGH_PATH:+${NOGH_PATH}:}$d"
+	done
+	NOGH_PATH="${NOGH_PATH:+${NOGH_PATH}:}$WORK/nogh/bin"
+	# The fixture is asserted before it is trusted: gh must not resolve, and bash — the tool the
+	# command starts with — must. A fixture that cannot start the tool has to say that, instead of
+	# letting the tool carry the blame for its own broken machine.
+	if PATH="$NOGH_PATH" command -v gh >/dev/null 2>&1; then
+		fail 'the fixture still resolves gh, so nothing was hidden' "$NOGH_PATH"
+	elif ! PATH="$NOGH_PATH" command -v bash >/dev/null 2>&1; then
+		fail 'the fixture cannot resolve bash, so it tests a broken machine rather than a missing gh' "$NOGH_PATH"
+	else
+		OUT=$(PATH="$NOGH_PATH" "$DELEGATE" list 2>"$WORK/err"); RC=$?; ERR=$(cat "$WORK/err")
+		if [ "$RC" -eq 0 ]; then pass 'it exits 0 without gh'; else fail "it exited $RC without gh" "$OUT" "$ERR"; fi
+		if has 'ages unknown'; then pass 'the line says the ages are unknown instead of inventing one'; else fail 'no ages-unknown line' "$OUT"; fi
+		if has 'demo: 2 live worker(s), limit 2'; then pass 'the count and the limit are still named'; else fail 'the count or the limit went missing' "$OUT"; fi
+	fi
 fi
 mkdir -p "$WORK/gh"
 write_gh 52 120
