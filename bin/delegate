@@ -61,7 +61,8 @@ fi
 # a path an open pull request changes or a running worker's worktree holds. No `--paths` is refused
 # too: a worker that will not say what it touches is not disjoint from anything. Each worker also
 # gets its own block of ten ports (3400, 3410, 3420...) in PI_WORKER_PORT/PI_WORKER_PORTS, so three
-# `make ci` runs do not fight over one number; the harness binds none of them.
+# `make ci` runs do not fight over one number; the harness binds none of them, so the block is probed
+# on this host before it is handed over (see worker_port_slot).
 #
 # `max_open_prs` in the record is an integer of 1 or more, or `unbounded`; absent means 3
 # (bin/space policy). The gate counts every open pull request of the space and refuses only when
@@ -822,14 +823,134 @@ delegation_slugs() {
 		for (const k of Object.keys(j)) console.log(k);' "${1:-}"
 }
 
-# worker_port_slot <space> — the lowest free slot among the space's running workers, 0-based.
+# --- the port probe ------------------------------------------------------------------------------
 #
-# A slot is a block of ten ports this worker may bind: `PI_WORKER_PORT` is 3400 + 10 * slot and
-# `PI_WORKER_PORTS` is its last port, so three workers get 3400-3409, 3410-3419 and 3420-3429. The
-# lowest free index is what makes the number survive a restart: kill the middle of three and the
-# next spawn takes 3410 again, so a port a supervisor, a test or a bookmark already knows keeps
-# working. Nothing in the harness binds these; the number is what the boss hands over.
-worker_port_slot() {
+# A slot is a block of ten ports a worker may bind: 3400 + 10n through +9. It used to be the lowest
+# index this space's running workers did not use, and nothing asked the host: on 2026-12-12
+# `ss -ltn` held 3400-3403, 3410 and 3460-3463 (meat stacks and a compose project) while a spawn
+# with an empty counter handed out 3400-3409, so that worker's CI failed to bind and the failure
+# read as a flaky test rather than as a collision. A block is handed over only when every port in
+# it is free on this host and no live worker on this host already holds it.
+# Radar blip 29 — harness quality evaluation: a resource handed out without asking the machine is a
+# resource two workers fight over, and the fight looks like a flaky test.
+PORT_BASE=3400
+PORT_WIDTH=10
+# Twelve at most, so the probe stays near its second: 3400-3519 is the range a worker may be given.
+PORT_SLOTS=12
+
+# port_probe_method — how this host can be asked: `ss`, or `python3`. Nonzero when neither works.
+# Neither needs root: `ss` reads the tables it is allowed to read, and a socket that refuses to
+# bind is a port this worker cannot have, whatever is holding it.
+port_probe_method() {
+	if command -v ss >/dev/null 2>&1 && ss -ltn >/dev/null 2>&1; then
+		printf 'ss'
+		return 0
+	fi
+	if command -v python3 >/dev/null 2>&1; then
+		printf 'python3'
+		return 0
+	fi
+	return 1
+}
+
+# port_probe_busy <method> <first> <last> — the ports in [first,last] this host holds, one per line.
+# The method was chosen by the caller, so the answer and the line naming it cannot disagree.
+port_probe_busy() {
+	local method=$1 first=$2 last=$3
+	case $method in
+	ss)
+		# TCP and UDP: a compose stack holding a UDP port is the same collision. The first field
+		# ending in `:PORT` is the local address; the header has none.
+		{ ss -ltn 2>/dev/null || true; ss -lun 2>/dev/null || true; } | awk -v lo="$first" -v hi="$last" '
+			{
+				for (i = 1; i <= NF; i++) {
+					if ($i ~ /:[0-9]+$/) {
+						n = split($i, a, ":")
+						p = a[n] + 0
+						if (p >= lo && p <= hi) print p
+						break
+					}
+				}
+			}' | sort -un
+		;;
+	python3)
+		# Every port in one process, so the fallback costs milliseconds and not one interpreter per
+		# candidate. A socket created over IPv6 on a host without it is skipped, not fatal.
+		python3 - "$first" "$last" <<'PY'
+import socket
+import sys
+
+lo, hi = int(sys.argv[1]), int(sys.argv[2])
+busy = []
+for port in range(lo, hi + 1):
+    for fam, host in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+        try:
+            s = socket.socket(fam, socket.SOCK_STREAM)
+        except OSError:
+            continue
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+            s.bind((host, port))
+        except OSError:
+            busy.append(port)
+        finally:
+            s.close()
+print("\n".join(str(p) for p in sorted(set(busy))))
+PY
+		;;
+	esac
+}
+
+# worker_port_claims — one `<slug>\t<first>\t<last>` line per block a live worker on this host
+# holds, across every space: two spaces with an empty slot counter each count slot 0, and the host
+# they share is one. Liveness is `worker_state`, the same word `delegate list` prints, so a block a
+# killed worker left behind is free again — a spawn's skeleton report is written before the worker
+# has done anything, and reading the report to decide liveness would keep every block taken.
+worker_port_claims() {
+	local dir saved=$DELEGATIONS s st first last
+	for dir in "$SPACES_DIR"/*/; do
+		[ -f "$dir/delegations.json" ] || continue
+		DELEGATIONS=$dir/delegations.json
+		while IFS= read -r s; do
+			[ -n "$s" ] || continue
+			st=$(worker_state "$s")
+			[ "$st" = working ] || continue
+			# portFirst is what this version writes; port and portSlot are what a record from an older
+			# spawn carries, and it is the same block either way.
+			first=$(delegation_field "$s" portFirst)
+			[ -n "$first" ] || first=$(delegation_field "$s" port)
+			if [ -z "$first" ]; then
+				st=$(delegation_field "$s" portSlot)
+				case $st in '' | *[!0-9]*) continue ;; esac
+				first=$((PORT_BASE + PORT_WIDTH * st))
+			fi
+			last=$(delegation_field "$s" portLast)
+			[ -n "$last" ] || last=$((first + PORT_WIDTH - 1))
+			printf '%s\t%s\t%s\n' "$s" "$first" "$last"
+		done <<<"$(delegation_slugs "$DELEGATIONS")"
+	done
+	DELEGATIONS=$saved
+}
+
+# port_block_held <first> <last> <busy> <claims> — what takes this block: `host` (the host is using
+# one of its ports), `worker <slug>` (a live worker holds it), or nothing.
+port_block_held() {
+	local first=$1 last=$2 busy=$3 claims=$4 port slug from to
+	for ((port = first; port <= last; port++)); do
+		case $busy in *" $port "*) printf 'host'; return 0 ;; esac
+	done
+	while IFS=$'\t' read -r slug from to; do
+		[ -n "${from:-}" ] || continue
+		if [ "$from" -le "$last" ] && [ "$to" -ge "$first" ]; then
+			printf 'worker %s' "$slug"
+			return 0
+		fi
+	done <<<"$claims"
+}
+
+# worker_port_slot_counted <space> — the slot this space's own record leaves lowest, which is what
+# this function answered before the host was asked, and what `PI_PORT_PROBE=0` still answers.
+worker_port_slot_counted() {
 	local space=${1:-} s st used=" " i=0
 	if [ -n "$space" ] && [ -f "$(space_delegations "$space")" ]; then
 		while IFS= read -r s; do
@@ -850,6 +971,75 @@ worker_port_slot() {
 			;;
 		esac
 	done
+}
+
+# worker_port_slot <space> [<slug>] — the lowest slot this host can give, 0-based.
+#
+# A slot is a block of ten ports a worker may bind: `PI_WORKER_PORT` is 3400 + 10 * slot and
+# `PI_WORKER_PORTS` is its last port, so three workers get 3400-3409, 3410-3419 and 3420-3429. The
+# lowest free index is what makes the number survive a restart: kill the middle of three and the
+# next spawn takes 3410 again, so a port a supervisor, a test or a bookmark already knows keeps
+# working. Three things can take a slot — a running worker of this space, a live worker in any
+# other space on this host, and a port the host is already listening on — so the first is counted
+# from the record and the other two are asked. `PI_PORT_PROBE=0` puts the counting back, and says
+# so in one line, for a host whose probe misbehaves.
+#
+# Diagnostics go to stderr as the blocks are tried: one line per block skipped, naming what took it
+# and, for the host, the method that saw it; then, when a slug is given, the block handed over.
+worker_port_slot() {
+	local space=${1:-} slug=${2:-} counted i method="" busy=" " claims="" held first last skipped=0 word
+	counted=$(worker_port_slot_counted "$space")
+	case ${PI_PORT_PROBE-1} in
+	0)
+		printf '%s: PI_PORT_PROBE=0, so the host is not asked and slots are counted per space as before (%s-%s)\n' \
+			"$prog" "$((PORT_BASE + PORT_WIDTH * counted))" "$((PORT_BASE + PORT_WIDTH * counted + PORT_WIDTH - 1))" >&2
+		printf '%s' "$counted"
+		return 0
+		;;
+	esac
+	if method=$(port_probe_method); then
+		if [ "$method" != ss ]; then
+			printf '%s: ss is not on this host, so ports are probed by binding them (%s)\n' "$prog" "$method" >&2
+		fi
+	else
+		method=""
+		printf '%s: neither ss nor python3 is on this host, so slots are counted per space as before (probed: nothing)\n' "$prog" >&2
+		printf '%s' "$counted"
+		return 0
+	fi
+	busy=" $(port_probe_busy "$method" "$PORT_BASE" "$((PORT_BASE + PORT_WIDTH * PORT_SLOTS - 1))" | tr '\n' ' ') "
+	claims=$(worker_port_claims)
+	i=$counted
+	while [ "$i" -lt "$PORT_SLOTS" ]; do
+		first=$((PORT_BASE + PORT_WIDTH * i))
+		last=$((first + PORT_WIDTH - 1))
+		held=$(port_block_held "$first" "$last" "$busy" "$claims")
+		case $held in
+		"")
+			if [ -n "$slug" ]; then
+				word=blocks
+				if [ "$skipped" = 1 ]; then word=block; fi
+				printf '%s: ports %s-%s for %s on this host (probed: %s %s skipped)\n' \
+					"$prog" "$first" "$last" "$slug" "$skipped" "$word" >&2
+			fi
+			printf '%s' "$i"
+			return 0
+			;;
+		'worker '*)
+			printf '%s: slot %s-%s is held by %s on this host, trying the next block\n' \
+				"$prog" "$first" "$last" "${held#worker }" >&2
+			;;
+		*)
+			printf '%s: slot %s-%s is in use on this host (%s), trying the next block\n' "$prog" "$first" "$last" "$method" >&2
+			;;
+		esac
+		skipped=$((skipped + 1))
+		i=$((i + 1))
+	done
+	printf '%s: no free port block found in %s-%s; assigning %s-%s by count as before\n' \
+		"$prog" "$PORT_BASE" "$((PORT_BASE + PORT_WIDTH * PORT_SLOTS - 1))" \
+		"$((PORT_BASE + PORT_WIDTH * counted))" "$((PORT_BASE + PORT_WIDTH * counted + PORT_WIDTH - 1))" >&2
+	printf '%s' "$counted"
 }
 
 # space_gate <space> [<updates-pr>] — the refusals a space keeps. All are hard, and all name
@@ -3404,14 +3594,15 @@ PATCH
 	# worker turn was spent on a stub. A `<slug>.md` that exists is the task; spawn points at it and
 	# changes no byte of it.
 	local spawn_slug=$slug spec=$SPECS/$slug.spawn.md hand_spec=$SPECS/$slug.md report=$REPORTS/$slug.md
-	# The ports this worker may bind: the lowest free block among the space's running workers, ten
-	# at a time from 3400. Computed before the spec is written, because the spec is where the boss and
-	# the worker both read the number; recorded in the delegation record, so a restart and a respawn
+	# The ports this worker may bind: a block of ten at a time from 3400, probed on this host so the
+	# block is one nothing is listening on and no live worker here already holds. Computed before the
+	# spec is written, because the spec is where the boss and the worker both read the number;
+	# recorded in the delegation record as portSlot and portFirst/portLast, so a restart and a respawn
 	# take the same block instead of two workers fighting over one port.
 	local port_slot port_first port_last
-	port_slot=$(worker_port_slot "$SPACE")
-	port_first=$((3400 + 10 * port_slot))
-	port_last=$((port_first + 9))
+	port_slot=$(worker_port_slot "$SPACE" "$spawn_slug")
+	port_first=$((PORT_BASE + PORT_WIDTH * port_slot))
+	port_last=$((port_first + PORT_WIDTH - 1))
 	local record_spec=$spec
 	local argv out space tab pane terminal
 	local rule2 rule5 rule7 updates_header=""
@@ -3570,17 +3761,20 @@ Open it again, or make a new space and start there:
 	# The record is written once the tab exists, and only the read-modify-write is locked: no
 	# herdr call, no sleep and no `hc send` happens inside the lock.
 	records_mutate "$DELEGATIONS_WRITE" '
-		const fs=require("fs");const [state,slug,space,tab,pane,terminal,cwd,mode,thinking,spec,report,jevEffort,overridden,reason,branch,acceptance,sourceSpec,spaceName,updates,portSlot,port,portLast,paths,attempt]=process.argv.slice(1);
+		const fs=require("fs");const [state,slug,space,tab,pane,terminal,cwd,mode,thinking,spec,report,jevEffort,overridden,reason,branch,acceptance,sourceSpec,spaceName,updates,portSlot,port,portLast,paths,attempt,portFirst]=process.argv.slice(1);
 		let j={};try{j=JSON.parse(fs.readFileSync(state,"utf8"))}catch{}
 		j[slug]={slug,kind:"tab",space,spaceName,tab,pane,terminal,cwd,mode,thinking,thinkingEffort:jevEffort,spec,report,
 			overridden:overridden==="true",overrideReason:reason||null,branch:branch||null,acceptance:acceptance==="true",
 			updates:updates==="0"?null:Number(updates),paths:paths||null,attempt:Number(attempt||1),
-			portSlot:Number(portSlot),port:Number(port),portLast:Number(portLast),
+			// The block itself, not only the index: a restart, `list` and `notify-boss` read this back,
+			// so a host that changed underneath the worker cannot move the number under it. `port` is
+			// the field an older record and an older reader have; then both carry the same block.
+			portSlot:Number(portSlot),port:Number(port),portFirst:Number(portFirst||port),portLast:Number(portLast),
 			acceptanceSpec:sourceSpec||null,started:new Date().toISOString()};
 		process.stdout.write(JSON.stringify(j,null,2)+"\n");' \
 		"$spawn_slug" "$space" "$tab" "$pane" "$terminal" "$cwd" "$mode" "$thinking" "$record_spec" "$report" \
 		"$jev_effort" "$overridden" "$reason" "${updates_branch:-$base_branch}" "$acceptance_bool" "$source_spec" "$SPACE" "$updates" \
-		"$port_slot" "$port_first" "$port_last" "$paths" "$attempt" \
+		"$port_slot" "$port_first" "$port_last" "$paths" "$attempt" "$port_first" \
 		|| die "$spawn_slug was started in tab ${terminal:-?} but its record could not be written to $DELEGATIONS_WRITE, so nothing tracks it. Close that tab and start the worker again:
   herdr-app do tab.close --id ${tab:-?}
   $BIN/delegate spawn $spawn_slug --cwd $cwd \"<task>\""
@@ -3608,6 +3802,10 @@ Open it again, or make a new space and start there:
 	hc send "$terminal" "$(worker_task_text "$spawn_slug" "$spec" "$report" "$port_first" "$port_last")" >/dev/null 2>&1 \
 		|| printf '%s: warning: could not send the task to %s\n' "$prog" "$terminal" >&2
 
+	# The spawn summary carries the block as words, not only inside the JSON: the boss is the one who
+	# hands the number on, and a number it has to parse out of a line is a number it will guess at.
+	# stderr, because stdout here is the JSON document a caller reads with `json_field`.
+	printf "%s: %s's ports are %s-%s\n" "$prog" "$spawn_slug" "$port_first" "$port_last" >&2
 	printf '{"slug":"%s","space":"%s","herdr_space":"%s","mode":"%s","thinking":"%s","thinking_effort":"%s","route":"%s","overridden":%s,"acceptance":%s,"patch":"%s","cwd":"%s","report":"%s","branch":"%s","paths":"%s","ports":"%s-%s"}\n' \
 		"$spawn_slug" "$SPACE" "$space" "$mode" "$jev_level" "$jev_effort" "$jev_route" "$overridden" "$acceptance_bool" "$patch_spec" "$cwd" "$report" "$base_branch" "$paths" "$port_first" "$port_last"
 	fi
@@ -3640,11 +3838,18 @@ restart_worker() {
 	case $mode in bare|sandboxed) runner=$(bin_prog "pi-$mode") ;; *) runner=$(bin_prog pi-nonet) ;; esac
 	[ -x "$runner" ] || die "cannot restart $slug: no runner for mode '${mode:-?}' ($runner)"
 	# The ports are the ones the record already holds: a restart is the same worker, and a fresh block
-	# would move the number under whatever the boss already told it to use. A record written before
-	# ports existed gets the lowest free block, the same way a spawn does.
-	port_first=$(delegation_field "$slug" port)
+	# would move the number under whatever the boss already told it to use — even if the host changed
+	# underneath it, which is why the block is persisted and not re-probed. A record written before
+	# ports existed gets the lowest block this host can give, the same way a spawn does.
+	port_first=$(delegation_field "$slug" portFirst)
+	[ -n "$port_first" ] || port_first=$(delegation_field "$slug" port)
 	port_last=$(delegation_field "$slug" portLast)
-	case ${port_first:-} in '' | *[!0-9]*) port_first=$((3400 + 10 * $(worker_port_slot "$SPACE"))); port_last=$((port_first + 9)) ;; esac
+	case ${port_first:-} in
+	'' | *[!0-9]*)
+		port_first=$((PORT_BASE + PORT_WIDTH * $(worker_port_slot "$SPACE" "$slug")))
+		port_last=$((port_first + PORT_WIDTH - 1))
+		;;
+	esac
 
 	printf '\n---\n\nRestart %s: the previous terminal died before the report was written. Same spec,\nsame slug, a fresh tab in the same space.\n' "$attempt" >>"$spec"
 	write_report_skeleton "$report" "$slug" "$(space_field "$SPACE" git)"
@@ -3990,7 +4195,16 @@ cmd_list() {
 			// A tab-kind worker is shown as the space it sits in and the tab it is, so a reader can
 			// tell "the space the boss had, tab 3" from "a space of its own" without opening the record.
 			const where = r.kind === "tab" ? String(r.space||"-")+"/"+String(r.tab||"-") : String(r.space||"-");
-			console.log([String(who).padEnd(22),String(r.spaceName||"-").padEnd(16),String(r.mode||"").padEnd(10),String(level).padEnd(8),state.padEnd(9),jev.padEnd(44),where,"cwd="+String(r.cwd||"-")].join(" "));
+			// The block the worker was handed, read back from the record — portFirst/portLast, then the
+			// older `port`, then the index it was counted from — because a boss hands that number on and
+			// the block of a sibling space is probed, not guessed. `ports=?` is an entry from before
+			// ports were recorded at all, and says so rather than printing a number it would invent.
+			let firstPort = r.portFirst !== undefined && r.portFirst !== null ? r.portFirst : r.port;
+			if ((firstPort === undefined || firstPort === null) && r.portSlot !== undefined && r.portSlot !== null) firstPort = 3400 + 10 * Number(r.portSlot);
+			let lastPort = r.portLast !== undefined && r.portLast !== null ? r.portLast : undefined;
+			if (lastPort === undefined && firstPort !== undefined && firstPort !== null) lastPort = Number(firstPort) + 9;
+			const ports = firstPort === undefined || firstPort === null ? "ports=?" : "ports="+firstPort+"-"+lastPort;
+			console.log([String(who).padEnd(22),String(r.spaceName||"-").padEnd(16),String(r.mode||"").padEnd(10),String(level).padEnd(8),state.padEnd(9),jev.padEnd(44),where,ports.padEnd(15),"cwd="+String(r.cwd||"-")].join(" "));
 		}' "$DELEGATIONS" "$DECISIONS"
 	cmd_list_prs "$space_opt" "$prs_opt"
 	# The queue, last: one line per space sitting on its limit with nothing merging. `delegate next`
@@ -4254,10 +4468,19 @@ boss_terminal() {
 # Boss reading the notice was handed a command that fails. The one thing it adds is the report's path,
 # because a notice with no file to open is half the news.
 notify_text() {
-	local slug=${1:-} word=${2:-} space=${3:-} next
+	local slug=${1:-} word=${2:-} space=${3:-} next first last ports=""
 	next=$(worker_next "$slug" "$word" | cut -f1)
-	printf '%s: %s is %s — %s   (report: %s/reports/%s.md)' \
-		"$prog" "$slug" "$word" "$next" "$(space_dir "$space")" "$slug"
+	# The block the worker holds, read back from the record for the same reason `delegate list` prints
+	# it: the boss hands the number on, and a space that never saw the spawn still has to know it.
+	first=$(delegation_field "$slug" portFirst)
+	[ -n "$first" ] || first=$(delegation_field "$slug" port)
+	last=$(delegation_field "$slug" portLast)
+	if [ -n "$first" ]; then
+		case ${last:-} in '' | *[!0-9]*) last=$((first + 9)) ;; esac
+		ports=$(printf ', ports %s-%s' "$first" "$last")
+	fi
+	printf '%s: %s is %s — %s%s   (report: %s/reports/%s.md)' \
+		"$prog" "$slug" "$word" "$next" "$ports" "$(space_dir "$space")" "$slug"
 }
 
 # notify_is_news <slug> <word> -- true when the boss has not been told this about this worker yet.
