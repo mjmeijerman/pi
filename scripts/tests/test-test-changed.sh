@@ -205,21 +205,42 @@ case $out in *'--- map ---'*) check "8: --dry-run prints the map" true ;; *) che
 case $out in *'--- selection ---'*) check "8: --dry-run prints the selection" true ;; *) check "8: --dry-run prints the selection" false ;; esac
 [ -e "$fx/ran.marker" ] && check "8: --dry-run runs nothing" false || check "8: --dry-run runs nothing" true
 
-# --- 9. bin/preflight without --fast runs exactly what it ran before this change ---------------
-# The rule that decides the suites check, read straight out of the file: without --fast, the two
-# globs the Makefile's scripts-test target runs, or the target itself when its recipe is more.
-units_default() { # <preflight-file> <cwd> <fast>
+# --- 9. bin/preflight's own unit list is unchanged; its suites check is what narrows ------------
+# The rule that decides the suites check, read straight out of the file: without a selection, the two
+# globs the Makefile's scripts-test target runs, or the target itself when its recipe is more. The
+# selection is pf_check_suites' now, through this tool — test-preflight-suites-changed.sh pins that.
+units_default() { # <preflight-file> <cwd>
 	bash -c '
 		set -uo pipefail
 		. "$1" >/dev/null 2>&1
 		set +e
 		PF_CWD=$2
 		PF_SHAPE=pi
-		PF_FAST=$3
+		# A preflight from before the selection moved into pf_check_suites reads PF_FAST here;
+		# the one in this tree no longer does, and setting it changes nothing for either.
+		PF_FAST=0
 		PF_UNIT_NAME=(); PF_UNIT_CMD=()
 		pf_suite_units >/dev/null 2>&1
 		printf "%s\n" "${PF_UNIT_CMD[@]}"
-	' _ "$1" "$2" "$3"
+	' _ "$1" "$2"
+}
+# suites_line <preflight-file> <cwd> — the suites check's first line there, and nothing else.
+suites_line() {
+	bash -c '
+		set -uo pipefail
+		. "$1" >/dev/null 2>&1
+		set +e
+		PF_CWD=$2
+		PF_SHAPE=pi
+		PF_SHAPE_NAME="pi checkout"
+		PF_TRUNK=main
+		PF_BASE=""
+		PF_JOBS=2
+		export PI_RECEIPT_DIR=$(mktemp -d)
+		PREFLIGHT_TMP=$(mktemp -d)
+		receipt_init "$2"
+		pf_check_suites 2>&1 | head -n 1
+	' _ "$1" "$2"
 }
 # The commit to compare against: locally `main` is there, on the CI runner the checkout is detached
 # and single-ref, so the base is asked for four ways and the first that answers wins. No base at
@@ -240,17 +261,18 @@ base_commit() { # <cwd> — a commit id on stdout, or nothing and exit 1
 }
 mkdir -p "$TMP/old/bin"
 base=$(base_commit "$ROOT") || base=""
-now=$(units_default "$ROOT/bin/preflight" "$ROOT" 0)
+now=$(units_default "$ROOT/bin/preflight" "$ROOT")
 if [ -n "$base" ] &&
 	git -C "$ROOT" show "$base:bin/preflight" >"$TMP/old/bin/preflight" 2>/dev/null; then
 	ln -sfn "$ROOT/bin/delegate" "$TMP/old/bin/delegate" 2>/dev/null
-	before=$(units_default "$TMP/old/bin/preflight" "$ROOT" 0)
+	before=$(units_default "$TMP/old/bin/preflight" "$ROOT")
 	[ "$now" = "$before" ] && check "9: the default suites list is unchanged" true ||
 		check "9: the default suites list is unchanged" false
 else
 	skip "9: no base commit in this checkout (detached clone?)"
 fi
-# And --fast is what narrows: in a fixture, the same function with --fast runs one suite of three.
+# And the check is what narrows: in the same fixture, pf_check_suites runs the one suite bin/a can
+# break out of the three.
 mkfix nine
 addfile bin/a 'a'
 addfile bin/b 'b'
@@ -260,13 +282,16 @@ addfile scripts/tests/c.test.mjs 'import test from "node:test";
 test("c", () => {});'
 commitfix init
 echo change >>"$fx/bin/a"
-slow=$(units_default "$ROOT/bin/preflight" "$fx" 0 | wc -l | tr -d ' ')
-fast=$(units_default "$ROOT/bin/preflight" "$fx" 1)
-[ "$slow" = 3 ] && check "9: without --fast the fixture's three suites are the list" true ||
-	check "9: without --fast the fixture's three suites are the list" false
-[ "$fast" = 'bash scripts/tests/a.test.sh' ] &&
-	check "9: --fast narrows to the one suite bin/a can break" true ||
-	check "9: --fast narrows to the one suite bin/a can break" false
+slow=$(units_default "$ROOT/bin/preflight" "$fx" | wc -l | tr -d ' ')
+[ "$slow" = 3 ] && check "9: the fixture's three suites are the unit list" true ||
+	check "9: the fixture's three suites are the unit list" false
+sel=$(suites_line "$ROOT/bin/preflight" "$fx")
+case $sel in
+*'suites: selected by bin/test-changed (1 of 3)'*)
+	check "9: the suites check narrows to the one suite bin/a can break" true
+	;;
+*) check "9: the suites check narrows to the one suite bin/a can break" false ;;
+esac
 
 # --- 10. where CI has no base commit, case 9 skips instead of failing --------------------------
 # The runner's checkout is detached and single-ref, so `show main:bin/preflight` fails there. A
