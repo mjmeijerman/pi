@@ -228,7 +228,16 @@ test('the task text opens with the line that says which worker it is', () => {
 		'the first line of the task text is not the identity line',
 	);
 	assert.equal(lines[1], 'Read /s/my-slug.md and do it. Report to /s/my-slug-report.md.');
-	assert.equal(lines.length, 2, `the task text grew a line: ${JSON.stringify(stdout)}`);
+	// The third line is the check list a worker is handed (blip 29): `bin/test-changed` picks the
+	// suites the diff touches, so the whole suite is a decision the report makes, not the default.
+	// The growth is pinned here rather than left open, which is why this count is 3 and not 2.
+	assert.match(
+		lines[2] ?? '',
+		/bin\/test-changed --base main/,
+		'the third line is not the check list that names bin/test-changed',
+	);
+	assert.match(lines[2] ?? '', /bin\/preflight --slug my-slug/);
+	assert.equal(lines.length, 3, `the task text grew another line: ${JSON.stringify(stdout)}`);
 });
 
 test('both call sites hand over the builder, and neither spells the sentence itself', () => {
