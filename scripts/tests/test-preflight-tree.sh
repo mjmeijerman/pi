@@ -282,8 +282,19 @@ fi
 # tests pin the wiring, never bin/ci itself. The contract it owes is four flags, one summary line
 # `ci: N/N runnable green, S skipped, F failed`, an exit 0 only when every runnable job passed, and
 # the failing job's log path in its output.
-mkdir -p "$WORK/cistub" "$WORK/noci"
+# The runner these cases run is the checkout's own (`$WORK/repo/bin/ci`): a `ci` found on PATH is
+# never borrowed for a checkout that has none, which is the borrow that ran the harness's matrix
+# inside a project's publish. `$WORK/cistub` is therefore a decoy — if a case ever sees its 99/99
+# summary, the borrow is back — and `$WORK/repo-noci` is a checkout with no runner at all.
+mkdir -p "$WORK/cistub" "$WORK/repo/bin"
 cat >"$WORK/cistub/ci" <<'STUB'
+#!/usr/bin/env bash
+printf 'ran\n' >>"$WORK/ci-path-ran"
+printf 'ci: 99/99 borrowed runner, 0 skipped, 0 failed\n'
+exit 0
+STUB
+chmod +x "$WORK/cistub/ci"
+cat >"$WORK/repo/bin/ci" <<'STUB'
 #!/usr/bin/env bash
 [ -z "${CI_STUB_ARGV:-}" ] || printf '%s\n' "$*" >"$CI_STUB_ARGV"
 if [ "${CI_STUB_RC:-0}" = 0 ]; then
@@ -296,18 +307,20 @@ printf 'log: %s\n' "${CI_STUB_LOG:-/tmp/ci/build.log}"
 printf 'ci: 11/12 runnable green, 0 skipped, 1 failed\n'
 exit 1
 STUB
-chmod +x "$WORK/cistub/ci"
+chmod +x "$WORK/repo/bin/ci"
+git init -q -b main "$WORK/repo-noci"
+git -C "$WORK/repo-noci" -c user.email=t@example.invalid -c user.name=t commit -q --allow-empty -m one
 
-# run_ci <path> [flags...] — the real preflight, --ci, over the fixture checkout, with bin/ci
-# reachable only through <path>. CI_STUB_RC=1 puts a red runner on it.
+# run_ci <path> [flags...] — the real preflight, --ci, over the fixture checkout ($CI_CWD, or
+# $WORK/repo), with the decoy `ci` on <path>. CI_STUB_RC=1 puts a red runner in the checkout's bin/ci.
 run_ci() {
 	local path=$1
 	shift
-	rm -f "$WORK/ci-argv"
+	rm -f "$WORK/ci-argv" "$WORK/ci-path-ran"
 	OUT=$(env -i PATH="$path" HOME="$WORK/home" TMPDIR="$WORK" \
 		PI_SPACE_ROOT="$WORK/space-root" CI_STUB_RC="${CI_STUB_RC:-0}" \
 		CI_STUB_ARGV="$WORK/ci-argv" CI_STUB_LOG="$WORK/ci/build.log" \
-		bash "$PREFLIGHT" --cwd "$WORK/repo" "$@" 2>&1)
+		bash "$PREFLIGHT" --cwd "${CI_CWD:-$WORK/repo}" "$@" 2>&1)
 	RC=$?
 }
 
@@ -336,9 +349,14 @@ case $argv in
 esac
 
 case_start "a checkout with no bin/ci says ci: not run and does not fail"
-run_ci "$WORK/noci:$WORK/bin" --ci
+CI_CWD="$WORK/repo-noci" run_ci "$WORK/cistub:$WORK/bin" --ci
 [ "$RC" -eq 0 ] && pass "a missing runner is not a failure" || fail "a missing runner failed the gate" "exit $RC" "$OUT"
 out_has "ci: not run — bin/ci is not in this checkout" "the one line says what is missing"
+if [ -f "$WORK/ci-path-ran" ]; then
+	fail "the ci on PATH was borrowed" "the decoy ran, so the harness's bin/ci runs inside a project again"
+else
+	pass "the ci on PATH was not borrowed"
+fi
 
 case_start "a run without --ci never starts the runner"
 run_ci "$WORK/cistub:$WORK/bin" --only body
