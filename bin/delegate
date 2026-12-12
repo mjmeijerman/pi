@@ -145,6 +145,15 @@ fi
 # for word, refusing the hand-edit that makes it apply. A missing patch file is refused before a space
 # is made, and the copied path is in spawn's JSON output for a caller that reads it.
 #
+# Every worker is told which checks to run, because the whole suite is not what a diff of two files
+# needs: `bin/test-changed --base main` while it works, one `bash scripts/mutate-changed.sh` and
+# `bin/preflight --slug <slug> --cwd <the project>` before it writes the report, and the whole suite
+# only when the diff touches `agent/` itself or a gate file — with the reason in the report. The
+# line is the same for every worker, including one whose spec is about `agent/`: the sentence says
+# why the suite may still be needed, and the tool does not decide on the worker's behalf which
+# check matters (blip 29: a harness that cannot say which check matters makes every worker pay for
+# all of them).
+#
 # A spec measures one thing, and spawn checks that before anything is started. The task text's
 # `Measure:` lines are counted: two of them, or none plus prose asking for before/after numbers, is
 # refused with each offending line quoted. Proof proportional to the diff is the reason (AGENTS.md
@@ -2887,16 +2896,23 @@ EOF
 # call sites write it (spawn and restart) and four send it (tab.new and hc send in each), so it is a
 # function and not a string spelled five times.
 worker_task_text() { # <slug> <spec> <report> [<first-port> <last-port>]
+	local verify
+	# The verify line is the worker's own check list, built once and appended by both branches: a
+	# second spelling is what drifts, and the slug in it has to be the worker's own or it runs
+	# somebody else's preflight. It says which suites to run and leaves the one judgement to the
+	# report — whether this diff still needs `agent/`'s own suite — because the tool cannot see the
+	# diff the worker is about to write.
+	verify=$(printf 'Verify with `bin/test-changed --base main` while you work, `bash scripts/mutate-changed.sh` once before you write the report, and `bin/preflight --slug %s --cwd <the project>` before it. Run the whole suite only if the diff touches `agent/` itself or a gate file, and say in the report why.' "$1")
 	# The ports line is the boss's own words in the worker's mouth: the block is already exported into
 	# the tab's environment, and a worker that never reads it will still reach for 3000 and take a
 	# sibling's port. Named here so the first thing a worker sees is the number it may bind.
 	if [ -n "${4:-}" ] && [ -n "${5:-}" ]; then
-		printf 'You ARE the worker %s; never wait for it, never spawn a worker: write your report and stop.\nYour ports are $PI_WORKER_PORT-$PI_WORKER_PORTS (%s-%s); never assume 3000/8080.\nRead %s and do it. Report to %s.\n' \
-			"$1" "$4" "$5" "$2" "$3"
+		printf 'You ARE the worker %s; never wait for it, never spawn a worker: write your report and stop.\nYour ports are $PI_WORKER_PORT-$PI_WORKER_PORTS (%s-%s); never assume 3000/8080.\nRead %s and do it. Report to %s.\n%s\n' \
+			"$1" "$4" "$5" "$2" "$3" "$verify"
 		return 0
 	fi
-	printf 'You ARE the worker %s; never wait for it, never spawn a worker: write your report and stop.\nRead %s and do it. Report to %s.\n' \
-		"$1" "$2" "$3"
+	printf 'You ARE the worker %s; never wait for it, never spawn a worker: write your report and stop.\nRead %s and do it. Report to %s.\n%s\n' \
+		"$1" "$2" "$3" "$verify"
 }
 
 cmd_spawn() {
