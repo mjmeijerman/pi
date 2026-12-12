@@ -121,6 +121,85 @@ has() { case $1 in *"$2"*) return 0 ;; esac; return 1; }
 said() { has "$OUT" "$1" || has "$ERR" "$1"; }
 run() { OUT=$("$@" 2>"$WORK/err"); RC=$?; ERR=$(cat "$WORK/err"); }
 ss_busy() { : >"$SS_BUSY_FILE"; local p; for p in "$@"; do printf '%s\n' "$p" >>"$SS_BUSY_FILE"; done; }
+# record_claims — the blocks the fixture's delegation records claim, one `<first> <last>` pair per
+# line, read from the same file `delegate` reads: `$PI_SPACE_ROOT/state/spaces/<space>/delegations.json`
+# (bin/delegate: worker_port_claims). A record with no written report is a live worker — the word
+# `worker_state` gives it while herdr lists its terminal — so its block is busy even when no port in
+# it is bound. `portFirst` is what this version writes; `port`, then `3400 + 10 * portSlot`, are what
+# a record from an older spawn carries, and the fallback below is delegate's own.
+# record_claims — the blocks the fixture's delegation records claim, one `<first> <last>` pair per
+# line, read from the same file `delegate` reads: `$PI_SPACE_ROOT/state/spaces/<space>/delegations.json`
+# (bin/delegate: worker_port_claims). A record whose report is not written yet is a live worker — the
+# word `worker_state` gives it — so its block is busy even when no port in it is bound. "Written" is
+# delegate's `report_written`: a skeleton report that still holds a `<fill in>` placeholder is a worker
+# still running. `portFirst` is what this version writes; `port`, then `3400 + 10 * portSlot`, are what
+# a record from an older spawn carries, and the fallback below is delegate's own.
+record_claims() {
+	node -e '
+		const fs = require("fs"), path = require("path");
+		const root = process.argv[1];
+		const PLACEHOLDER = /<\s*(fill|insert|your|add|paste|todo|tbd)|(^|[^a-z])(todo|tbd|fixme)([^a-z]|$)/i;
+		let spaces = [];
+		try { spaces = fs.readdirSync(path.join(root, "state/spaces")); } catch {}
+		for (const s of spaces) {
+			const file = path.join(root, "state/spaces", s, "delegations.json");
+			let j = {};
+			try { j = JSON.parse(fs.readFileSync(file, "utf8")); } catch { continue; }
+			for (const slug of Object.keys(j || {})) {
+				const r = j[slug] || {};
+				const report = r.report || path.join(root, "state/spaces", s, "reports", slug + ".md");
+				let body = "";
+				try { body = fs.readFileSync(report, "utf8"); } catch {}
+				if (body.trim() && !PLACEHOLDER.test(body)) continue;
+				let first = r.portFirst != null ? Number(r.portFirst) : r.port != null ? Number(r.port) : NaN;
+				if (!Number.isFinite(first) && r.portSlot != null) first = 3400 + 10 * Number(r.portSlot);
+				if (!Number.isFinite(first)) continue;
+				const last = r.portLast != null ? Number(r.portLast) : first + 9;
+				process.stdout.write(first + " " + last + "\n");
+			}
+		}' "$PI_SPACE_ROOT"
+}
+# oracle_first <ss-command> <claims-file> [<extra-port>] — the block a person reading both sources
+# would expect, and which source blocked which slot: prints `<block> host=<blocks> records=<blocks>`.
+# The two sources are the host's listening table (read with the `ss` named, because the delegate under
+# test is sometimes given a PATH without one) and the blocks the fixture's records claim.
+oracle_first() {
+	node -e '
+		const { execFileSync } = require("child_process");
+		const fs = require("fs");
+		const [ss, claimsFile, extra] = process.argv.slice(1);
+		const busy = new Set();
+		if (extra) busy.add(Number(extra));
+		let out = "";
+		for (const flag of ["-ltn", "-lun"]) {
+			try { out += execFileSync(ss, [flag], { encoding: "utf8" }); } catch {}
+		}
+		for (const line of out.split("\n")) {
+			for (const f of line.trim().split(/\s+/)) {
+				const m = /:(\d+)$/.exec(f);
+				if (m) { busy.add(Number(m[1])); break; }
+			}
+		}
+		const claims = [];
+		let raw = "";
+		try { raw = fs.readFileSync(claimsFile, "utf8"); } catch {}
+		for (const line of raw.split("\n")) {
+			const [a, b] = line.trim().split(/\s+/).map(Number);
+			if (Number.isFinite(a)) claims.push([a, Number.isFinite(b) ? b : a + 9]);
+		}
+		const slot = (p) => Math.floor((p - 3400) / 10);
+		const hostSlots = new Set(), recordSlots = new Set();
+		for (const p of busy) if (p >= 3400 && p < 3520) hostSlots.add(slot(p));
+		for (const [a, b] of claims) for (let s = slot(a); s <= slot(b); s++) if (s >= 0 && s < 12) recordSlots.add(s);
+		const shown = (set) => [...set].sort((x, y) => x - y).map((s) => 3400 + 10 * s).join(",") || "-";
+		const tail = " host=" + shown(hostSlots) + " records=" + shown(recordSlots);
+		for (let s = 0; s < 12; s++) {
+			if (hostSlots.has(s) || recordSlots.has(s)) continue;
+			process.stdout.write(String(3400 + 10 * s) + tail);
+			process.exit(0);
+		}
+		process.stdout.write("-" + tail);' "$1" "$2" "${3:-}"
+}
 # record_field <space> <slug> <field> — read one field back from the record the spawn wrote.
 record_field() {
 	node -e '
@@ -134,7 +213,7 @@ record_field() {
 }
 # A space owns one project, so each case gets its own folder.
 project() { mkdir -p "$WORK/$1"; printf 'x\n' >"$WORK/$1/$2"; printf '%s' "$WORK/$1"; }
-for s in free taken off python cross other; do
+for s in free taken off python cross other slotsrc pinned; do
 	prj=$(project "$s" a.txt)
 	"$SPACE" new --name "$s" --project "$prj" >/dev/null 2>&1
 done
@@ -207,6 +286,14 @@ if has "$ERR" 'is in use on this host'; then fail 'a skip line was printed with 
 
 # ------------------------------------- 4. no ss on PATH: the bind fallback --
 new_case 'without ss the ports are probed by binding them'
+# The expected block below comes from two sources, so this case starts from a known set instead of
+# stumbled-into leftovers: `t1` in space `taken` is still a live worker (no report written, its
+# terminal listed), so its record claims 3410-3419, and that claim is read below, not inherited. The
+# records the other cases left behind are dropped so nothing else moves the answer.
+for s in free off python other; do rm -f "$PI_SPACE_ROOT/state/spaces/$s/delegations.json"; done
+# Read the claims now, before this case's own spawn writes its record: the oracle below is the opinion
+# on the state delegate decided in, not on the answer it then recorded.
+record_claims >"$WORK/claims"
 # A PATH without ss: the real /usr/bin and /usr/local/bin, one symlink each, minus ss. Nothing else
 # is faked, so this case runs the same `delegate` a person runs.
 NOSS="$WORK/nossbin"
@@ -255,37 +342,20 @@ if has "$ERR" 'delegate: slot 3400-3409 is in use on this host (python3), trying
 else
 	fail 'the python3 probe did not see the test listener on 3400' "$ERR"
 fi
-# The second opinion: the same range read by `ss` (on the test's PATH, not the delegate's) minus the
-# port this test holds, so the two methods must agree about which block is free on this host.
-expected_first=$(node -e '
-	const { execFileSync } = require("child_process");
-	// The real ss, not the stub this test put on PATH: the point is the host, and the delegate under
-	// test is the one that had ss taken away.
-	const ss = require("fs").existsSync("/usr/bin/ss") ? "/usr/bin/ss" : "ss";
-	let out = "";
-	for (const flag of ["-ltn", "-lun"]) {
-		try { out += execFileSync(ss, [flag], { encoding: "utf8" }); } catch {}
-	}
-	const busy = new Set();
-	for (const line of out.split("\n")) {
-		for (const f of line.trim().split(/\s+/)) {
-			const m = /:(\d+)$/.exec(f);
-			if (m) { busy.add(Number(m[1])); break; }
-		}
-	}
-	busy.add(3400);
-	for (let slot = 0; slot < 12; slot++) {
-		const first = 3400 + 10 * slot;
-		let free = true;
-		for (let p = first; p < first + 10; p++) if (busy.has(p)) { free = false; break; }
-		if (free) { process.stdout.write(String(first)); process.exit(0); }
-	}
-	process.stdout.write("");')
+# The second opinion, from both sources `delegate` uses: the same range read by `ss` (on the test's
+# PATH, not the delegate's) plus the port this test holds, and the blocks the fixture's records claim
+# (see record_claims). ss alone says 3410 here on a clean host while the record holds it, which is how
+# this case passed locally and failed in CI.
+ORACLE=$(oracle_first "$( [ -x /usr/bin/ss ] && printf /usr/bin/ss || printf ss )" "$WORK/claims" 3400)
+expected_first=${ORACLE%% *}
+HOST_BLOCKS=$(printf '%s' "$ORACLE" | sed 's/.* host=\([^ ]*\) records=.*/\1/')
+RECORD_BLOCKS=${ORACLE##*records=}
 ASSIGNED=$(record_field python p1 portFirst)
+CLAIMS=$(tr '\n' ';' <"$WORK/claims")
 if [ -n "$expected_first" ] && [ "$ASSIGNED" = "$expected_first" ]; then
-	pass "the bind test agrees with ss: $ASSIGNED-$((ASSIGNED + 9))"
+	pass "the bind test agrees with both sources: $ASSIGNED-$((ASSIGNED + 9)) (host blocks $HOST_BLOCKS, records block $RECORD_BLOCKS, claims read: $CLAIMS)"
 else
-	fail "the bind test said $ASSIGNED where ss says $expected_first" "$OUT" "$ERR"
+	fail "the bind test said $ASSIGNED where the two sources say $expected_first (host blocks $HOST_BLOCKS, records block $RECORD_BLOCKS, claims read: $CLAIMS)" "$OUT" "$ERR"
 fi
 if said "p1's ports are $ASSIGNED-$((ASSIGNED + 9))"; then pass 'the fallback reaches the block the record holds'; else fail 'the fallback assigned another block' "$OUT" "$ERR"; fi
 
@@ -318,6 +388,48 @@ if [ "$(record_field other cw portFirst)" = 3400 ] && [ "$(record_field cross x1
 else
 	fail 'the records do not hold both blocks' "$(cat "$PI_SPACE_ROOT/state/spaces/cross/delegations.json")"
 fi
+
+# ------------------- 6. the record alone: a claim with no port bound and no portFirst --
+new_case 'a live record claim is read even when nothing is listening and it has no portFirst'
+ss_busy
+# Only the record below can move the answer: no port is bound, and every record an earlier case left
+# behind is dropped. `old` is live (no report written, its terminal listed) and its record carries the
+# block the way an older spawn wrote it — `portSlot` only, no `portFirst` and no `port`. The fallback
+# the oracle uses is delegate's: 3400 + 10 * portSlot.
+for s in free taken off python cross other slotsrc pinned; do rm -f "$PI_SPACE_ROOT/state/spaces/$s/delegations.json"; done
+printf 't7\n' >>"$HC_FILE"
+mkdir -p "$PI_SPACE_ROOT/state/spaces/slotsrc/reports" "$PI_SPACE_ROOT/state/spaces/slotsrc/specs"
+printf '{"old":{"slug":"old","kind":"tab","space":"sp1","spaceName":"slotsrc","tab":"tb7","pane":"p7","terminal":"t7","cwd":"%s/slotsrc","mode":"sandboxed","thinking":"low","spec":"%s/state/spaces/slotsrc/specs/old.md","report":"%s/state/spaces/slotsrc/reports/old.md","portSlot":0}}\n' \
+	"$WORK" "$PI_SPACE_ROOT" "$PI_SPACE_ROOT" >"$PI_SPACE_ROOT/state/spaces/slotsrc/delegations.json"
+# Read the claims before this case's own spawn, so the oracle sees the state delegate decided in.
+record_claims >"$WORK/claims"
+run "$DELEGATE" spawn n1 --space pinned --paths a.txt --cwd "$WORK/pinned" "write one line in a.txt"
+if [ "$RC" -eq 0 ]; then pass 'the spawn exits 0'; else fail "the spawn exited $RC" "$OUT" "$ERR"; fi
+if has "$ERR" 'delegate: slot 3400-3409 is held by old on this host, trying the next block'; then
+	pass 'the skip line names the record that holds the block, with nothing in ss and nothing bound'
+else
+	fail 'the record claim did not move the answer' "$ERR"
+fi
+if has "$ERR" 'delegate: ports 3410-3419 for n1 on this host (probed: 1 block skipped)'; then
+	pass 'the next block is 3410-3419, and one block was skipped'
+else
+	fail 'the assigned block is wrong for a portSlot-only claim' "$ERR"
+fi
+if [ "$(record_field pinned n1 portFirst)" = 3410 ]; then pass 'the record holds portFirst 3410'; else fail 'the new record does not hold 3410' "$(cat "$PI_SPACE_ROOT/state/spaces/pinned/delegations.json")"; fi
+# The oracle reads the same two sources as case 4, and here the record is the only one with anything
+# in it: this is the shape a clean CI host has, where case 4's old ss-only oracle answered the block
+# a live worker already held.
+ORACLE=$(oracle_first ss "$WORK/claims")
+expected_first=${ORACLE%% *}
+HOST_BLOCKS=$(printf '%s' "$ORACLE" | sed 's/.* host=\([^ ]*\) records=.*/\1/')
+RECORD_BLOCKS=${ORACLE##*records=}
+if [ "$expected_first" = "$(record_field pinned n1 portFirst)" ]; then
+	pass "the oracle's record source alone says $expected_first (host blocks $HOST_BLOCKS, records block $RECORD_BLOCKS)"
+else
+	fail "the oracle says $expected_first where the spawn gave $(record_field pinned n1 portFirst) (host blocks $HOST_BLOCKS, records block $RECORD_BLOCKS)" "$(cat "$WORK/claims")"
+fi
+# Both reasons a block is skipped are named in this file: `in use on this host (ss)` in case 2,
+# `in use on this host (python3)` in case 4, and `held by` in cases 5 and 6.
 
 printf '\n%s passed, %s failed\n' "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]
