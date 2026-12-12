@@ -9,7 +9,7 @@
 # hash, - for git), where it is installed, date resolved (UTC). Radar: #72
 # agent package manager, #7 plugin marketplace — a package from elsewhere is
 # pinned like a dependency.
-https://github.com/ayghri/i-have-adhd	git	08ef2113990e2578f5f3097763211f0d53dc0f87	-	agent/git/github.com/ayghri/i-have-adhd	2026-12-04
-npm:pi-web-access	npm	0.48.0	sha512-9+B5e2kLtN0qYs2LZ6D8yOI9TbjQTnf4AKON/Qy2nseE//fH71u60Icul6Ua7Pp7R5Ro1oPJpiDqdUut730UOg==	agent/npm/node_modules/pi-web-access	2026-12-04
-git:https://github.com/michielpapenhove/pi-observational-memory.git	git	d2ca018157b4f604df03004717d7779ab0a7f71d	-	agent/git/github.com/michielpapenhove/pi-observational-memory	2026-12-04
-git:github.com/michielpapenhove/pi-prompt-snippets	git	23f8f299f0353400d82b385a134a34e51c5eec5b	-	agent/git/github.com/michielpapenhove/pi-prompt-snippets	2026-12-04
+https://github.com/ayghri/i-have-adhd	git	658a9d0ff51e087300d864d8fa3569426337f997	-	agent/git/github.com/ayghri/i-have-adhd	2026-12-12
+npm:pi-web-access	npm	0.48.0	sha512-9+B5e2kLtN0qYs2LZ6D8yOI9TbjQTnf4AKON/Qy2nseE//fH71u60Icul6Ua7Pp7R5Ro1oPJpiDqdUut730UOg==	agent/npm/node_modules/pi-web-access	2026-12-12
+git:https://github.com/michielpapenhove/pi-observational-memory.git	git	d2ca018157b4f604df03004717d7779ab0a7f71d	-	agent/git/github.com/michielpapenhove/pi-observational-memory	2026-12-12
+git:github.com/michielpapenhove/pi-prompt-snippets	git	23f8f299f0353400d82b385a134a34e51c5eec5b	-	agent/git/github.com/michielpapenhove/pi-prompt-snippets	2026-12-12
