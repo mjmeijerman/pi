@@ -12,7 +12,7 @@
 // looking at, one channel for the phone when you are not.
 
 import { execFile } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -196,6 +196,24 @@ function spaceRecord(spaces: string, folder: string): { name: string; project: s
  * on every call — the space dir is read once per settled turn and never cached across turns, so a
  * space created mid-session is named on the turn after it exists.
  */
+/**
+ * A folder as the same identity however it was written: a symlink followed and trailing slashes
+ * dropped. `realpathSync` does the resolving; a folder that is gone (a deleted project, a cwd of a
+ * process whose directory was removed) cannot be resolved and keeps its literal spelling, so it
+ * still compares — and never throws.
+ *
+ * Nothing here expands `~` or turns an all-slash spelling into `/`: `bin/space` records a real path
+ * as its `project` and a cwd never carries a `~`, the shell having expanded it, so both arms were
+ * branches real input could not reach — and mutation testing said so, one survivor per arm.
+ */
+function resolveFolder(folder: string): string {
+	try {
+		return realpathSync(folder);
+	} catch {
+		return folder.replace(/\/+$/, "");
+	}
+}
+
 function spaceForProject(state: string, cwd: string): string {
 	const spaces = join(state, "spaces");
 	let folders: string[];
@@ -204,9 +222,12 @@ function spaceForProject(state: string, cwd: string): string {
 	} catch {
 		return "";
 	}
+	const wanted = resolveFolder(cwd);
 	for (const folder of folders) {
 		const record = spaceRecord(spaces, folder);
-		if (record && record.project === cwd) return record.name;
+		// Resolved on both sides: a renamed project reached through its old symlink is still the one
+		// space, and `/home/mark/projects/vakproef/` is the same folder as its bare spelling.
+		if (record && resolveFolder(record.project) === wanted) return record.name;
 	}
 	return "";
 }
