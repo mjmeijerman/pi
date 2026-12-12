@@ -62,6 +62,17 @@ byid) printf '{"terminals":[{"id":"t1yk","state":"live"}]}\n' ;;
 esac
 STUB
 chmod +x "$WORK/stub/hc"
+# The host, as this suite decides it: every port free. `delegate spawn` asks `ss` before it hands a
+# worker a block, and this machine really has 3410 listening for something else — without this stub
+# case 4 would measure that machine instead of the slot counting it pins.
+cat >"$WORK/stub/ss" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+-ltn) printf 'State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n' ;;
+esac
+exit 0
+STUB
+chmod +x "$WORK/stub/ss"
 export PATH="$WORK/stub:$WORK:$PI_SPACE_ROOT/bin:$PATH"
 export HC_ANSWER=live
 
