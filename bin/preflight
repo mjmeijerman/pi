@@ -86,9 +86,19 @@
 #             own summary line as `ci: N/N runnable green, S skipped, F failed`, and a red run is a
 #             FAIL naming the failing job and its log. `delegate finish` passes --ci by default,
 #             which is the whole point: it printed `preflighted` for a branch GitHub failed, three
-#             times in one night. A checkout with no bin/ci (a project, not the harness) says
-#             `ci: not run — bin/ci is not in this checkout` and does not fail: a missing runner is
-#             not a green pipeline, it is a fact this checkout states
+#             times in one night. The runner is always the checkout's own: `command -v ci` finds
+#             the harness's bin/ci in every space, so a project's `--ci` once ran the whole harness
+#             matrix nested inside that project's publish. A runner taken off PATH is used only when
+#             it lives inside the tree being checked, and any runner that is not $PF_READ/bin/ci is
+#             named first as `ci: using <path> (this checkout has no bin/ci)`. A checkout with no
+#             bin/ci of its own (a project, not the harness) says `ci: not run — bin/ci is not in
+#             this checkout` and does not fail: a missing runner is not a green pipeline, it is a
+#             fact this checkout states. A docs-only diff (every path `*.md`, `*.markdown`, `*.txt`,
+#             `docs/**`, `LICENSE*`) runs nothing and says `ci: not run — docs-only diff`, naming
+#             the base it read — unless the caller forced `--only ci`, which outranks the heuristic
+#             (`--ci`, `delegate finish`'s default, does not). And one lock per checkout ($PI_STATE
+#             or $TMPDIR): a second run in the same tree prints `ci: not run — another bin/ci is
+#             running in this checkout` and exits 0 instead of racing the first
 #
 #   mutation  the CI job's own scope, opt-in: `bash scripts/mutate-changed.sh`, which derives the
 #             added line ranges of agent/extensions/**/*.ts from the branch's diff and leaves
@@ -113,7 +123,10 @@
 # detail under a failing check; then a summary. No colour, no progress bars.
 #
 #   bin/preflight --list                      the check names, nothing run
-#   bin/preflight --ci --slug w1              the CI pipeline's jobs, here, and nothing else
+#   bin/preflight --ci --slug w1              the CI pipeline's jobs, here, and nothing else —
+#                                             the checkout's own bin/ci, never the one on PATH,
+#                                             nothing at all on a docs-only diff
+#   bin/preflight --only ci docs/notes.md     the pipeline even on a docs-only diff: named beats guessed
 #   bin/preflight --only semgrep feat/x       one check, on that branch
 #   bin/preflight --only mutation feat/x      the CI job's changed-line stryker run, here
 #   bin/preflight --slug w1                   the branch and body of worker w1
@@ -1231,18 +1244,113 @@ pf_check_offline() {
 # the log it left. A checkout with no bin/ci is a project, not the harness: it says so in one line
 # and does not fail, because "this checkout has no runner" is a fact, and a gate that fails on it
 # would be bypassed on the first project it met.
+#
+# Three rules this function keeps, and the wait each one cost:
+#
+#   the runner is the checkout's own   `command -v ci` resolves to the harness's bin/ci in every
+#                                     space, so a project's `--ci` ran the whole harness matrix
+#                                     nested inside that project's publish: no output for minutes,
+#                                     read as a hang. A runner off PATH counts only when it lives
+#                                     inside the tree being checked, and a runner that is not that
+#                                     tree's bin/ci is named in one line before it runs.
+#   a docs-only diff runs nothing      every changed path is prose, so no job bin/ci runs can read
+#                                     it; the skip names the base it read. `--only ci` overrides it
+#                                     — the person forcing the check outranks the heuristic. `--ci`
+#                                     does not: that is `delegate finish`'s default, and the flag
+#                                     that opens the bug.
+#   one runner per checkout            a lock directory named for the tree, under $PI_STATE or
+#                                     $TMPDIR, so a second run in the same tree says so instead of
+#                                     racing the first. The pid inside makes a lock whose process
+#                                     died a lock that is taken, never one that blocks for ever.
+
+# pf_ci_owns <tree> <path> — true when the runner at <path> lives inside <tree>. A checkout's CI
+# comes from that checkout, so nothing else on PATH is allowed to be its pipeline.
+pf_ci_owns() {
+	local tree real
+	tree=$(cd -- "$1" 2>/dev/null && pwd -P) || return 1
+	real=$(readlink -f -- "$2" 2>/dev/null) || return 1
+	case $real in "$tree"/*) return 0 ;; esac
+	return 1
+}
+
+# pf_ci_docs_only — true when every changed path is prose, the shape no bin/ci job can be broken
+# by. Counted from PF_CHANGED, the same diff every other check decides on, and a diff with no
+# changed path at all is not a prose diff.
+pf_ci_docs_only() {
+	local f
+	[ "${#PF_CHANGED[@]}" -gt 0 ] || return 1
+	for f in "${PF_CHANGED[@]}"; do
+		case $f in
+		*.md | *.markdown | *.txt | docs/* | LICENSE* | */LICENSE*) ;;
+		*) return 1 ;;
+		esac
+	done
+	return 0
+}
+
+# pf_ci_lock_dir <tree> — one lock per checkout, not per branch: the tree is what a runner writes
+# into. Kept outside the checkout (a lock file in a diff is a lock file in a commit) and named for
+# the tree's real path, so a worktree and its main checkout never share one.
+pf_ci_lock_dir() {
+	local real
+	real=$(cd -- "$1" 2>/dev/null && pwd -P) || real=$1
+	printf '%s/preflight-ci-lock-%s' "${PI_STATE:-${TMPDIR:-/tmp}}" "$(printf '%s' "$real" | sed 's|/|_|g')"
+}
+
+# pf_ci_lock_take <dir> — mkdir is the atomic part, and a lock whose recorded pid is gone is stolen
+# rather than honoured: a gate that refuses until somebody deletes a file is one that is bypassed
+# by hand, and five nested preflights left a lock behind more than once.
+pf_ci_lock_take() {
+	local dir=$1 held
+	mkdir -p -- "$(dirname -- "$dir")" 2>/dev/null || true
+	if mkdir -- "$dir" 2>/dev/null; then
+		printf '%s\n' "$$" >"$dir/pid" 2>/dev/null || true
+		return 0
+	fi
+	held=$(cat -- "$dir/pid" 2>/dev/null || true)
+	[ -n "$held" ] || return 1
+	kill -0 "$held" 2>/dev/null && return 1
+	rm -rf -- "$dir" 2>/dev/null || true
+	mkdir -- "$dir" 2>/dev/null || return 1
+	printf '%s\n' "$$" >"$dir/pid" 2>/dev/null || true
+}
+
+pf_ci_lock_drop() { [ -z "$1" ] || rm -rf -- "$1" 2>/dev/null || true; }
+
 pf_check_ci() {
-	local read=${PF_READ:-$PF_CWD} runner="" out rc=0 summary failing log
+	local read=${PF_READ:-$PF_CWD} runner="" out rc=0 summary failing log lock="" found="" based=""
 	printf 'tree: %s\n' "$read"
+	# The checkout's own runner, never whatever `ci` happens to be first on PATH.
 	for runner in "$read/bin/ci" "$PF_CWD/bin/ci"; do
 		[ -n "$runner" ] && [ -f "$runner" ] && break
 		runner=""
 	done
 	if [ -z "$runner" ]; then
-		runner=$(command -v ci 2>/dev/null || true)
+		found=$(command -v ci 2>/dev/null || true)
+		if [ -n "$found" ] && pf_ci_owns "$read" "$found"; then
+			runner=$found
+		fi
 	fi
 	if [ -z "$runner" ]; then
 		printf 'ci: not run — bin/ci is not in this checkout\n'
+		return 0
+	fi
+	# The line that makes a borrowed runner obvious in a transcript nobody could watch.
+	if ! pf_ci_owns "$read" "$runner"; then
+		printf 'ci: using %s (this checkout has no bin/ci)\n' "$runner"
+	fi
+	# A docs-only diff cannot be broken by the jobs bin/ci runs, and running them was minutes of a
+	# publish that printed nothing. `--only ci` is the person overruling this, not `--ci`.
+	if [ "${PF_CI_FORCED:-0}" != 1 ] && pf_ci_docs_only; then
+		based=${PF_BASE:0:7}
+		[ -n "$based" ] || based=${PF_TRUNK:-main}
+		printf 'ci: not run — docs-only diff (%s file(s), all prose, against %s)\n' "${#PF_CHANGED[@]}" "$based"
+		return 0
+	fi
+	# Two runners in one checkout is two processes writing one tree; the second says so and exits 0.
+	lock=$(pf_ci_lock_dir "$read")
+	if ! pf_ci_lock_take "$lock"; then
+		printf 'ci: not run — another bin/ci is running in this checkout\n'
 		return 0
 	fi
 	local -a args=()
@@ -1250,6 +1358,7 @@ pf_check_ci() {
 	[ -z "${PF_CI_PR:-}" ] || args+=(--pr "$PF_CI_PR")
 	[ -z "${PF_CI_BODY:-}" ] || args+=(--body "$PF_CI_BODY")
 	out=$( (cd "$read" && bash "$runner" "${args[@]}") 2>&1) || rc=$?
+	pf_ci_lock_drop "$lock"
 	summary=$(printf '%s\n' "$out" | grep -aE '^ci: ' | tail -n 1)
 	# The transcript as the runner wrote it, minus the summary line this function prints itself in
 	# one place: a reader of a red needs the failing job's own words, and the log path is in them.
@@ -1943,8 +2052,11 @@ preflight_main() {
 	# `--fast`: the suites check asks bin/test-changed which suites the diff can break. Opt-in, so
 	# a plain run discovers and runs exactly what it ran before this flag existed.
 	PF_FAST=0
-	# `--ci`: bin/ci as the run's only check, carrying the flags preflight was given for it.
+	# `--ci`: bin/ci as the run's only check, carrying the flags preflight was given for it. The
+	# flag is also what `delegate finish` passes, so it never overrules the docs-only skip; only
+	# `--only ci` (PF_CI_FORCED) is a person naming the check on a diff it would skip.
 	PF_CI_REQUESTED=0
+	PF_CI_FORCED=0
 	PF_CI_TIMEOUT=""
 	PF_CI_PR=""
 	PF_CI_BODY=""
@@ -1986,7 +2098,7 @@ preflight_main() {
 				id=$(resolve "$part") || die "no such check: $part (bin/preflight --list names them)"
 				selected+=("$id")
 				[ "$id" != mutation ] || PF_MUTATION_REQUESTED=1
-				[ "$id" != ci ] || { PF_CI_REQUESTED=1; ci_only=1; }
+				[ "$id" != ci ] || { PF_CI_REQUESTED=1; PF_CI_FORCED=1; ci_only=1; }
 			done
 			shift 2
 			;;
@@ -1997,7 +2109,7 @@ preflight_main() {
 				id=$(resolve "$part") || die "no such check: $part (bin/preflight --list names them)"
 				selected+=("$id")
 				[ "$id" != mutation ] || PF_MUTATION_REQUESTED=1
-				[ "$id" != ci ] || { PF_CI_REQUESTED=1; ci_only=1; }
+				[ "$id" != ci ] || { PF_CI_REQUESTED=1; PF_CI_FORCED=1; ci_only=1; }
 			done
 			shift
 			;;
