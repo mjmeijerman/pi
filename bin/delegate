@@ -5233,6 +5233,134 @@ space_with_report() {
 	return 0
 }
 
+# preflight_tick_seconds — how long `finish` lets the gate stay silent before it says it is alive.
+#
+# The number is 30 s, and it is the gate's own: preflight prints a header and then one line per check
+# as each finishes, and a project checkout whose `--ci` borrowed the harness's bin/ci can sit in that
+# gap for minutes — which is exactly what got read as a hang (the 2026-12-12 report). `PI_WAIT_TICK=0`
+# silences the ticks, the same variable `delegate wait` and `pr-ready --wait` honour; any other value
+# can only slow them, because a person who tuned a 10 s wait did not ask for a tick between two
+# preflight lines that answered themselves. `PI_WAIT_TICK_SECONDS` moves the threshold itself, so the
+# suite below proves the tick in seconds instead of spending half a minute proving it once.
+preflight_tick_seconds() {
+	local t=30 s=${PI_WAIT_TICK_SECONDS-}
+	case ${PI_WAIT_TICK-} in
+	0)
+		printf '0'
+		return 0
+		;;
+	esac
+	case ${PI_WAIT_TICK-} in
+	'' | *[!0-9]*) ;;
+	*)
+		if [ "$PI_WAIT_TICK" -gt "$t" ]; then t=$PI_WAIT_TICK; fi
+		;;
+	esac
+	case $s in
+	'' | *[!0-9]*) ;;
+	*)
+		if [ "$s" -gt 0 ]; then t=$s; fi
+		;;
+	esac
+	printf '%s' "$t"
+}
+
+# stream_preflight <tmp> <cmd> [args...] — run the gate so a person watches it instead of waiting on
+# it. Each line the command prints reaches this terminal as it is printed, and is appended to <tmp>
+# so the failure path still has the whole run to quote (the `FAIL ` line, replayed unchanged).
+#
+# Two things a capture cannot do, and this does:
+#
+#   - the first line is on screen within the second it is printed, so a run against the wrong runner
+#     is visible immediately instead of after its minutes;
+#   - after <preflight_tick_seconds> of silence it prints one line on stderr naming how long the run
+#     has taken and the last check the gate named, so a silent gate and a hung one stop looking the
+#     same to the person watching. One tick per threshold, never two lines about one silence.
+#
+# Sets two values in the caller's scope (bash's dynamic scoping; cmd_finish declares both):
+#   pf_rc     the command's own exit status — `wait`'s, never the loop's or a `tee`'s
+#   pf_lines  how many lines were shown, so an empty run keeps the blank line it always printed
+stream_preflight() {
+	local tmp=$1
+	shift
+	local fifo=$tmp.pipe check_file=$tmp.check tick_s wd="" line rest pid
+	pf_rc=0
+	pf_lines=0
+	tick_s=$(preflight_tick_seconds)
+	rm -f -- "$tmp" "$fifo" "$check_file"
+	: >"$tmp" || return 1
+	# The gate writes into a fifo, not into a file: a file would have to be polled for growth, and a
+	# poll cannot tell a line that arrived from a line that is still being written.
+	mkfifo -- "$fifo" || return 1
+	"$@" >"$fifo" 2>&1 &
+	pid=$!
+	# The tick is its own process, and the read below blocks: `read -t` reports the timeout by
+	# dropping the bytes it had already read, and a dropped byte is a corrupted line of the gate's
+	# output. This side watches the copy's size, so silence is measured without touching the stream.
+	if [ "$tick_s" -gt 0 ]; then
+		(
+			seen=-1
+			silence=0
+			started=$(date +%s)
+			while :; do
+				sleep 1
+				size=$(wc -c <"$tmp" 2>/dev/null) || size=$seen
+				if [ "$size" != "$seen" ]; then
+					seen=$size
+					silence=0
+					continue
+				fi
+				silence=$((silence + 1))
+				if [ "$silence" -lt "$tick_s" ]; then continue; fi
+				silence=0
+				last=$(cat -- "$check_file" 2>/dev/null || printf '')
+				if [ -n "$last" ]; then
+					printf 'finish: preflight has run %s — last check: %s\n' \
+						"$(fmt_wait_elapsed $(($(date +%s) - started)))" "$last" >&2
+				else
+					printf 'finish: preflight has run %s — nothing printed yet\n' \
+						"$(fmt_wait_elapsed $(($(date +%s) - started)))" >&2
+				fi
+			done
+		) &
+		wd=$!
+	fi
+	exec 9<"$fifo"
+	while IFS= read -r -u 9 line; do
+		printf '%s\n' "$line" >>"$tmp"
+		printf '%s\n' "$line"
+		pf_lines=$((pf_lines + 1))
+		# The name a tick quotes: the check a line is about. `pass`/`FAIL`/`skip` are verdicts and
+		# the check is the word after them; any other line — the header, a check's own output — is
+		# named by its first word, which is the check id under `--ci`.
+		case $line in
+		pass[[:space:]]* | FAIL[[:space:]]* | skip[[:space:]]*)
+			rest=${line#* }
+			rest=${rest#"${rest%%[![:space:]]*}"}
+			rest=${rest%%[[:space:]]*}
+			;;
+		'' | [[:space:]]*) rest="" ;;
+		*) rest=${line%%[[:space:]]*} ;;
+		esac
+		if [ -n "$rest" ]; then printf '%s' "${rest%:}" >"$check_file"; fi
+	done
+	# `read` hands back a last line with no trailing newline as data with a failure status, so the
+	# loop above ended without it. It is shown here; no tick can follow it.
+	if [ -n "$line" ]; then
+		printf '%s\n' "$line" >>"$tmp"
+		printf '%s\n' "$line"
+		pf_lines=$((pf_lines + 1))
+	fi
+	exec 9<&-
+	if [ -n "$wd" ]; then
+		kill "$wd" 2>/dev/null || true
+		wait "$wd" 2>/dev/null || true
+	fi
+	if wait "$pid"; then pf_rc=0; else pf_rc=$?; fi
+	rm -f -- "$fifo" "$check_file"
+	return 0
+}
+
 # cmd_finish -- the boss's whole tail for a finished worker, in one turn: publish, wipe, close.
 #
 # Four commands for one intent (wait, publish, wipe, close) is four chances to stop halfway, and
@@ -5398,12 +5526,19 @@ cmd_finish() {
 			# model of CI, and the model is what printed `preflighted` over a branch GitHub failed.
 			pf_args+=( --ci )
 		fi
-		# The output is kept as well as shown: a stopped finish hands the failing line back as the
-		# one command that puts it in the worker's own terminal, and a line nobody captured cannot be
-		# quoted. Nothing preflight said is lost — the whole run is replayed unchanged.
-		local pf_out="" pf_rc=0 pf_fail=""
-		pf_out=$("$pf" "${pf_args[@]}" 2>&1) || pf_rc=$?
-		printf '%s\n' "$pf_out"
+		# The output is shown as it arrives as well as kept: a stopped finish hands the failing line
+		# back as the one command that puts it in the worker's own terminal, and a line nobody captured
+		# cannot be quoted. The gate's first line is on screen in the second it is printed — a run
+		# against the wrong runner used to be invisible until the whole run ended — and a silence in
+		# it now says it is a silence instead of looking like a hang.
+		local pf_out="" pf_rc=0 pf_fail="" pf_lines=0 pf_tmp=""
+		pf_tmp=$(mktemp "${TMPDIR:-/tmp}/finish-preflight.XXXXXX") || die "finish: cannot make a temporary file to keep preflight's output: ${TMPDIR:-/tmp}"
+		stream_preflight "$pf_tmp" "$pf" "${pf_args[@]}"
+		# A gate that printed nothing printed one empty line before this change, and a transcript
+		# should not be able to tell the streaming apart from the capture.
+		if [ "$pf_lines" -eq 0 ]; then printf '\n'; fi
+		pf_out=$(cat -- "$pf_tmp" 2>/dev/null) || pf_out=""
+		rm -f -- "$pf_tmp" "$pf_tmp.pipe"
 		if [ "$pf_rc" -ne 0 ]; then
 			pf_fail=$(printf '%s\n' "$pf_out" | grep -a '^FAIL ' | head -n 1)
 			printf '%s: finish stopped at step 1 of 4 (preflight) for %s: nothing was pushed, the PR body was not touched, nothing was wiped, nothing was closed, and the worker is still open.\n' "$prog" "$slug" >&2
