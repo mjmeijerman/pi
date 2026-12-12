@@ -89,6 +89,17 @@ send) exit 0 ;;
 *) printf '{}\n' ;;
 esac
 STUB
+# A host with every port free: the probe reads `ss` before it hands a worker a block, and a suite
+# whose numbers are pinned to 3400/3410/3420 has to say which host it is testing on. Without this
+# stub the suite reads the real machine, where 3410 is taken by something else and the pinned
+# numbers move for a reason that has nothing to do with what the suite checks.
+cat >"$WORK/stub/ss" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+-ltn) printf 'State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process\n' ;;
+esac
+exit 0
+STUB
 cat >"$WORK/stub/gh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_LOG"
