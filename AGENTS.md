@@ -11,13 +11,13 @@ the exact command to run there.
 
 ## One worker at a time
 
-Start one with `bin/delegate spawn <slug> --cwd <project> "<task>"`, then poll it with
-`bin/delegate wait <slug> --forever` until the report file exists — and never stop there:
-`bin/delegate finish <slug>` publishes it, then `bin/pr-ready <n> --sha <sha> --wait` and
-`gh pr view <n> --json mergeable` until it is green and mergeable. A worker that dies
-before it reports is restarted with the same spec, three times, then you write the
-report naming what you saw. `delegate spawn` refuses a second worker in this space on
-purpose, and it refuses the next one until the previous pull request is merged: when it
+Start one with `bin/delegate spawn <slug> --cwd <project> "<task>"`, then end your turn: the
+report arrives on its own as `delegate: <slug> is reported — …`. Never stop at the report:
+`bin/delegate finish <slug>` (or `land`) publishes it, then
+`bin/pr-ready <n> --sha <sha> --wait` and `gh pr view <n> --json mergeable` until it is green
+and mergeable. A worker that dies before it reports is restarted with the same spec, three times,
+then you write the report naming what you saw. `delegate spawn` refuses a second worker in this
+space on purpose, and it refuses the next one until the previous pull request is merged: when it
 names the PR, the next action is asking the person to merge, never spawning again.
 
 A space may raise that rule in its own record (`bin/space policy <slug> --max-open-prs 2`, or
@@ -83,17 +83,18 @@ that is in the tree did not exist; both were answered, neither changed the chang
 Jobs `bin/preflight --ci` cannot run here (`install-matrix`'s Windows and macOS runners,
 `prose-review`'s model call) are reported `skipped` with the reason and never counted green.
 
-The loop, in that order: `bin/delegate wait <slug> --forever` until the report exists,
-`bin/delegate finish <slug>` to publish, `bin/pr-ready <n> --sha <sha> --wait` until the
-rollup is green, `gh pr view <n> --json mergeable` until it says MERGEABLE, then the
-review above until nothing is open. Those are the only two exits — green, mergeable and
+The loop, in that order: that notification, `bin/delegate finish <slug>` (or `land`) to publish,
+`bin/pr-ready <n> --sha <sha> --wait` until the rollup is green, `gh pr view <n> --json
+mergeable` until it says MERGEABLE, then the review above until nothing is open. Those are the
+only two exits — green, mergeable and
 answered, or the person decides. A boss that stops before the last step has handed over
 a PR with work still in it.
 
 A hand-rolled poll loop is a missing `--wait`: `bin/delegate wait <slug> --forever` and
 `bin/pr-ready <n> --sha <sha> --wait` already block until there is something to read, and
 `bin/delegate land <slug>` walks the whole tail in one command. A `sleep` in a loop is not progress;
-`delegate wait` and `land` are.
+`delegate wait` and `land` are. A script still calls `bin/delegate wait <slug> --forever`; a boss
+does not.
 
 ## Proof, sized to the diff
 

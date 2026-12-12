@@ -8,8 +8,10 @@
   Never do another project's work in this space, not even the small bit.
 - A space runs up to `max_open_prs` workers at once — 3 by default; `bin/space policy <slug>` says
   the number. Start one with `delegate spawn <slug> --cwd {{PROJECT}} --paths <the files it will touch> "<task>"`,
-  then `delegate wait <slug> --forever` until the report file exists. A worker that dies before it
-  reports is restarted with the same spec — three times, then the report names what you saw.
+  then end your turn: the report arrives as `delegate: <slug> is reported — …`, and `delegate finish
+  <slug>` publishes it. A script that cannot end its turn calls `delegate wait <slug> --forever`. A
+  worker that dies before it reports is restarted with the same spec — three times, then the report
+  names what you saw.
 - Two workers at once must not touch the same files: the `--paths` gate refuses an overlap and names
   the path and the PR or worker holding it. Each spawn prints its port block (3400, 3410, 3420 …); put
   the worker's ports and its file set in the task text so no two CI runs share a port.
