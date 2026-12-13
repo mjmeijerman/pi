@@ -85,6 +85,8 @@ run_suites() {
 		. "$1" >/dev/null 2>&1
 		set +e
 		PF_CWD=$2
+		# The tree the diff was read from, when it is not the checkout we were pointed at.
+		PF_READ=${PF_READ_READ:-}
 		PF_SHAPE=pi
 		PF_SHAPE_NAME="pi checkout"
 		PF_TRUNK=main
@@ -191,6 +193,35 @@ case $out in
 *) check "5: its own failure text is shown, not swallowed" false ;;
 esac
 check "5: the suite it could not break did not run" bash -c "! [ -e $fx/scripts/tests/b.ran ]"
+
+# --- 6. the selection is read from the branch's tree, not the caller's checkout -------------------
+# `--slug` runs this check from the boss checkout, which is already at the merge base: a selection
+# taken there finds no changed path at all, and "0 suites, pass" is the silent skip this file is
+# about. The caller's checkout stands at the base and the branch's tree holds the change.
+# The caller's checkout stands at the base, clean; only the branch's tree carries the change.
+mkfix six-base
+addfile bin/a 'a'
+addfile bin/b 'b'
+shell_suite a bin/a
+shell_suite b bin/b
+commitfix init
+mkfix six-branch
+addfile bin/a 'a'
+addfile bin/b 'b'
+shell_suite a bin/a
+shell_suite b bin/b
+commitfix init
+echo change >>"$fx/bin/a"
+branch_fx=$fx
+out=$(PF_READ_READ=$branch_fx run_suites "$TMP/six-base")
+rc=$?
+check "6: the check passes" [ "$rc" = 0 ]
+case $out in
+*'suites: selected by bin/test-changed (1 of 2)'*) check "6: the selection comes from the branch's tree" true ;;
+*) check "6: the selection comes from the branch's tree" false ;;
+esac
+check "6: the suite bin/a can break ran in that tree" [ -e "$branch_fx/scripts/tests/a.ran" ]
+check "6: the other suite did not" bash -c "! [ -e $branch_fx/scripts/tests/b.ran ]"
 
 # --- summary --------------------------------------------------------------------------------------
 printf '%s: %d failed, %d skipped\n' "$(basename "$0")" "$fails" "$skips"
