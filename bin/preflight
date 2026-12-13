@@ -1089,6 +1089,10 @@ pf_run_units() {
 # touched by any of it: bin/ci runs scripts/ci-offline.sh because that is what the GitHub job does.
 pf_check_suites() {
 	local tc="" rc=0
+	# The branch's own tree, not the caller's checkout: `--slug` runs this from the boss checkout
+	# while the branch sits in a worktree, and a selection taken from a tree already at the base
+	# finds no changed path at all — 0 suites, and a pass that measured nothing.
+	local PF_CWD=${PF_READ:-$PF_CWD}
 	if [ "$PF_SHAPE" = none ]; then
 		printf 'no suite in this checkout\n'
 		return 1
