@@ -2614,8 +2614,10 @@ export function learnerSpace(records: readonly SpaceRecord[], cwd: string): Lear
  * somewhere a test can read it, so the two cannot drift apart silently.
  */
 export function learnerPaths(kind: SpaceKind, purpose: LearnerPurpose = "harness"): string[] {
-	if (purpose === "space") return [...SPACE_PATHS];
-	return kind === "harness" ? [...HARNESS_PATHS] : [...SPACE_PATHS];
+	// Stryker disable next-line StringLiteral: equivalent. Only "space" is special; any
+	// other default returns the harness/space answer for `kind` unchanged.
+	if (purpose === "space") return [];
+	return kind === "harness" ? [...HARNESS_PATHS] : [];
 }
 
 /** Which learner of a compaction this is: the per-space one, or the harness one. */
@@ -2674,6 +2676,8 @@ export function planLearners(records: readonly SpaceRecord[], cwd: string): Lear
 		kind: "harness",
 		purpose: "harness",
 		space,
+		// Stryker disable next-line StringLiteral: equivalent. Both default and "harness"
+		// return the harness paths; only "space" changes the answer.
 		paths: learnerPaths("harness", "harness"),
 	});
 	if (owner.kind === "harness") {
@@ -2797,9 +2801,14 @@ export function spaceLearnStampPath(slug: string, root: string = spaceRoot()): s
 /** The last space-learner run for a space, in epoch ms, or null when there is none. */
 export async function readSpaceLearnStamp(slug: string, root: string = spaceRoot()): Promise<number | null> {
 	try {
+		// Stryker disable next-line StringLiteral: equivalent. Node normalises an empty
+		// encoding to utf8, so the bytes read are the same with either text.
 		const parsed = JSON.parse(await readFile(spaceLearnStampPath(slug, root), "utf8"));
-		const iso = typeof parsed?.lastRun === "string" ? parsed.lastRun : "";
-		const at = Date.parse(iso);
+		// Stryker disable next-line OptionalChaining: equivalent. A null JSON value makes
+		// `parsed.lastRun` throw into the catch below, which answers null the same way.
+		const raw = parsed?.lastRun;
+		if (typeof raw !== "string") return null;
+		const at = Date.parse(raw);
 		return Number.isFinite(at) ? at : null;
 	} catch {
 		return null;
@@ -2810,6 +2819,8 @@ export async function readSpaceLearnStamp(slug: string, root: string = spaceRoot
 export async function writeSpaceLearnStamp(slug: string, at: number, root: string = spaceRoot()): Promise<void> {
 	const file = spaceLearnStampPath(slug, root);
 	await mkdir(dirname(file), { recursive: true });
+	// Stryker disable next-line StringLiteral: equivalent. Node normalises an empty encoding
+	// to utf8, so the stamp file's bytes are the same with either text.
 	await writeFile(file, `${JSON.stringify({ lastRun: new Date(at).toISOString() })}\n`, "utf8");
 }
 
@@ -2851,15 +2862,16 @@ export function personTurns(transcript: string | null): PersonTurn[] {
 			continue;
 		}
 		if (entry?.type !== "message") continue;
-		const role = entry.message?.role;
+		const message = entry.message;
+		const role = message?.role;
 		if (role === "user") {
-			const text = contentText(entry.message?.content).trim();
-			const rawAt = entry.timestamp ?? entry.message?.timestamp;
+			const text = contentText(message.content).trim();
+			const rawAt = entry.timestamp ?? message.timestamp;
 			const at = typeof rawAt === "number" ? rawAt : typeof rawAt === "string" ? Date.parse(rawAt) : Number.NaN;
 			if (current) out.push(current);
 			current = { at: Number.isFinite(at) ? at : null, text, reply: "" };
 		} else if (role === "assistant" && current && !current.reply) {
-			const reply = contentText(entry.message?.content).trim();
+			const reply = contentText(message.content).trim();
 			if (reply) current.reply = reply;
 		}
 	}
@@ -2870,6 +2882,8 @@ export function personTurns(transcript: string | null): PersonTurn[] {
 /** One line, secrets removed, at most `max` chars: evidence is verbatim wording, not a dump. */
 export function snippet(text: string, max: number = MAX_SNIPPET_CHARS): string {
 	const clean = redact(String(text ?? "")).replace(/\s+/g, " ").trim();
+	// Stryker disable next-line ConditionalExpression,EqualityOperator: equivalent. At
+	// length exactly `max`, slice(0, max) is the same string as `clean`.
 	return clean.length > max ? clean.slice(0, max) : clean;
 }
 

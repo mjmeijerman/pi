@@ -45,6 +45,13 @@ const {
 	spaceLearnerGate,
 	spaceEvidenceMarkdown,
 	spaceLearnStampPath,
+	readSpaceLearnStamp,
+	writeSpaceLearnStamp,
+	newPersonTurns,
+	parseSpawnRequest,
+	learnerPaths,
+	HARNESS_PATHS,
+	snippet,
 	MAX_SNIPPET_CHARS,
 } = mod;
 
@@ -66,6 +73,139 @@ function line(role: string, text: string, at: number): string {
 function transcript(entries: { role: string; text: string; at: number }[]): string {
 	return `${entries.map((entry) => line(entry.role, entry.text, entry.at)).join("\n")}\n`;
 }
+
+describe("the space learner's helpers", () => {
+	test("parseSpawnRequest reads the learner purpose, defaulting to harness", () => {
+		const base = {
+			slug: "learn-01-02",
+			trigger: "compact",
+			queue: join(scratch, "proposals", "queue", "x.md"),
+			proposal: join(scratch, "proposals", "x.md"),
+			reason: "r",
+			evidence: "e",
+			ts: new Date(NOW).toISOString(),
+			judged: [],
+			cwd: project,
+		};
+		const parse = (over: Record<string, unknown> = {}) =>
+			parseSpawnRequest(JSON.stringify({ ...base, ...over }), { now: NOW });
+		const space = parse({ purpose: "space" });
+		assert.equal(space.ok, true);
+		if (space.ok) assert.equal(space.request.purpose, "space");
+		const absent = parse();
+		assert.equal(absent.ok, true);
+		if (absent.ok) assert.equal(absent.request.purpose, "harness");
+		const harness = parse({ purpose: "harness" });
+		if (harness.ok) assert.equal(harness.request.purpose, "harness");
+		const odd = parse({ purpose: "other" });
+		if (odd.ok) assert.equal(odd.request.purpose, "harness");
+	});
+
+	test("learnerPaths: a space learner writes no path in any space", () => {
+		assert.deepEqual(learnerPaths("harness", "space"), []);
+		assert.deepEqual(learnerPaths("project", "space"), []);
+		assert.deepEqual(learnerPaths("project", "harness"), []);
+		assert.deepEqual(learnerPaths("harness"), [...HARNESS_PATHS]);
+		assert.deepEqual(learnerPaths("harness", "harness"), [...HARNESS_PATHS]);
+	});
+
+	test("the stamp file reads and writes ISO time, and bad stamps are null", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "space-stamp-"));
+		try {
+			assert.equal(await readSpaceLearnStamp("s", dir), null, "no stamp is null");
+			await writeSpaceLearnStamp("s", NOW, dir);
+			assert.equal(await readSpaceLearnStamp("s", dir), NOW);
+			assert.equal(await writeFile(spaceLearnStampPath("s", dir), "{not", "utf8"), undefined);
+			assert.equal(await readSpaceLearnStamp("s", dir), null, "broken JSON is null");
+			await writeFile(spaceLearnStampPath("s", dir), "null", "utf8");
+			assert.equal(await readSpaceLearnStamp("s", dir), null, "JSON null is null");
+			await writeFile(spaceLearnStampPath("s", dir), JSON.stringify({ lastRun: 123 }), "utf8");
+			assert.equal(await readSpaceLearnStamp("s", dir), null, "a number is not an ISO string");
+			await writeFile(
+				spaceLearnStampPath("s", dir),
+				JSON.stringify({ lastRun: ["2026-12-14T00:00:00.000Z"] }),
+				"utf8",
+			);
+			assert.equal(await readSpaceLearnStamp("s", dir), null, "an array is not an ISO string");
+			await writeFile(spaceLearnStampPath("s", dir), JSON.stringify({ lastRun: "not a date" }), "utf8");
+			assert.equal(await readSpaceLearnStamp("s", dir), null, "an unparsable date is null");
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("personTurns handles string and part content, empty messages, and replies", () => {
+		const rawEntry = (value: unknown) => `${JSON.stringify(value)}\n`;
+		const raw = [
+			rawEntry({ type: "message", message: { role: "assistant", content: "before anyone" } }),
+			rawEntry({ type: "message", message: { role: "user", content: "  plain string  " } }),
+			rawEntry({ type: "message", message: { role: "assistant", content: "   " } }),
+			rawEntry({ type: "message", message: { role: "assistant", content: [{ text: "real reply" }] } }),
+			rawEntry({ type: "message", message: { role: "assistant", content: "second reply" } }),
+			// An array with a non-text part, a numeric text field and a null part.
+			rawEntry({
+				type: "message",
+				message: { role: "user", content: [{ text: "part one" }, { text: 123 }, { type: "image" }, null] },
+			}),
+			// No message object, no content, and empty content: skipped, never a crash.
+			rawEntry({ type: "message" }),
+			rawEntry({ type: "message", message: { role: "user" } }),
+			rawEntry({ type: "message", message: { role: "user", content: "   " } }),
+			// Timestamps: number, string, nested message timestamp, and an invalid type.
+			rawEntry({ type: "message", timestamp: 111, message: { role: "user", content: "num" } }),
+			rawEntry({ type: "message", timestamp: new Date(NOW).toISOString(), message: { role: "user", content: "str" } }),
+			rawEntry({ type: "message", message: { role: "user", content: "nested", timestamp: 222 } }),
+			rawEntry({ type: "message", timestamp: true, message: { role: "user", content: "bad" } }),
+		].join("");
+		const turns = personTurns(raw);
+		assert.equal(turns.length, 6);
+		assert.equal(turns[0].text, "plain string");
+		assert.equal(turns[0].reply, "real reply", "whitespace assistant is skipped, the first real reply sticks, a later one does not overwrite");
+		assert.equal(turns[1].text, "part one", "non-text, numeric text and null parts are ignored");
+		assert.equal(turns[2].at, 111);
+		assert.equal(turns[3].at, NOW);
+		assert.equal(turns[4].at, 222, "the nested message timestamp is the fallback");
+		assert.equal(turns[5].at, null, "a boolean timestamp is no timestamp");
+		assert.deepEqual(personTurns(null), []);
+		assert.deepEqual(personTurns("not json\n"), []);
+		assert.deepEqual(personTurns(rawEntry({ type: "message", message: { role: "user", content: "   " } })), []);
+		assert.deepEqual(personTurns(rawEntry({ type: "message", message: { role: "assistant", content: "only" } })), []);
+	});
+
+	test("newPersonTurns keeps null-dated turns and drops the stamp instant", () => {
+		const turns = [
+			{ at: null, text: "no timestamp", reply: "" },
+			{ at: -5, text: "negative", reply: "" },
+			{ at: 0, text: "zero", reply: "" },
+			{ at: 100, text: "at stamp", reply: "" },
+			{ at: 200, text: "after", reply: "" },
+		];
+		assert.deepEqual(
+			newPersonTurns(turns, null).map((t) => t.text),
+			["no timestamp", "negative", "zero", "at stamp", "after"],
+		);
+		assert.deepEqual(
+			newPersonTurns(turns, 100).map((t) => t.text),
+			["no timestamp", "after"],
+			"a message at the stamp is not newer; a null-dated one is kept",
+		);
+		assert.deepEqual(newPersonTurns([turns[1]], null).length, 1, "a negative timestamp is still a turn");
+		assert.deepEqual(newPersonTurns([turns[0]], 100).length, 1, "a null-dated turn is kept");
+		assert.deepEqual(
+			newPersonTurns(turns, null, 2).map((t) => t.text),
+			["at stamp", "after"],
+			"the cap keeps the most recent turns",
+		);
+	});
+
+	test("snippet collapses whitespace, trims, and caps at max", () => {
+		assert.equal(snippet("  a  b\tc\nd  "), "a b c d");
+		assert.equal(snippet("a".repeat(205)).length, 200);
+		assert.equal(snippet("abc", 3), "abc", "a string exactly max long is unchanged");
+		assert.equal(snippet(undefined as any), "", "no text is the empty snippet");
+		assert.equal(snippet("x".repeat(10), MAX_SNIPPET_CHARS).length, 10);
+	});
+});
 
 const QUIET_GHOSTS = {
 	tabs: async () => [],
