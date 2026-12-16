@@ -2861,6 +2861,9 @@ export function personTurns(transcript: string | null): PersonTurn[] {
 		} catch {
 			continue;
 		}
+		// Stryker disable next-line OptionalChaining: equivalent. Every line reaching the
+		// parse starts with "{", so JSON.parse never returns null here; a primitive has no
+		// `type` property either way.
 		if (entry?.type !== "message") continue;
 		const message = entry.message;
 		const role = message?.role;

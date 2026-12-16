@@ -339,6 +339,13 @@ describe("spaceLearnerGate", () => {
 		const limited = spaceLearnerGate({ slug: "proj", stampAt: NOW - HOUR, now: NOW, turns });
 		assert.equal(limited.launch, false);
 		assert.match(limited.reason, /at most once per 12 h/);
+		assert.deepEqual(limited.people, [], "a skip carries no people");
+		const twoHours = spaceLearnerGate({ slug: "proj", stampAt: NOW - 2 * HOUR, now: NOW, turns });
+		assert.equal(
+			twoHours.reason,
+			"space proj learned 120 min ago — at most once per 12 h",
+			"the reason says how many minutes ago, from the stamp",
+		);
 		assert.ok(SPACE_LEARN_GAP_MS === 12 * HOUR);
 		// A null stamp is never a rate limit, even on a young clock.
 		assert.equal(spaceLearnerGate({ slug: "proj", stampAt: null, now: 1000, turns }).launch, true);
@@ -346,7 +353,9 @@ describe("spaceLearnerGate", () => {
 		const newer = personTurns(transcript([{ role: "user", text: "newer", at: NOW + 2 * HOUR }]));
 		assert.equal(spaceLearnerGate({ slug: "proj", stampAt: NOW + HOUR, now: NOW, turns: newer }).launch, true);
 		// At the stamp instant the rate limit applies; exactly 12 h later it does not.
-		assert.equal(spaceLearnerGate({ slug: "proj", stampAt: NOW, now: NOW, turns }).launch, false);
+		const atStamp = spaceLearnerGate({ slug: "proj", stampAt: NOW, now: NOW, turns });
+		assert.equal(atStamp.launch, false);
+		assert.match(atStamp.reason, /learned 1 min ago/, "at the stamp instant it is the 12 h rate limit");
 		assert.equal(
 			spaceLearnerGate({ slug: "proj", stampAt: NOW - SPACE_LEARN_GAP_MS, now: NOW, turns }).launch,
 			true,
