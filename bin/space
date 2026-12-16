@@ -123,7 +123,10 @@ slug defaults to the space the current folder belongs to.
 bin/space rules --render re-renders that file from agent/space-rules.md, printing `rendered
 <slug>` or `unchanged <slug>`; --dry-run prints the unified diff it would write, and --all walks
 every record. Re-rendering is how a template change (agent/space-rules.md) reaches the spaces that
-already exist, instead of 14 hand edits.
+already exist, instead of 14 hand edits. A space may keep its own additions in
+state/spaces/<slug>/space-rules-extra.md; the render keeps that file after the template (with
+{{SPACE}} and {{PROJECT}} filled in), so `--render` and `space move` no longer wipe them. The extra
+file is the interface — whoever writes it (a space learner, the person) keeps it.
 bin/space ask <slug> "q" writes the question to THIS space's asks/<id>.json, sends `ask <id> from
 <space>: <q>` into that space's Boss tab, and prints `ask <id> → <slug>`. Asking space = PI_SPACE_SLUG,
 else the record whose project holds $PWD, else $PWD's name. A space with no live Boss tab is

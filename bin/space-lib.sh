@@ -341,10 +341,20 @@ space_rules_file() { printf '%s/%s/space-rules.md' "$SPACES_DIR" "${1:-}"; }
 # `space move`, `space rules` and `space rules --render` all render through this function, so a
 # re-rendered file is byte-for-byte what a new space gets, and `--render --dry-run` diffs exactly
 # what `--render` would write. It may never invent a line: the template is the whole document.
+#
+# A space may keep its own additions in `space-rules-extra.md` beside the record: when that file
+# exists and is non-empty it follows the template after one blank line, with the same two
+# substitutions, so a re-render or a move no longer erases what was written there. No file, or an
+# empty one, leaves the output byte-for-byte what the template alone renders.
 space_rules_render() {
-	local slug=$1 project=$2
+	local slug=$1 project=$2 extra
 	[ -n "${SPACE_RULES_TEMPLATE:-}" ] && [ -f "$SPACE_RULES_TEMPLATE" ] || return 1
 	sed -e "s|{{SPACE}}|$slug|g" -e "s|{{PROJECT}}|$project|g" "$SPACE_RULES_TEMPLATE"
+	extra=$(space_dir "$slug")/space-rules-extra.md
+	if [ -s "$extra" ]; then
+		printf '\n'
+		sed -e "s|{{SPACE}}|$slug|g" -e "s|{{PROJECT}}|$project|g" "$extra"
+	fi
 }
 
 # space_rules_write <slug> <project> — render agent/space-rules.md into the space's own folder,
