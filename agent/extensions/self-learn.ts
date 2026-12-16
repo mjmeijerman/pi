@@ -2534,9 +2534,6 @@ export const HARNESS_PATHS = [
 	"install.mjs",
 ] as const;
 
-/** A space learner writes no project file: its product is the proposal, merged on the host. */
-export const SPACE_PATHS: string[] = [];
-
 /** The half-sentence a harness refusal ends on, so both faces of the rule say one thing. */
 export const OUTSIDE_HARNESS = "that belongs to a project space";
 
@@ -2613,9 +2610,9 @@ export function learnerSpace(records: readonly SpaceRecord[], cwd: string): Lear
  * The prompt says the same rule in words (`agent/prompts/learn.md`); this is the same rule
  * somewhere a test can read it, so the two cannot drift apart silently.
  */
+// Stryker disable next-line StringLiteral: equivalent. Only "space" is special; any other
+// default returns the harness/space answer for `kind` unchanged.
 export function learnerPaths(kind: SpaceKind, purpose: LearnerPurpose = "harness"): string[] {
-	// Stryker disable next-line StringLiteral: equivalent. Only "space" is special; any
-	// other default returns the harness/space answer for `kind` unchanged.
 	if (purpose === "space") return [];
 	return kind === "harness" ? [...HARNESS_PATHS] : [];
 }
@@ -2854,6 +2851,9 @@ export function personTurns(transcript: string | null): PersonTurn[] {
 	let current: PersonTurn | null = null;
 	for (const line of transcript.split("\n")) {
 		const trimmed = line.trim();
+		// Stryker disable next-line ConditionalExpression,StringLiteral: equivalent. After
+		// trim, a valid JSON object always starts with "{"; anything else throws into the
+		// parse catch below, or parses as a primitive whose type is not "message".
 		if (!trimmed.startsWith("{")) continue;
 		let entry: any;
 		try {
@@ -2871,8 +2871,7 @@ export function personTurns(transcript: string | null): PersonTurn[] {
 			if (current) out.push(current);
 			current = { at: Number.isFinite(at) ? at : null, text, reply: "" };
 		} else if (role === "assistant" && current && !current.reply) {
-			const reply = contentText(message.content).trim();
-			if (reply) current.reply = reply;
+			current.reply = contentText(message.content).trim();
 		}
 	}
 	if (current) out.push(current);

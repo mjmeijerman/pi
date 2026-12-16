@@ -50,6 +50,7 @@ const {
 	newPersonTurns,
 	parseSpawnRequest,
 	learnerPaths,
+	planLearners,
 	HARNESS_PATHS,
 	snippet,
 	MAX_SNIPPET_CHARS,
@@ -107,6 +108,15 @@ describe("the space learner's helpers", () => {
 		assert.deepEqual(learnerPaths("project", "harness"), []);
 		assert.deepEqual(learnerPaths("harness"), [...HARNESS_PATHS]);
 		assert.deepEqual(learnerPaths("harness", "harness"), [...HARNESS_PATHS]);
+		const records = [
+			{ slug: "harness", project: "/home/m/.pi", kind: "harness" },
+			{ slug: "web", project: "/home/m/web", kind: "project" },
+		];
+		for (const cwd of ["/home/m/.pi", "/home/m/web"]) {
+			const plan = planLearners(records, cwd);
+			const spacePlan = plan.learners.find((learner: any) => learner.purpose === "space");
+			assert.deepEqual(spacePlan?.paths, [], `${cwd}: the space learner's paths are empty`);
+		}
 	});
 
 	test("the stamp file reads and writes ISO time, and bad stamps are null", async () => {
@@ -137,11 +147,14 @@ describe("the space learner's helpers", () => {
 	test("personTurns handles string and part content, empty messages, and replies", () => {
 		const rawEntry = (value: unknown) => `${JSON.stringify(value)}\n`;
 		const raw = [
+			"null\n",
 			rawEntry({ type: "message", message: { role: "assistant", content: "before anyone" } }),
-			rawEntry({ type: "message", message: { role: "user", content: "  plain string  " } }),
+			rawEntry({ type: "custom", message: { role: "user", content: "injected, not a message" } }),
+			`  ${rawEntry({ type: "message", message: { role: "user", content: "  plain string  " } })}`,
 			rawEntry({ type: "message", message: { role: "assistant", content: "   " } }),
 			rawEntry({ type: "message", message: { role: "assistant", content: [{ text: "real reply" }] } }),
 			rawEntry({ type: "message", message: { role: "assistant", content: "second reply" } }),
+			rawEntry({ type: "message", message: { role: "user", content: [{ text: "first" }, { text: "second" }] } }),
 			// An array with a non-text part, a numeric text field and a null part.
 			rawEntry({
 				type: "message",
@@ -156,16 +169,19 @@ describe("the space learner's helpers", () => {
 			rawEntry({ type: "message", timestamp: new Date(NOW).toISOString(), message: { role: "user", content: "str" } }),
 			rawEntry({ type: "message", message: { role: "user", content: "nested", timestamp: 222 } }),
 			rawEntry({ type: "message", timestamp: true, message: { role: "user", content: "bad" } }),
+			rawEntry({ type: "message", timestamp: ["2026-12-14T00:00:00.000Z"], message: { role: "user", content: "arr" } }),
 		].join("");
 		const turns = personTurns(raw);
-		assert.equal(turns.length, 6);
+		assert.equal(turns.length, 8);
 		assert.equal(turns[0].text, "plain string");
 		assert.equal(turns[0].reply, "real reply", "whitespace assistant is skipped, the first real reply sticks, a later one does not overwrite");
-		assert.equal(turns[1].text, "part one", "non-text, numeric text and null parts are ignored");
-		assert.equal(turns[2].at, 111);
-		assert.equal(turns[3].at, NOW);
-		assert.equal(turns[4].at, 222, "the nested message timestamp is the fallback");
-		assert.equal(turns[5].at, null, "a boolean timestamp is no timestamp");
+		assert.equal(turns[1].text, "first second", "two text parts are joined with a space");
+		assert.equal(turns[2].text, "part one", "non-text, numeric text and null parts are ignored");
+		assert.equal(turns[3].at, 111);
+		assert.equal(turns[4].at, NOW);
+		assert.equal(turns[5].at, 222, "the nested message timestamp is the fallback");
+		assert.equal(turns[6].at, null, "a boolean timestamp is no timestamp");
+		assert.equal(turns[7].at, null, "an array timestamp is no timestamp");
 		assert.deepEqual(personTurns(null), []);
 		assert.deepEqual(personTurns("not json\n"), []);
 		assert.deepEqual(personTurns(rawEntry({ type: "message", message: { role: "user", content: "   " } })), []);
@@ -324,6 +340,17 @@ describe("spaceLearnerGate", () => {
 		assert.equal(limited.launch, false);
 		assert.match(limited.reason, /at most once per 12 h/);
 		assert.ok(SPACE_LEARN_GAP_MS === 12 * HOUR);
+		// A null stamp is never a rate limit, even on a young clock.
+		assert.equal(spaceLearnerGate({ slug: "proj", stampAt: null, now: 1000, turns }).launch, true);
+		// A stamp in the future is clock skew, not a learner that just ran.
+		const newer = personTurns(transcript([{ role: "user", text: "newer", at: NOW + 2 * HOUR }]));
+		assert.equal(spaceLearnerGate({ slug: "proj", stampAt: NOW + HOUR, now: NOW, turns: newer }).launch, true);
+		// At the stamp instant the rate limit applies; exactly 12 h later it does not.
+		assert.equal(spaceLearnerGate({ slug: "proj", stampAt: NOW, now: NOW, turns }).launch, false);
+		assert.equal(
+			spaceLearnerGate({ slug: "proj", stampAt: NOW - SPACE_LEARN_GAP_MS, now: NOW, turns }).launch,
+			true,
+		);
 	});
 });
 
