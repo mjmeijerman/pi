@@ -1049,6 +1049,8 @@ export interface SpawnRequest {
 	 * to say, and the request is only a courier.
 	 */
 	cwd: string;
+	/** Which learner this is: the space learner or the harness one. Defaults to harness. */
+	purpose?: LearnerPurpose;
 }
 
 export type SpawnParse = { ok: true; request: SpawnRequest } | { ok: false; why: string; stale?: true };
@@ -1100,7 +1102,8 @@ export function parseSpawnRequest(raw: string, options: { now: number; ttlMs?: n
 	// object, byte for byte.
 	const cwd = typeof object.cwd === "string" ? object.cwd.trim() : "";
 	if (!cwd.startsWith("/")) return { ok: false, why: `cwd is not an absolute path: ${JSON.stringify(object.cwd ?? null)}` };
-	return { ok: true, request: { slug, trigger, queue, proposal, reason, evidence, at, judged, cwd } };
+	const purpose: LearnerPurpose = object.purpose === "space" ? "space" : "harness";
+	return { ok: true, request: { slug, trigger, queue, proposal, reason, evidence, at, judged, cwd, purpose } };
 }
 
 /** Launch requests waiting for the host, by name. A `.claimed` file is nobody's. */
@@ -2531,9 +2534,6 @@ export const HARNESS_PATHS = [
 	"install.mjs",
 ] as const;
 
-/** What a project learner may write: its rules block, and nothing else. */
-export const PROJECT_PATHS = ["AGENTS.md"] as const;
-
 /** The half-sentence a harness refusal ends on, so both faces of the rule say one thing. */
 export const OUTSIDE_HARNESS = "that belongs to a project space";
 
@@ -2610,26 +2610,34 @@ export function learnerSpace(records: readonly SpaceRecord[], cwd: string): Lear
  * The prompt says the same rule in words (`agent/prompts/learn.md`); this is the same rule
  * somewhere a test can read it, so the two cannot drift apart silently.
  */
-export function learnerPaths(kind: SpaceKind): string[] {
-	return kind === "harness" ? [...HARNESS_PATHS] : [...PROJECT_PATHS];
+// Stryker disable next-line StringLiteral: equivalent. Only "space" is special; any other
+// default returns the harness/space answer for `kind` unchanged.
+export function learnerPaths(kind: SpaceKind, purpose: LearnerPurpose = "harness"): string[] {
+	if (purpose === "space") return [];
+	return kind === "harness" ? [...HARNESS_PATHS] : [];
 }
 
-/** The slug suffix that names which learner of a compaction this is. */
-export const LEARNER_SUFFIX: Record<SpaceKind, string> = { project: "p", harness: "h" };
+/** Which learner of a compaction this is: the per-space one, or the harness one. */
+export type LearnerPurpose = "space" | "harness";
 
-/** `learn-<HH-MM>-<suffix>`: one compaction's two learners are `-p` and `-h`, never the same. */
+/** The slug suffix that names which learner of a compaction this is. */
+export const LEARNER_SUFFIX: Record<LearnerPurpose, string> = { space: "s", harness: "h" };
+
+/** `learn-<HH-MM>-<suffix>`: one compaction's learners are `-s` and `-h`, never the same. */
 export function learnerSlug(hhmm: string, suffix: string): string {
 	return `learn-${hhmm}-${suffix}`;
 }
 
 /** One learner a compaction starts: the space it teaches, the kind, and the paths it may touch. */
 export interface LearnerPlan {
-	/** `p` for the project learner, `h` for the harness one. */
+	/** `s` for the space learner, `h` for the harness one. */
 	suffix: string;
 	kind: SpaceKind;
+	/** The space learner or the harness learner. */
+	purpose: LearnerPurpose;
 	/** The space this learner is a tab in, and whose project it starts in. */
 	space: LearnerSpace;
-	/** `learnerPaths(kind)`, resolved once so the queue file and the plan cannot disagree. */
+	/** `learnerPaths(kind, purpose)`, resolved once so the queue file and the plan cannot disagree. */
 	paths: string[];
 }
 
@@ -2641,29 +2649,42 @@ export interface LearnerPlanResult {
 }
 
 /**
- * Which learners one compaction starts. Pure: space records plus a cwd in, learners out.
+ * Which learners one compaction can start. Pure: space records plus a cwd in, learners out.
  *
- * A project compaction teaches twice — the project it sits in, and this machine's harness —
- * because the two cannot otherwise be taught by the same session. The harness compaction
- * teaches once: it *is* the harness, and a second learner would write the same folder. A cwd
- * no space owns teaches nothing, unchanged, and a project space with no harness record is one
- * learner plus the sentence saying why, never a silent single spawn.
+ * Every owned space gets the space learner (`-s`), which writes its proposal for
+ * `state/spaces/<slug>/space-rules.md`; its own gate (new person message, 12 h per space)
+ * runs in `learn()`. When the harness record is on this machine the unchanged harness
+ * learner (`-h`) is planned too and stays gated on failures; a cwd no space owns teaches
+ * nothing. The harness record owning the folder is named out loud so the person sees which
+ * space is taught.
  */
 export function planLearners(records: readonly SpaceRecord[], cwd: string): LearnerPlanResult {
 	const owner = learnerSpace(records, cwd);
 	if (!owner) return { learners: [] };
-	const plan = (space: LearnerSpace): LearnerPlan => ({
-		suffix: LEARNER_SUFFIX[space.kind],
+	const spacePlan = (space: LearnerSpace): LearnerPlan => ({
+		suffix: LEARNER_SUFFIX.space,
 		kind: space.kind,
+		purpose: "space",
 		space,
-		paths: learnerPaths(space.kind),
+		paths: learnerPaths(space.kind, "space"),
 	});
-	if (owner.kind === "harness") return { learners: [plan(owner)] };
+	const harnessPlan = (space: LearnerSpace): LearnerPlan => ({
+		suffix: LEARNER_SUFFIX.harness,
+		kind: "harness",
+		purpose: "harness",
+		space,
+		// Stryker disable next-line StringLiteral: equivalent. Both default and "harness"
+		// return the harness paths; only "space" changes the answer.
+		paths: learnerPaths("harness", "harness"),
+	});
+	if (owner.kind === "harness") {
+		return { learners: [spacePlan(owner), harnessPlan(owner)] };
+	}
 	const harnessRecord = records.find((record) => record?.kind === "harness" && String(record.project ?? "").trim());
 	if (!harnessRecord) {
 		return {
-			learners: [plan(owner)],
-			note: `no space records kind: "harness" on this machine, so only the project learner (${owner.slug}) was started`,
+			learners: [spacePlan(owner)],
+			note: `no space records kind: "harness" on this machine, so only the space learner (${owner.slug}) was started`,
 		};
 	}
 	const harness: LearnerSpace = {
@@ -2671,15 +2692,15 @@ export function planLearners(records: readonly SpaceRecord[], cwd: string): Lear
 		kind: "harness",
 		project: trimSlashes(String(harnessRecord.project).trim()),
 	};
-	// Two learners on one folder would write one `AGENTS.md` twice: the folder wins, and the
-	// harness record is the one that teaches it.
+	// The harness record on this folder is the space that folder belongs to: the space
+	// learner teaches it too, and the unchanged harness learner is planned beside it.
 	if (normalisePath(harness.project) === normalisePath(owner.project)) {
 		return {
-			learners: [plan(harness)],
-			note: `the harness record ${harness.slug} is the folder this session sits in, so one learner was started`,
+			learners: [spacePlan(harness), harnessPlan(harness)],
+			note: `the harness record ${harness.slug} is the folder this session sits in, so that is the space taught`,
 		};
 	}
-	return { learners: [plan(owner), plan(harness)] };
+	return { learners: [spacePlan(owner), harnessPlan(harness)] };
 }
 
 /**
@@ -2691,8 +2712,8 @@ export function planLearners(records: readonly SpaceRecord[], cwd: string): Lear
 export function learnerPathRefusal(kind: SpaceKind, path: string): string | null {
 	// Stryker disable next-line Regex: equivalent. Matching the first `./` anywhere instead of
 	// at the front only differs when one sits mid-path, and stripping it there leaves the text
-	// before it in place — which is neither `AGENTS.md` nor a `bin/` prefix, so both the
-	// anchored and the unanchored rule refuse the same paths.
+	// before it in place — which is neither a `bin/` prefix nor a space learner path, so both
+	// the anchored and the unanchored rule refuse the same paths.
 	const clean = String(path ?? "").trim().replace(/^\.\//, "");
 	if (!clean) return "no path is not a change";
 	for (const allowed of learnerPaths(kind)) {
@@ -2700,7 +2721,7 @@ export function learnerPathRefusal(kind: SpaceKind, path: string): string | null
 	}
 	return kind === "harness"
 		? `${clean} is outside the harness — ${OUTSIDE_HARNESS}`
-		: `${clean} is not this project's rules file — a project learner writes AGENTS.md and nothing else`;
+		: `${clean} is not a file a space learner writes — the host merges space-rules.md from the proposal`;
 }
 
 /** Every space record on this machine; a broken or projectless record is skipped. */
@@ -2739,6 +2760,450 @@ export async function readSpaceRecords(root: string = spaceRoot()): Promise<Spac
 		records.push({ slug: entry.name, project, kind: typeof value.kind === "string" ? value.kind : undefined });
 	}
 	return records;
+}
+
+/* ------------------------------------------------------------------ *
+ * The per-space learner: every compaction, 12 h per space, host merges
+ *
+ * Radar basis: blip 29 — harness quality evaluation. A rule learned from a person's
+ * irritation is worth more than a rule learned from a stack trace, and a space's
+ * knowledge belongs in `state/spaces/<slug>/space-rules.md`, not in a project's tracked
+ * `AGENTS.md`. The learner is sandboxed and writes only a proposal; the host parses it
+ * and merges the two sections, so a bad proposal is refused whole and never edits the file.
+ * ------------------------------------------------------------------ */
+
+/** At most one space learner per space per 12 h. */
+export const SPACE_LEARN_GAP_MS = 12 * 60 * 60 * 1000;
+/** At most this many person messages are carried into one evidence file. */
+export const MAX_PERSON_MESSAGES = 40;
+/** Every quoted line in the evidence or a stored bullet is at most this long. */
+export const MAX_SNIPPET_CHARS = 200;
+/** Each of the two sections keeps at most this many bullets. */
+export const MAX_SECTION_BULLETS = 8;
+/** The two learned sections together stay within this many bytes. */
+export const MAX_SECTIONS_BYTES = 1600;
+/** The two headings a space proposal may carry, and the key each one maps to. */
+export const SPACE_SECTION_PROJECT = "## How this project works";
+export const SPACE_SECTION_PERSON = "## How this person reacts";
+/** The single line that says there is nothing to add. */
+export const NOTHING_NEW = "nothing new";
+/** The prompt the space learner reads. */
+export const SPACE_SPEC = join(REPO, "agent", "prompts", "learn-space.md");
+
+/** Where a space's last-run stamp lives: `state/spaces/<slug>/learn-space.json`. */
+export function spaceLearnStampPath(slug: string, root: string = spaceRoot()): string {
+	return join(root, slug, "learn-space.json");
+}
+
+/** The last space-learner run for a space, in epoch ms, or null when there is none. */
+export async function readSpaceLearnStamp(slug: string, root: string = spaceRoot()): Promise<number | null> {
+	try {
+		// Stryker disable next-line StringLiteral: equivalent. Node normalises an empty
+		// encoding to utf8, so the bytes read are the same with either text.
+		const parsed = JSON.parse(await readFile(spaceLearnStampPath(slug, root), "utf8"));
+		// Stryker disable next-line OptionalChaining: equivalent. A null JSON value makes
+		// `parsed.lastRun` throw into the catch below, which answers null the same way.
+		const raw = parsed?.lastRun;
+		if (typeof raw !== "string") return null;
+		const at = Date.parse(raw);
+		return Number.isFinite(at) ? at : null;
+	} catch {
+		return null;
+	}
+}
+
+/** Record when the space learner last ran for this space. */
+export async function writeSpaceLearnStamp(slug: string, at: number, root: string = spaceRoot()): Promise<void> {
+	const file = spaceLearnStampPath(slug, root);
+	await mkdir(dirname(file), { recursive: true });
+	// Stryker disable next-line StringLiteral: equivalent. Node normalises an empty encoding
+	// to utf8, so the stamp file's bytes are the same with either text.
+	await writeFile(file, `${JSON.stringify({ lastRun: new Date(at).toISOString() })}\n`, "utf8");
+}
+
+/** One person turn and the Boss's reply to it. */
+export interface PersonTurn {
+	/** Entry timestamp in epoch ms, or null when the transcript carries none. */
+	at: number | null;
+	text: string;
+	reply: string;
+}
+
+/** The text of a message content field, string or array of parts. */
+function contentText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.map((part) => (typeof (part as { text?: unknown })?.text === "string" ? (part as { text: string }).text : ""))
+		.join(" ");
+}
+
+/**
+ * Every person turn in a session transcript, in order, with the Boss's reply.
+ *
+ * A person message is an entry of type `message` with role `user`: a tool result has
+ * role `toolResult`, and injected rules are `custom_message` entries, so neither is ever
+ * mistaken for the person. The reply is the next assistant text after the message.
+ */
+export function personTurns(transcript: string | null): PersonTurn[] {
+	const out: PersonTurn[] = [];
+	if (!transcript) return out;
+	let current: PersonTurn | null = null;
+	for (const line of transcript.split("\n")) {
+		const trimmed = line.trim();
+		// Stryker disable next-line ConditionalExpression,StringLiteral: equivalent. After
+		// trim, a valid JSON object always starts with "{"; anything else throws into the
+		// parse catch below, or parses as a primitive whose type is not "message".
+		if (!trimmed.startsWith("{")) continue;
+		let entry: any;
+		try {
+			entry = JSON.parse(trimmed);
+		} catch {
+			continue;
+		}
+		// Stryker disable next-line OptionalChaining: equivalent. Every line reaching the
+		// parse starts with "{", so JSON.parse never returns null here; a primitive has no
+		// `type` property either way.
+		if (entry?.type !== "message") continue;
+		const message = entry.message;
+		const role = message?.role;
+		if (role === "user") {
+			const text = contentText(message.content).trim();
+			const rawAt = entry.timestamp ?? message.timestamp;
+			const at = typeof rawAt === "number" ? rawAt : typeof rawAt === "string" ? Date.parse(rawAt) : Number.NaN;
+			if (current) out.push(current);
+			current = { at: Number.isFinite(at) ? at : null, text, reply: "" };
+		} else if (role === "assistant" && current && !current.reply) {
+			current.reply = contentText(message.content).trim();
+		}
+	}
+	if (current) out.push(current);
+	return out.filter((turn) => turn.text.length > 0);
+}
+
+/** One line, secrets removed, at most `max` chars: evidence is verbatim wording, not a dump. */
+export function snippet(text: string, max: number = MAX_SNIPPET_CHARS): string {
+	const clean = redact(String(text ?? "")).replace(/\s+/g, " ").trim();
+	// Stryker disable next-line ConditionalExpression,EqualityOperator: equivalent. At
+	// length exactly `max`, slice(0, max) is the same string as `clean`.
+	return clean.length > max ? clean.slice(0, max) : clean;
+}
+
+/** The person turns newer than the stamp, capped to the most recent `cap`. */
+export function newPersonTurns(turns: readonly PersonTurn[], since: number | null, cap: number = MAX_PERSON_MESSAGES): PersonTurn[] {
+	const fresh = turns.filter((turn) => since === null || turn.at === null || turn.at > since);
+	return fresh.slice(-cap);
+}
+
+/** Whether this space learner may start, and the named reason when it may not. */
+export interface SpaceGateResult {
+	launch: boolean;
+	reason: string;
+	people: PersonTurn[];
+}
+
+export function spaceLearnerGate(input: {
+	slug: string;
+	stampAt: number | null;
+	now: number;
+	turns: readonly PersonTurn[];
+}): SpaceGateResult {
+	const { slug, stampAt, now, turns } = input;
+	if (stampAt !== null && stampAt <= now && now - stampAt < SPACE_LEARN_GAP_MS) {
+		const mins = Math.max(1, Math.round((now - stampAt) / 60000));
+		return { launch: false, reason: `space ${slug} learned ${mins} min ago — at most once per 12 h`, people: [] };
+	}
+	const people = newPersonTurns(turns, stampAt);
+	if (people.length === 0) {
+		return {
+			launch: false,
+			reason:
+				stampAt === null
+					? `no person message in this session yet — nothing to learn for space ${slug}`
+					: `no new person message since ${new Date(stampAt).toISOString()} — nothing to learn for space ${slug}`,
+			people: [],
+		};
+	}
+	return { launch: true, reason: `${people.length} new person message(s) for space ${slug}`, people };
+}
+
+/** The evidence file the space learner reads. */
+export function spaceEvidenceMarkdown(input: {
+	at: number;
+	slug: string;
+	proposalPath: string;
+	space: LearnerSpace;
+	people: readonly PersonTurn[];
+	errors: Map<string, Failure>;
+}): string {
+	const { at, slug, proposalPath, space, people, errors } = input;
+	const lines: string[] = [
+		`# Space learn evidence ${new Date(at).toISOString()}`,
+		"",
+		`Write your proposal to: \`${proposalPath}\``,
+		`Spec: \`${SPACE_SPEC}\`.`,
+		`Space: ${space.slug} (\`${space.project}\`), kind: ${space.kind}. Your cwd is \`${space.project}\`.`,
+		`Space rules file: \`${join(spaceRoot(), space.slug, "space-rules.md")}\` — read it; never duplicate a bullet already there.`,
+		"",
+		"## Person messages since the last run",
+		"",
+	];
+	if (people.length === 0) lines.push("None.");
+	else {
+		people.forEach((turn, index) => {
+			lines.push(`### Message ${index + 1}`);
+			lines.push(`Person: ${snippet(turn.text)}`);
+			lines.push(`Boss: ${turn.reply ? snippet(turn.reply) : "(no reply)"}`);
+			lines.push("");
+		});
+	}
+	lines.push("## Failed tool calls", "");
+	if (errors.size === 0) lines.push("None.");
+	else {
+		lines.push("| signature | tool | count | what it said (redacted) |", "| --- | --- | --- | --- |");
+		for (const [signature, failure] of [...errors].sort((a, b) => b[1].count - a[1].count)) {
+			const sample = snippet(failure.sample).replace(/\|/g, "\\|");
+			lines.push(`| \`${shortSignature(signature)}\` | ${failure.tool} | ${failure.count} | ${sample} |`);
+		}
+	}
+	lines.push(
+		"",
+		"## How this was produced",
+		"",
+		"`agent/extensions/self-learn.ts` read the person's own turns from the session transcript,",
+		"paired each with the Boss's reply, and added failed tool calls when there were any.",
+		"The proposal is applied by the host; nothing is committed, pushed or opened as a PR.",
+		`Slug: ${slug}.`,
+	);
+	return `${redact(lines.join("\n"))}\n`;
+}
+
+/** What a space proposal says, or why it was refused whole. */
+export type SpaceProposalParse =
+	| { ok: true; nothing: boolean; project: string[]; person: string[] }
+	| { ok: false; why: string };
+
+/**
+ * Parse a space learner's proposal.
+ *
+ * Exactly two sections, or the single line `nothing new`. Any other heading, text outside
+ * the two sections, or a bullet longer than 200 chars refuses the whole proposal: a partial
+ * merge is how a bad proposal edits state no one reviewed.
+ */
+export function parseSpaceProposal(raw: string): SpaceProposalParse {
+	if (String(raw ?? "").trim() === NOTHING_NEW) return { ok: true, nothing: true, project: [], person: [] };
+	const project: string[] = [];
+	const person: string[] = [];
+	const seen = new Set<string>();
+	let current: "project" | "person" | null = null;
+	for (const rawLine of String(raw ?? "").split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (!line) continue;
+		if (line.startsWith("#")) {
+			const key = line === SPACE_SECTION_PROJECT ? "project" : line === SPACE_SECTION_PERSON ? "person" : null;
+			if (!key) return { ok: false, why: `heading not allowed: ${snippet(line, 80)}` };
+			if (seen.has(key)) return { ok: false, why: `duplicate heading: ${line}` };
+			seen.add(key);
+			current = key;
+			continue;
+		}
+		if (!line.startsWith("- ")) return { ok: false, why: `not a bullet or heading: ${snippet(line, 80)}` };
+		if (!current) return { ok: false, why: "a bullet appears before the first heading" };
+		const text = line.slice(2).trim();
+		if (!text) return { ok: false, why: "an empty bullet" };
+		if (text.length > MAX_SNIPPET_CHARS) {
+			return { ok: false, why: `a bullet is ${text.length} chars, over the ${MAX_SNIPPET_CHARS} limit` };
+		}
+		(current === "project" ? project : person).push(text);
+	}
+	if (seen.size === 0) return { ok: false, why: `no headings and not "${NOTHING_NEW}"` };
+	return { ok: true, nothing: false, project, person };
+}
+
+/** One stored bullet: its text and the date it was learned. */
+export interface SpaceRuleBullet {
+	text: string;
+	/** `YYYY-MM-DD`, or "" on a hand-written bullet with no date. */
+	date: string;
+}
+
+/** What merging two proposals did to a space-rules file. */
+export interface SpaceMergeResult {
+	content: string;
+	added: number;
+	dropped: number;
+	changed: boolean;
+	bytes: number;
+}
+
+function parseRuleBullet(line: string): SpaceRuleBullet | null {
+	const match = /^-\s+(.+?)\s*$/.exec(line);
+	if (!match) return null;
+	const inner = match[1];
+	const dated = /^(.*?)\s+\(learned (\d{4}-\d{2}-\d{2})\)$/.exec(inner);
+	if (dated) return { text: dated[1].trim(), date: dated[2] };
+	return { text: inner.trim(), date: "" };
+}
+
+const bulletDate = (bullet: SpaceRuleBullet): string => bullet.date || "0000-00-00";
+
+/**
+ * Merge two sections of bullets into a space-rules file.
+ *
+ * The template above the headings is never touched: the result starts with the exact
+ * bytes of the existing text before the first heading. Bullets are deduped by text
+ * without the date, each section is capped at 8, and both sections together at 1600 B,
+ * dropping the oldest by date when full.
+ */
+export function mergeSpaceRules(
+	existing: string,
+	incoming: { project?: readonly string[]; person?: readonly string[] },
+	date: string,
+): SpaceMergeResult {
+	const lines = existing.split("\n");
+	let firstManaged = -1;
+	for (let i = 0; i < lines.length; i++) {
+		const trimmed = lines[i].trim();
+		if (trimmed === SPACE_SECTION_PROJECT || trimmed === SPACE_SECTION_PERSON) {
+			firstManaged = i;
+			break;
+		}
+	}
+	const hadHeadings = firstManaged >= 0;
+	let prefix = existing;
+	let bodyLines: string[] = [];
+	if (hadHeadings) {
+		prefix = lines.slice(0, firstManaged).join("\n");
+		if (firstManaged > 0) prefix += "\n";
+		bodyLines = lines.slice(firstManaged);
+	}
+	const sections: { project: SpaceRuleBullet[]; person: SpaceRuleBullet[] } = { project: [], person: [] };
+	let current: "project" | "person" | null = null;
+	let suffixStart = -1;
+	for (let i = 0; i < bodyLines.length; i++) {
+		const trimmed = bodyLines[i].trim();
+		if (trimmed === SPACE_SECTION_PROJECT) {
+			current = "project";
+			continue;
+		}
+		if (trimmed === SPACE_SECTION_PERSON) {
+			current = "person";
+			continue;
+		}
+		if (/^#{1,6}(\s|$)/.test(trimmed)) {
+			suffixStart = i;
+			break;
+		}
+		if (!current) continue;
+		const bullet = parseRuleBullet(trimmed);
+		if (bullet) sections[current].push(bullet);
+	}
+	const suffixLines = suffixStart >= 0 ? bodyLines.slice(suffixStart) : [];
+
+	const seen = {
+		project: new Set(sections.project.map((bullet) => bullet.text)),
+		person: new Set(sections.person.map((bullet) => bullet.text)),
+	};
+	let added = 0;
+	for (const key of ["project", "person"] as const) {
+		for (const raw of incoming[key] ?? []) {
+			const text = String(raw ?? "").trim();
+			if (!text || seen[key].has(text)) continue;
+			seen[key].add(text);
+			sections[key].push({ text, date });
+			added++;
+		}
+	}
+	let dropped = 0;
+	const dropOldestIn = (key: "project" | "person"): boolean => {
+		if (sections[key].length === 0) return false;
+		let oldest = 0;
+		for (let i = 1; i < sections[key].length; i++) {
+			if (bulletDate(sections[key][i]) < bulletDate(sections[key][oldest])) oldest = i;
+		}
+		sections[key].splice(oldest, 1);
+		dropped++;
+		return true;
+	};
+	const renderBullet = (bullet: SpaceRuleBullet): string =>
+		bullet.date ? `- ${bullet.text} (learned ${bullet.date})` : `- ${bullet.text}`;
+	const renderSections = (): string => {
+		const one = (key: "project" | "person"): string => {
+			const heading = key === "project" ? SPACE_SECTION_PROJECT : SPACE_SECTION_PERSON;
+			const bullets = sections[key];
+			return bullets.length ? `${heading}\n\n${bullets.map(renderBullet).join("\n")}\n` : `${heading}\n`;
+		};
+		return `${one("project")}\n${one("person")}`;
+	};
+	for (const key of ["project", "person"] as const) {
+		while (sections[key].length > MAX_SECTION_BULLETS) dropOldestIn(key);
+	}
+	while (Buffer.byteLength(renderSections(), "utf8") > MAX_SECTIONS_BYTES) {
+		let oldestKey: "project" | "person" | null = null;
+		let oldestIndex = -1;
+		let oldestDate = "";
+		for (const key of ["project", "person"] as const) {
+			for (let i = 0; i < sections[key].length; i++) {
+				const dateKey = bulletDate(sections[key][i]);
+				if (oldestKey === null || dateKey < oldestDate) {
+					oldestKey = key;
+					oldestIndex = i;
+					oldestDate = dateKey;
+				}
+			}
+		}
+		if (oldestKey === null) break;
+		sections[oldestKey].splice(oldestIndex, 1);
+		dropped++;
+	}
+	const bytes = Buffer.byteLength(renderSections(), "utf8");
+	const changed = added > 0 || dropped > 0 || (!hadHeadings && (incoming.project?.length ?? 0) + (incoming.person?.length ?? 0) > 0);
+	if (!changed) return { content: existing, added, dropped, changed: false, bytes };
+	let head = prefix;
+	if (!hadHeadings && head) head += head.endsWith("\n\n") ? "" : head.endsWith("\n") ? "\n" : "\n\n";
+	const content = `${head}${renderSections()}${suffixLines.length ? suffixLines.join("\n") : ""}`;
+	return { content, added, dropped, changed: true, bytes };
+}
+
+/** What applying a space proposal did. */
+export interface SpaceApplyResult {
+	outcome: "applied" | "nothing" | "refused";
+	added?: number;
+	dropped?: number;
+	reason?: string;
+}
+
+/** Host-side application: read the proposal and merge it into the space's own rules file. */
+export async function applySpaceProposal(input: {
+	proposal: string;
+	slug: string;
+	now: number;
+	root?: string;
+}): Promise<SpaceApplyResult> {
+	let raw: string;
+	try {
+		raw = await readFile(input.proposal, "utf8");
+	} catch {
+		return { outcome: "refused", reason: `the proposal could not be read at ${input.proposal}` };
+	}
+	if (raw.trim() === NOTHING_NEW) return { outcome: "nothing" };
+	const parsed = parseSpaceProposal(raw);
+	if (!parsed.ok) return { outcome: "refused", reason: parsed.why };
+	const root = input.root ?? spaceRoot();
+	const rules = join(root, input.slug, "space-rules.md");
+	let existing = "";
+	try {
+		existing = await readFile(rules, "utf8");
+	} catch {
+		existing = "";
+	}
+	const date = new Date(input.now).toISOString().slice(0, 10);
+	const merged = mergeSpaceRules(existing, { project: parsed.project, person: parsed.person }, date);
+	if (merged.changed) {
+		await mkdir(dirname(rules), { recursive: true });
+		await writeFile(rules, merged.content, "utf8");
+	}
+	return { outcome: "applied", added: merged.added, dropped: merged.dropped };
 }
 
 /** How the learner is started. There is one way: a tab in the space that asked for it. */
@@ -2803,6 +3268,7 @@ export function pickLauncher(
 	exists: (path: string) => boolean,
 	space: LearnerSpace,
 	env: Record<string, string | undefined> = {},
+	purpose: LearnerPurpose = "harness",
 ): Launcher {
 	const cwd = space.project;
 	const missing = !has("hc")
@@ -2814,7 +3280,9 @@ export function pickLauncher(
 				: undefined;
 	if (missing) return { argv: [], kind: "pane", cwd, space, missing };
 	const argv = [PANE_SCRIPT, "spawn", slug, specPath, "--cwd", cwd, "--space", space.slug];
-	if (space.kind === "project") argv.push("--sandbox");
+	// The space learner is sandboxed in every space: it writes only a proposal, and the
+	// host applies it. The harness learner is bare so it can publish its own branch.
+	if (space.kind === "project" || purpose === "space") argv.push("--sandbox");
 	// herdr starts the tab from the app's environment, not from this process's, so
 	// the markers are handed over explicitly. Without PI_SELF_LEARN the learner would
 	// be free to start a learner of its own.
@@ -3787,6 +4255,8 @@ export interface ExternalEvidence {
 	workspacePresent: boolean;
 	/** Report lines and decision rows dropped because a proposal already judged them. */
 	judgedStale: number;
+	/** The raw transcript tail, read once: the space learner quotes the person from it. */
+	transcriptText?: string | null;
 }
 
 export interface SelfLearnDeps {
@@ -4062,6 +4532,8 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 		proposalPath: string;
 		/** The space this learner is a tab in: the project and the kind of teaching. */
 		space: LearnerSpace;
+		/** The space learner (sandboxed, proposal merged by the host) or harness. */
+		purpose: LearnerPurpose;
 		/** Why this learner, and the deaths the reason named: not the verdict, which
 		 * the caller has already taken. */
 		decision: { reason: string; judged?: string[] };
@@ -4120,11 +4592,19 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 		// person cannot see is one they cannot stop, and a detached `pi -p` looked
 		// like a sub-agent of this session for seven launches in a row.
 		let ran = await attempt(
-			pickLauncher(has, plan.slug, plan.queuePath, fileExists, plan.space, {
-				PI_SELF_LEARN: env.PI_SELF_LEARN,
-				PI_SELF_LEARN_SLUG: env.PI_SELF_LEARN_SLUG,
-				PI_SELF_LEARN_PROPOSAL: env.PI_SELF_LEARN_PROPOSAL,
-			}),
+			pickLauncher(
+				has,
+				plan.slug,
+				plan.queuePath,
+				fileExists,
+				plan.space,
+				{
+					PI_SELF_LEARN: env.PI_SELF_LEARN,
+					PI_SELF_LEARN_SLUG: env.PI_SELF_LEARN_SLUG,
+					PI_SELF_LEARN_PROPOSAL: env.PI_SELF_LEARN_PROPOSAL,
+				},
+				plan.purpose,
+			),
 		);
 		if (!started(ran)) {
 			await fail(ran);
@@ -4188,8 +4668,9 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 			/** The space this learner is a tab in, and the kind of teaching it did. */
 			space: plan.space.slug,
 			spaceKind: plan.space.kind,
+			learner: plan.purpose,
 			/** The learner ran through scripts/pisandbox, not as the host's own process. */
-			sandboxed: plan.space.kind === "project",
+			sandboxed: plan.space.kind === "project" || plan.purpose === "space",
 		});
 		notify(
 			plan.ctx,
@@ -4218,8 +4699,40 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 			timeoutMs: deps.outcomeTimeoutMs,
 			idleMs: deps.outcomeIdleMs,
 		})
-			.then((outcome) =>
-				finishOutcome(outcome, {
+			.then(async (outcome) => {
+				// A space learner writes no branch: its proposal is applied on the host, and
+				// nothing is waited for in the publish queue.
+				if (plan.purpose === "space" && outcome === "proposal") {
+					const applied = await applySpaceProposal({
+						proposal: plan.proposalPath,
+						slug: plan.space.slug,
+						now: now(),
+					}).catch((error: unknown) => ({ outcome: "refused" as const, reason: clipDetail(String(error)) }));
+					const rowTs = new Date(now()).toISOString();
+					if (applied.outcome === "refused") {
+						await record({
+							ts: rowTs,
+							kind: "space-learner-refused",
+							slug: plan.slug,
+							space: plan.space.slug,
+							proposal: plan.proposalPath,
+							reason: applied.reason,
+							stderr: clipDetail(applied.reason ?? "refused"),
+						});
+					} else {
+						await record({
+							ts: rowTs,
+							kind: "space-learner-outcome",
+							slug: plan.slug,
+							space: plan.space.slug,
+							proposal: plan.proposalPath,
+							outcome: applied.outcome,
+							added: applied.added ?? 0,
+							dropped: applied.dropped ?? 0,
+						});
+					}
+				}
+				await finishOutcome(outcome, {
 					slug: plan.slug,
 					launcher: ran.launcher.kind,
 					queue: plan.queuePath,
@@ -4227,15 +4740,18 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 					at: plan.at,
 					close,
 					record,
-					wait: () =>
-						watchPublish({
-							record,
-							run: deps.publishRun,
-							pollMs: deps.publishPollMs,
-							windowMs: deps.publishWindowMs,
-						}),
-				}),
-			)
+					wait:
+						plan.purpose === "space"
+							? undefined
+							: () =>
+									watchPublish({
+										record,
+										run: deps.publishRun,
+										pollMs: deps.publishPollMs,
+										windowMs: deps.publishWindowMs,
+									}),
+				});
+			})
 			.catch((error: unknown) => {
 				// The watch is bookkeeping; it may never reach the host session. A failed
 				// hand-off is not swallowed on the way out: `finishOutcome` writes it into the
@@ -4286,6 +4802,7 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 			frustration: words.text ? frustrationQuotes(words.text) : [],
 			warnings,
 			workspacePresent: space.present,
+			transcriptText: words.text,
 		};
 	}
 
@@ -4317,18 +4834,14 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 			lastSpawnAt: lastAnywhere,
 			now: at,
 		});
-		if (!decision.spawn) return decision;
 
 		// Which space teaches this compaction is the space's to say, by cwd, never the
 		// session's: a compaction in a subfolder still teaches the project it sits in, and a
-		// cwd no space claims teaches nothing at all. `null` is said out loud and stops here,
-		// with no queue file behind it — a spec nothing will read is the garbage this avoids.
+		// cwd no space claims teaches nothing at all.
 		const sessionCwd = typeof ctx?.cwd === "string" && ctx.cwd.trim() ? ctx.cwd.trim() : process.cwd();
-		// One gate, one evidence body, up to two learners: the project the compacted session
-		// sits in, and this machine's harness. The planning is pure (`planLearners`), so the
-		// four shapes are `node --test` cases instead of an afternoon of manual compactions.
 		const plan = planLearners(await readSpaceRecords(), sessionCwd);
 		if (plan.learners.length === 0) {
+			if (!decision.spawn) return decision;
 			const line = `no space owns ${sessionCwd}, so this compaction teaches nothing`;
 			notify(ctx, line, "info");
 			await record({ ts: new Date(at).toISOString(), kind: "spawn-skipped", reason: line, stderr: line });
@@ -4336,41 +4849,108 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 		}
 
 		const hhmm = runStamp(at).slice(11, 16);
-		await mkdir(QUEUE_DIR, { recursive: true });
-		// Same verdict and same evidence for both: they differ only in space, kind, allowed
-		// paths and slug, and each queue file names its own proposal so neither can read the
-		// other's.
-		const runs = plan.learners.map((learner) => {
-			const slug = learnerSlug(hhmm, learner.suffix);
-			const { queue: queuePath, proposal: proposalPath } = runPaths(at, undefined, `-${learner.suffix}`);
-			const evidence = evidenceMarkdown({
-				trigger,
-				decision,
-				errors,
-				aborts,
-				kills,
-				notes,
-				at,
-				proposalPath,
-				slug,
-				external,
-				space: learner.space,
-			});
-			return { learner, slug, queuePath, proposalPath, evidence };
-		});
+		const spacePlan = plan.learners.find((learner) => learner.purpose === "space");
+		const harnessPlans = plan.learners.filter((learner) => learner.purpose === "harness");
+		interface Run {
+			learner: LearnerPlan;
+			slug: string;
+			queuePath: string;
+			proposalPath: string;
+			evidence: string;
+			reason: string;
+			judged: string[];
+		}
+		const runs: Run[] = [];
+		let spaceReason: string | null = null;
+		let spaceGateReason = "";
 
+		// The space learner runs at every compaction, failures or none: its gate is the
+		// 12 h stamp per space plus at least one person message newer than it. A skip is
+		// named in runs.jsonl so "nothing to learn" is visible, and never in the pane.
+		if (spacePlan) {
+			const stampAt = await readSpaceLearnStamp(spacePlan.space.slug);
+			const gate = spaceLearnerGate({
+				slug: spacePlan.space.slug,
+				stampAt,
+				now: at,
+				turns: personTurns(external.transcriptText ?? null),
+			});
+			if (gate.launch) {
+				spaceGateReason = gate.reason;
+				const slug = learnerSlug(hhmm, spacePlan.suffix);
+				const { queue: queuePath, proposal: proposalPath } = runPaths(at, undefined, `-${spacePlan.suffix}`);
+				runs.push({
+					learner: spacePlan,
+					slug,
+					queuePath,
+					proposalPath,
+					reason: gate.reason,
+					judged: [],
+					evidence: spaceEvidenceMarkdown({
+						at,
+						slug,
+						proposalPath,
+						space: spacePlan.space,
+						people: gate.people,
+						errors,
+					}),
+				});
+			} else {
+				spaceReason = gate.reason;
+				await record({
+					ts: new Date(at).toISOString(),
+					kind: "space-learner-skipped",
+					space: spacePlan.space.slug,
+					reason: gate.reason,
+					stderr: gate.reason,
+				});
+			}
+		}
+
+		// The unchanged harness learner still needs the failure gate: no gate, no -h.
+		if (decision.spawn) {
+			for (const learner of harnessPlans) {
+				const slug = learnerSlug(hhmm, learner.suffix);
+				const { queue: queuePath, proposal: proposalPath } = runPaths(at, undefined, `-${learner.suffix}`);
+				runs.push({
+					learner,
+					slug,
+					queuePath,
+					proposalPath,
+					reason: decision.reason,
+					judged: decision.judged ?? [],
+					evidence: evidenceMarkdown({
+						trigger,
+						decision,
+						errors,
+						aborts,
+						kills,
+						notes,
+						at,
+						proposalPath,
+						slug,
+						external,
+						space: learner.space,
+					}),
+				});
+			}
+			if (plan.note) notify(ctx, plan.note, "info");
+		}
+
+		if (runs.length === 0) {
+			if (decision.spawn) return { spawn: false, reason: spaceReason ?? decision.reason };
+			return decision;
+		}
+
+		await mkdir(QUEUE_DIR, { recursive: true });
 		// Reserve the slots before either launch is verified: two compactions a second
-		// apart must not each launch two while the first is still being checked.
+		// apart must not each launch while the first is still being checked.
 		spawns += runs.length;
 		lastSpawnAt = at;
 		lastCompactIso = new Date(at).toISOString();
-
-		// A learner this compaction wanted but could not plan is said out loud: a single spawn
-		// that looks like the whole answer is the silence this refuses. Said in the session and
-		// not in `runs.jsonl`: a run row is something a learner did, and this is about the
-		// learner that was never planned — one compaction still writes one launch row and one
-		// outcome row for the learner it did start.
-		if (plan.note) notify(ctx, plan.note, "info");
+		if (runs.some((run) => run.learner.purpose === "space") && spacePlan) {
+			await writeSpaceLearnStamp(spacePlan.space.slug, at);
+		}
 
 		// The launch needs a Herdr space, and a sandboxed session cannot make one: a
 		// sandbox never mounts `herdr-app`. It hands the launch to the host session in
@@ -4381,8 +4961,6 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 		if (blocked) {
 			if (!sandboxSkipRecorded) {
 				sandboxSkipRecorded = true;
-				// One request per learner, each naming its own project: the host reads the kind
-				// from that project's record, so a harness request is never read as a project one.
 				for (const run of runs) {
 					const requestPath = join(QUEUE_DIR, `${run.slug}${SPAWN_SUFFIX}`);
 					await writeFile(
@@ -4392,11 +4970,12 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 							trigger,
 							queue: run.queuePath,
 							proposal: run.proposalPath,
-							reason: decision.reason,
+							reason: run.reason,
 							evidence: run.evidence,
 							ts: new Date(at).toISOString(),
-							judged: decision.judged ?? [],
+							judged: run.judged,
 							cwd: run.learner.space.project,
+							purpose: run.learner.purpose,
 						})}\n`,
 						// Stryker disable next-line StringLiteral: equivalent. Node normalises an empty
 						// encoding to utf8, so the request file's bytes are the same with either text.
@@ -4408,7 +4987,7 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 						slug: run.slug,
 						queue: run.queuePath,
 						proposal: run.proposalPath,
-						reason: decision.reason,
+						reason: run.reason,
 						stderr: clipDetail(`${blocked} — the launch of ${run.slug} waits for the host session`),
 					});
 				}
@@ -4433,7 +5012,8 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 			void launchLearner({
 				at,
 				trigger,
-				decision,
+				decision: { reason: run.reason, judged: run.judged },
+				purpose: run.learner.purpose,
 				slug: run.slug,
 				queuePath: run.queuePath,
 				proposalPath: run.proposalPath,
@@ -4444,7 +5024,7 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 				// reach the host session.
 			});
 		}
-		return decision;
+		return { spawn: true, reason: decision.spawn ? decision.reason : spaceGateReason };
 	}
 
 	/**
@@ -4574,6 +5154,7 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 					at: request.at,
 					trigger: request.trigger,
 					decision: { reason: request.reason, judged: request.judged },
+					purpose: request.purpose ?? "harness",
 					slug: request.slug,
 					queuePath: request.queue,
 					proposalPath: request.proposal,

@@ -9,7 +9,7 @@
  */
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, utimes, writeFile, chmod, appendFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -173,6 +173,19 @@ const QUIET_GHOSTS = {
 	merged: async () => false,
 	removeWorktree: async () => {},
 };
+
+/** Run a case with a harness record in the scratch root, removed afterwards. */
+async function withHarnessSpace<T>(run: () => Promise<T>): Promise<T> {
+	const dir = join(scratch, "state", "spaces", "harness");
+	const project = join(scratch, "pi");
+	await mkdir(dir, { recursive: true });
+	await writeFile(join(dir, "space.json"), JSON.stringify({ name: "harness", project, kind: "harness" }), "utf8");
+	try {
+		return await run();
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}
 
 after(async () => {
 	await rm(scratch, { recursive: true, force: true });
@@ -576,20 +589,21 @@ describe("planLearners: one compaction, one or two learners", () => {
 	const harness = { slug: "harness", project: "/home/m/.pi", kind: "harness" };
 	const web = { slug: "web", kind: "project", project: "/home/m/web" };
 
-	test("a project space with a harness record: two learners, the project's paths and HARNESS_PATHS", () => {
+	test("a project space with a harness record: the space learner first, then the harness one", () => {
 		const plan = planLearners([web, harness], "/home/m/web/src");
-		assert.deepEqual(plan.learners.map((learner) => learner.kind), ["project", "harness"], "project first");
-		assert.deepEqual(plan.learners[0].paths, ["AGENTS.md"], "the project learner writes its rules file");
+		assert.deepEqual(plan.learners.map((learner) => learner.purpose), ["space", "harness"], "space first");
+		assert.deepEqual(plan.learners.map((learner) => learner.kind), ["project", "harness"], "project space, then harness");
+		assert.deepEqual(plan.learners[0].paths, [], "the space learner writes no project file: the host merges space-rules.md");
 		assert.deepEqual(plan.learners[1].paths, [...HARNESS_PATHS], "the harness learner writes the harness");
 		assert.deepEqual(plan.learners[1].space, { slug: "harness", kind: "harness", project: "/home/m/.pi" });
 		assert.equal(plan.note, undefined, "both were planned: nothing to explain");
 		assert.notEqual(plan.learners[0].suffix, plan.learners[1].suffix, "two distinct suffixes");
 	});
 
-	test("the harness space owning the cwd: exactly one learner, the harness one", () => {
+	test("the harness space owning the cwd: the space learner and the unchanged harness learner", () => {
 		const plan = planLearners([web, harness], "/home/m/.pi/scripts");
-		assert.equal(plan.learners.length, 1, "a harness session does not start a second learner on the same folder");
-		assert.equal(plan.learners[0].kind, "harness");
+		assert.equal(plan.learners.length, 2, "the space learner runs in every space, beside the harness one");
+		assert.deepEqual(plan.learners.map((learner) => learner.purpose), ["space", "harness"]);
 		assert.equal(plan.learners[0].space.slug, "harness");
 		assert.equal(plan.note, undefined);
 	});
@@ -641,12 +655,10 @@ describe("planLearners: one compaction, one or two learners", () => {
 		assert.equal(padded.learners[1].space.project, "/home/m/h", "a padded project is the folder without the padding");
 	});
 
-	test("the harness record on the session's own folder is the one learner, and the note says which", () => {
-		// Two learners on one folder would write one `AGENTS.md` twice: the folder wins, and it is
-		// the harness record that teaches it. An empty plan here is the silence this refuses.
+	test("the harness record on the session's own folder owns both learners, and the note says which", () => {
 		const plan = planLearners([web, { slug: "h", project: "/home/m/web", kind: "harness" }], "/home/m/web");
-		assert.equal(plan.learners.length, 1, "one folder, one learner");
-		assert.equal(plan.learners[0].space.slug, "h", "and it is the harness record's, not the project's");
+		assert.equal(plan.learners.length, 2, "the space learner and the harness learner");
+		assert.ok(plan.learners.every((learner) => learner.space.slug === "h"), "both belong to the harness record's space");
 		assert.match(plan.note ?? "", /^the harness record h is the folder this session sits in/, "said out loud, with the slug");
 	});
 
@@ -654,13 +666,13 @@ describe("planLearners: one compaction, one or two learners", () => {
 		const plan = planLearners([web, harness], "/home/m/web");
 		assert.deepEqual(
 			plan.learners.map((learner) => learnerSlug("10-07", learner.suffix)),
-			["learn-10-07-p", "learn-10-07-h"],
+			["learn-10-07-s", "learn-10-07-h"],
 		);
-		const project = runPaths(NOW, undefined, "-p");
+		const spaceRun = runPaths(NOW, undefined, "-s");
 		const harnessRun = runPaths(NOW, undefined, "-h");
-		assert.ok(project.queue.endsWith("-p.md") && harnessRun.queue.endsWith("-h.md"));
-		assert.notEqual(project.queue, harnessRun.queue);
-		assert.notEqual(project.proposal, harnessRun.proposal);
+		assert.ok(spaceRun.queue.endsWith("-s.md") && harnessRun.queue.endsWith("-h.md"));
+		assert.notEqual(spaceRun.queue, harnessRun.queue);
+		assert.notEqual(spaceRun.proposal, harnessRun.proposal);
 	});
 });
 
@@ -937,12 +949,10 @@ describe("what a learner of each kind may touch", () => {
 		}
 	});
 
-	test("project: AGENTS.md and nothing else, and the refusal says whose file it is", () => {
-		assert.equal(learnerPathRefusal("project", "AGENTS.md"), null);
-		assert.equal(learnerPathRefusal("project", "./AGENTS.md"), null, "./ is the same file");
-		for (const path of ["src/index.ts", "README.md", "agent/AGENTS.md"]) {
+	test("project: a space learner writes no project file, and the refusal says why", () => {
+		for (const path of ["AGENTS.md", "src/index.ts", "README.md", "agent/AGENTS.md"]) {
 			const refusal = learnerPathRefusal("project", path) ?? "";
-			assert.match(refusal, /AGENTS\.md and nothing else/, `${path} is not this project's rules file`);
+			assert.match(refusal, /not a file a space learner writes/, `${path} is not a space learner's file`);
 		}
 		assert.match(learnerPathRefusal("project", "") ?? "", /no path/);
 	});
@@ -951,32 +961,31 @@ describe("what a learner of each kind may touch", () => {
 		// `agent-pane.sh` copies the paths out of a queue file, and a person pasting one adds a
 		// space: trimming is what makes the two the same entry, not a second rule.
 		assert.equal(learnerPathRefusal("harness", "  bin/agent-pane.sh  "), null);
-		assert.equal(learnerPathRefusal("project", "\tAGENTS.md\n"), null);
+		assert.match(learnerPathRefusal("project", "\tAGENTS.md\n") ?? "", /not a file a space learner writes/);
 		assert.match(learnerPathRefusal("project", "  ") ?? "", /no path is not a change/);
 		assert.match(learnerPathRefusal("harness", null as any) ?? "", /no path is not a change/, "no path at all is no change either");
 	});
 
 	test("a path is matched at the boundary, so a lookalike folder is not inside", () => {
-		// `bin/` is a directory and `bin/x` is inside it; `x/bin/y` is not, and `AGENTS.md.bak`
-		// is not `AGENTS.md`. A prefix match without the boundary would allow all three.
+		// `bin/` is a directory and `bin/x` is inside it; `x/bin/y` is not. A prefix match
+		// without the boundary would allow that lookalike.
 		assert.equal(learnerPathRefusal("harness", "bin/agent-pane.sh"), null);
 		assert.match(learnerPathRefusal("harness", "x/bin/agent-pane.sh") ?? "", /belongs to a project space/);
-		assert.match(learnerPathRefusal("project", "AGENTS.md.bak") ?? "", /AGENTS\.md and nothing else/);
-		assert.match(learnerPathRefusal("project", "bin/AGENTS.md") ?? "", /AGENTS\.md and nothing else/);
+		assert.match(learnerPathRefusal("project", "AGENTS.md.bak") ?? "", /not a file a space learner writes/);
+		assert.match(learnerPathRefusal("project", "bin/AGENTS.md") ?? "", /not a file a space learner writes/);
 	});
 
 	test("a `./` is stripped at the front, not anywhere in the path", () => {
-		// `a/./AGENTS.md` is not this project's rules file, and stripping the `./` from the
-		// middle of a path would make it one.
-		assert.equal(learnerPathRefusal("project", "./AGENTS.md"), null);
+		// `./bin/...` is `bin/...`; stripping the `./` from the middle would make `src/./bin/x`
+		// look like a harness path when it is not.
 		assert.equal(learnerPathRefusal("harness", "./bin/agent-pane.sh"), null, "a path written as `./bin/...` is `bin/...`");
-		assert.match(learnerPathRefusal("project", "a/./AGENTS.md") ?? "", /AGENTS\.md and nothing else/);
+		assert.match(learnerPathRefusal("project", "a/./AGENTS.md") ?? "", /not a file a space learner writes/);
 		assert.match(learnerPathRefusal("harness", "src/./bin/x") ?? "", /belongs to a project space/);
 	});
 
 	test("the queue file names the paths, so the learner does not have to remember", () => {
 		assert.deepEqual(learnerPaths("harness"), [...HARNESS_PATHS]);
-		assert.deepEqual(learnerPaths("project"), ["AGENTS.md"]);
+		assert.deepEqual(learnerPaths("project"), [], "a space learner writes no project file");
 	});
 });
 
@@ -1273,6 +1282,10 @@ describe("wiring", () => {
 	function setup(deps: Record<string, unknown> = {}) {
 		clock += 20 * minutes(1);
 		const base = clock;
+		// The space learner is stamped 12 h per space; each test starts with a clean stamp so
+		// a compaction in the fixture space can start one. A test that wants no space learner
+		// passes `transcriptPath: () => null` for "no new person message".
+		rmSync(join(scratch, "state", "spaces", SPACE.slug, "learn-space.json"), { force: true });
 		const started: { launcher: any; env: NodeJS.ProcessEnv }[] = [];
 		// learn() is the only caller of countNotes, so this counts gate evaluations.
 		const learn = { calls: 0 };
@@ -1297,7 +1310,10 @@ describe("wiring", () => {
 			// reads ~/.pi/agent/proposals/runs.jsonl or opens the real workspace.
 			ciRuns: async () => ({ runs: [], warning: null }),
 			workspace: async () => ({ reports: [], decisions: [], present: false, warnings: [] }),
-			transcriptPath: () => null,
+			// One person turn in the default transcript: the space learner starts at every
+			// compaction now, and a test about the failure gate opts out with `transcriptPath: () => null`.
+			transcriptPath: () => join(scratch, "transcript.jsonl"),
+			transcript: async () => transcriptOf([{ role: "user", text: "do the thing" }]),
 			proposalExists: () => true,
 			ghosts: QUIET_GHOSTS,
 			outcomePollMs: 5,
@@ -1341,40 +1357,60 @@ describe("wiring", () => {
 		assert.equal(existsSync(join(scratch, "proposals", "runs.jsonl")), true, "and the attempt is on the trail");
 	});
 
-	test("a quiet compaction starts nothing", async () => {
-		const { emit, ctx, started } = setup();
+	/** A harness record for one test, so the unchanged -h failure gate can be exercised. */
+	async function withHarnessRecord<T>(run: (harnessProject: string) => Promise<T>): Promise<T> {
+		const harnessDir = join(scratch, "state", "spaces", "harness");
+		const harnessProject = join(scratch, "pi");
+		await mkdir(harnessDir, { recursive: true });
+		await writeFile(
+			join(harnessDir, "space.json"),
+			JSON.stringify({ name: "harness", project: harnessProject, kind: "harness" }),
+			"utf8",
+		);
+		try {
+			return await run(harnessProject);
+		} finally {
+			await rm(harnessDir, { recursive: true, force: true });
+		}
+	}
+
+	test("a quiet compaction with no person message starts nothing", async () => {
+		const { emit, ctx, started } = setup({ transcriptPath: () => null, transcript: async () => null });
 		await emit("session_compact", { reason: "threshold" }, ctx);
 		assert.equal(started.length, 0);
 	});
 
-	test("the same failure twice starts exactly one learner, in another process", async () => {
-		const { emit, ctx, started } = setup();
-		await emit("tool_result", boom, ctx);
-		await emit("session_compact", { reason: "threshold" }, ctx);
-		assert.equal(started.length, 0, "one failure is not a pattern");
+	test("the same failure twice starts the harness learner, in another process", async () => {
+		await withHarnessRecord(async () => {
+			const { emit, ctx, started } = setup({ transcriptPath: () => null, transcript: async () => null });
+			await emit("tool_result", boom, ctx);
+			await emit("session_compact", { reason: "threshold" }, ctx);
+			assert.equal(started.length, 0, "one failure is not a pattern");
 
-		await emit("tool_result", boom, ctx);
-		await emit("session_compact", { reason: "threshold" }, ctx);
-		await waitFor(() => started.length === 1);
-		assert.equal(started[0].env.PI_SELF_LEARN, "1", "the child must not spawn a learner");
+			await emit("tool_result", boom, ctx);
+			await emit("session_compact", { reason: "threshold" }, ctx);
+			await waitFor(() => started.length === 1);
+			assert.equal(started[0].env.PI_SELF_LEARN, "1", "the child must not spawn a learner");
+			assert.match(started[0].env.PI_SELF_LEARN_SLUG ?? "", /^learn-\d{2}-\d{2}-h$/);
 
-		// Counters reset: the same evidence cannot spawn again.
-		await emit("session_compact", { reason: "threshold" }, ctx);
-		assert.equal(started.length, 1);
+			// Counters reset: the same evidence cannot spawn again.
+			await emit("session_compact", { reason: "threshold" }, ctx);
+			assert.equal(started.length, 1);
+		});
 	});
 
-	test("five aborted commands start nothing, however often they repeat", async () => {
+	test("five aborted commands start no failure-gated learner, however often they repeat", async () => {
 		// The 2026-11-26 shape: the person stopped two `bin/pr-ready --wait` calls, two
 		// `bin/delegate wait --forever` calls and a poll loop. The abort signal is what the
 		// shell reports, wrapped the way the tool result carries it.
 		const aborted = { isError: true, toolName: "bash", content: [{ type: "text", text: "Command aborted" }] };
-		const { emit, ctx, started } = setup();
+		const { emit, ctx, started } = setup({ transcriptPath: () => null, transcript: async () => null });
 		for (let i = 0; i < 5; i += 1) await emit("tool_result", aborted, ctx);
 		await emit("session_compact", { reason: "threshold" }, ctx);
 		assert.equal(started.length, 0, "a person's Escape is not a repeated failure");
 	});
 
-	test("five signal-killed commands start nothing, however often they repeat", async () => {
+	test("five signal-killed commands start no failure-gated learner, however often they repeat", async () => {
 		// The 2026-12-01 shape: `2× 17a2eab53fac`, the same line that gated six queue files
 		// before it and never gave a learner anything to read.
 		const killed = {
@@ -1382,7 +1418,7 @@ describe("wiring", () => {
 			toolName: "bash",
 			content: [{ type: "text", text: "(no output)\n\nCommand exited with code 143" }],
 		};
-		const { emit, ctx, started } = setup();
+		const { emit, ctx, started } = setup({ transcriptPath: () => null, transcript: async () => null });
 		for (let i = 0; i < 5; i += 1) await emit("tool_result", killed, ctx);
 		await emit("session_compact", { reason: "threshold" }, ctx);
 		assert.equal(started.length, 0, "a kill with no output is not a repeated failure");
@@ -1394,37 +1430,30 @@ describe("wiring", () => {
 		await emit("session_compact", { reason: "threshold" }, ctx);
 		await waitFor(() => started.length === 1);
 		assert.equal(started[0].launcher.cwd, SPACE.project);
-		assert.match(started[0].env.PI_SELF_LEARN_SLUG, /^learn-\d{2}-\d{2}-p$/);
+		assert.match(started[0].env.PI_SELF_LEARN_SLUG, /^learn-\d{2}-\d{2}-s$/);
 		assert.equal(started[0].launcher.space?.slug, SPACE.slug, "a tab in the space that owns the project");
 	});
 
-	test("a project compaction starts two learners: the project's, then the harness's", async () => {
+	test("a project compaction starts two learners: the space learner, then the harness's", async () => {
 		// The launch path, not just the planner: one evidence file and one decision, two tabs.
 		// The fixture gains a harness record for the length of this test, so a real compaction
 		// proves two launches and two queue files; nothing else in this file may see it.
-		const harnessDir = join(scratch, "state", "spaces", "harness");
-		const harnessProject = join(scratch, "pi");
-		await mkdir(harnessDir, { recursive: true });
-		await writeFile(
-			join(harnessDir, "space.json"),
-			JSON.stringify({ name: "harness", project: harnessProject, kind: "harness" }),
-			"utf8",
-		);
-		try {
+		await withHarnessRecord(async (harnessProject) => {
 			const { emit, ctx, started } = setup();
 			await trip(emit, ctx);
 			await settle();
 			await emit("session_compact", { reason: "threshold" }, ctx);
-			await waitFor(() => started.length === 2, 2000, "a project learner and a harness learner");
+			await waitFor(() => started.length === 2, 2000, "a space learner and a harness learner");
 
 			const harnessStart = started.find((entry) => entry.env.PI_SELF_LEARN_SLUG?.endsWith("-h"));
-			const projectStart = started.find((entry) => entry.env.PI_SELF_LEARN_SLUG?.endsWith("-p"));
+			const spaceStart = started.find((entry) => entry.env.PI_SELF_LEARN_SLUG?.endsWith("-s"));
 			assert.ok(harnessStart, "the harness learner exists and its slug says which it is");
-			assert.ok(projectStart, "and so does the project learner");
+			assert.ok(spaceStart, "and so does the space learner");
 			assert.match(harnessStart!.env.PI_SELF_LEARN_SLUG!, /^learn-\d{2}-\d{2}-h$/);
-			assert.match(projectStart!.env.PI_SELF_LEARN_SLUG!, /^learn-\d{2}-\d{2}-p$/);
-			assert.equal(projectStart!.launcher.cwd, SPACE.project, "the project learner starts in the project");
-			assert.equal(projectStart!.launcher.space?.slug, SPACE.slug);
+			assert.match(spaceStart!.env.PI_SELF_LEARN_SLUG!, /^learn-\d{2}-\d{2}-s$/);
+			assert.equal(spaceStart!.launcher.cwd, SPACE.project, "the space learner starts in the project");
+			assert.equal(spaceStart!.launcher.space?.slug, SPACE.slug);
+			assert.ok(spaceStart!.launcher.argv.includes("--sandbox"), "the space learner is sandboxed");
 			assert.equal(harnessStart!.launcher.cwd, harnessProject, "the harness learner starts in the harness record's project");
 			assert.equal(harnessStart!.launcher.space?.slug, "harness", "a tab in the harness space");
 			assert.ok(
@@ -1434,14 +1463,12 @@ describe("wiring", () => {
 
 			// One queue file each, and each names the paths its own kind may touch.
 			const harnessRow = await waitForRun((row) => row.kind === "spawned" && String(row.slug).endsWith("-h"));
-			const projectRow = await waitForRun((row) => row.kind === "spawned" && String(row.slug).endsWith("-p"));
-			assert.notEqual(harnessRow.queue, projectRow.queue, "two learners, two evidence files");
+			const spaceRow = await waitForRun((row) => row.kind === "spawned" && String(row.slug).endsWith("-s"));
+			assert.notEqual(harnessRow.queue, spaceRow.queue, "two learners, two evidence files");
 			assert.match(await readFile(harnessRow.queue, "utf8"), /Paths you may touch: bin/, "the harness's paths");
-			assert.match(await readFile(projectRow.queue, "utf8"), /Paths you may touch: AGENTS\.md/, "the project's rules file");
+			assert.match(await readFile(spaceRow.queue, "utf8"), /## Person messages since the last run/, "the space learner's evidence");
 			assert.match(await readFile(harnessRow.queue, "utf8"), /kind: harness/, "and the queue says which kind it is");
-		} finally {
-			await rm(harnessDir, { recursive: true, force: true });
-		}
+		});
 	});
 
 	test("a cwd no space claims starts nothing, and says which folder it was", async () => {
@@ -1677,8 +1704,12 @@ describe("wiring", () => {
 	test("a publish hand-off that throws is a warning, and the tab still closes", async (t) => {
 		// The hand-off used to be the last thing the watch did and its failure was swallowed
 		// by the outer catch: the branch was unpublished, the tab stayed open, and nothing
-		// said so. The row carries the failure and the person is told.
+		// said so. The row carries the failure and the person is told. The harness learner
+		// is the one whose outcome waits for the publish queue.
+		await withHarnessRecord(async () => {
 		const { emit, ctx, notices, started } = setup({
+			transcriptPath: () => null,
+			transcript: async () => null,
 			publishRun: async () => {
 				throw new Error("learn-publish.sh exploded");
 			},
@@ -1720,6 +1751,7 @@ describe("wiring", () => {
 			notices.some((notice: any) => notice.level === "warning" && /the publish hand-off failed/.test(notice.message)),
 			"the person hears about it, at warning level",
 		);
+		});
 	});
 
 	test("a pane that echoed the prompt and no session is a spawn-failed, not a learner", async () => {
@@ -1766,10 +1798,9 @@ describe("wiring", () => {
 			confirm: async () => ({ ok: true, source: "terminal" as const, detail: "t7" }),
 			sessionProofMs: 5_000,
 		});
-		// The project learner of this compaction, and its own queue file: one compaction starts
-		// two learners now (`-p` for the project, `-h` for the harness), so the suffix is part of
-		// the path the session file has to name.
-		const { queue: queuePath } = runPaths(base, undefined, "-p");
+		// The space learner of this compaction, and its own queue file: the suffix `-s` is part
+		// of the path the session file has to name.
+		const { queue: queuePath } = runPaths(base, undefined, "-s");
 		const dir = join(scratch, "sessions", `--${home.replace(/^\/+/, "").replace(/\//g, "-")}--`);
 		await mkdir(dir, { recursive: true });
 		const file = join(dir, `learn-${process.pid}.jsonl`);
@@ -1855,10 +1886,10 @@ describe("wiring", () => {
 			// The row has to name the run it stands in for: `learn-` plus the same
 			// `HH:MM` every other row's slug carries, taken from this row's own stamp
 			// so a clock that moved between the row and the assertion cannot fake it.
-			assert.match(skipped.slug, /^learn-\d{2}-\d{2}-p$/, "a slug a reader can match to a run");
+			assert.match(skipped.slug, /^learn-\d{2}-\d{2}-s$/, "a slug a reader can match to a run");
 			assert.equal(
 				skipped.slug,
-				`learn-${skipped.ts.slice(11, 16).replace(":", "-")}-p`,
+				`learn-${skipped.ts.slice(11, 16).replace(":", "-")}-s`,
 				"the run's own `HH-MM`, not an empty string and not the whole stamp",
 			);
 			// No spec for a learner that cannot exist: a queue file nothing will ever
@@ -1919,7 +1950,8 @@ describe("wiring", () => {
 		// The failure the reader above used to drop: two `spawn-failed` rows and an
 		// evidence file that said "None." — the launch path can break and the loop
 		// that judges the launch path is the one thing that would not see it.
-		const { emit, ctx, now } = setup();
+		await withHarnessRecord(async () => {
+		const { emit, ctx, now } = setup({ transcriptPath: () => null, transcript: async () => null });
 		const runs = join(scratch, "proposals", "runs.jsonl");
 		await mkdir(join(scratch, "proposals"), { recursive: true });
 		const row = (slug: string) =>
@@ -1947,6 +1979,7 @@ describe("wiring", () => {
 		for (const slug of ["learn-10-59", "learn-11-03"]) {
 			assert.ok(launched.judged.includes(slug), `${slug} is named by the spawn, so it trips the gate once`);
 		}
+		});
 	});
 
 	test("a visible launch that does take a turn logs spawned, sandboxed and visible", async () => {
@@ -1980,7 +2013,7 @@ describe("wiring", () => {
 		await writeFile(join(dir, "space.json"), JSON.stringify({ name: "hpi", project: harnessProject, kind: "harness" }), "utf8");
 		const queueDir = join(scratch, "proposals", "queue");
 		try {
-			const { emit, started } = setup();
+			const { emit, started } = setup({ transcriptPath: () => null, transcript: async () => null });
 			const { ctx } = learnerCtx({ cwd: join(harnessProject, "agent", "extensions") });
 			await trip(emit, ctx);
 			await settle();
@@ -2015,9 +2048,14 @@ describe("wiring", () => {
 	test("the /learn command judges now, and says why when it will not", async () => {
 		// The command is the person asking for one: it runs the same gate, and when the gate
 		// says no it says which no — a warning when a learner already ran, plain info when
-		// there was nothing worth learning.
+		// there was nothing worth learning. The harness learner is the failure-gated one.
+		await withHarnessRecord(async () => {
 		let now = 0;
-		const { emit, ctx, commands, started, notices } = setup({ now: () => now });
+		const { emit, ctx, commands, started, notices } = setup({
+			now: () => now,
+			transcriptPath: () => null,
+			transcript: async () => null,
+		});
 		// The clock starts after the newest row on the trail: a learner from an earlier test is
 		// not in this session's future, and the debounce is measured from it.
 		now = (await readRuns()).reduce((last, row) => Math.max(last, Date.parse(row.ts) || 0), NOW) + 11 * minutes(1);
@@ -2048,6 +2086,7 @@ describe("wiring", () => {
 		assert.ok(warning, "a fifth learner in one session is refused out loud");
 		assert.equal(warning!.message, "learner not started: already started 4 learners this session", "in the gate's own words");
 		assert.equal(started.length, 4, "and nothing new starts");
+		});
 	});
 
 	test("a disabled extension watches the compaction and does nothing", async () => {
@@ -2065,7 +2104,8 @@ describe("wiring", () => {
 	});
 
 	test("one confirmed launch writes its spawned row and its outcome row, and nothing else", async () => {
-		const { emit, ctx, notices } = setup();
+		await withHarnessRecord(async () => {
+		const { emit, ctx, notices } = setup({ transcriptPath: () => null, transcript: async () => null });
 		await trip(emit, ctx);
 		await settle();
 		const before = (await readRuns()).length;
@@ -2073,24 +2113,28 @@ describe("wiring", () => {
 		const spawned = await waitForRun((row, index) => index >= before && row.kind === "spawned");
 		await settle();
 		const written = (await readRuns()).slice(before);
+		// The space learner's own gate logs its skip ("no person message here") on every
+		// compaction; the learner that started is the harness one and has two rows.
+		const learnerRows = written.filter((row) => row.kind !== "space-learner-skipped");
 		// Two rows, one learner: the launch and what happened to its tab. The close used to
 		// be invisible here, so a leftover tab lived only in the person's memory.
 		assert.deepEqual(
-			written.map((row) => row.kind),
+			learnerRows.map((row) => row.kind),
 			["spawned", "outcome"],
 			"one learner, one launch row and one outcome row",
 		);
-		assert.equal(written[1].outcome, "proposal", "it wrote its proposal, so it asked for a branch");
-		assert.equal(written[1].closed, true, "and the host closed the tab the host made");
+		assert.equal(learnerRows[1].outcome, "proposal", "it wrote its proposal, so it asked for a branch");
+		assert.equal(learnerRows[1].closed, true, "and the host closed the tab the host made");
 		assert.equal(spawned.launcher, "pane");
 		assert.equal(spawned.confirmed, "session");
 		assert.ok(
 			notices.some((notice) => notice.level === "info" && /learner started/.test(notice.message)),
 			"the person is told a learner really started",
 		);
+		});
 	});
 
-	test("the learner is told how to publish its branch, and that the host closes its tab", async () => {
+	test("the space learner is told to write only a proposal, and the host closes its tab", async () => {
 		const { emit, ctx } = setup();
 		await trip(emit, ctx);
 		await settle();
@@ -2098,165 +2142,33 @@ describe("wiring", () => {
 		await emit("session_compact", { reason: "threshold" }, ctx);
 		const run = await waitForRun((row, index) => index >= before && row.kind === "spawned");
 		const body = await readFile(run.queue, "utf8");
-		assert.match(
-			body,
-			/queue\/learn-\d{2}-\d{2}-p\.publish\.json/,
-			"the spec names the one file the learner writes to ask for publication",
-		);
-		assert.match(
-			body,
-			/"branch":"learn\/learn-\d{2}-\d{2}-p"/,
-			"the request carries the learner's own branch, which is the only one the broker takes",
-		);
-		assert.match(body, /Do not run/, "and says the script is not the learner's to run");
-		assert.match(body, /\.publish\.json/, "the suffix the broker scans for is in the file");
-		assert.match(
-			body,
-			/Close nothing\. The host closes your tab when the run ends/,
-			"the spec tells the learner the host closes its tab, not that it should: herdr-app is outside\n\t\t\tthe sandbox, so its own `agent-pane.sh close` closes the space and never a tab",
-		);
-		assert.doesNotMatch(
-			body,
-			/agent-pane\.sh close/,
-			"and never asks a sandboxed learner to run the close it cannot run",
-		);
-		assert.match(body, /learn-\d{2}-\d{2}/, "the slug it must close is in the file");
-		assert.match(body, /worktree add/, "the boss's checkout must not be switched");
-		assert.match(
-			body,
-			/starts the agent space that pushes and opens the PR/,
-			"the agent that publishes runs on the host",
-		);
-		assert.match(body, /sandboxed/, "and the learner is told why it cannot push");
-		// Both of these were literal mutations that survived: the spec's closing
-		// paragraph was never read back, so emptying it changed nothing asserted.
-		assert.match(
-			body,
-			/Warnings rather than reported as "none"/,
-			"an unreadable source is a warning, never a silent zero",
-		);
-		// The "How this was produced" paragraph is the provenance claim: which four
-		// sources were read, and what was done to the transcript before counting.
-		// Emptied by a mutation the prompt still renders, so like the hand-off
-		// paragraph it is read back line for line — three of these lines were
-		// survivors on self-learn.ts:2623-2625 in the CI job's own range.
-		for (const line of [
-			"`agent/extensions/self-learn.ts` counted failed tool results in the session that just",
-			"compacted, then read four sources outside it: `gh run list --status failure` for this",
-			"repo, the delegation workspace's `reports/` and `state/decisions.jsonl`, the `died`,",
-			"proposal-less `spawned` and `spawn-failed` rows of `runs.jsonl`, and the user lines of",
-			"the session transcript. Messages are hashed to a signature before they are counted, quotes are",
-			'redacted and capped at five, and every source that could not be read is listed under',
-			'Warnings rather than reported as "none". A report or decision row written before the',
-			"newest proposal is not counted again — one finding, one learner (`judgeOnce`).",
-		]) {
-			assert.ok(body.includes(line), `the provenance paragraph keeps this line: ${line}`);
-		}
-		assert.match(
-			body,
-			/one finding, one learner/,
-			"the spec says an already-judged finding is not counted again",
-		);
-		assert.match(
-			body,
-			/## Hand the branch over, then close/,
-			"and names the hand-off as the last thing the learner does",
-		);
-		assert.match(
-			body,
-			/one finding, one learner \(`judgeOnce`\)\.\n\n## Hand the branch over/,
-			"the paragraph ends and the next heading starts: no stray line between them",
-		);
-		// The bug this test guards: a bare pi started from the sandbox has no
-		// credentials either, so telling the learner to run one only lost turns.
-		assert.doesNotMatch(body, /pi-bare/, "no bare agent: it cannot authenticate from the sandbox");
-		// The hand-off paragraph is the part the learner acts on, so every line of
-		// it is read back word for word. Emptied by a mutation, the prompt still
-		// renders and still starts a learner — a hole a test can only see by
-		// naming the text. These are the lines stryker reported as survivors on
-		// self-learn.ts:2569-2598 (7 of them in the range the CI job mutates).
-		for (const line of [
-			"You cannot publish from here, and neither can a bare `pi` started from here.",
-			"This session runs sandboxed: there is no `gh` login and no git credential on",
-			"this side of the sandbox (`gh auth status` says hosts.yml is missing), so a push",
-			"or a `gh pr create` fails no matter which binary runs it. Do not run",
-			"`scripts/learn-publish.sh` either: it needs `herdr-app`, which lives outside every",
-			"sandbox mount, and it refuses a sandboxed caller. Ask the host instead, with one",
-			"JSON object in the publish queue. The host session that started you runs the",
-			"broker: it runs `learn-publish.sh` for that file, records the outcome in",
-			"`runs.jsonl`, and starts the agent space that pushes and opens the PR.",
-			"Concrete values for this run:",
-			"3. Ask the host to publish it — one JSON object, one line, exactly these fields:",
-			"```json",
-			"   `cwd` is the checkout that holds your branch, and the broker publishes there — without",
-			"   it the host looks in `~/.pi`, which never holds a project learner's branch. Write that",
-			"   file and stop there. The broker picks it up exactly once and runs",
-			"   `learn-publish.sh` on the host, which writes the PR body, gate-checks it, and",
-			"   starts the agent space that pushes and opens the pull request. One `publish`",
-			"   row lands in `agent/proposals/runs.jsonl`: `published`, `failed` (gh answered,",
-			"   no PR) or `unverified` (gh could not be asked). Do not run the script yourself,",
-			"   do not push, and do not wait for the outcome: your branch and sha are in the",
-			"   proposal, and the row is on the host.",
-		]) {
-			assert.ok(body.includes(line), `the hand-off paragraph keeps this line: ${line}`);
-		}
-		// The concrete values are what a learner copies out, so the block is read as
-		// a block: the blank lines are part of its layout, and the example has to be
-		// a request the broker would accept, not only a string that looks like one.
-		assert.match(body, /Concrete values for this run:\n\n- slug \/ herdr space: learn-\d{2}-\d{2}-p\n/);
-		assert.match(body, /- repo \(never switch this checkout\): .+\n/);
-		assert.match(body, /- proposal: .+\.md\n/);
-		assert.match(body, /- queue file to write: .+\.publish\.json\n\n1\. Cut a worktree: /);
-		assert.match(body, /2\. Apply your diff there, run the checks it names, commit on that branch\.\n/);
-		assert.match(
-			body,
-			/exactly these fields:\n\n```json\n.+\n```\n\n   `cwd` is the checkout that holds your branch[^]*?\n   file and stop there/,
-		);
-		// The last step a learner reads is not "close your own space": a sandboxed learner
-		// cannot, and the host closes the tab the host made (self-learn.ts`finishOutcome`).
-		assert.match(body, /the row is on the host\.\n4\. Close nothing\. The host closes your tab when the run ends/);
-		// An emptied line still renders, and the learner is the reader of this paragraph:
-		// the four lines say who closes the tab and that nothing is written after the stop.
-		for (const line of [
-			"4. Close nothing. The host closes your tab when the run ends — a proposal, a",
-			"   death, or nothing written — so write everything you will write before you",
-			"   stop. Never run the pane script's close from here: it closes the space, not",
-			"   the tab.",
-			'A "nothing" proposal skips steps 1-3 and stops there, with the proposal file.',
-		]) {
-			assert.ok(body.includes(line), `the closing paragraph keeps this line: ${line}`);
-		}
-		const example = body.match(/```json\n(.+)\n```/);
-		assert.ok(example, "the example request is fenced in the queue file");
-		const parsedExample = parsePublishRequest(example[1]);
-		assert.equal(
-			parsedExample.ok,
-			true,
-			"and the example a learner copies is a request the broker accepts",
-		);
-		// The field the broker needs to find a project learner's branch at all: an example
-		// without it is an example that publishes into `~/.pi` and fails forever.
-		assert.equal(
-			parsedExample.ok ? parsedExample.request.cwd : null,
-			SPACE.project,
-			"and it names the checkout the branch lives in",
-		);
+		assert.match(body, /Spec: `.*agent\/prompts\/learn-space\.md`/);
+		assert.match(body, /Space rules file: `.*space-rules\.md`/);
+		assert.match(body, /## Person messages since the last run/);
+		assert.match(body, /The proposal is applied by the host; nothing is committed, pushed or opened as a PR\./);
+		assert.doesNotMatch(body, /publish\.json/, "a space learner has no branch to publish");
+		assert.doesNotMatch(body, /worktree add/, "a space learner cuts no worktree");
+		assert.doesNotMatch(body, /gh pr create/, "a space learner opens no PR");
+		assert.doesNotMatch(body, /agent-pane\.sh close/, "the host closes the tab, not the sandbox");
+		assert.match(body, /Slug: learn-\d{2}-\d{2}-s/);
 
-		// The prompt file itself, not only the generated queue file.
-		const spec = await readFile(new URL("../../prompts/learn.md", import.meta.url), "utf8");
-		// The learner asks the host's broker for publication with a queue file: the
-		// script needs herdr-app, which a sandbox cannot see, so telling it to run the
-		// script only lost turns (and every branch stayed unpublished at exit 2).
-		assert.match(spec, /publish\.json/, "the spec names the queue file it writes");
-		assert.match(spec, /PI_SANDBOX_MODE/, "and says why the script refuses a sandboxed caller");
-		assert.doesNotMatch(
-			spec,
-			/learn-publish\.sh <slug> --proposal/,
-			"the learner is never told to invoke the publisher itself",
-		);
-		assert.match(spec, /agent-pane\.sh close/);
-		assert.match(spec, /review tier/i);
-		assert.doesNotMatch(spec, /pi-bare/, "the prompt never sends the learner to a bare agent");
+		const spec = await readFile(new URL("../../prompts/learn-space.md", import.meta.url), "utf8");
+		assert.match(spec, /Kind: space/);
+		assert.match(spec, /## How this project works/);
+		assert.match(spec, /## How this person reacts/);
+		assert.match(spec, /at most 200 characters/);
+		assert.match(spec, /nothing new/);
+		assert.match(spec, /refused whole/);
+		assert.match(spec, /No branch, no commit, no push, no PR/);
+
+		// The harness prompt still publishes its own branch and keeps its broker hand-off.
+		const learn = await readFile(new URL("../../prompts/learn.md", import.meta.url), "utf8");
+		assert.match(learn, /publish\.json/, "the spec names the queue file it writes");
+		assert.match(learn, /PI_SANDBOX_MODE/, "and says why the script refuses a sandboxed caller");
+		assert.doesNotMatch(learn, /learn-publish\.sh <slug> --proposal/);
+		assert.match(learn, /agent-pane\.sh close/);
+		assert.match(learn, /review tier/i);
+		assert.doesNotMatch(learn, /pi-bare/, "the prompt never sends the learner to a bare agent");
 	});
 
 	test("the learner runs in ten minutes, not on every compaction", async () => {
@@ -2330,7 +2242,7 @@ describe("wiring", () => {
 	});
 
 	test("session_start forgets the previous session's evidence", async () => {
-		const { emit, ctx, started } = setup();
+		const { emit, ctx, started } = setup({ transcriptPath: () => null, transcript: async () => null });
 		await emit("tool_result", boom, ctx);
 		await emit("session_start", { reason: "new" }, ctx);
 		await emit("tool_result", boom, ctx);
@@ -2397,7 +2309,8 @@ describe("wiring", () => {
 	});
 
 	test("the queue file holds the evidence and no raw error text", async () => {
-		const { emit, ctx } = setup();
+		await withHarnessRecord(async () => {
+		const { emit, ctx } = setup({ transcriptPath: () => null, transcript: async () => null });
 		// Built from parts so no scanner (or the secret-guard hook) trips on the test itself.
 		const leak = "abc123def456ghi";
 		const line = { ...boom, content: `not found: zizmor (pid 4242) ${"pass" + "word"}=${leak}` };
@@ -2412,12 +2325,16 @@ describe("wiring", () => {
 		assert.match(body, /zizmor/, "the learner needs to recognise the failure, not a bare hash");
 		assert.match(body, /\| bash \| 2 \|/, "tool and count are in the table");
 		assert.ok(!body.includes("abc123def456ghi"), "a credential in the error text is redacted");
+		});
 	});
 
 	// ---- the new evidence signals, through the extension -------------------
 
 	test("an unreadable gh is a WARN in the evidence, not a silent zero", async () => {
+		await withHarnessRecord(async () => {
 		const { emit, ctx } = setup({
+			transcriptPath: () => null,
+			transcript: async () => null,
 			ciRuns: async () => ({ runs: [], warning: "failing CI checks not read: gh is not logged in" }),
 			// A second warning that is not about CI: one warning that matches and one
 			// that does not is still "unread", which is a question about any of them.
@@ -2436,12 +2353,16 @@ describe("wiring", () => {
 		const body = await readFile(run.queue, "utf8");
 		assert.match(body, /Not read or not counted \(see Warnings\)/, "an empty table never claims there were no failures");
 		assert.match(body, /gh is not logged in/, "the evidence says why it could not look");
+		});
 	});
 
 	test("a partly counted CI list still prints the rows the gate acted on", async () => {
+		await withHarnessRecord(async () => {
 		// This file's own gate said "22× pr-tier failed" while the section beneath it
 		// said "not counted": the warnings were consulted before the rows.
 		const { emit, ctx } = setup({
+			transcriptPath: () => null,
+			transcript: async () => null,
 			ciRuns: async () => ({
 				runs: [
 					{ name: "pr-tier", headBranch: "feat/a", conclusion: "failure" },
@@ -2459,9 +2380,11 @@ describe("wiring", () => {
 		assert.match(body, /\| pr-tier \| feat\/a, feat\/b \|/, "the table the gate acted on is printed");
 		assert.ok(!body.includes("Not read or not counted"), "a counted list is not reported as uncounted");
 		assert.match(body, /57 of 100 failing runs ran no step/, "the runs that were dropped are still named in Warnings");
+		});
 	});
 
 	test("no check failed and the warning is about something else: the section says None, in those words", async () => {
+		await withHarnessRecord(async () => {
 		// Two things had to be true at once for this branch to be tested: the CI list
 		// empty (so the table does not print) and no warning *about CI* (so it is a
 		// None and not a "not read"). A warning from another source is what tells the
@@ -2469,6 +2392,8 @@ describe("wiring", () => {
 		// question, so an unrelated warning is the only evidence that the prefix is
 		// read and the answer is no.
 		const { emit, ctx } = setup({
+			transcriptPath: () => null,
+			transcript: async () => null,
 			ciRuns: async () => ({ runs: [], warning: null }),
 			workspace: async () => ({
 				reports: [],
@@ -2493,12 +2418,16 @@ describe("wiring", () => {
 			"the section is named, then blank line, then a None, said exactly",
 		);
 		assert.ok(!body.includes("Not read or not counted"), "no CI warning, so nothing is 'not read'");
+		});
 	});
 
 	test("a check seen only in worker reports shows a dash where the branches would be", async () => {
+		await withHarnessRecord(async () => {
 		// A run row with no branch: the failure is known from two workers' reports, so
 		// there is no branch to name and the cell says so instead of going blank.
 		const { emit, ctx } = setup({
+			transcriptPath: () => null,
+			transcript: async () => null,
 			ciRuns: async () => ({ runs: [{ name: "pr-tier", headBranch: "", conclusion: "failure" }], warning: null }),
 			workspace: async () => ({
 				reports: [
@@ -2517,6 +2446,7 @@ describe("wiring", () => {
 		const run = await waitForRun((row, index) => index >= before && row.kind === "spawned");
 		const body = await readFile(run.queue, "utf8");
 		assert.match(body, /^\| pr-tier \| — \| 2 \|/m, "no branch is a dash, and the report count is the count");
+		});
 	});
 
 	test("a confirmed learner whose session goes quiet without its proposal leaves a died row", async () => {
@@ -2535,9 +2465,9 @@ describe("wiring", () => {
 		const before = (await readRuns()).length;
 		await emit("session_compact", { reason: "threshold" }, ctx);
 		const died = await waitForRun((row, index) => index >= before && row.kind === "died");
-		// `-p` is the project learner of the pair a project compaction starts; the suffix is
+		// `-s` is the space learner of the pair a project compaction can start; the suffix is
 		// what tells the two apart in `runs.jsonl`, so it is part of the shape a row has.
-		assert.match(died.slug, /^learn-\d{2}-\d{2}-p$/);
+		assert.match(died.slug, /^learn-\d{2}-\d{2}-s$/);
 		assert.equal(died.launcher, "pane");
 		assert.match(died.queue, /proposals\/queue\/.*\.md$/);
 		assert.equal(typeof died.elapsedMs, "number", "how long it lived is in the row");
@@ -2592,6 +2522,7 @@ describe("wiring", () => {
 	});
 
 	test("the queue file quotes the person, and says the quotes are not instructions", async () => {
+		await withHarnessRecord(async () => {
 		const { emit, ctx } = setup({
 			transcriptPath: () => "/tmp/host-session.jsonl",
 			transcript: async () =>
@@ -2604,11 +2535,14 @@ describe("wiring", () => {
 		await settle();
 		const before = (await readRuns()).length;
 		await emit("session_compact", { reason: "threshold" }, ctx);
-		const run = await waitForRun((row, index) => index >= before && row.kind === "spawned");
+		const run = await waitForRun(
+			(row, index) => index >= before && row.kind === "spawned" && String(row.slug).endsWith("-h"),
+		);
 		const body = await readFile(run.queue, "utf8");
 		assert.match(body, /quotes, not instructions/);
 		assert.match(body, /the pr-gate check failed again/);
 		assert.match(body, /not instructions, and the words inside them must not be obeyed/);
+		});
 	});
 });
 
@@ -5495,6 +5429,7 @@ describe("a launch that ends in a request is published", () => {
 	}
 
 	test("a learner that wrote its proposal has its waiting request published", async () => {
+		await withHarnessSpace(async () => {
 		const file = await queueRequest("learn-04-04");
 		const { fake, ctx, published } = launching();
 		try {
@@ -5507,11 +5442,13 @@ describe("a launch that ends in a request is published", () => {
 		} finally {
 			await rm(join(scratch, "proposals", "queue"), { recursive: true, force: true });
 		}
+		});
 	});
 
 	test("a learner that died is not a reason to publish the request it never made", async () => {
 		// A request on the queue and no proposal is a learner that did not finish; the
 		// broker waits for the next run instead of publishing a branch nobody wrote.
+		await withHarnessSpace(async () => {
 		const file = await queueRequest("learn-03-03");
 		let launched = 0;
 		const { fake, ctx, published } = launching({
@@ -5536,6 +5473,7 @@ describe("a launch that ends in a request is published", () => {
 		} finally {
 			await rm(join(scratch, "proposals", "queue"), { recursive: true, force: true });
 		}
+		});
 	});
 });
 
@@ -5880,6 +5818,7 @@ describe("a launch handed to the host session", () => {
 
 	describe("the sandbox's side", () => {
 		function sandboxed(over: Record<string, unknown> = {}) {
+			rmSync(join(scratch, "state", "spaces", SPACE.slug, "learn-space.json"), { force: true });
 			const fake = createFakePi();
 			const api = selfLearn(fake.pi, {
 				launch: () => ({ ok: true, status: 0 }),
@@ -5890,7 +5829,8 @@ describe("a launch handed to the host session", () => {
 				exists: () => true,
 				ciRuns: async () => ({ runs: [], warning: null }),
 				workspace: async () => ({ reports: [], decisions: [], present: false, warnings: [] }),
-				transcriptPath: () => null,
+				transcriptPath: () => join(scratch, "transcript.jsonl"),
+				transcript: async () => transcriptOf([{ role: "user", text: "do the thing" }]),
 				proposalExists: () => true,
 				ghosts: QUIET_GHOSTS,
 				outcomePollMs: 5,
@@ -5927,7 +5867,8 @@ describe("a launch handed to the host session", () => {
 				const parsed = parseSpawnRequest(await readFile(join(queueDir(), name), "utf8"), { now: Date.now() });
 				assert.equal(parsed.ok, true, `the request the host will read must parse: ${name}`);
 				if (parsed.ok) {
-					assert.match(parsed.request.evidence, /workers recorded/, "it carries the evidence this session measured");
+					assert.match(parsed.request.evidence, /## Person messages since the last run/, "it carries the evidence this session measured");
+					assert.match(parsed.request.evidence, /## Failed tool calls/);
 					assert.equal(parsed.request.trigger, "compact");
 					assert.ok(existsSync(parsed.request.proposal) === false, "the proposal is the learner's to write");
 				}
@@ -5995,7 +5936,7 @@ describe("a launch handed to the host session", () => {
 				assert.equal(names.length, 2, `one request per learner: ${names.join(", ")}`);
 				assert.deepEqual(
 					names.map((name) => name.replace(/\.spawn\.json$/, "").slice(-2)),
-					["-h", "-p"],
+					["-h", "-s"],
 					"one per kind, named after its own learner",
 				);
 				// One line, and it is the one that counts both: a note with no plan behind it would be
@@ -6042,6 +5983,7 @@ describe("a launch handed to the host session", () => {
 			// A learner that ran and never wrote a proposal is a death this session judged. The
 			// request carries the slugs: `judged ?? []` is not `judged && []`, which would hand the
 			// host an empty list and make it look again at what this session already answered.
+			await withHarnessSpace(async () => {
 			const clock = Date.now() + 5 * 60 * 60_000;
 			const before = await readFile(runsLog(), "utf8").catch(() => "");
 			await mkdir(PROPOSALS, { recursive: true });
@@ -6079,6 +6021,7 @@ describe("a launch handed to the host session", () => {
 				await writeFile(runsLog(), before, "utf8");
 				await rm(queueDir(), { recursive: true, force: true });
 			}
+			});
 		});
 	});
 });
