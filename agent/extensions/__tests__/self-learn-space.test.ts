@@ -1,0 +1,395 @@
+/**
+ * The per-space learner: every compaction, 12 h per space, person evidence, and a
+ * host-side merge into `state/spaces/<slug>/space-rules.md`.
+ *
+ * The prompt it reads is `agent/prompts/learn-space.md`; the extension is
+ * `agent/extensions/self-learn.ts`.
+ */
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, test } from "node:test";
+import { createFakeCtx, createFakePi, waitFor } from "./helpers/fake-pi.ts";
+
+const scratch = await mkdtemp(join(tmpdir(), "self-learn-space-test-"));
+process.env.PI_CODING_AGENT_DIR = scratch;
+process.env.PI_SPACE_ROOT = scratch;
+delete process.env.PI_SELF_LEARN;
+delete process.env.PI_SANDBOX_MODE;
+
+const project = join(scratch, "proj");
+const harnessProject = join(scratch, "harness");
+await mkdir(join(scratch, "state", "spaces", "proj"), { recursive: true });
+await mkdir(join(scratch, "state", "spaces", "harness"), { recursive: true });
+await writeFile(
+	join(scratch, "state", "spaces", "proj", "space.json"),
+	JSON.stringify({ name: "proj", project, kind: "project" }),
+	"utf8",
+);
+await writeFile(
+	join(scratch, "state", "spaces", "harness", "space.json"),
+	JSON.stringify({ name: "harness", project: harnessProject, kind: "harness" }),
+	"utf8",
+);
+
+const mod = await import("../self-learn.ts");
+const selfLearn = mod.default;
+const {
+	SPACE_LEARN_GAP_MS,
+	parseSpaceProposal,
+	mergeSpaceRules,
+	applySpaceProposal,
+	personTurns,
+	spaceLearnerGate,
+	spaceEvidenceMarkdown,
+	spaceLearnStampPath,
+	MAX_SNIPPET_CHARS,
+} = mod;
+
+const NOW = 1_800_000_000_000;
+const SEC = 1000;
+const HOUR = 60 * 60 * 1000;
+
+after(async () => {
+	await rm(scratch, { recursive: true, force: true });
+});
+
+function line(role: string, text: string, at: number): string {
+	return JSON.stringify({
+		type: "message",
+		timestamp: new Date(at).toISOString(),
+		message: { role, content: [{ type: "text", text }] },
+	});
+}
+function transcript(entries: { role: string; text: string; at: number }[]): string {
+	return `${entries.map((entry) => line(entry.role, entry.text, entry.at)).join("\n")}\n`;
+}
+
+const QUIET_GHOSTS = {
+	tabs: async () => [],
+	inspect: async () => null,
+	exists: () => false,
+	close: async () => {},
+	record: async () => {},
+	settled: async () => new Set<string>(),
+	project: join(scratch, "no-space"),
+	worktrees: async () => [],
+	merged: async () => false,
+	removeWorktree: async () => {},
+};
+
+async function readRuns(): Promise<any[]> {
+	try {
+		return (await readFile(join(scratch, "proposals", "runs.jsonl"), "utf8"))
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => JSON.parse(line));
+	} catch {
+		return [];
+	}
+}
+
+async function clearStamp(slug = "proj"): Promise<void> {
+	await rm(spaceLearnStampPath(slug), { force: true });
+}
+
+/** Poll the audit trail from row `from` until a matching row appears. */
+async function waitRow(predicate: (row: any) => boolean, from = 0, timeoutMs = 3000): Promise<any> {
+	const deadline = Date.now() + timeoutMs;
+	for (;;) {
+		const row = (await readRuns()).slice(from).find(predicate);
+		if (row) return row;
+		if (Date.now() > deadline) throw new Error("waitRow: timed out");
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+}
+
+function setup(options: { proposal?: string; transcriptText?: string | null; now?: number; deps?: Record<string, unknown> } = {}) {
+	const started: { launcher: any; env: NodeJS.ProcessEnv }[] = [];
+	const proposal = options.proposal ?? "nothing new\n";
+	const fake = createFakePi();
+	const api = selfLearn(fake.pi, {
+		launch: async (launcher: any, env: NodeJS.ProcessEnv) => {
+			started.push({ launcher, env });
+			if (env.PI_SELF_LEARN_PROPOSAL) await writeFile(env.PI_SELF_LEARN_PROPOSAL, proposal, "utf8");
+			return { ok: true, status: 0 };
+		},
+		confirm: async () => ({ ok: true, source: "session" }),
+		has: () => true,
+		exists: () => true,
+		now: () => options.now ?? NOW,
+		closeSpace: async () => {},
+		ciRuns: async () => ({ runs: [], warning: null }),
+		workspace: async () => ({ reports: [], decisions: [], present: false, warnings: [] }),
+		transcriptPath: () => (options.transcriptText ? join(scratch, "session.jsonl") : null),
+		transcript: async () => options.transcriptText ?? null,
+		proposalExists: () => true,
+		ghosts: QUIET_GHOSTS,
+		outcomePollMs: 5,
+		outcomeTimeoutMs: 50,
+		sessionProofMs: 30,
+		publishPollMs: 5,
+		publishWindowMs: 0,
+		...options.deps,
+	});
+	const { ctx, notices } = createFakeCtx({ mode: "tui", hasUI: true, cwd: project });
+	return { ...fake, ctx, notices, started, api };
+}
+
+const boom = { isError: true, toolName: "bash", content: "command not found: zizmor" };
+
+describe("personTurns", () => {
+	test("caps the person turns at 40 and every line at 200 chars", () => {
+		const entries = Array.from({ length: 45 }, (_, i) => ({ role: "user", text: `m${i} ${"y".repeat(300)}`, at: NOW - 1000 - i }));
+		const turns = personTurns(transcript(entries));
+		const gate = spaceLearnerGate({ slug: "proj", stampAt: null, now: NOW, turns });
+		assert.equal(gate.people.length, 40, "at most 40 person messages");
+		assert.ok(gate.people[0].text.startsWith("m5 "), "the most recent 40 are kept, oldest first");
+		const md = spaceEvidenceMarkdown({
+			at: NOW,
+			slug: "learn-01-02-s",
+			proposalPath: "/tmp/p.md",
+			space: { slug: "proj", kind: "project", project: "/tmp/proj" },
+			people: gate.people,
+			errors: new Map(),
+		});
+		for (const line of md.split("\n").filter((l) => l.startsWith("Person: "))) {
+			assert.ok(line.length <= "Person: ".length + 200, `line is ${line.length} chars`);
+		}
+		assert.match(md, /Space: proj \(`\/tmp\/proj`\), kind: project/);
+	});
+
+	test("pairs a person message with the Boss reply and skips tool results and injected rules", () => {
+		const raw = [
+			line("user", "fix the build", NOW - 5000),
+			JSON.stringify({ type: "custom_message", customType: "i-have-adhd-rules", content: "ADHD MODE ACTIVE", timestamp: new Date(NOW - 4000).toISOString() }),
+			line("toolResult", "some tool output", NOW - 3000),
+			line("assistant", "done, build is green", NOW - 2000),
+		].join("\n");
+		const turns = personTurns(raw);
+		assert.equal(turns.length, 1);
+		assert.equal(turns[0].text, "fix the build");
+		assert.equal(turns[0].reply, "done, build is green");
+	});
+});
+
+describe("spaceLearnerGate", () => {
+	test("a new person message starts it; a 12 h stamp skips with the named reason", () => {
+		const turns = personTurns(transcript([{ role: "user", text: "do it", at: NOW - 1000 }]));
+		const fresh = spaceLearnerGate({ slug: "proj", stampAt: null, now: NOW, turns });
+		assert.equal(fresh.launch, true);
+		const limited = spaceLearnerGate({ slug: "proj", stampAt: NOW - HOUR, now: NOW, turns });
+		assert.equal(limited.launch, false);
+		assert.match(limited.reason, /at most once per 12 h/);
+		assert.ok(SPACE_LEARN_GAP_MS === 12 * HOUR);
+	});
+});
+
+describe("parseSpaceProposal and mergeSpaceRules", () => {
+	const date = "2026-12-14";
+
+	test("both sections merge under the headings and a second identical bullet is not added", () => {
+		const existing = "# template\n\nsome template text\n";
+		const first = mergeSpaceRules(
+			existing,
+			{ project: ["tests run with node --test"], person: ["cut the preamble (quote: \"no preamble\") → be terse"] },
+			date,
+		);
+		assert.ok(first.changed);
+		assert.equal(first.added, 2);
+		assert.ok(first.content.startsWith(existing), "template bytes above headings are identical");
+		assert.match(first.content, /## How this project works\n\n- tests run with node --test \(learned 2026-12-14\)/);
+		assert.match(first.content, /## How this person reacts\n\n- cut the preamble .* \(learned 2026-12-14\)/);
+		const again = mergeSpaceRules(
+			first.content,
+			{ project: ["tests run with node --test"], person: [] },
+			date,
+		);
+		assert.equal(again.added, 0);
+		assert.equal(again.content, first.content, "dedupe keeps the file byte-identical");
+	});
+
+	test("the ninth bullet drops the oldest one by date", () => {
+		let content = "# template\n";
+		for (let day = 1; day <= 8; day++) {
+			const dateStr = `2026-12-0${day}`;
+			const merged = mergeSpaceRules(content, { project: [`fact ${day}`], person: [] }, dateStr);
+			content = merged.content;
+		}
+		const ninth = mergeSpaceRules(content, { project: ["fact 9"], person: [] }, "2026-12-09");
+		assert.equal(ninth.added, 1);
+		assert.equal(ninth.dropped, 1);
+		assert.ok(!ninth.content.includes("fact 1"),
+			"the oldest bullet is the one dropped");
+		assert.ok(ninth.content.includes("fact 2"));
+		assert.ok(ninth.content.includes("fact 9"));
+		const count = ninth.content.split("\n").filter((line) => line.startsWith("- ")).length;
+		assert.equal(count, 8, "each section stays capped at 8 bullets");
+	});
+
+	test("the two sections together stay within 1600 bytes, dropping the oldest bullets", () => {
+		const long = (tag: string) => `${tag} ${"x".repeat(170)}`;
+		let content = "# template\n";
+		for (let day = 1; day <= 8; day++) {
+			const merged = mergeSpaceRules(
+				content,
+				{ project: [long(`proj-old-${day}`)], person: [long(`person-old-${day}`)] },
+				`2026-11-${String(day).padStart(2, "0")}`,
+			);
+			content = merged.content;
+		}
+		const added = mergeSpaceRules(
+			content,
+			{ project: [long("newest fact")], person: [long("newest reaction")] },
+			"2026-12-01",
+		);
+		assert.ok(Buffer.byteLength(added.content.slice(content.length - 9)) > 0);
+		assert.ok(added.dropped > 0, "the combined byte cap dropped old bullets");
+		assert.ok(added.content.includes("newest fact"), "the newest bullet survives");
+		assert.ok(added.content.includes("newest reaction"));
+		assert.ok(!added.content.includes("proj-old-1"), "the oldest bullet is gone");
+		const sections = added.content.slice(added.content.indexOf("## How this project works"));
+		assert.ok(Buffer.byteLength(sections, "utf8") <= 1600, `sections are ${Buffer.byteLength(sections)} bytes`);
+	});
+
+	test("a third heading or a 300-char bullet is refused whole and the file is unchanged", async () => {
+		const bad = "## How this project works\n\n- ok\n\n## Something else\n\n- nope\n";
+		assert.equal(parseSpaceProposal(bad).ok, false);
+		const long = `## How this project works\n\n- ${"x".repeat(300)}\n`;
+		const parsed = parseSpaceProposal(long);
+		assert.equal(parsed.ok, false);
+		if (!parsed.ok) assert.match(parsed.why, /300 chars/);
+		assert.equal(parseSpaceProposal("## How this project works\n\n- ok").ok, true);
+		assert.ok(MAX_SNIPPET_CHARS === 200);
+	});
+});
+
+describe("wiring the space learner", () => {
+	test("1. a compaction with no failures and a new person message starts a space learner", async () => {
+		await clearStamp();
+		const started = setup({
+			transcriptText: transcript([{ role: "user", text: "hello", at: NOW - 1000 }]),
+		});
+		const before = (await readRuns()).length;
+		await started.emit("session_compact", { reason: "threshold" }, started.ctx);
+		await waitFor(() => started.started.length === 1, 2000);
+		const entry = started.started[0];
+		assert.match(entry.env.PI_SELF_LEARN_SLUG ?? "", /^learn-\d{2}-\d{2}-s$/);
+		assert.equal(entry.launcher.cwd, project);
+		assert.ok(entry.launcher.argv.includes("--sandbox"), "the space learner is sandboxed");
+		const row = await waitRow((r) => r.kind === "spawned" && r.learner === "space", before);
+		assert.equal(row.space, "proj");
+	});
+
+	test("2. the same space within 12 h is skipped with the named reason and a row says so", async () => {
+		await writeFile(
+			spaceLearnStampPath("proj"),
+			`${JSON.stringify({ lastRun: new Date(NOW - HOUR).toISOString() })}\n`,
+			"utf8",
+		);
+		const started = setup({
+			transcriptText: transcript([{ role: "user", text: "hello again", at: NOW - 1000 }]),
+		});
+		const before = (await readRuns()).length;
+		await started.emit("session_compact", { reason: "threshold" }, started.ctx);
+		assert.equal(started.started.length, 0);
+		const row = await waitRow((r) => r.kind === "space-learner-skipped" && r.space === "proj", before);
+		assert.match(row.reason, /at most once per 12 h/);
+	});
+
+	test("3. no new person message since the stamp is skipped and the reason names it", async () => {
+		await writeFile(
+			spaceLearnStampPath("proj"),
+			`${JSON.stringify({ lastRun: new Date(NOW - 13 * HOUR).toISOString() })}\n`,
+			"utf8",
+		);
+		const started = setup({
+			transcriptText: transcript([{ role: "user", text: "old message", at: NOW - 14 * HOUR }]),
+		});
+		const before = (await readRuns()).length;
+		await started.emit("session_compact", { reason: "threshold" }, started.ctx);
+		assert.equal(started.started.length, 0);
+		const row = await waitRow((r) => r.kind === "space-learner-skipped" && r.space === "proj", before);
+		assert.match(row.reason, /no new person message/);
+	});
+
+	test("4. a valid proposal is merged on the host, template untouched, logged", async () => {
+		await clearStamp();
+		const rules = join(scratch, "state", "spaces", "proj", "space-rules.md");
+		const template = "# This space is proj\n\n- template line\n";
+		await writeFile(rules, template, "utf8");
+		const started = setup({
+			transcriptText: transcript([{ role: "user", text: "run the tests", at: NOW - 1000 }]),
+			proposal: "## How this project works\n\n- tests are node --test\n\n## How this person reacts\n\n- no preamble (quote: \"no preamble\") → be terse\n",
+			now: NOW,
+		});
+		const before = (await readRuns()).length;
+		await started.emit("session_compact", { reason: "threshold" }, started.ctx);
+		await waitFor(() => started.started.length === 1, 2000);
+		const row = await waitRow((r) => r.kind === "space-learner-outcome" && r.space === "proj", before);
+		assert.equal(row.outcome, "applied");
+		const file = await readFile(rules, "utf8");
+		assert.ok(file.startsWith(template), "template bytes above the headings are byte-identical");
+		assert.match(file, /## How this project works\n\n- tests are node --test \(learned \d{4}-\d{2}-\d{2}\)/);
+		assert.match(file, /## How this person reacts\n\n- no preamble/);
+	});
+
+	test("5. a third-heading proposal is refused whole, file unchanged, logged", async () => {
+		await clearStamp();
+		const rules = join(scratch, "state", "spaces", "proj", "space-rules.md");
+		const template = "# This space is proj\n";
+		await writeFile(rules, template, "utf8");
+		const started = setup({
+			transcriptText: transcript([{ role: "user", text: "hi", at: NOW - 1000 }]),
+			proposal: "## How this project works\n\n- ok\n\n## How this person reacts\n\n- ok\n\n## Third\n\n- no\n",
+		});
+		const before = (await readRuns()).length;
+		await started.emit("session_compact", { reason: "threshold" }, started.ctx);
+		await waitFor(() => started.started.length === 1, 2000);
+		const row = await waitRow((r) => r.kind === "space-learner-refused", before);
+		assert.match(row.reason, /heading not allowed/);
+		assert.equal(await readFile(rules, "utf8"), template);
+	});
+
+	test("6. nothing new leaves the file untouched and logs the outcome", async () => {
+		await clearStamp();
+		const rules = join(scratch, "state", "spaces", "proj", "space-rules.md");
+		const template = "# This space is proj\n";
+		await writeFile(rules, template, "utf8");
+		const started = setup({
+			transcriptText: transcript([{ role: "user", text: "hi", at: NOW - 1000 }]),
+			proposal: "nothing new\n",
+		});
+		const before = (await readRuns()).length;
+		await started.emit("session_compact", { reason: "threshold" }, started.ctx);
+		await waitFor(() => started.started.length === 1, 2000);
+		const row = await waitRow((r) => r.kind === "space-learner-outcome" && r.space === "proj", before);
+		assert.equal(row.outcome, "nothing");
+		assert.equal(await readFile(rules, "utf8"), template);
+	});
+
+	test("7. the harness learner (-h) still starts on a failure signal as before", async () => {
+		await clearStamp();
+		const started = setup({ transcriptText: null, now: NOW + 20 * 60 * 1000 });
+		await started.emit("tool_result", boom, started.ctx);
+		await started.emit("tool_result", boom, started.ctx);
+		await started.emit("session_compact", { reason: "threshold" }, started.ctx);
+		await waitFor(() => started.started.length === 1, 2000);
+		const entry = started.started[0];
+		assert.match(entry.env.PI_SELF_LEARN_SLUG ?? "", /^learn-\d{2}-\d{2}-h$/);
+		assert.ok(!entry.launcher.argv.includes("--sandbox"), "the harness learner stays bare");
+	});
+
+	test("applySpaceProposal returns nothing/refused/missing without touching the file", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "space-apply-"));
+		const proposal = join(dir, "p.md");
+		const missing = await applySpaceProposal({ proposal, slug: "s", now: NOW, root: dir });
+		assert.equal(missing.outcome, "refused");
+		await writeFile(proposal, "nothing new\n", "utf8");
+		assert.equal((await applySpaceProposal({ proposal, slug: "s", now: NOW, root: dir })).outcome, "nothing");
+		assert.equal(existsSync(join(dir, "s", "space-rules.md")), false);
+		await rm(dir, { recursive: true, force: true });
+	});
+});
