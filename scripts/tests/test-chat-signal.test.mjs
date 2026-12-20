@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import {
 	buildChatItems,
+	bubbleInset,
 	classifyMessage,
 	classifyUserMessage,
 	collectCandidates,
@@ -18,7 +19,9 @@ import {
 	formatDate,
 	formatTime,
 	groupMessages,
+	matchSessionFile,
 	messageText,
+	newestSessionName,
 	parseProps,
 	parseSessionMeta,
 	resolveLabel,
@@ -132,6 +135,22 @@ test("speaker labels: own Jij, boss, delegate via its space, hc via resume or li
 	assert.equal(resolveWorkerLabel({ via: "delegate", slug: "nobody" }, ctx), "nobody");
 });
 
+test("bubbles are nearly panel-wide with a clear left/right inset", () => {
+	// Own messages: small right inset, larger left inset so they read right-aligned.
+	const own = bubbleInset("right");
+	assert.ok(own.right <= 8);
+	assert.ok(own.left >= 24 && own.left > own.right);
+	// Others: mirror image, small left inset and larger right inset.
+	const other = bubbleInset("left");
+	assert.ok(other.left <= 8);
+	assert.ok(other.right >= 24 && other.right > other.left);
+	// No fixed narrow max-width; the bubble flexes to the panel and is inset by side.
+	assert.doesNotMatch(MAIN, /\.max_w\(560\)/);
+	assert.match(MAIN, /\.flex_1\(\)\s*\.min_w\(0\)/);
+	assert.match(MAIN, /pl\(inset\.left\)\.pr\(inset\.right\)/);
+	assert.match(MAIN, /bubbleInset\(/);
+});
+
 test("grouping: same speaker continues the group, a change starts a new label", () => {
 	const messages = [
 		{ role: "user", text: "hoi", timestamp: "2026-12-20T09:01:00" },
@@ -175,6 +194,36 @@ test("footer: model · thinking · sandboxed|bare, sandboxed unless bare", () =>
 	assert.equal(containmentLabel({ record: { boss_argv: ["/home/someone/.pi/bin/pi-bare"] } }), "bare");
 	assert.equal(containmentLabel({ record: { boss_argv: ["/bin/bash", "/home/someone/.pi/sandbox/pi-sandbox.sh", "--", "pi"] } }), "sandboxed");
 	assert.equal(containmentLabel({}), "sandboxed");
+});
+
+test("session file resolution: newest wins and a one-character path typo is corrected", () => {
+	assert.equal(
+		newestSessionName([
+			"2026-12-08T13-15-50-702Z_01a255cb-d22c-7036-857b-11d544fe582b.jsonl",
+			"2026-12-08T15-59-38-792Z_01a25661-c928-7432-add5-4e83dcfa8743.jsonl",
+			"notes.txt",
+		]),
+		"2026-12-08T15-59-38-792Z_01a25661-c928-7432-add5-4e83dcfa8743.jsonl",
+	);
+	assert.equal(newestSessionName([]), "");
+
+	const dir = "/home/mark/.pi/agent/sessions/--home-mark-projects-graive-robbers--";
+	const real = "2026-12-08T13-15-50-702Z_01a255cb-d22c-7036-857b-11d544fe582b.jsonl";
+	assert.equal(matchSessionFile(`${dir}/${real}`, [real]), `${dir}/${real}`);
+	// Screenshot-style typo `1fd` for `11d`: the existing file is found.
+	const typo = "2026-12-08T13-15-50-702Z_01a255cb-d22c-7036-857b-1fd544fe582b.jsonl";
+	assert.equal(matchSessionFile(`${dir}/${typo}`, [real]), `${dir}/${real}`);
+	// Two equally near files is ambiguous: never guess another session.
+	assert.equal(matchSessionFile(`${dir}/${typo}`, [real, typo.replace("1fd", "1ed")]), "");
+	assert.equal(matchSessionFile(`${dir}/${real}`, ["totally-other.jsonl"]), "");
+});
+
+test("the chat reads big sessions through the tail fallback and resolves before loading them", () => {
+	assert.match(MAIN, /newestSessionName\(/);
+	assert.match(MAIN, /matchSessionFile\(/);
+	assert.match(MAIN, /resolveSession\(/);
+	assert.match(MAIN, /readSession\(file\)/);
+	assert.match(MAIN, /exec\("tail", \["-n", "400", file\]/);
 });
 
 test("choosing a space by folder and the session folder slug", () => {
