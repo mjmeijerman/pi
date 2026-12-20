@@ -118,3 +118,170 @@ export function clickPlan({ space, record, panes } = {}) {
 	if (bossTab) commands.push({ name: "tab.select", args: { id: bossTab } });
 	return commands;
 }
+
+const WORKING_STATUS = /^(working|busy|running|thinking|generating)$/i;
+
+/** An agent/terminal item is busy when herdr says its status is working. */
+export function isWorking(item) {
+	const raw = item?.status ?? item?.state ?? item?.activity ?? item?.phase ?? "";
+	return WORKING_STATUS.test(String(raw).trim());
+}
+
+/** The terminal ids that live in a space: live panes in its tabs, its record's terminals and tabs. */
+export function spaceTerminalIds(space, record, panes) {
+	const ids = new Set();
+	const tabIds = new Set((Array.isArray(space?.tabs) ? space.tabs : []).map((tab) => String(tab?.id ?? "").trim()).filter(Boolean));
+	for (const pane of Array.isArray(panes) ? panes : []) {
+		const tab = String(pane?.tab ?? "").trim();
+		const terminal = String(pane?.terminal ?? "").trim();
+		if (tab && tabIds.has(tab) && terminal) ids.add(terminal);
+	}
+	for (const tab of Array.isArray(space?.tabs) ? space.tabs : []) {
+		for (const term of Array.isArray(tab?.terminals) ? tab.terminals : []) {
+			const id = String(term?.terminal ?? term?.address ?? term?.id ?? term ?? "").trim();
+			if (id) ids.add(id);
+		}
+	}
+	for (const term of Array.isArray(record?.terminals) ? record.terminals : []) {
+		const id = String(term?.terminal ?? term?.address ?? term?.id ?? term ?? "").trim();
+		if (id) ids.add(id);
+	}
+	return ids;
+}
+
+/**
+ * Whether anything in this space is working: an agent or terminal whose status says so, named
+ * either by a terminal id in the space or by the space itself.
+ */
+export function spaceWorking(space, record, panes, agents, terminals) {
+	if (!space) return false;
+	const ids = spaceTerminalIds(space, record, panes);
+	const spaceId = String(space?.id ?? "").trim();
+	const spaceName = String(space?.name ?? "").trim();
+	for (const item of [...(Array.isArray(agents) ? agents : []), ...(Array.isArray(terminals) ? terminals : [])]) {
+		if (!isWorking(item)) continue;
+		const tid = String(item?.terminal ?? item?.address ?? item?.id ?? "").trim();
+		if (tid && ids.has(tid)) return true;
+		const where = item?.spaceId ?? item?.space?.id ?? item?.spaceName ?? item?.space?.name ?? item?.space ?? "";
+		const label = typeof where === "string" ? where.trim() : "";
+		if (label && (label === spaceId || label === spaceName)) return true;
+	}
+	return false;
+}
+
+/**
+ * Lines of a pi session JSONL -> the user and assistant text messages the chat shows.
+ * Worker messages are user messages (`<hc ...>` or `delegate: ...`) and count here too;
+ * thinking, tool calls, tool results, system and compaction entries do not.
+ */
+export function sessionMessages(jsonl) {
+	const out = [];
+	for (const line of String(jsonl ?? "").split(/\r?\n/)) {
+		if (!line.trim()) continue;
+		let entry;
+		try {
+			entry = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (entry?.type !== "message") continue;
+		const message = entry.message ?? entry;
+		const role = message?.role;
+		if (role !== "user" && role !== "assistant") continue;
+		let text = "";
+		if (typeof message.content === "string") text = message.content;
+		else if (Array.isArray(message.content)) {
+			text = message.content
+				.filter((part) => part && part.type === "text" && typeof part.text === "string")
+				.map((part) => part.text)
+				.join("");
+		}
+		if (!text.trim()) continue;
+		out.push({ role, text, timestamp: typeof entry.timestamp === "string" ? entry.timestamp : "" });
+	}
+	return out;
+}
+
+/** How many user/assistant/worker messages a session holds. */
+export function messageCount(jsonl) {
+	return sessionMessages(jsonl).length;
+}
+
+/** Unread = messages now minus the count already read, never below zero. */
+export function unreadCount(total, read) {
+	const t = Number.isFinite(Number(total)) ? Math.max(0, Math.floor(Number(total))) : 0;
+	const r = Number.isFinite(Number(read)) ? Math.max(0, Math.floor(Number(read))) : 0;
+	return Math.max(0, t - r);
+}
+
+/** Parse the persisted read-count map (`{ "<space id>": <messages read> }`). */
+export function parseReadCounts(raw) {
+	let value = raw;
+	if (typeof raw === "string") {
+		try {
+			value = JSON.parse(raw);
+		} catch {
+			value = {};
+		}
+	}
+	const out = {};
+	if (!value || typeof value !== "object" || Array.isArray(value)) return out;
+	for (const [id, count] of Object.entries(value)) {
+		const key = String(id ?? "").trim();
+		const n = Number(count);
+		if (!key || !Number.isFinite(n) || n < 0) continue;
+		out[key] = Math.floor(n);
+	}
+	return out;
+}
+
+/** Record that a space's chat was read up to `total`; returns a new map. */
+export function withReadCount(counts, spaceId, total) {
+	const id = String(spaceId ?? "").trim();
+	const next = { ...parseReadCounts(counts) };
+	if (!id) return next;
+	next[id] = Math.max(0, Math.floor(Number(total) || 0));
+	return next;
+}
+
+/** `--session <path>` (or `--session=<path>`) from an argv array, else empty. */
+export function sessionArg(argv) {
+	const list = Array.isArray(argv) ? argv : [];
+	for (let i = 0; i < list.length; i++) {
+		const arg = String(list[i] ?? "");
+		if (arg === "--session") return String(list[i + 1] ?? "").trim();
+		if (arg.startsWith("--session=")) return arg.slice("--session=".length).trim();
+	}
+	return "";
+}
+
+/** The Boss chat's session file from the space record's own tabs/argv. */
+export function bossSessionPath(record, space) {
+	if (!record) return "";
+	const tabs = Array.isArray(record.tabs) ? record.tabs : [];
+	const bossName = String(record.boss ?? "Boss").trim() || "Boss";
+	const bossTab = tabs.find((tab) => String(tab?.name ?? "").trim() === bossName) ?? tabs[0];
+	const fromTab = sessionArg(bossTab?.argv);
+	if (fromTab) return fromTab;
+	const fromBoss = sessionArg(record.boss_argv);
+	if (fromBoss) return fromBoss;
+	return sessionArg(space?.argv);
+}
+
+/** The pi sessions folder for a project folder, without importing node:path. */
+export function sessionsDirFor(home, cwd) {
+	const text = String(cwd ?? "").trim().replace(/^\/+/, "").replace(/\/+$/, "").replace(/[\\/]/g, "-");
+	if (!text) return "";
+	return `${String(home ?? "").replace(/\/+$/, "")}/.pi/agent/sessions/--${text}--`;
+}
+
+/** Newest `.jsonl` name from a session directory listing. */
+export function newestSessionName(names) {
+	let best = "";
+	for (const raw of Array.isArray(names) ? names : []) {
+		const name = String(raw ?? "").trim();
+		if (!name.toLowerCase().endsWith(".jsonl")) continue;
+		if (name > best) best = name;
+	}
+	return best;
+}
