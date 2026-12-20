@@ -81,17 +81,26 @@ export function createMessageRenderer(customType: string, isCalm: () => boolean)
 	};
 }
 
-const STATES_KEY = Symbol.for("pi.calm-view.states");
+export const CALM_STATES_KEY = Symbol.for("pi.calm-view.states");
 
 /** In-process per-session toggle, so /calm off survives the reload that redraws the chat. */
-function sessionStates(): Map<string, boolean> {
+export function sessionStates(): Map<string, boolean> {
 	const globalRecord = globalThis as unknown as Record<symbol, Map<string, boolean> | undefined>;
-	let map = globalRecord[STATES_KEY];
+	let map = globalRecord[CALM_STATES_KEY];
 	if (!map) {
 		map = new Map<string, boolean>();
-		globalRecord[STATES_KEY] = map;
+		globalRecord[CALM_STATES_KEY] = map;
 	}
 	return map;
+}
+
+/** Apply the calm look to pi's own chrome: hide the working loader and the thinking label. */
+function applyCalmUi(ctx: any, on: boolean): void {
+	if (typeof ctx?.ui?.setWorkingVisible === "function") ctx.ui.setWorkingVisible(!on);
+	if (typeof ctx?.ui?.setHiddenThinkingLabel === "function") {
+		if (on) ctx.ui.setHiddenThinkingLabel("");
+		else ctx.ui.setHiddenThinkingLabel();
+	}
 }
 
 function sessionId(ctx: any): string | undefined {
@@ -138,6 +147,7 @@ export default function calmView(pi: ExtensionAPI): void {
 			const stored = sessionStates().get(id);
 			enabled = stored === undefined ? isCalmDefault() : stored;
 		}
+		applyCalmUi(ctx, enabled);
 		registerScanned(ctx);
 	});
 
@@ -152,6 +162,8 @@ export default function calmView(pi: ExtensionAPI): void {
 				enabled = next;
 				const id = sessionId(ctx);
 				if (id) sessionStates().set(id, next);
+				applyCalmUi(ctx, next);
+				(pi.events as any)?.emit?.("calm-view:changed");
 				ctx?.ui?.notify?.(`calm: ${arg}`, "info");
 				if (typeof ctx?.reload === "function") await ctx.reload();
 				return;

@@ -8,9 +8,11 @@
  */
 import "./helpers/hooks.ts";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 
 import calmView, {
+	CALM_STATES_KEY,
 	createEntryRenderer,
 	createMessageRenderer,
 	createToolRenderer,
@@ -18,6 +20,7 @@ import calmView, {
 	isHiddenCustomMessage,
 	isHiddenEntryType,
 	messageText,
+	sessionStates,
 } from "../calm-view.ts";
 import { createFakeCtx, createFakePi } from "./helpers/fake-pi.ts";
 
@@ -275,5 +278,77 @@ describe("registration and the /calm command", () => {
 		assert.deepEqual(lines(check.entryRenderers.get("om.cost")({ customType: "om.cost", data: 1 })), []);
 		await fake.emit("session_tree", {}, undefined);
 		await fake.emit("session_tree", {}, {});
+	});
+});
+
+describe("calm look on pi chrome and the rustig theme", () => {
+	test("session_start hides the working loader and thinking label; /calm off restores both", async () => {
+		const fake = setup();
+		const { ctx } = createFakeCtx();
+		const workingVisible: boolean[] = [];
+		const thinkingLabels: (string | undefined)[] = [];
+		ctx.ui.setWorkingVisible = (v: boolean) => workingVisible.push(v);
+		ctx.ui.setHiddenThinkingLabel = (l?: string) => thinkingLabels.push(l);
+		ctx.sessionManager = { getSessionId: () => "chrome-session", getEntries: () => [] };
+
+		await fake.emit("session_start", {}, ctx);
+		assert.deepEqual(workingVisible, [false], "calm on hides the Working spinner");
+		assert.deepEqual(thinkingLabels, [""], "empty label renders no Thinking… row");
+
+		await fake.commands.get("calm").handler("off", ctx);
+		assert.deepEqual(workingVisible, [false, true]);
+		assert.deepEqual(thinkingLabels, ["", undefined], "no argument restores the default label");
+
+		await fake.commands.get("calm").handler("on", ctx);
+		assert.deepEqual(workingVisible, [false, true, false]);
+		assert.deepEqual(thinkingLabels, ["", undefined, ""]);
+	});
+
+	test("the rustig theme parses as JSON and is a dark neutral theme", () => {
+		// agent/themes/rustig.json, read relative to this test file.
+		const raw = readFileSync(new URL("../../themes/rustig.json", import.meta.url), "utf8");
+		const theme = JSON.parse(raw);
+		assert.equal(theme.name, "rustig");
+		assert.equal(theme.appearance, "dark");
+		assert.equal(theme.colors.text, "#d7dee8");
+		assert.equal(theme.colors.userMessageBg, "#1b2230");
+		assert.equal(theme.export.pageBg, "#0f1319");
+	});
+});
+
+describe("shared calm state and event bus", () => {
+	test("sessionStates reads the global pi.calm-view.states map", () => {
+		assert.equal(CALM_STATES_KEY, Symbol.for("pi.calm-view.states"));
+		const existing = (globalThis as any)[Symbol.for("pi.calm-view.states")];
+		const injected = new Map<string, boolean>([["s", false]]);
+		(globalThis as any)[Symbol.for("pi.calm-view.states")] = injected;
+		try {
+			assert.equal(sessionStates(), injected);
+		} finally {
+			if (existing === undefined) delete (globalThis as any)[Symbol.for("pi.calm-view.states")];
+			else (globalThis as any)[Symbol.for("pi.calm-view.states")] = existing;
+		}
+	});
+
+	test("/calm emits calm-view:changed so the footer re-renders", async () => {
+		const fake = setup();
+		const emitted: string[] = [];
+		fake.pi.events.emit = (name: string) => emitted.push(name);
+		const { ctx } = createFakeCtx();
+		await fake.commands.get("calm").handler("off", ctx);
+		await fake.commands.get("calm").handler("on", ctx);
+		assert.deepEqual(emitted, ["calm-view:changed", "calm-view:changed"]);
+	});
+
+	test("calm-view tolerates a pi without an events bus", async () => {
+		const fake = createFakePi({
+			registerEntryRenderer() {},
+			registerMessageRenderer() {},
+			registerToolRenderer() {},
+		});
+		delete (fake.pi as any).events;
+		assert.doesNotThrow(() => calmView(fake.pi));
+		const { ctx } = createFakeCtx();
+		await assert.doesNotReject(fake.commands.get("calm").handler("off", ctx));
 	});
 });

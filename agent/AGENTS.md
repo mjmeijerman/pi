@@ -1,6 +1,6 @@
 # Global rules
 
-- Always respond in English, regardless of the language the user writes in.
+- Antwoord altijd in het Nederlands, ongeacht de taal van het bericht.
 - Use codemode for 2+ tool calls: one script (`tools.read`, `tools.bash`, `Promise.allSettled` when independent) beats separate calls; single calls go direct.
 - ADHD mode is always on (`~/.pi/agent/i-have-adhd.json`); it governs commits, PR bodies, review comments, files. Only the user turns it off.
 
