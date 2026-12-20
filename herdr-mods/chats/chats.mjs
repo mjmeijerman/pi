@@ -174,30 +174,35 @@ export function spaceWorking(space, record, panes, agents, terminals) {
  * Worker messages are user messages (`<hc ...>` or `delegate: ...`) and count here too;
  * thinking, tool calls, tool results, system and compaction entries do not.
  */
+function messageFromLine(line) {
+	if (!String(line ?? "").trim()) return null;
+	let entry;
+	try {
+		entry = JSON.parse(line);
+	} catch {
+		return null;
+	}
+	if (entry?.type !== "message") return null;
+	const message = entry.message ?? entry;
+	const role = message?.role;
+	if (role !== "user" && role !== "assistant") return null;
+	let text = "";
+	if (typeof message.content === "string") text = message.content;
+	else if (Array.isArray(message.content)) {
+		text = message.content
+			.filter((part) => part && part.type === "text" && typeof part.text === "string")
+			.map((part) => part.text)
+			.join("");
+	}
+	if (!text.trim()) return null;
+	return { role, text, timestamp: typeof entry.timestamp === "string" ? entry.timestamp : "" };
+}
+
 export function sessionMessages(jsonl) {
 	const out = [];
 	for (const line of String(jsonl ?? "").split(/\r?\n/)) {
-		if (!line.trim()) continue;
-		let entry;
-		try {
-			entry = JSON.parse(line);
-		} catch {
-			continue;
-		}
-		if (entry?.type !== "message") continue;
-		const message = entry.message ?? entry;
-		const role = message?.role;
-		if (role !== "user" && role !== "assistant") continue;
-		let text = "";
-		if (typeof message.content === "string") text = message.content;
-		else if (Array.isArray(message.content)) {
-			text = message.content
-				.filter((part) => part && part.type === "text" && typeof part.text === "string")
-				.map((part) => part.text)
-				.join("");
-		}
-		if (!text.trim()) continue;
-		out.push({ role, text, timestamp: typeof entry.timestamp === "string" ? entry.timestamp : "" });
+		const message = messageFromLine(line);
+		if (message) out.push(message);
 	}
 	return out;
 }
@@ -207,6 +212,50 @@ export function messageCount(jsonl) {
 	return sessionMessages(jsonl).length;
 }
 
+/**
+ * Follow a session file in appended chunks: keep a running message count and the unfinished
+ * last line between reads, so a growing (or huge) session is never re-parsed from the start.
+ */
+export function advanceMessageCount(state, chunk) {
+	const count = Math.max(0, Math.floor(Number(state?.count) || 0));
+	const joined = String(state?.pending ?? "") + String(chunk ?? "");
+	const lines = joined.split("\n");
+	const pending = lines.pop() ?? "";
+	let added = 0;
+	for (const line of lines) {
+		const clean = line.endsWith("\r") ? line.slice(0, -1) : line;
+		if (messageFromLine(clean)) added++;
+	}
+	return { count: count + added, pending };
+}
+
+/** Braille frames for the sidebar spinner shown while a space is working. */
+export const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/** The spinner frame at a tick, wrapped into the frame list. */
+export function spinnerFrame(tick) {
+	const n = SPINNER_FRAMES.length;
+	const i = ((Math.floor(Number(tick) || 0) % n) + n) % n;
+	return SPINNER_FRAMES[i];
+}
+
+/** UTF-8 byte length of a string without needing Buffer or TextEncoder. */
+export function utf8Length(text) {
+	let bytes = 0;
+	for (const ch of String(text ?? "")) {
+		const code = ch.codePointAt(0) ?? 0;
+		bytes += code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
+	}
+	return bytes;
+}
+
+/** The folder part of a path, without importing node:path. */
+export function dirnameOf(path) {
+	const text = String(path ?? "");
+	const cut = Math.max(text.lastIndexOf("/"), text.lastIndexOf("\\"));
+	return cut > 0 ? text.slice(0, cut) : cut === 0 ? "/" : "";
+}
+
 /** Unread = messages now minus the count already read, never below zero. */
 export function unreadCount(total, read) {
 	const t = Number.isFinite(Number(total)) ? Math.max(0, Math.floor(Number(total))) : 0;
@@ -214,8 +263,8 @@ export function unreadCount(total, read) {
 	return Math.max(0, t - r);
 }
 
-/** Parse the persisted read-count map (`{ "<space id>": <messages read> }`). */
-export function parseReadCounts(raw) {
+/** Parse the shared read state: `{ "<boss terminal id>": { lastReadCount, unreadFrom } }`. */
+export function parseChatRead(raw) {
 	let value = raw;
 	if (typeof raw === "string") {
 		try {
@@ -226,22 +275,42 @@ export function parseReadCounts(raw) {
 	}
 	const out = {};
 	if (!value || typeof value !== "object" || Array.isArray(value)) return out;
-	for (const [id, count] of Object.entries(value)) {
+	for (const [id, rec] of Object.entries(value)) {
 		const key = String(id ?? "").trim();
-		const n = Number(count);
-		if (!key || !Number.isFinite(n) || n < 0) continue;
-		out[key] = Math.floor(n);
+		if (!key || !rec || typeof rec !== "object" || Array.isArray(rec)) continue;
+		const last = Number(rec.lastReadCount);
+		const unread = Number(rec.unreadFrom);
+		out[key] = {
+			lastReadCount: Number.isFinite(last) && last >= 0 ? Math.floor(last) : 0,
+			unreadFrom: Number.isFinite(unread) && unread >= 0 ? Math.floor(unread) : -1,
+		};
 	}
 	return out;
 }
 
-/** Record that a space's chat was read up to `total`; returns a new map. */
-export function withReadCount(counts, spaceId, total) {
-	const id = String(spaceId ?? "").trim();
-	const next = { ...parseReadCounts(counts) };
-	if (!id) return next;
-	next[id] = Math.max(0, Math.floor(Number(total) || 0));
-	return next;
+/** How many messages of this terminal's chat are already read. */
+export function readCountOf(reads, key) {
+	const id = String(key ?? "").trim();
+	const rec = parseChatRead(reads)[id];
+	return rec ? rec.lastReadCount : 0;
+}
+
+/**
+ * Opening a chat from the sidebar: unreadFrom becomes the old lastReadCount when there is
+ * unread, and lastReadCount becomes the current message count so the badge clears at once.
+ */
+export function withOpenRead(reads, key, total) {
+	const base = parseChatRead(reads);
+	const id = String(key ?? "").trim();
+	const count = Number.isFinite(Number(total)) ? Math.max(0, Math.floor(Number(total))) : 0;
+	if (!id) return { reads: base, unreadFrom: -1, changed: false };
+	const before = base[id] ?? null;
+	const oldLast = before ? before.lastReadCount : 0;
+	const oldUnreadFrom = before ? before.unreadFrom : -1;
+	const unreadFrom = count > oldLast ? oldLast : oldUnreadFrom;
+	const next = { lastReadCount: count, unreadFrom };
+	const changed = !before || before.lastReadCount !== count || before.unreadFrom !== unreadFrom;
+	return { reads: { ...base, [id]: next }, unreadFrom, changed };
 }
 
 /** `--session <path>` (or `--session=<path>`) from an argv array, else empty. */
