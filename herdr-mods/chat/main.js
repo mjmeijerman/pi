@@ -14,21 +14,26 @@
  */
 import * as gpuiKit from "gpui-kit";
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle, TextareaState, Textarea, TextView } from "gpui-base";
 import * as herdrApi from "herdr";
-import { checking, exec, hc, home, nextCommand, props, readTextFile, spaces, agents, terminals, theme, watchFolder } from "herdr";
+import { checking, exec, hc, home, nextCommand, props, readTextFile, spaces, agents, terminals, theme, watchFolder, writeTextFile } from "herdr";
 import {
 	buildChatItems,
 	bubbleInset,
+	chatReadPlan,
+	composerKeyAction,
 	collectCandidates,
 	containmentLabel,
 	copyMessageText,
 	deliveryMarker,
+	isCopyChord,
 	dirname,
 	extractSessionMessages,
 	footerLine,
 	matchSessionFile,
 	newestSessionName,
+	parseChatRead,
+	SELECTION_COLOR,
 	parseProps,
 	markOutboxSent,
 	parseSessionMeta,
@@ -36,14 +41,16 @@ import {
 	reconcileOutbox,
 	replySnippet,
 	scrollPlan,
-	selectableElement,
 	settingsDefaults,
 	spaceForFolder,
 	typingIndicator,
 	withOutbox,
+	withUnreadMarker,
 } from "./chat.mjs";
 
 const REFRESH_MS = 1500;
+const READ_FILE = `${home()}/.pi/state/chat-read.json`;
+const NEWLINE = String.fromCharCode(10);
 
 /** Put text on the system clipboard: the app's clipboard API if it has one, otherwise the X11
  * clipboard command. Returns whether one route accepted it. */
@@ -61,6 +68,7 @@ async function writeClipboard(text, cx) {
 		[herdrApi, "copyToClipboard"],
 		[herdrApi, "setClipboard"],
 		[herdrApi, "clipboardWrite"],
+		[cx, "write_to_clipboard"],
 		[cx, "write_clipboard"],
 		[cx, "copy_to_clipboard"],
 		[cx, "set_clipboard"],
@@ -132,6 +140,11 @@ export default class Chat extends View {
 		this.messages = [];
 		this.outbox = [];
 		this.reply = null;
+		this.selection = "";
+		this.selRange = null;
+		this.unreadFrom = null;
+		this.unreadFor = "";
+		this.pendingUnreadScroll = false;
 		this.sentAt = 0;
 		this.candidates = [];
 		this.meta = { cwd: "", model: "", thinking: "" };
@@ -145,10 +158,9 @@ export default class Chat extends View {
 		this.watched = "";
 		this.unwatch = null;
 		this.scroll = ScrollHandle.new();
-		this.composer = InputState.new({ value: "", placeholder: "Schrijf een bericht…" });
-		if (typeof this.composer.on === "function") {
-			this.composer.on("submit", (_e, cx) => this.send(cx));
-		}
+		this.composer = TextareaState.new({ value: "", placeholder: "Schrijf een bericht…", rows: 1 });
+		if (typeof this.composer.set_auto_grow === "function") this.composer.set_auto_grow(1, 6);
+		if (typeof this.composer.set_soft_wrap === "function") this.composer.set_soft_wrap(true);
 
 		cx.spawn(async (cx) => {
 			for (;;) {
@@ -298,11 +310,38 @@ export default class Chat extends View {
 				cx.notify();
 				return;
 			}
-			if (!force && text === this.lastText) return;
+			const raw = await readTextFile(READ_FILE).catch(() => null);
+			const reads = parseChatRead(raw);
+			const count = extractSessionMessages(text).length;
+			const plan = chatReadPlan(reads, this.terminal, count);
+			const markerChanged = plan.unreadFrom !== this.unreadFrom || this.unreadFor !== file;
+			if (!force && text === this.lastText && !markerChanged) return;
 			this.lastText = text;
+			if (plan.unreadFrom !== null) {
+				if (this.unreadFor !== file || this.unreadFrom !== plan.unreadFrom) this.pendingUnreadScroll = true;
+				this.unreadFrom = plan.unreadFrom;
+			} else {
+				this.unreadFrom = null;
+			}
+			this.unreadFor = file;
+			if (plan.changed) this.persistReadState(plan.reads, raw, cx);
 			this.applySession(text);
 			this.updateBoss();
 			cx.notify();
+		});
+	}
+
+	persistReadState(reads, expected, cx) {
+		const key = String(this.terminal ?? "").trim();
+		cx.spawn(async () => {
+			const written = await writeTextFile(READ_FILE, JSON.stringify(reads, null, 2), expected)
+				.then(() => true)
+				.catch(() => false);
+			if (written) return;
+			const current = await readTextFile(READ_FILE).catch(() => null);
+			const merged = parseChatRead(current);
+			if (key && reads[key]) merged[key] = reads[key];
+			await writeTextFile(READ_FILE, JSON.stringify(merged, null, 2), current).catch(() => null);
 		});
 	}
 
@@ -344,8 +383,17 @@ export default class Chat extends View {
 		const previous = this.items.length;
 		const wasAtBottom = this.scrollAtBottom();
 		this.outbox = reconcileOutbox(this.outbox, messages);
-		this.items = withOutbox(buildChatItems(messages, this.ctx), this.outbox);
+		const baseItems = withOutbox(buildChatItems(messages, this.ctx), this.outbox);
+		const marked = withUnreadMarker(baseItems, this.unreadFrom, messages.length);
+		this.items = marked.items;
 		const next = this.items.length;
+		if (marked.index >= 0 && this.pendingUnreadScroll) {
+			this.pendingUnreadScroll = false;
+			this.followTail = false;
+			this.scroll?.scroll_to_item(marked.index);
+			this.startWatch();
+			return;
+		}
 		const follow = scrollPlan({
 			previous,
 			next,
@@ -419,6 +467,9 @@ export default class Chat extends View {
 			this.messages = [];
 			this.outbox = [];
 			this.reply = null;
+			this.unreadFrom = null;
+			this.unreadFor = "";
+			this.pendingUnreadScroll = false;
 			this.sentAt = 0;
 			this.typing = false;
 			this.followTail = true;
@@ -430,6 +481,25 @@ export default class Chat extends View {
 			await this.loadSession(cx, true);
 			cx.notify();
 		});
+	}
+
+	/** Composer keys: Enter sends; Alt+Enter inserts a newline without sending. */
+	key(e, cx) {
+		if (!this.session) return;
+		const action = composerKeyAction(e);
+		if (action === "ignore") return;
+		if (action === "newline") {
+			cx.stop_propagation();
+			if (typeof this.composer.replace === "function") this.composer.replace(NEWLINE);
+			cx.notify();
+			return;
+		}
+		cx.stop_propagation();
+		const value = typeof this.composer.value === "function" ? this.composer.value() : "";
+		if (value.endsWith("\n") && typeof this.composer.set_value === "function") {
+			this.composer.set_value(value.slice(0, -1));
+		}
+		this.send(cx);
 	}
 
 	async send(cx) {
@@ -552,6 +622,17 @@ export default class Chat extends View {
 	}
 
 	itemView(item, t, cx, at) {
+		if (item.type === "unread") {
+			return h_flex()
+				.id(`chat-unread-${at}`)
+				.w_full()
+				.items_center()
+				.gap(6)
+				.py(6)
+				.child(div().flex_1().h(1).bg(t.border))
+				.child(div().px(8).py(2).rounded(7).bg(t.selected).text_size(10.5).text_color(t.foreground).child(item.label))
+				.child(div().flex_1().h(1).bg(t.border));
+		}
 		if (item.type === "date") {
 			return h_flex()
 				.id(`chat-date-${item.key}`)
@@ -590,7 +671,28 @@ export default class Chat extends View {
 		const bubbles = item.messages.map((message, i) => {
 			// Text is selected and copied with a drag; replying is its own action below, so a
 			// drag never turns into a quote by accident.
-			let bubble = div()
+			let textView = TextView.markdown(`chat-text-${at}-${i}`, String(message.text ?? ""))
+				.selectable(true)
+				.on_selection_change((selection, cx) => {
+					const selected = selection?.text ?? "";
+					this.selection = selected;
+					this.selRange = selection?.range
+						? { at, i, start: selection.range.start, end: selection.range.end }
+						: null;
+					if (selected) this.copyText(selected, cx);
+					cx.notify();
+				})
+				.on_key_down((e, cx) => {
+					if (!isCopyChord(e)) return;
+					const selected = this.selection || "";
+					if (!selected) return;
+					cx.stop_propagation();
+					this.copyText(selected, cx);
+				});
+			if (this.selRange && this.selRange.at === at && this.selRange.i === i) {
+				textView = textView.highlight_range(this.selRange.start, this.selRange.end, SELECTION_COLOR);
+			}
+			const bubble = div()
 				.id(`chat-bubble-${at}-${i}`)
 				.w_full()
 				.min_w(0)
@@ -602,8 +704,7 @@ export default class Chat extends View {
 				.border_color(bubbleBorder)
 				.text_size(12.5)
 				.text_color(t.foreground)
-				.child(message.text);
-			bubble = selectableElement(bubble);
+				.child(textView);
 			const actions = h_flex()
 				.id(`chat-actions-${at}-${i}`)
 				.w_full()
@@ -680,6 +781,7 @@ export default class Chat extends View {
 			.text_size(12.5)
 			.text_color(t.foreground)
 			.track_focus(this.handle)
+			.on_key_down((e, cx) => this.key(e, cx))
 			.child(
 				h_flex()
 					.w_full()
@@ -775,17 +877,23 @@ export default class Chat extends View {
 						),
 					)
 					.child(
-						Input.new(this.composer)
-							.id("chat-composer")
+						div()
 							.w_full()
-							.h(34)
-							.px(12)
-							.rounded(17)
-							.border_1()
-							.border_color(t.input)
-							.bg("#1c1c1c")
-							.text_size(12.5)
-							.text_color(t.foreground),
+							.rounded(14)
+							.overflow_hidden()
+							.child(
+								Textarea.new(this.composer)
+									.id("chat-composer")
+									.w_full()
+									.border_1()
+									.border_color(t.input)
+									.bg("#1c1c1c")
+									.rounded(14)
+									.px(12)
+									.py(8)
+									.text_size(12.5)
+									.text_color(t.foreground),
+							),
 					)
 					.child(div().text_size(10.5).text_color(t.dim).child(this.footer())),
 			);
