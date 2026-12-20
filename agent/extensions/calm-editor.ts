@@ -147,3 +147,6 @@ export function createCalmEditorFactory(options: CalmEditorOptions) {
 		return new CalmEditor();
 	};
 }
+
+/** calm-editor is imported by calm-view; pi also scans top-level files in agent/extensions/ as extensions, so give it a no-op default factory. */
+export default function calmEditorHelper(): void {}
