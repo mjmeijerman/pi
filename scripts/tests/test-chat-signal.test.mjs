@@ -14,6 +14,7 @@ import {
 	classifyUserMessage,
 	collectCandidates,
 	containmentLabel,
+	deliveryMarker,
 	extractSessionMessages,
 	footerLine,
 	formatDate,
@@ -24,11 +25,21 @@ import {
 	newestSessionName,
 	parseProps,
 	parseSessionMeta,
+	WORKER_COLORS,
+	assignWorkerColors,
+	scrollPlan,
+	markOutboxSent,
+	quoteReply,
+	reconcileOutbox,
+	replySnippet,
 	resolveLabel,
 	resolveWorkerLabel,
+	workerColor,
 	sessionDirName,
 	settingsDefaults,
 	spaceForFolder,
+	typingIndicator,
+	withOutbox,
 } from "../../herdr-mods/chat/chat.mjs";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
@@ -151,6 +162,138 @@ test("bubbles are nearly panel-wide with a clear left/right inset", () => {
 	assert.match(MAIN, /bubbleInset\(/);
 });
 
+test("each worker sender gets its own readable, non-purple color; the boss keeps the theme purple", () => {
+	const palette = assignWorkerColors(["delegate:worker-b", "hc:t1z5", "delegate:worker-a"]);
+	const keys = Object.keys(palette);
+	assert.equal(keys.length, 3);
+	const ids = keys.map((key) => palette[key].id);
+	assert.equal(new Set(ids).size, 3);
+	// Deterministic: the same names assign the same slots regardless of order or arrival.
+	assert.deepEqual(assignWorkerColors(["hc:t1z5", "delegate:worker-a", "delegate:worker-b"]), palette);
+	assert.equal(workerColor("delegate:worker-a").id, palette["delegate:worker-a"].id);
+	// Every palette entry is dark-surface readable and avoids purple (boss keeps t.raised).
+	const lum = (hex) => {
+		const [r, g, b] = [1, 3, 5].map((at) => {
+			const v = parseInt(hex.slice(at, at + 2), 16) / 255;
+			return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+		});
+		return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+	};
+	const contrast = (a, b) => {
+		const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+		return (hi + 0.05) / (lo + 0.05);
+	};
+	for (const entry of WORKER_COLORS) {
+		assert.match(entry.bg, /^#[0-9a-f]{6}$/);
+		assert.ok(contrast(entry.label, entry.bg) >= 4.5, `${entry.id} label contrast`);
+		const [r, g, b] = [1, 3, 5].map((at) => parseInt(entry.bg.slice(at, at + 2), 16));
+		assert.ok(!(r > b * 0.9 && b > g * 1.15 && b > 60), `${entry.id} is not purple`);
+	}
+	// The chat renders worker fill/border/dot from the group color, assistant keeps t.raised.
+	const messages = [
+		{ role: "assistant", text: "boss", timestamp: "2026-12-20T09:00:00" },
+		{ role: "user", text: "delegate: worker-a klaar", timestamp: "2026-12-20T09:01:00" },
+		{ role: "user", text: '<hc from="t7">worker-b klaar</hc>', timestamp: "2026-12-20T09:02:00" },
+	];
+	const groups = groupMessages(messages, { boss: "harness / Boss", delegations: { "worker-a": { spaceName: "harness" } } });
+	assert.equal(groups[0].kind, "assistant");
+	assert.equal(groups[0].color, null);
+	assert.notEqual(groups[1].color.id, groups[2].color.id);
+	assert.equal(groups[1].color.id, palette["delegate:worker-a"].id);
+	assert.match(MAIN, /item\.kind === "worker" \? item\.color : null/);
+	assert.match(MAIN, /worker\.bg/);
+	assert.match(MAIN, /worker\.border/);
+	assert.match(MAIN, /\.bg\(worker\.dot\)/);
+});
+
+test("own messages show sending -> queued -> read, and appear immediately while boss is busy", () => {
+	let outbox = [{ id: "m1", text: "hoi", status: "sending", timestamp: "2026-12-20T10:00:00" }];
+	// Optimistic bubble appears on the right before hc accepts it.
+	const items = withOutbox([], outbox);
+	assert.equal(items.length, 1);
+	assert.equal(items[0].side, "right");
+	assert.equal(items[0].status, "sending");
+	assert.equal(deliveryMarker("sending"), "…");
+
+	// hc send accepted it while the boss is still busy: queued (delivered, not yet answered).
+	outbox = markOutboxSent(outbox, "m1");
+	assert.equal(outbox[0].status, "queued");
+	assert.equal(deliveryMarker("queued"), "✓");
+	let messages = [{ role: "user", text: "hoi", timestamp: "2026-12-20T10:00:01" }];
+	outbox = reconcileOutbox(outbox, messages);
+	assert.equal(outbox[0].status, "queued");
+	const queuedItems = withOutbox(buildChatItems(messages, { boss: "harness / Boss" }), outbox);
+	assert.equal(queuedItems.filter((it) => it.type === "group").length, 1, "no duplicate bubble once the session has it");
+	assert.equal(queuedItems.at(-1).status, "queued");
+
+	// Boss picked it up and answered: read.
+	messages = [...messages, { role: "assistant", text: "antwoord", timestamp: "2026-12-20T10:00:05" }];
+	outbox = reconcileOutbox(outbox, messages);
+	assert.equal(outbox[0].status, "read");
+	assert.equal(deliveryMarker("read"), "✓✓");
+	const readItems = withOutbox(buildChatItems(messages, { boss: "harness / Boss" }), outbox);
+	assert.equal(readItems.at(-2).status, "read");
+	// Sending never jumps ahead of the hc result.
+	assert.equal(reconcileOutbox([{ id: "x", text: "hoi", status: "sending" }], messages)[0].status, "sending");
+	assert.match(MAIN, /chat-reply-bar/);
+});
+
+test("reply/quote carries sender and snippet above the own message and can be cancelled", () => {
+	assert.equal(replySnippet("  een   lange\nberichttekst  "), "een lange berichttekst");
+	assert.equal(replySnippet("abcdefghij", 6), "abcde…");
+	const reply = { label: "harness / Boss", text: "Het antwoord op je vraag is ja." };
+	const quoted = quoteReply(reply, "Kun je dat uitleggen?");
+	assert.equal(quoted, '> harness / Boss: Het antwoord op je vraag is ja.\n\nKun je dat uitleggen?');
+	assert.equal(quoteReply(null, "gewoon"), "gewoon");
+	// Outgoing bubble text keeps the quote above the new message.
+	const items = withOutbox([], [{ id: "r1", text: quoted, status: "sending", timestamp: "2026-12-20T10:00:00" }]);
+	assert.ok(items[0].messages[0].text.startsWith("> harness / Boss: "));
+	assert.match(MAIN, /this\.reply = \{ label: item\.label, text: message\.text \}/);
+	assert.match(MAIN, /this\.reply = null/);
+	assert.match(MAIN, /Annuleren/);
+	assert.match(MAIN, /replySnippet\(/);
+	assert.match(MAIN, /quoteReply\(/);
+});
+
+test("scrolling follows new messages only at the bottom and keeps reading position otherwise", () => {
+	// First render lands at the bottom.
+	assert.equal(scrollPlan({ previous: 0, next: 12, atBottom: false, first: true }), true);
+	// At the bottom with new items: follow.
+	assert.equal(scrollPlan({ previous: 12, next: 14, atBottom: true }), true);
+	// Same item count: nothing to chase.
+	assert.equal(scrollPlan({ previous: 14, next: 14, atBottom: true }), false);
+	// Reading back higher up: new replies must not jump the view away.
+	assert.equal(scrollPlan({ previous: 14, next: 16, atBottom: false }), false);
+	// Sending a message yourself always returns to the bottom.
+	assert.equal(scrollPlan({ previous: 16, next: 17, atBottom: false, force: true }), true);
+	// The scroll container is bounded (flex_1 + min_h(0)) so the scrollbar reaches old messages.
+	assert.match(MAIN, /id\("chat-scroll"\)[\s\S]{0,160}flex_1\(\)[\s\S]{0,80}min_h\(0\)[\s\S]{0,120}overflow_y_scrollbar\(\)[\s\S]{0,80}track_scroll\(this\.scroll\)/);
+	assert.match(MAIN, /scrollAtBottom\(\)/);
+	assert.match(MAIN, /scrollPlan\(/);
+	assert.match(MAIN, /wasAtBottom/);
+});
+
+test("typing indicator shows while a sent message awaits a reply and clears on the answer", () => {
+	const sentAt = Date.parse("2026-12-20T10:00:00");
+	const now = sentAt + 5000;
+	// The person just sent; the old assistant message predates the send: still typing.
+	const before = [{ role: "assistant", text: "old", timestamp: "2026-12-20T09:59:00" }];
+	assert.equal(typingIndicator(before, { sentAt, now, working: false }), true);
+	// Own message landed in the session, no reply yet: typing.
+	const own = [...before, { role: "user", text: "hoi", timestamp: "2026-12-20T10:00:01" }];
+	assert.equal(typingIndicator(own, { sentAt, now, working: false }), true);
+	// Reply arrived after the send: indicator disappears.
+	const answered = [...own, { role: "assistant", text: "antwoord", timestamp: "2026-12-20T10:00:04" }];
+	assert.equal(typingIndicator(answered, { sentAt, now, working: false }), false);
+	// A stale send times out; a working terminal status shows it without timestamps.
+	assert.equal(typingIndicator(answered, { sentAt, now: sentAt + 200000, working: false }), false);
+	assert.equal(typingIndicator(before, { sentAt: 0, working: true }), true);
+	assert.equal(typingIndicator([{ role: "assistant", text: "klaar", timestamp: "2026-12-20T10:00:04" }], { sentAt: 0, working: false }), false);
+	assert.match(MAIN, /typingIndicator\(/);
+	assert.match(MAIN, /aan het typen…/);
+	assert.match(MAIN, /chat-typing/);
+});
+
 test("grouping: same speaker continues the group, a change starts a new label", () => {
 	const messages = [
 		{ role: "user", text: "hoi", timestamp: "2026-12-20T09:01:00" },
@@ -216,6 +359,12 @@ test("session file resolution: newest wins and a one-character path typo is corr
 	// Two equally near files is ambiguous: never guess another session.
 	assert.equal(matchSessionFile(`${dir}/${typo}`, [real, typo.replace("1fd", "1ed")]), "");
 	assert.equal(matchSessionFile(`${dir}/${real}`, ["totally-other.jsonl"]), "");
+});
+
+test("the chat window is black and the composer bar stays distinct from it", () => {
+	assert.match(MAIN, /id\("chat-root"\)[\s\S]{0,120}\.bg\("#000000"\)/);
+	assert.match(MAIN, /id\("chat-composer"\)[\s\S]{0,300}\.border_color\(t\.input\)\s*\.bg\("#1c1c1c"\)/);
+	assert.match(MAIN, /\.border_t_1\(\)[\s\S]{0,120}\.bg\("#101010"\)/);
 });
 
 test("the chat reads big sessions through the tail fallback and resolves before loading them", () => {

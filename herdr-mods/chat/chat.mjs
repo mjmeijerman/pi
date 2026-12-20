@@ -297,16 +297,74 @@ export function formatDate(iso) {
  * Consecutive messages of the same speaker become one group: label and timestamp are carried
  * once per speaker change, the way Signal groups bubbles.
  */
+/**
+ * Worker bubble colors: readable on the dark chat surface, none purple (the boss keeps the
+ * theme's purple `raised`) and none the own-message blue. Each entry carries the bubble fill,
+ * its border, the label/dot accent and the solid dot color.
+ */
+export const WORKER_COLORS = [
+	{ id: "teal", bg: "#123c3a", border: "#1f6b66", label: "#7fd8cf", dot: "#37b7aa" },
+	{ id: "green", bg: "#1b3a24", border: "#2f6b40", label: "#9ad9a8", dot: "#4bbd68" },
+	{ id: "orange", bg: "#4a2f12", border: "#84551f", label: "#f0bd7a", dot: "#e8912e" },
+	{ id: "red", bg: "#48201f", border: "#7d3532", label: "#f2a29c", dot: "#e25850" },
+	{ id: "gold", bg: "#43380f", border: "#7a651b", label: "#ead27f", dot: "#d8b62f" },
+	{ id: "cyan", bg: "#123442", border: "#21607a", label: "#8fd2ea", dot: "#3fb1d8" },
+	{ id: "pink", bg: "#422033", border: "#783a5d", label: "#eda5cb", dot: "#d9629f" },
+	{ id: "lime", bg: "#2d3d12", border: "#536d22", label: "#c3dc86", dot: "#9bc23c" },
+];
+
+/** Stable palette slot for a speaker name: FNV-1a, never random. */
+export function workerColorIndex(name) {
+	const text = clean(name) || "worker";
+	let hash = 2166136261;
+	for (let i = 0; i < text.length; i++) {
+		hash ^= text.charCodeAt(i);
+		hash = Math.imul(hash, 16777619);
+	}
+	return (hash >>> 0) % WORKER_COLORS.length;
+}
+
+/** One worker's color, straight from its name (used when no chat-wide map is needed). */
+export function workerColor(name) {
+	return WORKER_COLORS[workerColorIndex(name)];
+}
+
+/**
+ * Distinct colors for every worker in one chat: deterministic by name (sorted keys, hashed
+ * start, linear probe to the next free palette slot), so two workers never share a color
+ * unless there are more workers than palette entries.
+ */
+export function assignWorkerColors(names) {
+	const keys = [...new Set([...(Array.isArray(names) ? names : [])].map(clean).filter(Boolean))].sort();
+	const used = new Set();
+	const out = {};
+	for (const key of keys) {
+		let slot = workerColorIndex(key);
+		let step = 0;
+		while (used.has(slot) && step < WORKER_COLORS.length) {
+			slot = (slot + 1) % WORKER_COLORS.length;
+			step++;
+		}
+		used.add(slot);
+		out[key] = WORKER_COLORS[slot];
+	}
+	return out;
+}
+
 export function groupMessages(messages, ctx = {}) {
+	const list = Array.isArray(messages) ? messages : [];
+	const classified = list.map((message) => ({ message, speaker: classifyMessage(message), label: "" }));
+	const workerKeys = classified.filter((entry) => entry.speaker.kind === "worker").map((entry) => entry.speaker.key);
+	const colors = assignWorkerColors(workerKeys);
+	for (const entry of classified) entry.label = resolveLabel(entry.speaker, ctx);
 	const groups = [];
-	for (const message of Array.isArray(messages) ? messages : []) {
-		const speaker = classifyMessage(message);
-		const label = resolveLabel(speaker, ctx);
+	for (const { message, speaker, label } of classified) {
 		const last = groups[groups.length - 1];
 		if (last && last.speakerKey === speaker.key) {
 			last.messages.push({ text: speaker.text, timestamp: message.timestamp });
 			continue;
 		}
+		const color = speaker.kind === "worker" ? colors[speaker.key] ?? workerColor(speaker.key) : null;
 		groups.push({
 			type: "group",
 			speakerKey: speaker.key,
@@ -315,12 +373,134 @@ export function groupMessages(messages, ctx = {}) {
 			id: speaker.id ?? speaker.slug ?? "",
 			label,
 			side: speaker.side,
+			color,
 			timestamp: message.timestamp,
 			time: formatTime(message.timestamp),
 			messages: [{ text: speaker.text, timestamp: message.timestamp }],
 		});
 	}
 	return groups;
+}
+
+/**
+ * Sticky-bottom policy: follow new items only when the reader is already at the bottom (or on
+ * the first render / a message they just sent). Reading back higher up is never interrupted.
+ */
+export function scrollPlan({ previous = 0, next = 0, atBottom = true, first = false, force = false } = {}) {
+	if (first || force) return next > 0;
+	if (!atBottom) return false;
+	return next > previous;
+}
+
+/** Outgoing-message states: sending (hc not accepted yet), queued (accepted), read (answered). */
+export const DELIVERY_LABELS = { sending: "aan het verzenden", queued: "afgeleverd", read: "gelezen" };
+
+/** Marker shown beside the sender label for an own message's delivery state. */
+export function deliveryMarker(status) {
+	if (status === "sending") return "…";
+	if (status === "queued") return "✓";
+	if (status === "read") return "✓✓";
+	return "";
+}
+
+/** `hc send` accepted an outbox item: sending -> queued, never backwards. */
+export function markOutboxSent(outbox, id) {
+	return (Array.isArray(outbox) ? outbox : []).map((item) => (item.id === id && item.status === "sending" ? { ...item, status: "queued" } : item));
+}
+
+/**
+ * Reconcile outbox statuses against the session messages: a queued message whose own text is
+ * followed by an assistant reply counts as read; sending stays sending until hc accepts it.
+ */
+export function reconcileOutbox(outbox, messages) {
+	const list = Array.isArray(messages) ? messages : [];
+	return (Array.isArray(outbox) ? outbox : []).map((item) => {
+		if (item.status === "sending") return { ...item };
+		const wanted = String(item.text ?? "").trim();
+		if (!wanted) return { ...item };
+		let at = -1;
+		for (let i = list.length - 1; i >= 0; i--) {
+			if (list[i]?.role === "user" && String(list[i]?.text ?? "").trim() === wanted) {
+				at = i;
+				break;
+			}
+		}
+		if (at >= 0 && list.slice(at + 1).some((m) => m.role === "assistant")) return { ...item, status: "read" };
+		return { ...item };
+	});
+}
+
+/** Merge the optimistic outbox into chat items: attach status to matching own messages, append
+ * still-unseen sends on the right so they appear immediately. */
+export function withOutbox(items, outbox) {
+	const out = (Array.isArray(items) ? items : []).map((item) => ({ ...item }));
+	const added = [];
+	for (const entry of Array.isArray(outbox) ? outbox : []) {
+		const wanted = String(entry.text ?? "").trim();
+		let match = null;
+		for (let i = out.length - 1; i >= 0; i--) {
+			const item = out[i];
+			if (item.type !== "group" || item.side !== "right" || item.status) continue;
+			if (item.messages.some((m) => String(m.text ?? "").trim() === wanted)) {
+				match = item;
+				break;
+			}
+		}
+		if (match) {
+			match.status = entry.status;
+			continue;
+		}
+		added.push({
+			type: "group",
+			speakerKey: "own",
+			kind: "own",
+			via: "",
+			id: "",
+			label: "Jij",
+			side: "right",
+			color: null,
+			status: entry.status,
+			timestamp: entry.timestamp,
+			time: formatTime(entry.timestamp),
+			messages: [{ text: entry.text, timestamp: entry.timestamp }],
+		});
+	}
+	return [...out, ...added];
+}
+
+/** Short single-line quote of a message for the reply bar and the outgoing context. */
+export function replySnippet(text, max = 80) {
+	const flat = String(text ?? "").replace(/\s+/g, " ").trim();
+	return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+/** Prefix the outgoing text with the quoted reply so the Boss knows what is being answered. */
+export function quoteReply(reply, text) {
+	const body = String(text ?? "");
+	if (!reply) return body;
+	const who = clean(reply.label) || "bericht";
+	const snippet = replySnippet(reply.text);
+	if (!snippet) return body;
+	return `> ${who}: ${snippet}\n\n${body}`;
+}
+
+/**
+ * Whether the chat should show a "aan het typen…" bubble: a user message is the last thing
+ * visible, a fresh send has not yet landed in the session file, or the agent status says it
+ * is working. Once an assistant reply is visible after the send, the indicator clears.
+ */
+export function typingIndicator(messages, { sentAt = 0, now = Date.now(), working = false, timeoutMs = 120000 } = {}) {
+	const list = Array.isArray(messages) ? messages : [];
+	const last = list[list.length - 1];
+	if (working) return true;
+	const fresh = Number.isFinite(sentAt) && sentAt > 0 && now - sentAt >= 0 && now - sentAt < timeoutMs;
+	if (last?.role === "user") return true;
+	if (last?.role === "assistant") {
+		if (!fresh) return false;
+		const lastAt = Date.parse(last.timestamp ?? "");
+		return !(Number.isFinite(lastAt) && lastAt >= sentAt);
+	}
+	return fresh;
 }
 
 /** Groups with a date divider before each day the conversation enters. */
