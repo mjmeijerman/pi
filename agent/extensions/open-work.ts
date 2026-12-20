@@ -20,6 +20,12 @@
  * that word is computed). That call is only made for a worker whose report file exists at all, so a
  * turn with no workers costs one directory read and no process at all.
  *
+ * Neither call is made on the turn's own path. `pi` awaits `before_agent_start` before it emits the
+ * user's message, so a child process there is a delay between Enter and the bubble (measured:
+ * 1011–1036 ms per turn, 3× `delegate status` plus 13× `gh`). The turn reads the caches — the same
+ * minute-long ttl as `gh`'s answers, in `state/cache/worker-status.json` and `state/cache/open-prs.json`
+ * — and `refreshOpenWork` asks the questions beside the turn, one refresh per state at a time.
+ *
  * The PR half costs nothing until a pull request is already known to be open: `delegate finish`
  * records `{"pr":n,"sha":…}` in the space's decisions when it publishes, and only those numbers are
  * asked of `gh`, with the answer cached for a minute (`state/cache/open-prs.json`). A merged or
@@ -28,7 +34,7 @@
  * Radar basis: #20 stateful guardrails — a rule that lives in prose is not a control; the state has
  * to be read from the record and pushed in front of the agent on every turn.
  */
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -56,6 +62,14 @@ export interface Probe {
 	delegate: string;
 	run(cmd: string, args: string[]): string;
 	now?: () => number;
+}
+
+/** The same probe, asked without a blocking child: the background refresh runs on this one. */
+export interface AsyncProbe {
+	state: string;
+	delegate: string;
+	now?: () => number;
+	run(cmd: string, args: string[]): Promise<string>;
 }
 
 interface Worker {
@@ -126,13 +140,30 @@ export function workersWithReports(state: string): Worker[] {
 	return out;
 }
 
+/** `bin/delegate status`'s answer, read from its last printed line. */
+function parseStatus(out: string, fallbackReport: string): { word: string; report: string } {
+	try {
+		const lines = out.trim().split("\n");
+		const parsed = JSON.parse(lines[lines.length - 1]);
+		return { word: String(parsed.status ?? ""), report: String(parsed.report || fallbackReport) };
+	} catch {
+		return { word: "", report: fallbackReport };
+	}
+}
+
 /** The word `bin/delegate status` gives a worker, and the report it names. */
 export function statusWord(probe: Probe, slug: string, report: string): { word: string; report: string } {
 	try {
-		const out = probe.run(probe.delegate, ["status", slug, "--json"]).trim();
-		const lines = out.split("\n");
-		const parsed = JSON.parse(lines[lines.length - 1]);
-		return { word: String(parsed.status ?? ""), report: String(parsed.report || report) };
+		return parseStatus(probe.run(probe.delegate, ["status", slug, "--json"]), report);
+	} catch {
+		return { word: "", report };
+	}
+}
+
+/** The same word, asked without blocking the caller: the background refresh's path. */
+export async function statusWordAsync(probe: AsyncProbe, slug: string, report: string): Promise<{ word: string; report: string }> {
+	try {
+		return parseStatus(await probe.run(probe.delegate, ["status", slug, "--json"]), report);
 	} catch {
 		return { word: "", report };
 	}
@@ -241,21 +272,48 @@ export function cacheFile(state: string): string {
 	return join(state, "cache", "open-prs.json");
 }
 
-export function readCache(state: string): Record<string, PrFact> {
+export interface StatusFact {
+	checkedAt: number;
+	word: string;
+	report: string;
+}
+
+/** The worker words live beside the pull requests' answers: one cache each, same state dir. */
+export function statusCacheFile(state: string): string {
+	return join(state, "cache", "worker-status.json");
+}
+
+function readJsonFile(file: string): any {
 	try {
-		return JSON.parse(readText(cacheFile(state)));
+		return JSON.parse(readText(file));
 	} catch {
 		return {};
 	}
 }
 
-export function writeCache(state: string, cache: Record<string, PrFact>): void {
+function writeJsonFile(file: string, value: unknown): void {
 	try {
-		mkdirSync(dirname(cacheFile(state)), { recursive: true });
-		writeFileSync(cacheFile(state), `${JSON.stringify(cache)}\n`);
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(file, `${JSON.stringify(value)}\n`);
 	} catch {
-		// A cache that cannot be written is a repeated `gh` call, never a missing line.
+		// A cache that cannot be written is a repeated probe, never a missing line.
 	}
+}
+
+export function readCache(state: string): Record<string, PrFact> {
+	return readJsonFile(cacheFile(state));
+}
+
+export function writeCache(state: string, cache: Record<string, PrFact>): void {
+	writeJsonFile(cacheFile(state), cache);
+}
+
+export function readStatusCache(state: string): Record<string, StatusFact> {
+	return readJsonFile(statusCacheFile(state));
+}
+
+export function writeStatusCache(state: string, cache: Record<string, StatusFact>): void {
+	writeJsonFile(statusCacheFile(state), cache);
 }
 
 /**
@@ -263,29 +321,39 @@ export function writeCache(state: string, cache: Record<string, PrFact>): void {
  * it is settled. A cache written by the numeric key of an earlier version is not read — the number
  * alone never said which repo answered it, so it was never known in the first place.
  */
-export function prFact(probe: Probe, pr: number, repo: string, cache: Record<string, PrFact>): PrFact | undefined {
-	const now = probe.now?.() ?? Date.now();
-	const key = `${repo}#${pr}`;
-	const known = cache[key];
-	if (known) {
-		const terminal = known.state === "MERGED" || known.state === "CLOSED";
-		const ttl = terminal ? TERMINAL_MS : FRESH_MS;
-		if (now - known.checkedAt < ttl) return known;
-	}
-	let parsed: any;
-	try {
-		parsed = JSON.parse(
-			probe.run("gh", ["pr", "view", String(pr), "-R", repo, "--json", "number,state,mergeable,statusCheckRollup"]),
-		);
-	} catch {
-		return known;
-	}
-	const fact: PrFact = {
+/** Whether a cached pull-request answer is still inside its ttl: a minute open, a day settled. */
+export function prFresh(known: PrFact | undefined, now: number): boolean {
+	if (!known) return false;
+	const terminal = known.state === "MERGED" || known.state === "CLOSED";
+	const ttl = terminal ? TERMINAL_MS : FRESH_MS;
+	return now - known.checkedAt < ttl;
+}
+
+export function ghArgs(pr: number, repo: string): string[] {
+	return ["pr", "view", String(pr), "-R", repo, "--json", "number,state,mergeable,statusCheckRollup"];
+}
+
+function prFactFrom(now: number, parsed: any): PrFact {
+	return {
 		checkedAt: now,
 		state: String(parsed?.state ?? ""),
 		mergeable: String(parsed?.mergeable ?? ""),
 		rollup: rollupWord(parsed?.statusCheckRollup),
 	};
+}
+
+export function prFact(probe: Probe, pr: number, repo: string, cache: Record<string, PrFact>): PrFact | undefined {
+	const now = probe.now?.() ?? Date.now();
+	const key = `${repo}#${pr}`;
+	const known = cache[key];
+	if (prFresh(known, now)) return known;
+	let parsed: any;
+	try {
+		parsed = JSON.parse(probe.run("gh", ghArgs(pr, repo)));
+	} catch {
+		return known;
+	}
+	const fact = prFactFrom(now, parsed);
 	cache[key] = fact;
 	return fact;
 }
@@ -321,14 +389,24 @@ export function mergeableWord(mergeable: string): string {
 	return "unknown";
 }
 
+export function workerLine(slug: string, report: string): string {
+	return `worker ${slug}: reported, report at ${report} — next: bin/delegate finish ${slug}`;
+}
+
+export function prLine(pr: number, repo: string, fact: PrFact): string {
+	return `PR #${pr} (${repo}): ${fact.rollup}, ${mergeableWord(fact.mergeable)} — next: gh pr view ${pr} -R ${repo}`;
+}
+
+function isOpenPr(fact: PrFact): boolean {
+	return fact.state !== "MERGED" && fact.state !== "CLOSED";
+}
+
 /** The lines one turn gets: one per open item, and nothing when nothing is open. */
 export function openLines(probe: Probe): string[] {
 	const lines: string[] = [];
 	for (const worker of workersWithReports(probe.state)) {
 		const fact = statusWord(probe, worker.slug, worker.report);
-		if (fact.word === "reported") {
-			lines.push(`worker ${worker.slug}: reported, report at ${fact.report} — next: bin/delegate finish ${worker.slug}`);
-		}
+		if (fact.word === "reported") lines.push(workerLine(worker.slug, fact.report));
 	}
 	const candidates = prCandidates(probe.state);
 	const cache = readCache(probe.state);
@@ -337,14 +415,79 @@ export function openLines(probe: Probe): string[] {
 		const fact = prFact(probe, pr, repo, cache);
 		if (!fact) continue;
 		touched = true;
-		if (fact.state !== "MERGED" && fact.state !== "CLOSED") {
-			lines.push(
-				`PR #${pr} (${repo}): ${fact.rollup}, ${mergeableWord(fact.mergeable)} — next: gh pr view ${pr} -R ${repo}`,
-			);
-		}
+		if (isOpenPr(fact)) lines.push(prLine(pr, repo, fact));
 	}
 	if (touched) writeCache(probe.state, cache);
 	return lines;
+}
+
+/**
+ * The lines a turn gets from the caches alone: no child process, no waiting. A line can be one turn
+ * old, and `refreshOpenWork` catches it up while the turn is already on its way.
+ */
+export function cachedLines(state: string): string[] {
+	const lines: string[] = [];
+	const statuses = readStatusCache(state);
+	for (const worker of workersWithReports(state)) {
+		const fact = statuses[worker.slug];
+		if (fact && fact.word === "reported") lines.push(workerLine(worker.slug, fact.report || worker.report));
+	}
+	const cache = readCache(state);
+	for (const { pr, repo } of prCandidates(state)) {
+		const fact = cache[`${repo}#${pr}`];
+		if (fact && isOpenPr(fact)) lines.push(prLine(pr, repo, fact));
+	}
+	return lines;
+}
+
+/** A pull request's answer, asked of `gh` without blocking the caller. */
+export async function prFactAsync(probe: AsyncProbe, pr: number, repo: string, now: number): Promise<PrFact | undefined> {
+	let parsed: any;
+	try {
+		parsed = JSON.parse(await probe.run("gh", ghArgs(pr, repo)));
+	} catch {
+		return undefined;
+	}
+	return prFactFrom(now, parsed);
+}
+
+/** One refresh per state at a time: a turn never stacks a second probe on a probe still running. */
+const refreshing = new Set<string>();
+
+/**
+ * Catch both caches up off the turn's path. One refresh at a time per state, both caches written
+ * once at the end, and a failed call leaves the old answer in place rather than an empty line.
+ */
+export async function refreshOpenWork(probe: AsyncProbe): Promise<void> {
+	if (refreshing.has(probe.state)) return;
+	refreshing.add(probe.state);
+	try {
+		const now = probe.now?.() ?? Date.now();
+		const statuses = readStatusCache(probe.state);
+		const kept: Record<string, StatusFact> = {};
+		for (const worker of workersWithReports(probe.state)) {
+			const known = statuses[worker.slug];
+			if (known && now - known.checkedAt < FRESH_MS) {
+				kept[worker.slug] = known;
+				continue;
+			}
+			kept[worker.slug] = { checkedAt: now, ...(await statusWordAsync(probe, worker.slug, worker.report)) };
+		}
+		writeStatusCache(probe.state, kept);
+		const cache = readCache(probe.state);
+		let touched = false;
+		for (const { pr, repo } of prCandidates(probe.state)) {
+			const key = `${repo}#${pr}`;
+			if (prFresh(cache[key], now)) continue;
+			const fact = await prFactAsync(probe, pr, repo, now);
+			if (!fact) continue;
+			cache[key] = fact;
+			touched = true;
+		}
+		if (touched) writeCache(probe.state, cache);
+	} finally {
+		refreshing.delete(probe.state);
+	}
 }
 
 /** The checkout's own probe: `bin/delegate` for the word, `gh` for the pull request. */
@@ -366,9 +509,34 @@ export function defaultProbe(): Probe {
 	};
 }
 
+/** The checkout's own probe, with a child that never blocks the turn: the background refresh. */
+export function defaultAsyncProbe(): AsyncProbe {
+	const root = piRoot();
+	return {
+		state: join(root, "state"),
+		delegate: join(root, "bin", "delegate"),
+		run(cmd, args) {
+			return new Promise((resolveText, reject) => {
+				// Stryker disable next-line ObjectLiteral: `{}` differs only in the 5 s timeout,
+				// because execFile's own default encoding is utf8, and no test can afford a child
+				// that hangs for five seconds.
+				execFile(cmd, args, { encoding: "utf8", timeout: 5000 }, (error, stdout) => {
+					if (error) reject(error);
+					else resolveText(stdout);
+				});
+			});
+		},
+	};
+}
+
 export default function openWork(pi: ExtensionAPI) {
-	pi.on("before_agent_start", async (event) => {
-		const lines = openLines(defaultProbe());
+	pi.on("before_agent_start", (event) => {
+		// The caches answer the turn and nothing here waits for a child: pi emits the user's own
+		// message only after this handler returns, so a probe on this path is a delay between
+		// Enter and the bubble. The refresh runs beside the turn and the next turn reads it.
+		const probe = defaultAsyncProbe();
+		const lines = cachedLines(probe.state);
+		void refreshOpenWork(probe);
 		if (lines.length === 0) return;
 		return { systemPrompt: `${event.systemPrompt}\n\n${lines.join("\n")}` };
 	});
