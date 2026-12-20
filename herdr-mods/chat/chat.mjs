@@ -484,6 +484,49 @@ export function quoteReply(reply, text) {
 	return `> ${who}: ${snippet}\n\n${body}`;
 }
 
+/** The text an explicit copy action puts on the clipboard: the message body, never its label. */
+export function copyMessageText(message) {
+	if (typeof message === "string") return message;
+	return String(message?.text ?? "");
+}
+
+/** gpui-kit's text-selection builder has used more than one name; try each, never guess-crash. */
+export const SELECTABLE_METHODS = [
+	"text_selectable",
+	"selectable",
+	"selectable_text",
+	"text_selection",
+	"allow_selection",
+	"allow_text_selection",
+	"enable_selection",
+	"enable_text_selection",
+	"user_select",
+];
+
+/**
+ * Make a bubble's text selectable and copyable with drag + Ctrl+C. The first builder method the
+ * kit offers wins; an element that has none comes back unchanged so the view still renders.
+ */
+export function selectableElement(el) {
+	if (!el) return el;
+	for (const name of SELECTABLE_METHODS) {
+		const fn = el[name];
+		if (typeof fn !== "function") continue;
+		try {
+			const applied = fn.call(el, true);
+			if (applied) return applied;
+		} catch {
+			try {
+				const applied = fn.call(el);
+				if (applied) return applied;
+			} catch {
+				// Try the next name.
+			}
+		}
+	}
+	return el;
+}
+
 /**
  * Whether the chat should show a "aan het typen…" bubble: a user message is the last thing
  * visible, a fresh send has not yet landed in the session file, or the agent status says it
