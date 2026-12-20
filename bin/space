@@ -387,6 +387,21 @@ cmd_new() {
 		fs.writeFileSync(process.argv[1], JSON.stringify(rec, null, 2) + "\n");
 	' "$(space_record "$name")"
 
+	# The Chat mod tab sits beside the Boss tab so the space's left column always has its chat:
+	# opened in the same space, with the Boss terminal as its props, and never focused — opening a
+	# space must not take the keyboard from whoever is reading. A failure here leaves the space and
+	# its Boss in place; the guard adds the Chat tab on its next pass.
+	if [ -n "$terminal" ]; then
+		local chat_props chat_out
+		chat_props=$(node -e 'process.stdout.write(JSON.stringify({terminal:process.argv[1]}))' "$terminal")
+		if chat_out=$("$app" do tab.new --name Chat --space "$space" --mod chat --props "$chat_props" --focus false 2>&1); then
+			space_set_field "$name" chat_terminal "$terminal" || true
+		else
+			printf '%s: warning: %s was created, but its Chat tab could not be opened: %s\n' \
+				"$prog" "$name" "$chat_out" >&2
+		fi
+	fi
+
 	if ! space_rules_write "$name" "$project"; then
 		printf '%s: warning: %s was created, but its rules file %s could not be written (%s is missing)\n' \
 			"$prog" "$name" "$(space_rules_file "$name")" "$SPACE_RULES_TEMPLATE" >&2
