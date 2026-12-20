@@ -12,14 +12,17 @@
  * Radar basis: #29 Harness quality evaluation — a long Boss/worker session is read as a chat
  * instead of a transcript, and the footer keeps the sandbox claim visible.
  */
+import * as gpuiKit from "gpui-kit";
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
+import * as herdrApi from "herdr";
 import { checking, exec, hc, home, nextCommand, props, readTextFile, spaces, agents, terminals, theme, watchFolder } from "herdr";
 import {
 	buildChatItems,
 	bubbleInset,
 	collectCandidates,
 	containmentLabel,
+	copyMessageText,
 	deliveryMarker,
 	dirname,
 	extractSessionMessages,
@@ -33,6 +36,7 @@ import {
 	reconcileOutbox,
 	replySnippet,
 	scrollPlan,
+	selectableElement,
 	settingsDefaults,
 	spaceForFolder,
 	typingIndicator,
@@ -40,6 +44,54 @@ import {
 } from "./chat.mjs";
 
 const REFRESH_MS = 1500;
+
+/** Put text on the system clipboard: the app's clipboard API if it has one, otherwise the X11
+ * clipboard command. Returns whether one route accepted it. */
+async function writeClipboard(text, cx) {
+	const value = String(text ?? "");
+	if (!value) return false;
+	const candidates = [
+		[gpuiKit, "writeClipboard"],
+		[gpuiKit, "copyToClipboard"],
+		[gpuiKit, "setClipboard"],
+		[gpuiKit, "clipboardWrite"],
+		[gpuiKit, "clipboard"],
+		[herdrApi, "writeClipboard"],
+		[herdrApi, "writeClipboardText"],
+		[herdrApi, "copyToClipboard"],
+		[herdrApi, "setClipboard"],
+		[herdrApi, "clipboardWrite"],
+		[cx, "write_clipboard"],
+		[cx, "copy_to_clipboard"],
+		[cx, "set_clipboard"],
+	];
+	for (const [owner, name] of candidates) {
+		const fn = owner?.[name];
+		if (typeof fn !== "function") continue;
+		try {
+			const result = fn.call(owner, value, cx);
+			if (result && typeof result.then === "function") await result;
+			return true;
+		} catch {
+			// Try the next route.
+		}
+	}
+	for (const [cmd, args, viaShell] of [
+		["wl-copy", [value], false],
+		["xclip", ["-selection", "clipboard", "-i"], true],
+		["xsel", ["--clipboard", "--input"], true],
+	]) {
+		try {
+			const result = viaShell
+				? await exec("sh", ["-c", `printf '%s' "$1" | ${cmd} ${args.join(" ")}`, "sh", value], { timeout: 5000 })
+				: await exec(cmd, args, { timeout: 5000 });
+			if (result && (result.code === undefined || result.code === 0)) return true;
+		} catch {
+			// Try the next command.
+		}
+	}
+	return false;
+}
 
 async function readJson(file) {
 	try {
@@ -470,6 +522,35 @@ export default class Chat extends View {
 		return footerLine({ model, thinking, containment: this.containment() });
 	}
 
+	async copyText(text, cx) {
+		const ok = await writeClipboard(text, cx);
+		this.notice = ok ? "gekopieerd" : "";
+		this.error = ok ? "" : "kopiëren naar klembord mislukt";
+		cx.notify();
+		if (ok) {
+			cx.timer.after(1500, (cx) => {
+				if (this.notice === "gekopieerd") {
+					this.notice = "";
+					cx.notify();
+				}
+			});
+		}
+	}
+
+	bubbleButton(id, label, on, t) {
+		return div()
+			.id(id)
+			.px(5)
+			.py(1)
+			.rounded(5)
+			.text_size(10)
+			.text_color(t.muted)
+			.cursor_pointer()
+			.hover((s) => s.bg(t.hover).text_color(t.foreground))
+			.on_click(on)
+			.child(label);
+	}
+
 	itemView(item, t, cx, at) {
 		if (item.type === "date") {
 			return h_flex()
@@ -507,9 +588,11 @@ export default class Chat extends View {
 					.child(div().flex_1());
 		const inset = bubbleInset(item.side);
 		const bubbles = item.messages.map((message, i) => {
-			const bubble = div()
+			// Text is selected and copied with a drag; replying is its own action below, so a
+			// drag never turns into a quote by accident.
+			let bubble = div()
 				.id(`chat-bubble-${at}-${i}`)
-				.flex_1()
+				.w_full()
 				.min_w(0)
 				.px(12)
 				.py(8)
@@ -519,14 +602,40 @@ export default class Chat extends View {
 				.border_color(bubbleBorder)
 				.text_size(12.5)
 				.text_color(t.foreground)
-				.hover((s) => s.bg(t.hover))
-				.cursor_pointer()
-				.on_click((_e, cx) => {
-					this.reply = { label: item.label, text: message.text };
-					cx.notify();
-				})
 				.child(message.text);
-			return h_flex().w_full().pl(inset.left).pr(inset.right).child(bubble);
+			bubble = selectableElement(bubble);
+			const actions = h_flex()
+				.id(`chat-actions-${at}-${i}`)
+				.w_full()
+				.gap(4)
+				.items_center()
+				.when(own, (el) => el.child(div().flex_1()))
+				.child(
+					this.bubbleButton(
+						`chat-copy-${at}-${i}`,
+						"Kopieer",
+						(_e, cx) => this.copyText(copyMessageText(message), cx),
+						t,
+					),
+				)
+				.child(
+					this.bubbleButton(
+						`chat-reply-${at}-${i}`,
+						"Antwoord",
+						(_e, cx) => {
+							this.reply = { label: item.label, text: message.text };
+							cx.notify();
+						},
+						t,
+					),
+				);
+			return v_flex()
+				.id(`chat-message-${at}-${i}`)
+				.w_full()
+				.gap(2)
+				.pl(inset.left).pr(inset.right)
+				.child(bubble)
+				.child(actions);
 		});
 		return v_flex().id(`chat-group-${at}`).w_full().gap(3).py(4).child(labelRow).children(bubbles);
 	}
