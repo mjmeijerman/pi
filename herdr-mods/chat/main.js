@@ -20,15 +20,23 @@ import {
 	bubbleInset,
 	collectCandidates,
 	containmentLabel,
+	deliveryMarker,
 	dirname,
 	extractSessionMessages,
 	footerLine,
 	matchSessionFile,
 	newestSessionName,
 	parseProps,
+	markOutboxSent,
 	parseSessionMeta,
+	quoteReply,
+	reconcileOutbox,
+	replySnippet,
+	scrollPlan,
 	settingsDefaults,
 	spaceForFolder,
+	typingIndicator,
+	withOutbox,
 } from "./chat.mjs";
 
 const REFRESH_MS = 1500;
@@ -69,6 +77,10 @@ export default class Chat extends View {
 		this.terminal = start.terminal;
 		this.session = start.session;
 		this.items = [];
+		this.messages = [];
+		this.outbox = [];
+		this.reply = null;
+		this.sentAt = 0;
 		this.candidates = [];
 		this.meta = { cwd: "", model: "", thinking: "" };
 		this.settings = { model: "", thinking: "" };
@@ -242,16 +254,58 @@ export default class Chat extends View {
 		});
 	}
 
+	scrollAtBottom() {
+		const handle = this.scroll;
+		if (!handle) return true;
+		for (const name of ["at_bottom", "is_at_bottom", "at_end", "is_at_end"]) {
+			if (typeof handle[name] === "function") {
+				try {
+					const value = handle[name]();
+					if (typeof value === "boolean") return value;
+				} catch {
+					// fall through to the next probe
+				}
+			}
+		}
+		let offset = handle.offset;
+		if (typeof offset === "function") {
+			try {
+				offset = offset.call(handle);
+			} catch {
+				offset = null;
+			}
+		}
+		if (offset && typeof offset === "object") {
+			const y = offset.y ?? offset.top ?? offset.offset_y ?? offset.scroll_top;
+			const max = offset.max_y ?? offset.maxY ?? offset.max ?? offset.scroll_max ?? offset.content_height;
+			if (Number.isFinite(y) && Number.isFinite(max)) return max - y <= 40;
+		}
+		return this.followTail !== false;
+	}
+
 	applySession(text) {
 		this.error = "";
 		this.meta = parseSessionMeta(text);
 		const messages = extractSessionMessages(text);
+		this.messages = messages;
+		this.typing = typingIndicator(messages, { sentAt: this.sentAt, working: this.agentWorking() });
 		const previous = this.items.length;
-		this.items = buildChatItems(messages, this.ctx);
-		if (this.items.length !== previous) {
-			const last = Math.max(0, this.items.length - 1);
+		const wasAtBottom = this.scrollAtBottom();
+		this.outbox = reconcileOutbox(this.outbox, messages);
+		this.items = withOutbox(buildChatItems(messages, this.ctx), this.outbox);
+		const next = this.items.length;
+		const follow = scrollPlan({
+			previous,
+			next,
+			atBottom: wasAtBottom,
+			first: previous === 0,
+			force: Boolean(this.sentAt) && this.typing,
+		});
+		if (follow) {
+			const last = Math.max(0, this.typing ? next : next - 1);
 			this.scroll?.scroll_to_item(last);
 		}
+		this.followTail = wasAtBottom;
 		this.startWatch();
 	}
 
@@ -310,6 +364,12 @@ export default class Chat extends View {
 			this.watched = "";
 			this.lastText = null;
 			this.items = [];
+			this.messages = [];
+			this.outbox = [];
+			this.reply = null;
+			this.sentAt = 0;
+			this.typing = false;
+			this.followTail = true;
 			if (!this.session) {
 				this.error = `geen sessie gevonden voor ${row.terminal}`;
 				cx.notify();
@@ -321,7 +381,7 @@ export default class Chat extends View {
 	}
 
 	async send(cx) {
-		const text = typeof this.composer.value === "function" ? this.composer.value() : "";
+		let text = typeof this.composer.value === "function" ? this.composer.value() : "";
 		if (!text || !text.trim()) return;
 		const terminal = this.terminal || this.terminalForSession();
 		this.error = "";
@@ -331,15 +391,27 @@ export default class Chat extends View {
 			cx.notify();
 			return;
 		}
+		const reply = this.reply;
+		text = quoteReply(reply, text);
+		const id = `sent-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+		const entry = { id, text, status: "sending", timestamp: new Date().toISOString() };
+		this.outbox = [...this.outbox, entry];
+		this.items = withOutbox(this.items.filter((item) => item.type !== "group" || item.status !== "sending"), this.outbox);
+		this.reply = null;
+		if (typeof this.composer.set_value === "function") this.composer.set_value("");
+		this.sentAt = Date.now();
+		this.typing = true;
+		cx.notify();
 		try {
 			const said = await hc(["send", terminal, text.replace(/\r\n/g, "\n")]);
 			if (said && typeof said === "object" && said.code !== undefined && said.code !== 0) {
 				throw new Error(String(said.stderr || said.stdout || `hc send exited ${said.code}`).trim().split("\n")[0]);
 			}
 			if (said && typeof said === "object" && said.ok === false) throw new Error("hc send was refused");
-			if (typeof this.composer.set_value === "function") this.composer.set_value("");
+			this.outbox = markOutboxSent(this.outbox, id);
 			this.terminal = terminal;
 		} catch (e) {
+			this.outbox = this.outbox.filter((item) => item.id !== id);
 			this.error = `verzenden mislukt: ${e?.message ?? e}`;
 		}
 		cx.notify();
@@ -356,6 +428,24 @@ export default class Chat extends View {
 			}
 		}
 		return "";
+	}
+
+	agentWorking() {
+		const id = this.terminal;
+		if (!id) return false;
+		const works = (item) => {
+			const raw = item?.status ?? item?.state ?? item?.activity ?? item?.phase ?? "";
+			return /^(working|busy|running|thinking|generating)$/i.test(String(raw).trim());
+		};
+		for (const item of [...(Array.isArray(this.ctx.agents) ? this.ctx.agents : []), ...(Array.isArray(this.ctx.terminals) ? this.ctx.terminals : [])]) {
+			const tid = String(item?.terminal ?? item?.address ?? item?.id ?? "").trim();
+			if (tid === id && works(item)) return true;
+		}
+		return false;
+	}
+
+	typingVisible() {
+		return typingIndicator(this.messages, { sentAt: this.sentAt, working: this.agentWorking() });
 	}
 
 	containment() {
@@ -390,21 +480,29 @@ export default class Chat extends View {
 				.child(div().px(9).py(2).rounded(7).bg(t.raised).text_size(10).text_color(t.dim).child(item.label));
 		}
 		const own = item.side === "right";
-		const bubbleColor = own ? "#1e3a5f" : t.raised;
-		const bubbleBorder = own ? "#2d527c" : t.border;
+		const worker = item.kind === "worker" ? item.color : null;
+		const bubbleColor = own ? "#1e3a5f" : worker ? worker.bg : t.raised;
+		const bubbleBorder = own ? "#2d527c" : worker ? worker.border : t.border;
+		const labelColor = worker ? worker.label : t.muted;
 		const labelRow = own
 			? h_flex()
 					.w_full()
 					.gap(6)
 					.items_center()
 					.child(div().flex_1())
+					.when(Boolean(item.status), (el) =>
+						el
+							.child(div().text_size(10).text_color(item.status === "read" ? t.done : t.muted).child(deliveryMarker(item.status)))
+							.child(div().text_size(10).text_color(t.dim).child(item.status === "sending" ? "aan het verzenden" : item.status === "queued" ? "afgeleverd" : "gelezen")),
+					)
 					.child(div().text_size(10.5).text_color(t.muted).child(item.label))
 					.when(Boolean(item.time), (el) => el.child(div().text_size(10).text_color(t.dim).child(item.time)))
 			: h_flex()
 					.w_full()
 					.gap(6)
 					.items_center()
-					.child(div().text_size(10.5).text_color(t.muted).child(item.label))
+					.when(Boolean(worker), (el) => el.child(div().w(7).h(7).flex_none().rounded(4).bg(worker.dot)))
+					.child(div().text_size(10.5).text_color(labelColor).child(item.label))
 					.when(Boolean(item.time), (el) => el.child(div().text_size(10).text_color(t.dim).child(item.time)))
 					.child(div().flex_1());
 		const inset = bubbleInset(item.side);
@@ -421,6 +519,12 @@ export default class Chat extends View {
 				.border_color(bubbleBorder)
 				.text_size(12.5)
 				.text_color(t.foreground)
+				.hover((s) => s.bg(t.hover))
+				.cursor_pointer()
+				.on_click((_e, cx) => {
+					this.reply = { label: item.label, text: message.text };
+					cx.notify();
+				})
 				.child(message.text);
 			return h_flex().w_full().pl(inset.left).pr(inset.right).child(bubble);
 		});
@@ -463,7 +567,7 @@ export default class Chat extends View {
 			.id("chat-root")
 			.size_full()
 			.min_h(0)
-			.bg(t.surface)
+			.bg("#000000")
 			.text_size(12.5)
 			.text_color(t.foreground)
 			.track_focus(this.handle)
@@ -496,7 +600,30 @@ export default class Chat extends View {
 						.when(!this.loading && this.items.length === 0, (e) =>
 							e.child(div().p(10).text_color(t.muted).child("nog geen berichten")),
 						)
-						.children(this.items.map((item, at) => this.itemView(item, t, cx, at))),
+						.children(this.items.map((item, at) => this.itemView(item, t, cx, at)))
+						.when(this.typingVisible(), (e) =>
+							e.child(
+								h_flex()
+									.id("chat-typing")
+									.w_full()
+									.pl(8)
+									.pr(40)
+									.py(4)
+									.child(
+										h_flex()
+											.gap(6)
+											.items_center()
+											.px(12)
+											.py(8)
+											.rounded(11)
+											.bg(t.raised)
+											.border_1()
+											.border_color(t.border)
+											.child(div().w(7).h(7).flex_none().rounded(4).bg(t.muted))
+											.child(div().text_size(11.5).text_color(t.muted).child("aan het typen…")),
+									),
+							),
+						),
 				),
 			)
 			.when(Boolean(this.error), (el) => el.child(div().px(12).py(4).text_size(11).text_color(t.blocked).child(this.error)))
@@ -509,7 +636,35 @@ export default class Chat extends View {
 					.py(8)
 					.border_t_1()
 					.border_color(t.border)
-					.bg(t.surface)
+					.bg("#101010")
+					.when(Boolean(this.reply), (el) =>
+						el.child(
+							h_flex()
+								.id("chat-reply-bar")
+								.w_full()
+								.gap(8)
+								.items_center()
+								.px(10)
+								.py(5)
+								.rounded(8)
+								.bg(t.raised)
+								.child(div().text_size(10.5).text_color(t.muted).child(`Antwoord aan ${this.reply?.label ?? ""}: "${replySnippet(this.reply?.text ?? "")}"`))
+								.child(div().flex_1())
+								.child(
+									div()
+										.id("chat-reply-cancel")
+										.text_size(10.5)
+										.text_color(t.muted)
+										.cursor_pointer()
+										.hover((s) => s.text_color(t.foreground))
+										.on_click((_e, cx) => {
+											this.reply = null;
+											cx.notify();
+										})
+										.child("Annuleren"),
+								),
+						),
+					)
 					.child(
 						Input.new(this.composer)
 							.id("chat-composer")
@@ -519,7 +674,7 @@ export default class Chat extends View {
 							.rounded(17)
 							.border_1()
 							.border_color(t.input)
-							.bg(t.background)
+							.bg("#1c1c1c")
 							.text_size(12.5)
 							.text_color(t.foreground),
 					)
