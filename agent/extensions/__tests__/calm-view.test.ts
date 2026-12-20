@@ -400,15 +400,35 @@ describe("calm look on pi chrome and the rustig theme", () => {
 		assert.ok(roundedBorder(30, "╭", "╮", 3, "↑").includes("↑ 3 more"));
 	});
 
-	test("the rustig theme parses as JSON and is a dark neutral theme", () => {
+	test("the rustig theme parses as JSON and keeps readable roles on the herdr background", () => {
 		// agent/themes/rustig.json, read relative to this test file.
 		const raw = readFileSync(new URL("../../themes/rustig.json", import.meta.url), "utf8");
 		const theme = JSON.parse(raw);
 		assert.equal(theme.name, "rustig");
 		assert.equal(theme.appearance, "dark");
-		assert.equal(theme.colors.text, "#d7dee8");
-		assert.equal(theme.colors.userMessageBg, "#1b2230");
-		assert.equal(theme.export.pageBg, "#0f1319");
+
+		const luminance = (hex: string) => {
+			const channels = [1, 3, 5]
+				.map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+				.map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+			return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+		};
+		const ratio = (fg: string, bg: string) => {
+			const a = luminance(fg);
+			const b = luminance(bg);
+			return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+		};
+		const BG = "#221a30";
+		const readable = ["text", "userMessageText", "customMessageText", "toolTitle", "muted", "dim", "mdHeading", "mdLink", "mdCode", "syntaxVariable", "toolOutput"];
+		for (const role of readable) {
+			const hex = theme.colors[role];
+			assert.match(hex, /^#[0-9a-f]{6}$/i, `${role} is a hex color`);
+			assert.ok(ratio(hex, BG) >= 4.5, `${role} ${hex} contrasts >= 4.5:1 against ${BG}`);
+		}
+		assert.ok(ratio(theme.colors.text, BG) >= 10, `text ${theme.colors.text} contrasts >= 10:1 against ${BG}`);
+		assert.ok(ratio(theme.colors.muted, BG) >= 6, `muted ${theme.colors.muted} contrasts >= 6:1 against ${BG}`);
+		assert.notEqual(theme.colors.userMessageBg, BG, "user bubble is distinct from the terminal background");
+		assert.ok(ratio(theme.colors.userMessageText, theme.colors.userMessageBg) >= 10, "user message text is readable on its bubble");
 	});
 });
 
