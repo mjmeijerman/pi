@@ -24,7 +24,7 @@ import { calculateCost } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { homedir } from "node:os";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import { fmtCost, fmtCostPart, fmtTokens } from "./lib/usage-format.ts";
 
 /** Replace $HOME with ~ in a path (mirrors pi's footer formatting). */
@@ -38,6 +38,20 @@ function fmtCwd(cwd: string): string {
 		rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 	if (!isInsideHome) return cwd;
 	return rel === "" ? "~" : `~${sep}${rel}`;
+}
+
+const CALM_STATES_KEY = Symbol.for("pi.calm-view.states");
+
+/**
+ * Calm view state, shared through the global map keyed by session id
+ * (calm-view.ts writes it; default on once the map exists). No map means the
+ * calm-view extension is not loaded, so the full footer stays.
+ */
+function isCalmSession(sessionId: string | undefined): boolean {
+	const map = (globalThis as any)[CALM_STATES_KEY] as Map<string, boolean> | undefined;
+	if (!map) return false;
+	const stored = map.get(sessionId as string);
+	return stored === undefined ? true : stored;
 }
 
 /** Left-justify `left` and right-align `right` within `width` (min 2-space gap). */
@@ -178,6 +192,15 @@ export default function (pi: ExtensionAPI) {
 					const context = activeCtx;
 					if (!context) return [""];
 
+					const sessionId = context.sessionManager.getSessionId?.();
+					if (isCalmSession(sessionId)) {
+						const modelId = context.model?.id ?? "no-model";
+						const level = context.thinkingLevel ?? "off";
+						const left = theme.fg("muted", `${modelId} · ${level}`);
+						const right = theme.fg("muted", basename(context.sessionManager.getCwd()));
+						return [padBetween(left, right, width)];
+					}
+
 					// ---- Aggregate usage & message counts over the current branch ----
 					const totals = createTotals();
 					for (const e of context.sessionManager.getBranch()) {
@@ -292,6 +315,9 @@ export default function (pi: ExtensionAPI) {
 		if (ctx.mode !== "tui") return;
 		setTimeout(() => enableFooter(ctx), 0);
 	});
+
+	// Re-render when /calm toggles, without needing a reload.
+	(pi.events as any)?.on?.("calm-view:changed", () => rerender());
 
 	// Keep the footer fresh as usage, model, or context change.
 	pi.on("message_end", () => rerender());

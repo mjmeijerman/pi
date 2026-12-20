@@ -41,6 +41,10 @@ interface RenderOptions {
 	contextUsage?: any;
 	cwd?: string;
 	width?: number;
+	sessionId?: string | null;
+	thinkingLevel?: string | null;
+	calm?: boolean;
+	omitGetSessionId?: boolean;
 }
 
 /** Install the footer through the extension and render it once. */
@@ -55,19 +59,29 @@ async function renderFooter(options: RenderOptions): Promise<string[]> {
 		contextUsage = { contextWindow: 1_000_000, percent: 12.5, tokens: 125_000 },
 		cwd = join(homedir(), "project"),
 		width = 200,
+		sessionId = "session-test",
+		thinkingLevel = "off",
+		calm = false,
+		omitGetSessionId = false,
 	} = options;
+
+	const STATES_KEY = Symbol.for("pi.calm-view.states");
+	const globalRecord = globalThis as unknown as Record<symbol, Map<string, boolean> | undefined>;
+	const previous = globalRecord[STATES_KEY];
+	if (calm) globalRecord[STATES_KEY] = new Map();
 
 	const fake = createFakePi();
 	usageFooter(fake.pi);
 
 	const { ctx, setFooterCalls } = createFakeCtx({
 		mode: "tui",
-		model,
-		thinkingLevel: "off",
+		model: model ?? undefined,
+		thinkingLevel: thinkingLevel ?? undefined,
 		sessionManager: {
 			getBranch: () => branch,
 			getCwd: () => cwd,
 			getSessionName: () => sessionName,
+			...(omitGetSessionId ? {} : { getSessionId: () => (sessionId === null ? undefined : sessionId) }),
 		},
 		getContextUsage: () => contextUsage,
 	});
@@ -83,7 +97,12 @@ async function renderFooter(options: RenderOptions): Promise<string[]> {
 		getGitBranch: () => branchName,
 		getExtensionStatuses: () => new Map(statuses),
 	});
-	return footer.render(width);
+	const lines = footer.render(width);
+	if (calm) {
+		if (previous === undefined) delete globalRecord[STATES_KEY];
+		else globalRecord[STATES_KEY] = previous;
+	}
+	return lines;
 }
 
 describe("fmtTokens", () => {
@@ -280,6 +299,95 @@ describe("cost math", () => {
 			model: { id: "deepseek-v4-flash", reasoning: false, contextWindow: 0, cost: { input: 0.44, output: 1.32, cacheRead: 0.014, cacheWrite: 0.44 } },
 		});
 		assert.match(line2, /cost \$0\.220/, "off-peak input rate is $0.22/M");
+	});
+});
+
+describe("calm view footer", () => {
+	const branch = [
+		{ type: "message", message: { role: "user", content: "hi" } },
+		{ type: "message", message: { role: "assistant", usage: usage(1_000_000, 500_000, 0, 0), timestamp: 0 } },
+	];
+
+	test("calm on renders one muted line: model · thinking on the left", async () => {
+		const lines = await renderFooter({
+			branch,
+			calm: true,
+			thinkingLevel: "high",
+			theme: MARKED_THEME,
+			cwd: join(homedir(), "project"),
+		});
+		assert.equal(lines.length, 1);
+		assert.match(lines[0], /<muted>test-model · high<\/>/);
+		assert.match(lines[0], /<muted>project<\/>/);
+		assert.ok(!/input|output|cost|messages|tool calls/.test(lines[0]));
+	});
+
+	test("calm off returns the full footer", async () => {
+		const lines = await renderFooter({ branch, calm: true, thinkingLevel: "high" });
+		// calm=true installs the map with no per-session entry (default on); turn it off for this session.
+		assert.equal(lines.length, 1);
+
+		const STATES_KEY = Symbol.for("pi.calm-view.states");
+		const globalRecord = globalThis as unknown as Record<symbol, Map<string, boolean> | undefined>;
+		globalRecord[STATES_KEY] = new Map([["session-off", false]]);
+		try {
+			const full = await renderFooter({ branch, calm: false, sessionId: "session-off", thinkingLevel: "high" });
+			assert.ok(full.length >= 2, "full footer has at least two lines");
+			assert.match(full[0], /test-model/);
+			assert.match(full[1], /input 1\.0M/);
+		} finally {
+			delete globalRecord[STATES_KEY];
+		}
+	});
+
+	test("calm footer shows no-model / off defaults and tolerates a missing session id", async () => {
+		const noModel = await renderFooter({ branch: [], calm: true, model: null, thinkingLevel: null });
+		assert.match(noModel[0], /no-model · off/);
+
+		const noId = await renderFooter({ branch: [], calm: true, sessionId: null, thinkingLevel: "high" });
+		assert.match(noId[0], /test-model · high/);
+
+		const noGetter = await renderFooter({ branch: [], calm: true, omitGetSessionId: true, thinkingLevel: "high" });
+		assert.match(noGetter[0], /test-model · high/);
+	});
+
+	test("a calm-view:changed bus event re-renders the footer", async () => {
+		const fake = createFakePi();
+		usageFooter(fake.pi);
+		let renders = 0;
+		const { ctx, setFooterCalls } = createFakeCtx({
+			mode: "tui",
+			model: { id: "m", reasoning: false, contextWindow: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+			thinkingLevel: "high",
+			sessionManager: { getBranch: () => [], getCwd: () => "/tmp/x", getSessionName: () => null, getSessionId: () => "s1" },
+			getContextUsage: () => null,
+		});
+		await fake.emit("session_start", {}, ctx);
+		await tick();
+		const factory = setFooterCalls.at(-1);
+		factory({ requestRender: () => renders++ }, PLAIN_THEME, {
+			onBranchChange: () => () => {},
+			getGitBranch: () => null,
+			getExtensionStatuses: () => new Map(),
+		});
+		fake.emitBus("calm-view:changed");
+		assert.equal(renders, 1, "the bus event requests a render");
+	});
+
+	test("usage-footer registers without an events bus or without events.on", () => {
+		const noBus = createFakePi();
+		delete (noBus.pi as any).events;
+		assert.doesNotThrow(() => usageFooter(noBus.pi));
+
+		const noOn = createFakePi();
+		delete (noOn.pi as any).events.on;
+		assert.doesNotThrow(() => usageFooter(noOn.pi));
+	});
+
+	test("without the calm map the old full footer is used", async () => {
+		const lines = await renderFooter({ branch, calm: false });
+		assert.ok(lines.length >= 2);
+		assert.match(lines[1], /cost/);
 	});
 });
 
