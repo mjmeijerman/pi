@@ -14,13 +14,8 @@
 export const CALM_PLACEHOLDER = "Schrijf een bericht…";
 
 // Loaded dynamically so the extension-test stubs (which register a resolve hook
-// first) win over the bare specifier, and a pi without CustomEditor still loads.
-let piCodingAgent: any = {};
-try {
-	piCodingAgent = await import("@earendil-works/pi-coding-agent");
-} catch {
-	piCodingAgent = {};
-}
+// first) win over the bare specifier.
+const piCodingAgent: any = await import("@earendil-works/pi-coding-agent");
 
 const ANSI = /\u001b\[[0-9;]*m/g;
 
@@ -28,16 +23,28 @@ function visibleWidth(text: string): number {
 	return [...text.replace(ANSI, "")].length;
 }
 
-function truncateToWidth(text: string, width: number, ellipsis = ""): string {
+function truncateToWidth(text: string, width: number, ellipsis: string): string {
 	const plain = text.replace(ANSI, "");
 	if ([...plain].length <= width) return text;
 	const keep = Math.max(0, width - [...ellipsis].length);
 	return [...plain].slice(0, keep).join("") + ellipsis;
 }
 
-/** pi's CustomEditor, read as a namespace so the test stub without it still loads. */
-export function customEditorBase(): any {
-	return (piCodingAgent as any).CustomEditor;
+/** Minimal editor used when the running pi exports no CustomEditor (e.g. the test stubs). */
+class FallbackEditor {
+	text = "";
+	constructor(_tui: any, _theme: any, _keybindings: any, _options: any) {}
+	getText(): string {
+		return this.text;
+	}
+	render(_width: number): string[] {
+		return ["", this.text];
+	}
+}
+
+/** pi's CustomEditor, read as a namespace so a stub without it still loads. */
+export function customEditorBase(ns: any = piCodingAgent): any {
+	return (ns as any).CustomEditor ?? FallbackEditor;
 }
 
 /** One rounded horizontal border spanning `width` columns. */
@@ -60,7 +67,7 @@ export function roundedBorder(
 
 function padToWidth(text: string, width: number): string {
 	const gap = width - visibleWidth(text);
-	return gap > 0 ? text + " ".repeat(gap) : text;
+	return text + " ".repeat(Math.max(0, gap));
 }
 
 interface CalmEditorOptions {
@@ -86,7 +93,8 @@ export function createCalmEditorFactory(options: CalmEditorOptions) {
 
 		class CalmEditor extends Base {
 			outerWidth = 0;
-			lastBottom: string | undefined;
+			// 0 is not a rendered line (lines are strings): indexOf(0, 1) is -1 until renderBottomBorder runs
+			lastBottom: any = 0;
 
 			constructor() {
 				super(tui, theme, keybindings, { paddingX: 1 });
@@ -110,12 +118,12 @@ export function createCalmEditorFactory(options: CalmEditorOptions) {
 
 			render(width: number): string[] {
 				this.outerWidth = width;
-				this.lastBottom = undefined;
+				this.lastBottom = 0;
 				if (width < 4) return super.render(width);
 
 				const innerWidth = width - 2;
 				const raw: string[] = super.render(innerWidth);
-				const bottomIndex = this.lastBottom === undefined ? -1 : raw.indexOf(this.lastBottom, 1);
+				const bottomIndex = raw.indexOf(this.lastBottom, 1);
 				const contentEnd = bottomIndex === -1 ? raw.length : bottomIndex;
 				const border = borderOf(this);
 				const empty = (this.getText?.() ?? "") === "";

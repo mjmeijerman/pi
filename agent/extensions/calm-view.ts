@@ -114,7 +114,7 @@ export function calmUiState(on: boolean, folder = ""): CalmUiState {
 }
 
 function folderName(cwd: unknown): string {
-	return typeof cwd === "string" && cwd.length > 0 ? basename(cwd) : "";
+	return typeof cwd === "string" ? basename(cwd) : "";
 }
 
 /** Apply the calm look to pi's own chrome: working/thinking, header and the editor box. */
@@ -139,7 +139,8 @@ function applyCalmUi(ctx: any, on: boolean): void {
 	if (typeof ui?.setEditorComponent === "function") {
 		if (state.editor === undefined) ui.setEditorComponent(undefined);
 		else {
-			const muted = (text: string) => (typeof ui?.theme?.fg === "function" ? ui.theme.fg("muted", text) : text);
+			const theme = ui.theme;
+			const muted = (text: string) => (typeof theme?.fg === "function" ? theme.fg("muted", text) : text);
 			ui.setEditorComponent(
 				createCalmEditorFactory({ Base: customEditorBase(), placeholder: CALM_PLACEHOLDER, muted }),
 			);
