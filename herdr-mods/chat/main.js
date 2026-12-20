@@ -23,6 +23,8 @@ import {
 	dirname,
 	extractSessionMessages,
 	footerLine,
+	matchSessionFile,
+	newestSessionName,
 	parseProps,
 	parseSessionMeta,
 	settingsDefaults,
@@ -168,6 +170,7 @@ export default class Chat extends View {
 				const hit = Object.entries(this.ctx.resumes).find(([, entry]) => entry?.session_path === this.session);
 				if (hit) this.terminal = hit[0];
 			}
+			if (this.session) this.session = await this.resolveSession(this.session);
 			if (this.session) await this.loadSession(cx, true);
 			else if (!this.session && this.terminal) {
 				const resume = this.ctx.resumes[this.terminal];
@@ -196,10 +199,24 @@ export default class Chat extends View {
 		const slug = String(cwd ?? "").trim().replace(/^\/+/, "").replace(/\/+$/, "").replace(/[\\/]/g, "-");
 		if (!slug) return "";
 		const dir = `${home()}/.pi/agent/sessions/--${slug}--`;
-		for (const name of await listDir(dir)) {
-			if (name.endsWith(".jsonl")) return `${dir}/${name}`;
-		}
-		return "";
+		const name = newestSessionName(await listDir(dir));
+		return name ? `${dir}/${name}` : "";
+	}
+
+	async resolveSession(file) {
+		if (!file) return "";
+		const dir = dirname(file);
+		if (!dir) return file;
+		const match = matchSessionFile(file, await listDir(dir));
+		return match || file;
+	}
+
+	async readSession(file) {
+		const text = await readTextFile(file).catch(() => undefined);
+		if (text !== undefined) return text;
+		const said = await exec("tail", ["-n", "400", file], { timeout: 10000 }).catch(() => null);
+		if (said && said.code === 0 && typeof said.stdout === "string" && said.stdout) return said.stdout;
+		return undefined;
 	}
 
 	async loadSession(cx, force = false) {
@@ -209,7 +226,7 @@ export default class Chat extends View {
 		const file = this.session;
 		cx.spawn(async (cx) => {
 			this._cx = cx;
-			const text = await readTextFile(file).catch(() => undefined);
+			const text = await this.readSession(file);
 			this.loadingSession = false;
 			if (file !== this.session) return;
 			if (text === undefined) {
@@ -289,7 +306,7 @@ export default class Chat extends View {
 	openCandidate(row, cx) {
 		cx.spawn(async (cx) => {
 			this.terminal = row.terminal;
-			this.session = row.session || (await this.newestSession(row.cwd));
+			this.session = await this.resolveSession(row.session || (await this.newestSession(row.cwd)));
 			this.watched = "";
 			this.lastText = null;
 			this.items = [];

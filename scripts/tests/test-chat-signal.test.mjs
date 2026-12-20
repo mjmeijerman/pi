@@ -19,7 +19,9 @@ import {
 	formatDate,
 	formatTime,
 	groupMessages,
+	matchSessionFile,
 	messageText,
+	newestSessionName,
 	parseProps,
 	parseSessionMeta,
 	resolveLabel,
@@ -192,6 +194,36 @@ test("footer: model · thinking · sandboxed|bare, sandboxed unless bare", () =>
 	assert.equal(containmentLabel({ record: { boss_argv: ["/home/someone/.pi/bin/pi-bare"] } }), "bare");
 	assert.equal(containmentLabel({ record: { boss_argv: ["/bin/bash", "/home/someone/.pi/sandbox/pi-sandbox.sh", "--", "pi"] } }), "sandboxed");
 	assert.equal(containmentLabel({}), "sandboxed");
+});
+
+test("session file resolution: newest wins and a one-character path typo is corrected", () => {
+	assert.equal(
+		newestSessionName([
+			"2026-12-08T13-15-50-702Z_01a255cb-d22c-7036-857b-11d544fe582b.jsonl",
+			"2026-12-08T15-59-38-792Z_01a25661-c928-7432-add5-4e83dcfa8743.jsonl",
+			"notes.txt",
+		]),
+		"2026-12-08T15-59-38-792Z_01a25661-c928-7432-add5-4e83dcfa8743.jsonl",
+	);
+	assert.equal(newestSessionName([]), "");
+
+	const dir = "/home/mark/.pi/agent/sessions/--home-mark-projects-graive-robbers--";
+	const real = "2026-12-08T13-15-50-702Z_01a255cb-d22c-7036-857b-11d544fe582b.jsonl";
+	assert.equal(matchSessionFile(`${dir}/${real}`, [real]), `${dir}/${real}`);
+	// Screenshot-style typo `1fd` for `11d`: the existing file is found.
+	const typo = "2026-12-08T13-15-50-702Z_01a255cb-d22c-7036-857b-1fd544fe582b.jsonl";
+	assert.equal(matchSessionFile(`${dir}/${typo}`, [real]), `${dir}/${real}`);
+	// Two equally near files is ambiguous: never guess another session.
+	assert.equal(matchSessionFile(`${dir}/${typo}`, [real, typo.replace("1fd", "1ed")]), "");
+	assert.equal(matchSessionFile(`${dir}/${real}`, ["totally-other.jsonl"]), "");
+});
+
+test("the chat reads big sessions through the tail fallback and resolves before loading them", () => {
+	assert.match(MAIN, /newestSessionName\(/);
+	assert.match(MAIN, /matchSessionFile\(/);
+	assert.match(MAIN, /resolveSession\(/);
+	assert.match(MAIN, /readSession\(file\)/);
+	assert.match(MAIN, /exec\("tail", \["-n", "400", file\]/);
 });
 
 test("choosing a space by folder and the session folder slug", () => {

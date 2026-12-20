@@ -139,6 +139,42 @@ export function dirname(file) {
 	return at > 0 ? text.slice(0, at) : "";
 }
 
+/** Newest `.jsonl` name from a directory listing; ISO timestamps sort lexicographically. */
+export function newestSessionName(names) {
+	let best = "";
+	for (const raw of Array.isArray(names) ? names : []) {
+		const name = clean(raw);
+		if (!name.toLowerCase().endsWith(".jsonl")) continue;
+		if (name > best) best = name;
+	}
+	return best;
+}
+
+/**
+ * Resolve a wanted session path against the files actually in its directory: the exact name
+ * wins, otherwise a single-character near miss (e.g. `1fd` vs `11d`) is corrected when it is
+ * unique. Anything ambiguous answers empty rather than guessing the wrong session.
+ */
+export function matchSessionFile(wanted, names) {
+	const want = String(wanted ?? "").trim();
+	if (!want) return "";
+	const dir = dirname(want);
+	const base = dir ? want.slice(dir.length + 1) : want;
+	const list = (Array.isArray(names) ? names : []).map(clean).filter((name) => name.toLowerCase().endsWith(".jsonl"));
+	if (list.includes(base)) return dir ? `${dir}/${base}` : base;
+	if (!base.toLowerCase().endsWith(".jsonl")) return "";
+	const near = list.filter((name) => {
+		if (name.length !== base.length) return false;
+		let diff = 0;
+		for (let i = 0; i < name.length; i++) {
+			if (name[i] !== base[i] && ++diff > 1) return false;
+		}
+		return diff === 1;
+	});
+	if (near.length !== 1) return "";
+	return dir ? `${dir}/${near[0]}` : near[0];
+}
+
 /** The newest pi session directory for a cwd, as a path. */
 export function sessionsDirFor(home, cwd) {
 	const slug = sessionDirName(cwd);
