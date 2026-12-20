@@ -312,10 +312,15 @@ clear_log
 run "$GUARD" --once --space filled
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
 FILLED_SESSION=$(node -e 'console.log(require(process.argv[1]).session_path)' "$PI_HERDR_RESUME_DIR/t-filled.json")
-if grep -qF 'do tab.new' "$HERDR_LOG"; then
-	fail 'a second tab was opened beside the shell: one name, two tabs' "$(herdr)"
+if grep -F 'do tab.new' "$HERDR_LOG" | grep -qvF 'do tab.new --name Chat '; then
+	fail 'a second terminal tab was opened beside the shell: one name, two tabs' "$(herdr)"
 else
-	pass 'no tab was opened: the shell was filled in place'
+	pass 'no terminal tab was opened: the shell was filled in place'
+fi
+if [ "$(grep -cF 'do tab.new --name Chat --space s-filled --mod chat --props {"terminal":"t-filled"} --focus false' "$HERDR_LOG" 2>/dev/null || true)" -eq 1 ]; then
+	pass 'one Chat mod tab was opened for the Boss terminal'
+else
+	fail 'the Chat mod tab was not opened for the filled Boss terminal' "$(herdr)"
 fi
 SEND_N=$(grep -cE '^send t-filled ' "$HC_LOG" 2>/dev/null || true)
 if [ "${SEND_N:-0}" -eq 1 ]; then pass 'exactly one line was typed into the empty shell'; else fail "$SEND_N lines were typed into one shell" "$(cat "$HC_LOG")"; fi
@@ -413,7 +418,8 @@ if [ "${RACE_SEND:-0}" -eq 1 ]; then
 else
 	fail "$RACE_SEND lines were typed into one shell by two passes" "$(cat "$HC_LOG")"
 fi
-if grep -qF 'do tab.new' "$HERDR_LOG"; then fail 'a second tab was opened in the race' "$(herdr)"; else pass 'neither pass opened a tab'; fi
+if grep -F 'do tab.new' "$HERDR_LOG" | grep -qvF 'do tab.new --name Chat '; then fail 'a second terminal tab was opened in the race' "$(herdr)"; else pass 'neither pass opened a terminal tab'; fi
+if [ "$(grep -cF 'do tab.new --name Chat ' "$HERDR_LOG" 2>/dev/null || true)" -eq 1 ]; then pass 'the race opened exactly one Chat tab'; else fail 'the race opened more than one Chat tab' "$(herdr)"; fi
 unset HC_SEND_STARTS
 rm -rf -- "$(sd racetab)"
 # The cases that follow are full passes over the shared fixture: put the app's answer for `demo`
@@ -468,10 +474,10 @@ spaces "{\"spaces\":[{\"id\":\"s-renamed\",\"name\":\"renamed\",\"tabs\":[{\"id\
 clear_log
 run "$GUARD" --once --space renamed
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
-if [ -s "$HERDR_LOG" ]; then
+if grep -F 'do tab.new' "$HERDR_LOG" | grep -qvF 'do tab.new --name Chat '; then
 	fail 'a second Boss tab was opened for a renamed tab: two pi appending one session' "$(herdr)"
 else
-	pass 'no tab was opened: the id named the tab the name did not'
+	pass 'no terminal tab was opened: the id named the tab the name did not'
 fi
 if [ "$(rec_field renamed 'j.boss')" = Bakker ]; then
 	pass 'the record adopted the name the tab answers to'
