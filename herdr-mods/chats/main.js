@@ -6,7 +6,10 @@
  * Boss chat: the Chat mod tab for the Boss terminal when one is open, otherwise a new chat
  * tab (`tab.new`, mod chat, props {"terminal": <boss terminal>}, focused), else the Boss
  * terminal tab. The list reads herdr's live `spaces()` and `panes()` on a short timer, and
- * the space records in `~/.pi/state/spaces` for the Boss tab and terminal.
+ * the space records in `~/.pi/state/spaces` for the Boss tab and terminal. Each row shows a
+ * dot while an agent or terminal in that space is working, and a badge with the unread
+ * message count from the Boss chat session since the row was last opened; the read counts
+ * persist in `~/.pi/state/chats-read.json`.
  *
  * Placed in a layout block as `{ "mod": "chats" }`; the shipped `agents` block in the
  * layout is replaced by it (the layout, not mod.json, decides which panel shows).
@@ -17,11 +20,23 @@
  */
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { checking, exec, home, nextCommand, panes, readTextFile, run, spaces, theme } from "herdr";
-import { chatRows, clickPlan } from "./chats.mjs";
+import { agents, checking, exec, home, nextCommand, panes, readTextFile, run, spaces, terminals, theme, writeTextFile } from "herdr";
+import {
+	bossSessionPath,
+	chatRows,
+	clickPlan,
+	messageCount,
+	newestSessionName,
+	parseReadCounts,
+	sessionsDirFor,
+	spaceWorking,
+	unreadCount,
+	withReadCount,
+} from "./chats.mjs";
 
 const REFRESH_MS = 1500;
 const SPACES_DIR = `${home()}/.pi/state/spaces`;
+const READ_FILE = `${home()}/.pi/state/chats-read.json`;
 
 async function readJson(file) {
 	try {
@@ -42,12 +57,28 @@ async function callList(fn) {
 	}
 }
 
+async function listDir(dir) {
+	const result = await exec("ls", ["-1", dir], { timeout: 5000 }).catch(() => null);
+	if (!result || result.code !== 0) return [];
+	return String(result.stdout ?? "")
+		.split("\n")
+		.map((line) => line.trim())
+		.filter(Boolean);
+}
+
 export default class Chats extends View {
 	init(_props, cx) {
 		this.handle = cx.focus_handle();
 		this.spaces = [];
 		this.panes = [];
+		this.agents = [];
+		this.terminals = [];
 		this.records = [];
+		this.readCounts = {};
+		this.readsText = "";
+		this.readsLoaded = false;
+		this.counts = {};
+		this.sessions = {};
 		this.error = "";
 
 		cx.spawn(async (cx) => {
@@ -74,9 +105,49 @@ export default class Chats extends View {
 		cx.spawn(async (cx) => {
 			this.spaces = await callList(spaces);
 			this.panes = await callList(panes);
+			this.agents = await callList(agents);
+			this.terminals = await callList(terminals);
 			this.records = await this.loadRecords();
+			if (!this.readsLoaded) {
+				const raw = await readTextFile(READ_FILE).catch(() => undefined);
+				this.readCounts = parseReadCounts(raw);
+				this.readsText = raw ?? "";
+				this.readsLoaded = true;
+			}
+			this.counts = await this.loadCounts();
 			cx.notify();
 		});
+	}
+
+	/** The Boss chat's session file for a row: the record's argv first, else the newest session. */
+	async sessionFile(row) {
+		const fromRecord = bossSessionPath(row.record, row.space);
+		if (fromRecord) return fromRecord;
+		const folder = String(row.record?.project ?? row.space?.folder ?? "").trim();
+		const dir = sessionsDirFor(home(), folder);
+		if (!dir) return "";
+		const name = newestSessionName(await listDir(dir));
+		return name ? `${dir}/${name}` : "";
+	}
+
+	/** Message count per space, re-parsing only when the session text changed. */
+	async loadCounts() {
+		const counts = {};
+		for (const row of chatRows(this.spaces, this.records)) {
+			const file = await this.sessionFile(row);
+			if (!file) continue;
+			const text = await readTextFile(file).catch(() => undefined);
+			if (text === undefined) continue;
+			const previous = this.sessions[row.id];
+			if (previous && previous.file === file && previous.text === text) {
+				counts[row.id] = previous.count;
+				continue;
+			}
+			const count = messageCount(text);
+			this.sessions[row.id] = { file, text, count };
+			counts[row.id] = count;
+		}
+		return counts;
 	}
 
 	async loadRecords() {
@@ -102,13 +173,34 @@ export default class Chats extends View {
 				run(command.name, command.args);
 			}
 			this.error = "";
+			this.markRead(row, cx);
 		} catch (e) {
 			this.error = String(e?.message ?? e).trim().split("\n")[0];
 		}
 		cx.notify();
 	}
 
+	markRead(row, cx) {
+		this.readCounts = withReadCount(this.readCounts, row.id, this.counts[row.id] ?? 0);
+		const text = JSON.stringify(this.readCounts, null, 2);
+		const expected = this.readsText;
+		this.readsText = text;
+		cx.spawn(async () => {
+			const written = await writeTextFile(READ_FILE, text, expected).then(() => true).catch(() => false);
+			if (written) return;
+			// Another view rewrote the file: merge over what is there now, never lose its reads.
+			const current = (await readTextFile(READ_FILE).catch(() => undefined)) ?? "";
+			const merged = withReadCount(parseReadCounts(current), row.id, this.counts[row.id] ?? 0);
+			const next = JSON.stringify(merged, null, 2);
+			this.readCounts = merged;
+			this.readsText = next;
+			await writeTextFile(READ_FILE, next, current).catch(() => null);
+		});
+	}
+
 	rowView(row, t, cx, at) {
+		const working = spaceWorking(row.space, row.record, this.panes, this.agents, this.terminals);
+		const unread = unreadCount(this.counts[row.id] ?? 0, this.readCounts[row.id] ?? 0);
 		return h_flex()
 			.id(`chats-row-${at}`)
 			.w_full()
@@ -121,7 +213,23 @@ export default class Chats extends View {
 			.hover((s) => s.bg(t.hover))
 			.cursor_pointer()
 			.on_click((_e, cx) => this.open(row, cx))
-			.child(div().flex_1().min_w(0).truncate().text_size(12.5).child(row.label));
+			.when(working, (el) =>
+				el.child(div().id(`chats-activity-${at}`).w(8).h(8).flex_none().rounded(4).bg(t.working)),
+			)
+			.child(div().flex_1().min_w(0).truncate().text_size(12.5).child(row.label))
+			.when(unread > 0, (el) =>
+				el.child(
+					div()
+						.id(`chats-unread-${at}`)
+						.px(6)
+						.py(1)
+						.rounded(9)
+						.bg(t.selected)
+						.text_size(10)
+						.text_color(t.foreground)
+						.child(String(unread)),
+				),
+			);
 	}
 
 	render(cx) {

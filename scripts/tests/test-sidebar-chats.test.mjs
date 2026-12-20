@@ -9,7 +9,25 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { bossTabId, bossTerminal, chatRows, chatTabId, clickPlan, rowLabel } from "../../herdr-mods/chats/chats.mjs";
+import {
+	bossSessionPath,
+	bossTabId,
+	bossTerminal,
+	chatRows,
+	chatTabId,
+	clickPlan,
+	isWorking,
+	messageCount,
+	newestSessionName,
+	parseReadCounts,
+	rowLabel,
+	sessionMessages,
+	sessionsDirFor,
+	spaceTerminalIds,
+	spaceWorking,
+	unreadCount,
+	withReadCount,
+} from "../../herdr-mods/chats/chats.mjs";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const MAIN = readFileSync(`${HERE}../../herdr-mods/chats/main.js`, "utf8");
@@ -118,4 +136,87 @@ test("the mod: title Chats, flat rows, uses spaces/panes/run and stays pure in t
 	// The helper is plain node: no app import, no fs read.
 	assert.doesNotMatch(HELPER, /^\s*import\s/m);
 	assert.doesNotMatch(HELPER, /readTextFile|from "herdr"|from "gpui-/);
+});
+
+test("activity: a row is working when an agent or terminal in that space has a working status", () => {
+	const sp = space("sp-1", "harness", [tab("tb-boss", "Boss"), tab("tb-w", "worker")]);
+	const rec = record("sp-1", "harness", { terminals: ["t-boss"] });
+	const panes = [
+		{ pane: "p1", terminal: "t-boss", tab: "tb-boss" },
+		{ pane: "p2", terminal: "t-worker", tab: "tb-w" },
+		{ pane: "p3", terminal: "t-other", tab: "tb-elsewhere" },
+	];
+	assert.deepEqual([...spaceTerminalIds(sp, rec, panes)].sort(), ["t-boss", "t-worker"]);
+	assert.equal(spaceWorking(sp, rec, panes, [], [{ terminal: "t-boss", status: "idle" }]), false);
+	assert.equal(spaceWorking(sp, rec, panes, [{ terminal: "t-worker", status: "working" }], []), true);
+	// State/activity/phase are the other words herdr's agent list uses for the same thing.
+	assert.equal(spaceWorking(sp, rec, panes, [{ address: "t-boss", state: "thinking" }], []), true);
+	assert.equal(spaceWorking(sp, rec, panes, [], [{ terminal: "t-boss", activity: "busy" }]), true);
+	// A working terminal in another space does not light this row.
+	assert.equal(spaceWorking(sp, rec, panes, [{ terminal: "t-other", status: "working" }], []), false);
+	// An agent that names its space directly also counts.
+	assert.equal(spaceWorking(sp, rec, [], [{ id: "a1", spaceName: "harness", status: "working" }], []), true);
+	assert.equal(isWorking({ status: "idle" }), false);
+	assert.equal(isWorking({ status: "running" }), true);
+});
+
+test("unread: user, assistant and worker messages count; tool noise does not", () => {
+	const jsonl = [
+		JSON.stringify({ type: "message", timestamp: "2026-12-20T10:00:00Z", message: { role: "user", content: [{ type: "text", text: "hoi" }] } }),
+		JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "hallo" }] } }),
+		JSON.stringify({ type: "message", message: { role: "user", content: '<hc from="t9">delegate: w1 klaar</hc>' } }),
+		JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "toolResult", text: "x" }] } }),
+		JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "thinking", thinking: "stil" }] } }),
+		JSON.stringify({ type: "model_change", provider: "x", modelId: "y" }),
+		"not json",
+	].join("\n");
+	const messages = sessionMessages(jsonl);
+	assert.equal(messages.length, 3);
+	assert.deepEqual(messages.map((m) => m.role), ["user", "assistant", "user"]);
+	assert.equal(messageCount(jsonl), 3);
+	assert.equal(unreadCount(7, 3), 4);
+	assert.equal(unreadCount(2, 5), 0, "a shorter session never shows a negative badge");
+	assert.equal(unreadCount(3, 0), 3);
+});
+
+test("read state: parses the persisted map, marks a space read and keeps other spaces", () => {
+	assert.deepEqual(parseReadCounts('{"sp-1":4,"sp-2":0,"bad":-1,"x":"nope"}'), { "sp-1": 4, "sp-2": 0 });
+	assert.deepEqual(parseReadCounts(undefined), {});
+	const before = { "sp-1": 2, "sp-2": 5 };
+	const after = withReadCount(before, "sp-1", 9);
+	assert.deepEqual(after, { "sp-1": 9, "sp-2": 5 });
+	assert.deepEqual(before, { "sp-1": 2, "sp-2": 5 }, "the old map is not mutated");
+	assert.equal(unreadCount(9, after["sp-1"]), 0, "opening the chat clears its badge");
+});
+
+test("boss session: the record's own argv names the chat session, and falls back cleanly", () => {
+	const rec = record("sp-1", "harness", {
+		boss: "harness-boss",
+		tabs: [
+			{ name: "worker", argv: ["pi", "--session", "/tmp/worker.jsonl"] },
+			{ name: "harness-boss", argv: ["/home/mark/.pi/bin/pi-bare", "--session", "/tmp/boss.jsonl"] },
+		],
+	});
+	assert.equal(bossSessionPath(rec, space("sp-1", "harness")), "/tmp/boss.jsonl");
+	assert.equal(
+		bossSessionPath({ ...rec, tabs: [], boss_argv: ["pi", "--session=/tmp/bare.jsonl"] }, null),
+		"/tmp/bare.jsonl",
+	);
+	assert.equal(bossSessionPath(record("sp-2", "kaal"), space("sp-2", "kaal")), "");
+	assert.equal(sessionsDirFor("/home/mark", "/home/mark/.pi"), "/home/mark/.pi/agent/sessions/--home-mark-.pi--");
+	assert.equal(newestSessionName(["2026-01.jsonl", "2026-02.jsonl", "x.txt"]), "2026-02.jsonl");
+});
+
+test("the mod: rows show an activity dot and an unread badge, and persist reads on click", () => {
+	assert.match(MAIN, /\bagents\b/);
+	assert.match(MAIN, /\bterminals\b/);
+	assert.match(MAIN, /spaceWorking\(/);
+	assert.match(MAIN, /unreadCount\(/);
+	assert.match(MAIN, /chats-activity-/);
+	assert.match(MAIN, /chats-unread-/);
+	assert.match(MAIN, /chats-read\.json/);
+	assert.match(MAIN, /writeTextFile\(READ_FILE/);
+	assert.match(MAIN, /messageCount\(/);
+	assert.match(MAIN, /markRead\(row, cx\)/);
+	assert.doesNotMatch(MAIN, /"Agents"/, "the panel is Chats, never a second heading");
 });
