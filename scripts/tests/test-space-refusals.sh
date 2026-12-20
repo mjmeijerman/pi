@@ -29,6 +29,9 @@ export HERDR_LOG="$WORK/herdr.log"
 export GH_LOG="$WORK/gh.log"
 export PF_LOG="$WORK/preflight.log"
 export DELEGATE_POLL_SECONDS=0
+# Fixture dates that must count as "recent" are derived from the clock at test start, never a
+# literal day: the 30-day open-PR window in bin/delegate ages a fixed date into a broken test.
+RECENT="${RECENT:-$(date -u -d '1 day ago' +%Y-%m-%dT%H:%M:%SZ)}"
 
 cat >"$WORK/stub/herdr-app" <<'STUB'
 #!/usr/bin/env bash
@@ -185,7 +188,7 @@ printf 'x\n' >"$GITPROJ/a.txt"
 git -C "$GITPROJ" init -q
 git -C "$GITPROJ" -c core.hooksPath=/dev/null -c user.email=t@e -c user.name=t commit -q --allow-empty -m init
 git -C "$GITPROJ" remote add origin git@github.com:me/gitproj.git
-gh_set() { printf '%s\n' "$1" >"$WORK/prs"; GH_PRS="$WORK/prs"; export GH_PRS; }
+gh_set() { printf '%s\n' "${1//__RECENT__/$RECENT}" >"$WORK/prs"; GH_PRS="$WORK/prs"; export GH_PRS; }
 : >"$GH_LOG"
 
 new_case 'a git space with an open pull request'
@@ -193,7 +196,7 @@ new_case 'a git space with an open pull request'
 # One pull request at a time here, because the case is about the count and not about the default:
 # the default of three is what the paths gate in test-delegate-paths.sh is asked about.
 run "$SPACE" policy gitdemo --max-open-prs 1
-gh_set '[{"number":7,"headRefName":"feat/elsewhere","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/7"}]'
+gh_set '[{"number":7,"headRefName":"feat/elsewhere","updatedAt":"__RECENT__","url":"https://example.invalid/pull/7"}]'
 run "$DELEGATE" spawn gw1 --space gitdemo --cwd "$GITPROJ" --paths a.txt "write one line"
 if [ "$RC" -ne 0 ]; then pass 'the spawn is refused'; else fail 'a spawn went ahead with an open PR' "$OUT"; fi
 case $OUT in
@@ -255,7 +258,7 @@ fi
 	git checkout -q -
 	git update-ref refs/remotes/origin/feat/two "$SHA"
 )
-TWO_PRS='[{"number":7,"headRefName":"feat/elsewhere","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/7"},
+TWO_PRS='[{"number":7,"headRefName":"feat/elsewhere","updatedAt":"__RECENT__","url":"https://example.invalid/pull/7"},
           {"number":12,"headRefName":"feat/two","updatedAt":"2020-01-01T00:00:00Z","url":"https://example.invalid/pull/12"}]'
 
 new_case 'two open pull requests against a limit of one'
@@ -290,16 +293,16 @@ case $OUT in
 *) fail 'the refusal does not name the count and the limit' "$OUT" ;;
 esac
 # One of them merged: the same space, same limit, one open PR — the spawn goes ahead.
-gh_set '[{"number":7,"headRefName":"feat/elsewhere","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/7"}]'
+gh_set '[{"number":7,"headRefName":"feat/elsewhere","updatedAt":"__RECENT__","url":"https://example.invalid/pull/7"}]'
 run "$DELEGATE" spawn gx2 --space gitdemo --cwd "$GITPROJ" --paths a.txt "write five lines"
 if [ "$RC" -eq 0 ]; then pass 'the spawn goes ahead at a limit of two with one open'; else fail 'one open PR blocked a limit of two' "$OUT"; fi
 
 new_case 'unbounded never refuses for pull requests'
 run "$SPACE" policy gitdemo --max-open-prs unbounded
 if [ "$RC" -eq 0 ]; then pass 'the limit is unbounded'; else fail 'space policy failed' "$OUT"; fi
-gh_set '[{"number":7,"headRefName":"feat/elsewhere","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/7"},
-         {"number":9,"headRefName":"feat/trailer","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/9"},
-         {"number":12,"headRefName":"feat/two","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/12"}]'
+gh_set '[{"number":7,"headRefName":"feat/elsewhere","updatedAt":"__RECENT__","url":"https://example.invalid/pull/7"},
+         {"number":9,"headRefName":"feat/trailer","updatedAt":"__RECENT__","url":"https://example.invalid/pull/9"},
+         {"number":12,"headRefName":"feat/two","updatedAt":"__RECENT__","url":"https://example.invalid/pull/12"}]'
 run "$DELEGATE" spawn gx3 --space gitdemo --cwd "$GITPROJ" --paths a.txt "write six lines"
 if [ "$RC" -eq 0 ]; then pass 'three open PRs are allowed'; else fail 'unbounded still refused for pull requests' "$OUT"; fi
 
@@ -317,7 +320,7 @@ new_case '--updates continues the PR instead of counting it'
 	git branch -q -D feat/updates
 )
 run "$SPACE" policy gitdemo --max-open-prs 1
-gh_set '[{"number":7,"headRefName":"feat/updates","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/7"}]'
+gh_set '[{"number":7,"headRefName":"feat/updates","updatedAt":"__RECENT__","url":"https://example.invalid/pull/7"}]'
 run "$DELEGATE" spawn gx4 --space gitdemo --cwd "$GITPROJ" --paths a.txt --updates 7 "write seven lines"
 if [ "$RC" -eq 0 ]; then pass 'continuing the only open PR is allowed at a limit of one'; else fail '--updates was counted as a second PR' "$OUT"; fi
 SPEC="$(sd gitdemo)/specs/gx4.spawn.md"
@@ -338,7 +341,7 @@ if grep -q '"updates": 7' "$(sd gitdemo)/delegations.json"; then pass 'the recor
 git -C "$GITPROJ" worktree remove --force .worktrees/gx4 2>/dev/null
 
 new_case '--updates with a PR that belongs to another space'
-gh_set '[{"number":7,"headRefName":"feat/updates","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/7"}]'
+gh_set '[{"number":7,"headRefName":"feat/updates","updatedAt":"__RECENT__","url":"https://example.invalid/pull/7"}]'
 run "$DELEGATE" spawn gx5 --space gitdemo --cwd "$GITPROJ" --paths a.txt --updates 9 "write eight lines"
 if [ "$RC" -ne 0 ]; then pass 'it is refused'; else fail 'a PR of another space was continued' "$OUT"; fi
 case $OUT in
@@ -436,8 +439,8 @@ esac
 mkbranch "$COUNTERPROJ" feat/count1 learner-99
 mkbranch "$COUNTERPROJ" feat/count2 ""
 run "$SPACE" policy counter --max-open-prs 1
-gh_set '[{"number":31,"headRefName":"feat/count1","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/31"},
-         {"number":32,"headRefName":"feat/count2","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/32"}]'
+gh_set '[{"number":31,"headRefName":"feat/count1","updatedAt":"__RECENT__","url":"https://example.invalid/pull/31"},
+         {"number":32,"headRefName":"feat/count2","updatedAt":"__RECENT__","url":"https://example.invalid/pull/32"}]'
 
 new_case 'two unclassified pull requests are both counted'
 run "$DELEGATE" spawn lc1 --space counter --cwd "$COUNTERPROJ" --paths b.txt "write b.txt"
@@ -481,14 +484,14 @@ delete j.ln1;delete j.ln2;fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n")' "$(
 mkbranch "$OWNPROJ" feat/ours ""
 # Eight rows, the shape of remote-agent-swarm: seven fork or bot, one in-repo row with no trailer.
 # Every row shares the one branch, because the branch name is exactly what must not decide this.
-OWN_PRS='[{"number":61,"headRefName":"feat/ours","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/61","isCrossRepository":true,"headRepositoryOwner":{"login":"See-Horse"},"author":{"login":"See-Horse"}},
-          {"number":62,"headRefName":"feat/ours","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/62","headRepositoryOwner":{"login":"stranger"}},
-          {"number":63,"headRefName":"feat/ours","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/63","author":{"login":"dependabot[bot]"}},
-          {"number":64,"headRefName":"feat/ours","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/64","author":{"login":"app/dependabot"}},
-          {"number":65,"headRefName":"feat/ours","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/65","author":{"login":"renovate"}},
-          {"number":66,"headRefName":"feat/ours","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/66","author":{"login":"renovate[bot]"}},
-          {"number":67,"headRefName":"feat/ours","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/67","isCrossRepository":true,"author":{"login":"someone"}},
-          {"number":68,"headRefName":"feat/ours","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/68","isCrossRepository":false,"headRepositoryOwner":{"login":"me"},"author":{"login":"me"}}]'
+OWN_PRS='[{"number":61,"headRefName":"feat/ours","updatedAt":"__RECENT__","url":"https://example.invalid/pull/61","isCrossRepository":true,"headRepositoryOwner":{"login":"See-Horse"},"author":{"login":"See-Horse"}},
+          {"number":62,"headRefName":"feat/ours","updatedAt":"__RECENT__","url":"https://example.invalid/pull/62","headRepositoryOwner":{"login":"stranger"}},
+          {"number":63,"headRefName":"feat/ours","updatedAt":"__RECENT__","url":"https://example.invalid/pull/63","author":{"login":"dependabot[bot]"}},
+          {"number":64,"headRefName":"feat/ours","updatedAt":"__RECENT__","url":"https://example.invalid/pull/64","author":{"login":"app/dependabot"}},
+          {"number":65,"headRefName":"feat/ours","updatedAt":"__RECENT__","url":"https://example.invalid/pull/65","author":{"login":"renovate"}},
+          {"number":66,"headRefName":"feat/ours","updatedAt":"__RECENT__","url":"https://example.invalid/pull/66","author":{"login":"renovate[bot]"}},
+          {"number":67,"headRefName":"feat/ours","updatedAt":"__RECENT__","url":"https://example.invalid/pull/67","isCrossRepository":true,"author":{"login":"someone"}},
+          {"number":68,"headRefName":"feat/ours","updatedAt":"__RECENT__","url":"https://example.invalid/pull/68","isCrossRepository":false,"headRepositoryOwner":{"login":"me"},"author":{"login":"me"}}]'
 gh_set "$OWN_PRS"
 : >"$GH_LOG"
 
@@ -517,8 +520,8 @@ fi
 # Two counted rows in this space, so the default view has something to summarise and a scoped
 # listing has another space to leave out.
 mkbranch "$OWNPROJ" feat/ours2 ""
-gh_set '[{"number":68,"headRefName":"feat/ours","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/68","author":{"login":"me"}},
-         {"number":69,"headRefName":"feat/ours2","updatedAt":"2026-11-19T10:00:00Z","url":"https://example.invalid/pull/69","author":{"login":"me"}}]'
+gh_set '[{"number":68,"headRefName":"feat/ours","updatedAt":"__RECENT__","url":"https://example.invalid/pull/68","author":{"login":"me"}},
+         {"number":69,"headRefName":"feat/ours2","updatedAt":"__RECENT__","url":"https://example.invalid/pull/69","author":{"login":"me"}}]'
 
 new_case 'delegate list with no flags is the worker table plus one summary line'
 run "$DELEGATE" list
