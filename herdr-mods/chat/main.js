@@ -17,6 +17,7 @@ import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
 import { checking, exec, hc, home, nextCommand, props, readTextFile, spaces, agents, terminals, theme, watchFolder } from "herdr";
 import {
 	buildChatItems,
+	bubbleInset,
 	collectCandidates,
 	containmentLabel,
 	dirname,
@@ -389,10 +390,12 @@ export default class Chat extends View {
 					.child(div().text_size(10.5).text_color(t.muted).child(item.label))
 					.when(Boolean(item.time), (el) => el.child(div().text_size(10).text_color(t.dim).child(item.time)))
 					.child(div().flex_1());
+		const inset = bubbleInset(item.side);
 		const bubbles = item.messages.map((message, i) => {
 			const bubble = div()
 				.id(`chat-bubble-${at}-${i}`)
-				.max_w(560)
+				.flex_1()
+				.min_w(0)
 				.px(12)
 				.py(8)
 				.rounded(11)
@@ -402,9 +405,7 @@ export default class Chat extends View {
 				.text_size(12.5)
 				.text_color(t.foreground)
 				.child(message.text);
-			return own
-				? h_flex().w_full().child(div().flex_1()).child(bubble)
-				: h_flex().w_full().child(bubble).child(div().flex_1());
+			return h_flex().w_full().pl(inset.left).pr(inset.right).child(bubble);
 		});
 		return v_flex().id(`chat-group-${at}`).w_full().gap(3).py(4).child(labelRow).children(bubbles);
 	}

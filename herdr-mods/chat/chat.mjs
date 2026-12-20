@@ -50,6 +50,15 @@ export function classifyUserMessage(text) {
 	return { kind: "own", key: "own", side: "right", text: String(text ?? "") };
 }
 
+/**
+ * Row insets (left/right px) for one message bubble. Bubbles fill nearly the whole panel
+ * width; only a small inset on the opposite side keeps own (right) and others (left) apart.
+ */
+export function bubbleInset(side) {
+	if (side === "right") return { left: 40, right: 8 };
+	return { left: 8, right: 40 };
+}
+
 /** The speaker of one extracted session message. Assistant is always the left-side boss. */
 export function classifyMessage(message) {
 	if (message?.role === "assistant") {

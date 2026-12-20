@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import {
 	buildChatItems,
+	bubbleInset,
 	classifyMessage,
 	classifyUserMessage,
 	collectCandidates,
@@ -130,6 +131,22 @@ test("speaker labels: own Jij, boss, delegate via its space, hc via resume or li
 	// Unknown ids and slugs stay themselves, never an invented space.
 	assert.equal(resolveWorkerLabel({ via: "hc", id: "t404" }, ctx), "t404");
 	assert.equal(resolveWorkerLabel({ via: "delegate", slug: "nobody" }, ctx), "nobody");
+});
+
+test("bubbles are nearly panel-wide with a clear left/right inset", () => {
+	// Own messages: small right inset, larger left inset so they read right-aligned.
+	const own = bubbleInset("right");
+	assert.ok(own.right <= 8);
+	assert.ok(own.left >= 24 && own.left > own.right);
+	// Others: mirror image, small left inset and larger right inset.
+	const other = bubbleInset("left");
+	assert.ok(other.left <= 8);
+	assert.ok(other.right >= 24 && other.right > other.left);
+	// No fixed narrow max-width; the bubble flexes to the panel and is inset by side.
+	assert.doesNotMatch(MAIN, /\.max_w\(560\)/);
+	assert.match(MAIN, /\.flex_1\(\)\s*\.min_w\(0\)/);
+	assert.match(MAIN, /pl\(inset\.left\)\.pr\(inset\.right\)/);
+	assert.match(MAIN, /bubbleInset\(/);
 });
 
 test("grouping: same speaker continues the group, a change starts a new label", () => {
