@@ -16,7 +16,7 @@ const KNOWN_ENTRY_TYPES = ["om.cost", "om.observations.recorded", "om.enabled", 
 /** Package custom messages hidden by default. om.* messages are matched by prefix. */
 const KNOWN_MESSAGE_TYPES = ["web-search-results", "om.memory-intro", "i-have-adhd-rules"];
 
-const ZERO = Object.freeze({ render: () => [] as string[] });
+const ZERO = Object.freeze({ render: () => [] as string[], invalidate() {} });
 
 export function isCalmDefault(): boolean {
 	return true;
@@ -64,7 +64,7 @@ export function createToolRenderer(isCalm: () => boolean) {
 function visibleEntry(entry: { customType?: unknown; data?: unknown } | undefined) {
 	const label = `[${String(entry?.customType ?? "")}]`;
 	const data = entry?.data;
-	return { render: () => [data === undefined ? label : `${label} ${JSON.stringify(data)}`] };
+	return { render: () => [data === undefined ? label : `${label} ${JSON.stringify(data)}`], invalidate() {} };
 }
 
 export function createEntryRenderer(isCalm: () => boolean) {
