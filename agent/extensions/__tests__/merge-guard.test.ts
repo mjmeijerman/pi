@@ -8,7 +8,7 @@
 import "./helpers/hooks.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -1032,5 +1032,92 @@ describe("merge-guard: the gh runner", () => {
 		} finally {
 			restore();
 		}
+	});
+});
+
+describe("merge-guard: a space that switched it off", () => {
+	// Three repositories on main, each claimed by a space with a different guards.json.
+	const offDir = repoOn("main");
+	const onDir = repoOn("main");
+	const plainDir = repoOn("main");
+	const root = mkdtempSync(join(tmpdir(), "pi-merge-guard-spaces-"));
+	const spaces = join(root, "state", "spaces");
+	for (const [slug, dir, guards] of [
+		["off", offDir, JSON.stringify({ merge_guard: false })],
+		["on", onDir, JSON.stringify({ merge_guard: true })],
+		["plain", plainDir, undefined],
+	] as [string, string, string | undefined][]) {
+		mkdirSync(join(spaces, slug), { recursive: true });
+		writeFileSync(join(spaces, slug, "space.json"), JSON.stringify({ name: slug, project: dir }));
+		if (guards !== undefined) writeFileSync(join(spaces, slug, "guards.json"), guards);
+	}
+	const keys = ["PI_BOSS_ROOT", "PI_MASTER_ROOT", "PI_HOME", "PI_SPACE_SLUG"] as const;
+	const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+	after(() => {
+		for (const key of keys) {
+			const value = saved[key];
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+		for (const dir of [offDir, onDir, plainDir, root]) rmSync(dir, { recursive: true, force: true });
+	});
+
+	/** A session standing in `cwd`, with the fixture as the checkout's state. */
+	async function runIn(cwd: string, command: string) {
+		process.env.PI_BOSS_ROOT = root;
+		process.env.PI_MASTER_ROOT = "";
+		process.env.PI_HOME = "";
+		delete process.env.PI_SPACE_SLUG;
+		const { emit, ctx, notices } = setup();
+		ctx.cwd = cwd;
+		const [result] = await emit("tool_call", { toolName: "bash", input: { command } }, ctx);
+		return { result, notices };
+	}
+
+	test("a main commit runs and says nothing when merge_guard is false", async () => {
+		const { result, notices } = await runIn(offDir, 'git commit -m "x"');
+		assert.equal(result, undefined);
+		assert.deepEqual(notices, []);
+	});
+
+	test("gh pr merge runs without asking about reviews when merge_guard is false", async () => {
+		// `noGh` would fail closed if the review gate were reached at all.
+		const { result, notices } = await runIn(offDir, "gh pr merge 4 --squash");
+		assert.equal(result, undefined);
+		assert.deepEqual(notices, []);
+	});
+
+	test("a stash is not blocked either: the guard is off for that space", async () => {
+		const { result, notices } = await runIn(offDir, "git stash -u");
+		assert.equal(result, undefined);
+		assert.deepEqual(notices, []);
+	});
+
+	test("merge_guard true keeps today's block, byte for byte", async () => {
+		const { result, notices } = await runIn(onDir, 'git commit -m "x"');
+		assert.equal(result?.block, true);
+		assert.match(String(result?.reason), /lands a change on a protected branch/);
+		assert.equal(notices.at(-1)?.message, "merge-guard: blocked a merge — ask the user first");
+	});
+
+	test("a different space with no guards.json still blocks", async () => {
+		const { result, notices } = await runIn(plainDir, 'git commit -m "x"');
+		assert.equal(result?.block, true);
+		assert.equal(notices.at(-1)?.message, "merge-guard: blocked a merge — ask the user first");
+	});
+
+	test("/mergeguard status says the guard is off for this space", async () => {
+		process.env.PI_BOSS_ROOT = root;
+		process.env.PI_MASTER_ROOT = "";
+		process.env.PI_HOME = "";
+		delete process.env.PI_SPACE_SLUG;
+		const { ctx, commands, notices } = setup();
+		ctx.cwd = offDir;
+		await commands.get("mergeguard").handler("status", ctx);
+		assert.equal(notices.at(-1)?.message, "merge-guard: off for this space (guards.json)");
+		assert.equal(notices.at(-1)?.level, "info");
+		ctx.cwd = plainDir;
+		await commands.get("mergeguard").handler("status", ctx);
+		assert.equal(notices.at(-1)?.message, "merge-guard: landing blocked");
 	});
 });

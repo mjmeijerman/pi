@@ -42,6 +42,11 @@
  * yes. The allowance survives unrelated commands and is revoked by a new session.
  * Dry runs and `--help` are not blocked.
  *
+ * A space may turn the guard off in its own record: `state/spaces/<slug>/guards.json` with
+ * `"merge_guard": false` lets every landing through in that space without a word, for the
+ * Boss and its workers alike. No file, `true` or a missing key is exactly today's guard, and
+ * a broken file is no override.
+ *
  * Radar basis: #17 risk-tiered human oversight, #42 human-in-the-loop theater —
  * an approval that a machine grants itself is not an approval.
  */
@@ -50,6 +55,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
+import { readGuards, resolveSpace } from "./space-guards.ts";
+import { spacesDir } from "./space-rules.ts";
 
 /** The names a default branch may have, with no prefix in front of them. */
 const DEFAULT_BRANCHES = new Set(["trunk", "main", "master"]);
@@ -98,7 +105,7 @@ const GIT_FLAG_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--
  * segment is not git at all. Global flags and their arguments are skipped, so
  * `git -C /path commit` and `git -c user.name=x commit` both report `commit`.
  */
-function gitSubcommand(segment: string): string | null {
+export function gitSubcommand(segment: string): string | null {
 	const after = /\bgit\b(.*)$/.exec(segment)?.[1];
 	if (after === undefined) return null;
 	const tokens = after.trim().split(/\s+/).filter(Boolean);
@@ -178,7 +185,7 @@ export function gitSegments(command: string): GitSegment[] {
 }
 
 /** Absolute path for a directory token, expanding a leading `~`. */
-function absolutePath(dir: string, cwd: string | undefined): string {
+export function absolutePath(dir: string, cwd: string | undefined): string {
 	const expanded = dir.startsWith("~") ? dir.replace(/^~/, homedir()) : dir;
 	if (expanded.startsWith("/")) return resolve(expanded);
 	return cwd ? resolve(cwd, expanded) : expanded;
@@ -470,6 +477,12 @@ export function reviewRefusal(target: MergeTarget, gh: GhRun): string | null {
 	return approvalReason(state);
 }
 
+/** True when the space `cwd` belongs to switched merge-guard off in its guards.json. */
+function mergeGuardOff(cwd: string): boolean {
+	const spaces = spacesDir();
+	return readGuards(spaces, resolveSpace(cwd, spaces)).guards.merge_guard === false;
+}
+
 export default function mergeGuard(pi: ExtensionAPI, options: { gh?: GhRun } = {}) {
 	/** One-shot permission granted by the user through /mergeguard allow. */
 	let allowedOnce = false;
@@ -482,6 +495,8 @@ export default function mergeGuard(pi: ExtensionAPI, options: { gh?: GhRun } = {
 
 	pi.on("tool_call", async (event, ctx) => {
 		if (!isToolCallEventType("bash", event)) return;
+		// A space whose guards.json says merge_guard: false is the person's own decision.
+		if (mergeGuardOff(ctx.cwd)) return;
 		// The branch of the repository this command actually touches, not the session's.
 		const park = parkReason(event.input.command);
 		if (park) {
@@ -541,6 +556,10 @@ export default function mergeGuard(pi: ExtensionAPI, options: { gh?: GhRun } = {
 				return;
 			}
 			if (arg === "" || arg === "status") {
+				if (mergeGuardOff(ctx.cwd)) {
+					ctx.ui.notify("merge-guard: off for this space (guards.json)", "info");
+					return;
+				}
 				ctx.ui.notify(`merge-guard: ${allowedOnce ? "one landing allowed" : "landing blocked"}`, "info");
 				return;
 			}
