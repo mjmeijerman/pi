@@ -45,7 +45,6 @@ SPACES_DIR=$SPACE_STATE/spaces
 # keeps records made before the move, and an empty value is the ordinary case.
 SPACE_LEGACY_ROOT=${PI_LEGACY_BOSS_ROOT:-}
 SPACE_RULES_TEMPLATE=${PI_SPACE_RULES_TEMPLATE:-$_space_home/agent/space-rules.md}
-SPACE_CEILING=8
 
 # herdr_app_path — the `herdr-app` this tree talks to, or nothing when there is none.
 #

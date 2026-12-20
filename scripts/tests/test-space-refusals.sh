@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Tests for the three refusals a space carries and for a space without git.
 #
-# Why these exist: "one worker per space", "merged before the next", and the live ceiling are the
-# rules that keep two workers from editing the same project at once; a rule that is only prose is
-# a rule that gets skipped. Each is refused here, by name, with the command that comes next. The
+# Why these exist: "one worker per space" and "merged before the next" are the rules that keep two
+# workers from editing the same project at once; a rule that is only prose is a rule that gets
+# skipped. Each is refused here, by name, with the command that comes next. The
 # non-git half is the same care the other way: a folder with no repository must not be sent
 # looking for a branch, a worktree or a pull request it cannot have.
 set -uo pipefail
@@ -477,10 +477,6 @@ git -C "$OWNPROJ" init -q
 git -C "$OWNPROJ" -c core.hooksPath=/dev/null -c user.email=t@e -c user.name=t commit -q --allow-empty -m init
 git -C "$OWNPROJ" remote add origin git@github.com:me/ownproj.git
 "$SPACE" new --name ownwork --project "$OWNPROJ" >/dev/null
-# Room to spawn: the live ceiling counts every tracked worker, and this suite has spent its eight
-# above. The two learner records dropped here are gone and no case below asks about them again.
-node -e 'const fs=require("fs");const f=process.argv[1];let j={};try{j=JSON.parse(fs.readFileSync(f,"utf8"))}catch{}
-delete j.ln1;delete j.ln2;fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n")' "$(sd learners)/delegations.json"
 mkbranch "$OWNPROJ" feat/ours ""
 # Eight rows, the shape of remote-agent-swarm: seven fork or bot, one in-repo row with no trailer.
 # Every row shares the one branch, because the branch name is exactly what must not decide this.
@@ -553,22 +549,27 @@ case $OUT in
 *) pass 'no row of another space is printed' ;;
 esac
 
-# ------------------------------------------------------------------ the ceiling --
-new_case 'eight live spaces is the ceiling'
-# The ceiling is a fact about the machine, so the space's own worker limit is lifted out of the way
-# first: this case is about the ninth worker, not about the fourth.
+# ------------------------------------------------------- no global worker ceiling --
+new_case 'workers in different spaces coexist with no global ceiling'
+# There is no machine-wide worker ceiling: each space's own max_open_prs is the only limit. Eight
+# tracked workers in demo must not stop a worker in a second space, and demo itself may hold more
+# than eight when its own policy is unbounded.
+EXTRA="$WORK/extra"
+mkdir -p "$EXTRA"
+printf 'y\n' >"$EXTRA/e.txt"
+git -C "$EXTRA" init -q
+git -C "$EXTRA" -c core.hooksPath=/dev/null -c user.email=t@e -c user.name=t commit -q --allow-empty -m init
+"$SPACE" new --name extra --project "$EXTRA" >/dev/null
 run "$SPACE" policy demo --max-open-prs unbounded
 gh_set '[]'
 for n in 1 2 3 4 5 6 7 8; do
 	mkworker demo "c$n" "t-c$n"
 done
 printf 't-boss\n' >"$WORK/terms"
+run "$DELEGATE" spawn e1 --space extra --cwd "$EXTRA" --paths e.txt "write one line in e.txt"
+if [ "$RC" -eq 0 ]; then pass 'a worker in another space is allowed beside eight tracked workers'; else fail 'a global ceiling still refuses another space' "$OUT"; fi
 run "$DELEGATE" spawn c9 --space demo --cwd "$PROJ" --paths a.txt "write nine lines"
-if [ "$RC" -ne 0 ]; then pass 'the ninth worker is refused'; else fail 'nine workers were tracked' "$OUT"; fi
-case $OUT in
-*"live ceiling of 8"*) pass 'the refusal names the ceiling' ;;
-*) fail 'the refusal does not name the ceiling' "$OUT" ;;
-esac
+if [ "$RC" -eq 0 ]; then pass 'a ninth worker in demo is allowed under its unbounded policy'; else fail 'a ninth worker in demo was still refused' "$OUT"; fi
 
 # ------------------------------------------------------------- a space without git --
 new_case 'a non-git space never looks for a branch'
