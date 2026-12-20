@@ -294,6 +294,58 @@ test("typing indicator shows while a sent message awaits a reply and clears on t
 	assert.match(MAIN, /chat-typing/);
 });
 
+test("worker colors fill the palette without collisions and the 9th wraps deterministically", () => {
+	// Eight distinct workers each get a different slot, regardless of order.
+	const names = Array.from({ length: 8 }, (_, i) => `delegate:worker-${i}`);
+	const palette = assignWorkerColors(names);
+	assert.equal(new Set(Object.values(palette).map((c) => c.id)).size, 8);
+	assert.deepEqual(assignWorkerColors([...names].reverse()), palette);
+	// More workers than palette entries: still deterministic and never a crash.
+	const nine = [...names, "delegate:worker-8"];
+	const wide = assignWorkerColors(nine);
+	assert.deepEqual(assignWorkerColors([...nine].reverse()), wide);
+	assert.equal(Object.keys(wide).length, 9);
+	assert.ok(wide["delegate:worker-8"]);
+});
+
+test("outbox transitions never move backwards and an answer before the send is not 'read'", () => {
+	// Already queued or read stays put on a duplicate send ack.
+	assert.equal(markOutboxSent([{ id: "m1", text: "x", status: "queued" }], "m1")[0].status, "queued");
+	assert.equal(markOutboxSent([{ id: "m1", text: "x", status: "read" }], "m1")[0].status, "read");
+	// Unknown ids and missing statuses are left untouched.
+	assert.equal(markOutboxSent([{ id: "m2", text: "x", status: "sending" }], "m1")[0].status, "sending");
+	assert.equal(deliveryMarker("other"), "");
+	// An assistant reply that predates the user message does not mark it read.
+	const queued = [{ id: "m1", text: "hoi", status: "queued", timestamp: "2026-12-20T10:00:00" }];
+	const earlyReply = [
+		{ role: "assistant", text: "eerder", timestamp: "2026-12-20T09:59:00" },
+		{ role: "user", text: "hoi", timestamp: "2026-12-20T10:00:01" },
+	];
+	assert.equal(reconcileOutbox(queued, earlyReply)[0].status, "queued");
+	assert.equal(withOutbox([], queued)[0].status, "queued");
+});
+
+test("typing indicator and scroll policy handle empty and stale states", () => {
+	// Nothing sent, nothing working: no indicator.
+	assert.equal(typingIndicator([], { sentAt: 0, now: 1000, working: false }), false);
+	// A fresh send alone shows typing even with no session messages yet.
+	assert.equal(typingIndicator([], { sentAt: 1000, now: 2000, working: false }), true);
+	// An assistant message older than a fresh send still leaves the indicator on.
+	const stale = [{ role: "assistant", text: "old", timestamp: "2026-12-20T09:59:00" }];
+	assert.equal(typingIndicator(stale, { sentAt: Date.parse("2026-12-20T10:00:00"), now: Date.parse("2026-12-20T10:00:05") }), true);
+	// An out-of-window send with no working state and an assistant last: no indicator.
+	assert.equal(typingIndicator(stale, { sentAt: 1000, now: 500000, working: false }), false);
+	// Scroll: first render of an empty chat does not scroll; force with nothing new does not either.
+	assert.equal(scrollPlan({ previous: 0, next: 0, first: true }), false);
+	assert.equal(scrollPlan({ previous: 0, next: 0, atBottom: false, force: true }), false);
+	// Not at the bottom and nothing new: stay put.
+	assert.equal(scrollPlan({ previous: 5, next: 5, atBottom: false }), false);
+	// Reply snippet at exactly max is not truncated; a blank label falls back.
+	assert.equal(replySnippet("abcde", 5), "abcde");
+	assert.equal(quoteReply({ label: "   ", text: "ja" }, "oké"), "> bericht: ja\n\noké");
+	assert.equal(quoteReply({ label: "Boss", text: "   " }, "oké"), "oké");
+});
+
 test("grouping: same speaker continues the group, a change starts a new label", () => {
 	const messages = [
 		{ role: "user", text: "hoi", timestamp: "2026-12-20T09:01:00" },
