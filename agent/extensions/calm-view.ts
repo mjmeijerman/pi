@@ -9,7 +9,9 @@
  * a long Boss/worker session by measuring the chat against "person + assistant
  * lines only", instead of leaving thousands of tool rows in the transcript.
  */
+import { basename } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { CALM_PLACEHOLDER, createCalmEditorFactory, customEditorBase } from "./calm-editor.ts";
 
 /** The four om.* types named in the spec; any other om.* seen is registered dynamically. */
 const KNOWN_ENTRY_TYPES = ["om.cost", "om.observations.recorded", "om.enabled", "om.observations.dropped"];
@@ -94,12 +96,55 @@ export function sessionStates(): Map<string, boolean> {
 	return map;
 }
 
-/** Apply the calm look to pi's own chrome: hide the working loader and the thinking label. */
+export interface CalmUiState {
+	workingVisible: boolean;
+	thinkingLabel: string | undefined;
+	header: string | undefined;
+	editor: "calm" | undefined;
+}
+
+/** The chrome actions calm view sets on pi: on hides/quietens, off restores defaults. */
+export function calmUiState(on: boolean, folder = ""): CalmUiState {
+	return {
+		workingVisible: !on,
+		thinkingLabel: on ? "" : undefined,
+		header: on ? folder : undefined,
+		editor: on ? "calm" : undefined,
+	};
+}
+
+function folderName(cwd: unknown): string {
+	return typeof cwd === "string" ? basename(cwd) : "";
+}
+
+/** Apply the calm look to pi's own chrome: working/thinking, header and the editor box. */
 function applyCalmUi(ctx: any, on: boolean): void {
-	if (typeof ctx?.ui?.setWorkingVisible === "function") ctx.ui.setWorkingVisible(!on);
-	if (typeof ctx?.ui?.setHiddenThinkingLabel === "function") {
-		if (on) ctx.ui.setHiddenThinkingLabel("");
-		else ctx.ui.setHiddenThinkingLabel();
+	const state = calmUiState(on, folderName(ctx?.cwd));
+	const ui = ctx?.ui;
+	if (typeof ui?.setWorkingVisible === "function") ui.setWorkingVisible(state.workingVisible);
+	if (typeof ui?.setHiddenThinkingLabel === "function") {
+		if (state.thinkingLabel === undefined) ui.setHiddenThinkingLabel();
+		else ui.setHiddenThinkingLabel(state.thinkingLabel);
+	}
+	if (typeof ui?.setHeader === "function") {
+		if (state.header === undefined) ui.setHeader(undefined);
+		else {
+			const name = state.header;
+			ui.setHeader((_tui: unknown, theme: any) => ({
+				render: () => [theme?.fg ? theme.fg("muted", name) : name],
+				invalidate() {},
+			}));
+		}
+	}
+	if (typeof ui?.setEditorComponent === "function") {
+		if (state.editor === undefined) ui.setEditorComponent(undefined);
+		else {
+			const theme = ui.theme;
+			const muted = (text: string) => (typeof theme?.fg === "function" ? theme.fg("muted", text) : text);
+			ui.setEditorComponent(
+				createCalmEditorFactory({ Base: customEditorBase(), placeholder: CALM_PLACEHOLDER, muted }),
+			);
+		}
 	}
 }
 

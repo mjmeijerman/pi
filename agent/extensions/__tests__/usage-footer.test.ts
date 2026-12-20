@@ -308,18 +308,34 @@ describe("calm view footer", () => {
 		{ type: "message", message: { role: "assistant", usage: usage(1_000_000, 500_000, 0, 0), timestamp: 0 } },
 	];
 
-	test("calm on renders one muted line: model · thinking on the left", async () => {
-		const lines = await renderFooter({
-			branch,
-			calm: true,
-			thinkingLevel: "high",
-			theme: MARKED_THEME,
-			cwd: join(homedir(), "project"),
-		});
-		assert.equal(lines.length, 1);
-		assert.match(lines[0], /<muted>test-model · high<\/>/);
-		assert.match(lines[0], /<muted>project<\/>/);
-		assert.ok(!/input|output|cost|messages|tool calls/.test(lines[0]));
+	test("calm on renders one muted line: model · thinking · sandboxed|bare on the left", async () => {
+		const savedMode = process.env.PI_SANDBOX_MODE;
+		const savedNet = process.env.PI_SANDBOX_NET;
+		try {
+			process.env.PI_SANDBOX_MODE = "bwrap";
+			delete process.env.PI_SANDBOX_NET;
+			const sandboxed = await renderFooter({
+				branch,
+				calm: true,
+				thinkingLevel: "high",
+				theme: MARKED_THEME,
+				cwd: join(homedir(), "project"),
+			});
+			assert.equal(sandboxed.length, 1);
+			assert.match(sandboxed[0], /<muted>test-model · high · sandboxed<\/>/);
+			assert.match(sandboxed[0], /<muted>project<\/>/);
+			assert.ok(!/input|output|cost|messages|tool calls/.test(sandboxed[0]));
+
+			delete process.env.PI_SANDBOX_MODE;
+			const bare = await renderFooter({ branch, calm: true, thinkingLevel: "high" });
+			assert.equal(bare.length, 1);
+			assert.match(bare[0], /test-model · high · bare/);
+		} finally {
+			if (savedMode === undefined) delete process.env.PI_SANDBOX_MODE;
+			else process.env.PI_SANDBOX_MODE = savedMode;
+			if (savedNet === undefined) delete process.env.PI_SANDBOX_NET;
+			else process.env.PI_SANDBOX_NET = savedNet;
+		}
 	});
 
 	test("calm off returns the full footer", async () => {

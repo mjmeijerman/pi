@@ -2,9 +2,10 @@
  * calm-view: hide tool rows, om.* entries and package custom messages so a
  * session reads as a chat; /calm on|off|status toggles it per session.
  *
- * Covers agent/extensions/calm-view.ts. The pure predicates and renderer
- * factories are imported directly; a fake pi records what the extension
- * registers so the tests need no TUI.
+ * Covers agent/extensions/calm-view.ts and agent/extensions/calm-editor.ts.
+ * The pure predicates and renderer factories are imported directly; a fake pi
+ * records what the extension registers so the tests need no TUI, and the
+ * rounded editor is rendered over a fake CustomEditor base.
  */
 import "./helpers/hooks.ts";
 import assert from "node:assert/strict";
@@ -13,6 +14,7 @@ import { describe, test } from "node:test";
 
 import calmView, {
 	CALM_STATES_KEY,
+	calmUiState,
 	createEntryRenderer,
 	createMessageRenderer,
 	createToolRenderer,
@@ -22,6 +24,7 @@ import calmView, {
 	messageText,
 	sessionStates,
 } from "../calm-view.ts";
+import { CALM_PLACEHOLDER, createCalmEditorFactory, customEditorBase, roundedBorder } from "../calm-editor.ts";
 import { createFakeCtx, createFakePi } from "./helpers/fake-pi.ts";
 
 function setup() {
@@ -286,9 +289,9 @@ describe("calm look on pi chrome and the rustig theme", () => {
 		const fake = setup();
 		const { ctx } = createFakeCtx();
 		const workingVisible: boolean[] = [];
-		const thinkingLabels: (string | undefined)[] = [];
+		const thinkingLabels: any[] = [];
 		ctx.ui.setWorkingVisible = (v: boolean) => workingVisible.push(v);
-		ctx.ui.setHiddenThinkingLabel = (l?: string) => thinkingLabels.push(l);
+		ctx.ui.setHiddenThinkingLabel = (...args: any[]) => thinkingLabels.push(args.length === 0 ? "NO_ARG" : args[0]);
 		ctx.sessionManager = { getSessionId: () => "chrome-session", getEntries: () => [] };
 
 		await fake.emit("session_start", {}, ctx);
@@ -297,11 +300,104 @@ describe("calm look on pi chrome and the rustig theme", () => {
 
 		await fake.commands.get("calm").handler("off", ctx);
 		assert.deepEqual(workingVisible, [false, true]);
-		assert.deepEqual(thinkingLabels, ["", undefined], "no argument restores the default label");
+		assert.deepEqual(thinkingLabels, ["", "NO_ARG"], "no argument restores the default label");
 
 		await fake.commands.get("calm").handler("on", ctx);
 		assert.deepEqual(workingVisible, [false, true, false]);
-		assert.deepEqual(thinkingLabels, ["", undefined, ""]);
+		assert.deepEqual(thinkingLabels, ["", "NO_ARG", ""]);
+	});
+
+	test("calmUiState describes the chrome actions for calm on and off", () => {
+		assert.deepEqual(calmUiState(true, "pi"), {
+			workingVisible: false,
+			thinkingLabel: "",
+			header: "pi",
+			editor: "calm",
+		});
+		assert.deepEqual(calmUiState(false, "pi"), {
+			workingVisible: true,
+			thinkingLabel: undefined,
+			header: undefined,
+			editor: undefined,
+		});
+		assert.equal(calmUiState(true).header, "");
+	});
+
+	test("session_start sets the quiet header and editor factory, /calm off restores both", async () => {
+		const fake = setup();
+		const { ctx } = createFakeCtx();
+		const headers: any[] = [];
+		const editors: any[] = [];
+		const workingVisible: boolean[] = [];
+		const thinkingLabels: (string | undefined)[] = [];
+		ctx.cwd = "/home/mark/project";
+		ctx.ui.theme = { fg: (color: string, text: string) => `<${color}>${text}</>` };
+		ctx.ui.setHeader = (factory: any) => headers.push(factory);
+		ctx.ui.setEditorComponent = (factory: any) => editors.push(factory);
+		ctx.ui.setWorkingVisible = (v: boolean) => workingVisible.push(v);
+		ctx.ui.setHiddenThinkingLabel = (l?: string) => thinkingLabels.push(l);
+		ctx.sessionManager = { getSessionId: () => "box-session", getEntries: () => [] };
+
+		await fake.emit("session_start", {}, ctx);
+		assert.deepEqual(workingVisible, [false]);
+		assert.deepEqual(thinkingLabels, [""]);
+		assert.equal(typeof headers.at(-1), "function");
+		assert.deepEqual(headers.at(-1)({}, ctx.ui.theme).render(), ["<muted>project</>"]);
+		// a header factory called without a theme still renders the plain folder name
+		assert.deepEqual(headers.at(-1)({}, undefined).render(), ["project"]);
+		assert.equal(typeof editors.at(-1), "function");
+
+		await fake.commands.get("calm").handler("off", ctx);
+		assert.equal(headers.at(-1), undefined);
+		assert.equal(editors.at(-1), undefined);
+		assert.equal(workingVisible.at(-1), true);
+		assert.equal(thinkingLabels.at(-1), undefined);
+
+		await fake.commands.get("calm").handler("on", ctx);
+		assert.equal(typeof headers.at(-1), "function");
+		assert.equal(typeof editors.at(-1), "function");
+	});
+
+	test("the calm editor draws a rounded box with a muted placeholder while empty", () => {
+		class FakeBase {
+			borderColor = (s: string) => s;
+			text = "";
+			constructor(_tui: any, _theme: any, _kb: any, _opts: any) {}
+			getText() {
+				return this.text;
+			}
+			renderTopBorder(width: number) {
+				return "─".repeat(width);
+			}
+			renderBottomBorder(width: number) {
+				return "─".repeat(width);
+			}
+			render(width: number) {
+				return [this.renderTopBorder(width), this.text.padEnd(width), this.renderBottomBorder(width)];
+			}
+		}
+		const factory = createCalmEditorFactory({
+			Base: FakeBase,
+			placeholder: CALM_PLACEHOLDER,
+			muted: (s) => `<m>${s}</m>`,
+		});
+		const editor = factory({}, { borderColor: (s: string) => s }, {});
+		const lines = editor.render(30);
+		assert.equal(lines.length, 3);
+		for (const line of lines) assert.equal(line.replace(/<\/?m>/g, "").length, 30);
+		assert.ok(lines[0].startsWith("╭") && lines[0].endsWith("╮"));
+		assert.ok(lines[1].startsWith("│") && lines[1].endsWith("│"));
+		assert.ok(lines[2].startsWith("╰") && lines[2].endsWith("╯"));
+		assert.ok(lines[1].includes("<m>"), "placeholder is styled muted");
+		assert.ok(lines[1].includes(CALM_PLACEHOLDER));
+
+		editor.text = "hallo";
+		const typed = editor.render(30);
+		assert.ok(typed[1].includes("hallo"));
+		assert.equal(typed[1].includes(CALM_PLACEHOLDER), false);
+
+		assert.equal(roundedBorder(10, "╭", "╮"), "╭────────╮");
+		assert.ok(roundedBorder(30, "╭", "╮", 3, "↑").includes("↑ 3 more"));
 	});
 
 	test("the rustig theme parses as JSON and is a dark neutral theme", () => {
@@ -313,6 +409,227 @@ describe("calm look on pi chrome and the rustig theme", () => {
 		assert.equal(theme.colors.text, "#d7dee8");
 		assert.equal(theme.colors.userMessageBg, "#1b2230");
 		assert.equal(theme.export.pageBg, "#0f1319");
+	});
+});
+
+describe("calm editor base, geometry and placeholder", () => {
+	test("customEditorBase reads CustomEditor from the pi namespace and falls back to a minimal base", () => {
+		class FakeCustom {}
+		assert.equal(customEditorBase({ CustomEditor: FakeCustom }), FakeCustom);
+
+		const fallback = customEditorBase();
+		assert.equal(typeof fallback, "function");
+		const editor = createCalmEditorFactory({ Base: fallback })({}, {}, {});
+		assert.equal(editor.getText(), "");
+		assert.deepEqual(editor.render(10), ["", "│Schrijf…│"]);
+		editor.text = "hallo";
+		assert.equal(editor.getText(), "hallo");
+		assert.deepEqual(editor.render(10), ["", "│hallo   │"]);
+	});
+
+	test("session_start's editor factory styles the placeholder with the context theme, plain without one", async () => {
+		const renderWithTheme = async (theme: any) => {
+			const fake = setup();
+			const { ctx } = createFakeCtx();
+			const editors: any[] = [];
+			ctx.cwd = "/home/mark/project";
+			ctx.ui.theme = theme;
+			ctx.ui.setEditorComponent = (factory: any) => editors.push(factory);
+			ctx.sessionManager = { getSessionId: () => `theme-${String(theme?.id ?? "none")}`, getEntries: () => [] };
+			await fake.emit("session_start", {}, ctx);
+			return editors.at(-1)({}, theme, {}).render(30);
+		};
+		const styled = await renderWithTheme({ id: 1, fg: (color: string, text: string) => `<${color}>${text}</>` });
+		assert.ok(styled[1].includes("<muted>Schrijf een bericht…</>"));
+
+		const plain = await renderWithTheme(undefined);
+		assert.ok(plain[1].includes(CALM_PLACEHOLDER));
+		assert.equal(plain[1].includes("<muted>"), false);
+	});
+
+	test("a context without a cwd names an empty header instead of a folder", async () => {
+		const fake = setup();
+		const { ctx } = createFakeCtx();
+		const headers: any[] = [];
+		ctx.cwd = undefined;
+		ctx.ui.theme = { fg: (color: string, text: string) => `<${color}>${text}</>` };
+		ctx.ui.setHeader = (factory: any) => headers.push(factory);
+		ctx.sessionManager = { getSessionId: () => "no-cwd-session", getEntries: () => [] };
+		await fake.emit("session_start", {}, ctx);
+		assert.deepEqual(headers.at(-1)({}, ctx.ui.theme).render(), ["<muted></>"]);
+		ctx.cwd = 42;
+		await fake.emit("session_start", {}, ctx);
+		assert.deepEqual(headers.at(-1)({}, ctx.ui.theme).render(), ["<muted></>"]);
+	});
+
+	test("borders prefer the editor's borderColor over the theme's and fall back to identity", () => {
+		class Base {
+			text = "";
+			borderColor = (s: string) => `[E]${s}`;
+			constructor(_t: any, _th: any, _k: any, _o: any) {}
+			getText() {
+				return this.text;
+			}
+			render(width: number) {
+				return [this.renderTopBorder(width), this.text.padEnd(width), this.renderBottomBorder(width)];
+			}
+		}
+		const own = createCalmEditorFactory({ Base })({}, { borderColor: (s: string) => `[T]${s}` }, {});
+		assert.equal(own.render(20)[0], "[E]╭" + "─".repeat(18) + "╮");
+		assert.equal(own.render(20)[2], "[E]╰" + "─".repeat(18) + "╯");
+		assert.ok(own.render(20)[1].startsWith("[E]│"));
+		assert.ok(own.render(20)[1].endsWith("[E]│"));
+
+		class PlainBase {
+			text = "";
+			constructor(_t: any, _th: any, _k: any, _o: any) {}
+			getText() {
+				return this.text;
+			}
+			render(width: number) {
+				return [this.renderTopBorder(width), this.text.padEnd(width), this.renderBottomBorder(width)];
+			}
+		}
+		const bare = createCalmEditorFactory({ Base: PlainBase })({}, undefined, {});
+		const lines = bare.render(20);
+		assert.equal(lines[0], "╭" + "─".repeat(18) + "╮");
+		assert.equal(lines[2], "╰" + "─".repeat(18) + "╯");
+	});
+
+	test("widths under 4 columns render the base unchanged, width 4 wraps", () => {
+		class Base {
+			text = "";
+			borderColor = (s: string) => s;
+			constructor(_t: any, _th: any, _k: any, _o: any) {}
+			getText() {
+				return this.text;
+			}
+			render(width: number) {
+				return ["TOP", "c".repeat(width)];
+			}
+		}
+		const editor = createCalmEditorFactory({ Base, placeholder: "p" })({}, {}, {});
+		assert.deepEqual(editor.render(3), ["TOP", "ccc"]);
+		assert.deepEqual(editor.render(4), ["TOP", "│p │"]);
+	});
+
+	test("roundedBorder centers the hidden-lines label only with an arrow and room for it", () => {
+		assert.equal(roundedBorder(10, "╭", "╮"), "╭────────╮");
+		assert.equal(roundedBorder(30, "╭", "╮", 3), "╭" + "─".repeat(28) + "╮");
+		assert.equal(roundedBorder(30, "╭", "╮", 0, "↑"), "╭" + "─".repeat(28) + "╮");
+		assert.equal(roundedBorder(16, "╭", "╮", 3, "↑"), "╭" + "─".repeat(14) + "╮");
+		assert.equal(
+			roundedBorder(30, "╭", "╮", 3, "↑"),
+			"╭" + "─".repeat(9) + " ↑ 3 more " + "─".repeat(9) + "╮",
+		);
+	});
+
+	test("the placeholder truncates with an ellipsis and strips ANSI while measuring width", () => {
+		class Base {
+			text = "";
+			constructor(_t: any, _th: any, _k: any, _o: any) {}
+			getText() {
+				return this.text;
+			}
+			render(width: number) {
+				return ["", this.text.padEnd(width)];
+			}
+		}
+		const render = (placeholder: string, width: number) => {
+			const factory = createCalmEditorFactory({ Base, placeholder });
+			return factory({}, {}, {}).render(width);
+		};
+		// truncated with an ellipsis (outer width 8 leaves 6 columns inside)
+		assert.equal(render("abcdefghij", 8)[1], "│abcde…│");
+		// plain length exactly equal to the inner width: not truncated
+		assert.equal(render("abcdef", 8)[1], "│abcdef│");
+		// shorter than the inner width: padded, no ellipsis
+		assert.equal(render("abc", 8)[1], "│abc   │");
+		// ANSI colour codes in the placeholder measure as zero width and are stripped
+		assert.equal(render("\u001b[31mabcdefghij\u001b[0m", 8)[1], "│abcde…│");
+	});
+
+	test("typed content with ANSI is measured without the escapes, padded, and long lines kept whole", () => {
+		class Base {
+			text = "";
+			constructor(_t: any, _th: any, _k: any, _o: any) {}
+			getText() {
+				return this.text;
+			}
+			render(width: number) {
+				return [this.renderTopBorder(width), this.text.padEnd(width), this.renderBottomBorder(width)];
+			}
+			renderTopBorder(width: number) {
+				return "─".repeat(width);
+			}
+			renderBottomBorder(width: number) {
+				return "─".repeat(width);
+			}
+		}
+		const editor = createCalmEditorFactory({ Base, placeholder: "X" })({}, { borderColor: (s: string) => s }, {});
+		editor.text = "\u001b[32mhallo\u001b[0m";
+		assert.equal(editor.render(30)[1], "│\u001b[32mhallo\u001b[0m" + " ".repeat(23) + "│");
+		editor.text = "x".repeat(40);
+		assert.equal(editor.render(30)[1], "│" + "x".repeat(40) + "│");
+	});
+
+	test("the editor passes paddingX 1, honors arrow/borders and takes outerWidth over the render width", () => {
+		class Base {
+			text = "";
+			opts: any;
+			constructor(_t: any, _th: any, _k: any, o: any) {
+				this.opts = o;
+			}
+			getText() {
+				return this.text;
+			}
+			render(width: number) {
+				return [this.renderTopBorder(width), this.text.padEnd(width), this.renderBottomBorder(width)];
+			}
+			renderTopBorder(width: number) {
+				return "─".repeat(width);
+			}
+			renderBottomBorder(width: number) {
+				return "─".repeat(width);
+			}
+		}
+		const editor = createCalmEditorFactory({ Base })({}, {}, {});
+		assert.deepEqual(editor.opts, { paddingX: 1 });
+		assert.equal(editor.renderTopBorder(10, 0), "╭" + "─".repeat(10) + "╮");
+		assert.equal(editor.renderBottomBorder(10, 0), "╰" + "─".repeat(10) + "╯");
+		assert.ok(editor.render(20)[0].startsWith("╭"));
+		// once rendered, outerWidth (20) wins over width + 2 (12)
+		assert.equal(editor.renderTopBorder(10, 0), "╭" + "─".repeat(18) + "╮");
+		assert.equal(editor.renderBottomBorder(10, 0), "╰" + "─".repeat(18) + "╯");
+		assert.equal(
+			editor.renderBottomBorder(10, 3),
+			"╰" + "─".repeat(4) + " ↓ 3 more " + "─".repeat(4) + "╯",
+		);
+		assert.ok(editor.renderTopBorder(10, 3).includes("↑ 3 more"));
+	});
+
+	test("a base without getText renders the placeholder; one without a matching bottom border wraps every line", () => {
+		class NoGetText {
+			constructor(_t: any, _th: any, _k: any, _o: any) {}
+			render(_width: number) {
+				return ["", "hi"];
+			}
+		}
+		const noText = createCalmEditorFactory({ Base: NoGetText, placeholder: "p" })({}, {}, {});
+		assert.deepEqual(noText.render(10), ["", "│p       │"]);
+
+		class GhostBottom {
+			text = "";
+			constructor(_t: any, _th: any, _k: any, _o: any) {}
+			getText() {
+				return this.text;
+			}
+			render(_width: number) {
+				return ["top", "a", "b"];
+			}
+		}
+		const ghost = createCalmEditorFactory({ Base: GhostBottom, placeholder: "p" })({}, {}, {});
+		assert.deepEqual(ghost.render(10), ["top", "│p       │", "│b       │"]);
 	});
 });
 
