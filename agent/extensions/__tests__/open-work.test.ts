@@ -25,23 +25,35 @@ const mod = await import("../open-work.ts");
 const openWork = mod.default;
 const {
 	cacheFile,
+	cachedLines,
 	decisionFiles,
 	decisionSources,
+	defaultAsyncProbe,
 	defaultProbe,
 	delegationFiles,
+	ghArgs,
 	mergeableWord,
 	openLines,
 	piRoot,
 	prCandidates,
 	prFact,
+	prFactAsync,
+	prFresh,
+	prLine,
 	readCache,
+	readStatusCache,
+	refreshOpenWork,
 	repoSlug,
 	readText,
 	reportSize,
 	rollupWord,
+	statusCacheFile,
 	statusWord,
+	statusWordAsync,
+	workerLine,
 	workersWithReports,
 	writeCache,
+	writeStatusCache,
 } = mod;
 
 /** The repo the fixture's space records: the probe's `-R` and the cache key both carry it. */
@@ -819,6 +831,237 @@ describe("open-work: the lines", () => {
 	});
 });
 
+describe("open-work: the worker cache", () => {
+	test("it lives at state/cache/worker-status.json", () => {
+		const state = join(tmp("status-cache-path"), "state");
+		assert.equal(statusCacheFile(state), join(state, "cache", "worker-status.json"));
+	});
+
+	test("a missing or unreadable worker cache is no cache", () => {
+		const state = join(tmp("status-cache-missing"), "state");
+		assert.deepEqual(readStatusCache(state), {});
+		write(statusCacheFile(state), "not json\n");
+		assert.deepEqual(readStatusCache(state), {});
+	});
+
+	test("a written worker cache is the one read back", () => {
+		const state = join(tmp("status-cache-roundtrip"), "state");
+		const fact = { checkedAt: 1, word: "reported", report: "/r" };
+		writeStatusCache(state, { w1: fact });
+		assert.equal(readFileSync(statusCacheFile(state), "utf8"), `{"w1":${JSON.stringify(fact)}}\n`);
+		assert.deepEqual(readStatusCache(state), { w1: fact });
+	});
+
+	test("a worker cache that cannot be written is not an error", () => {
+		const state = join(tmp("status-cache-blocked"), "state");
+		write(join(state, "cache"), "a file where the directory should be\n");
+		assert.doesNotThrow(() => writeStatusCache(state, {}));
+	});
+});
+
+describe("open-work: the cached lines a turn reads", () => {
+	test("a cached reported worker is its line, and a cached other word is none", () => {
+		const { state } = built({ slug: "w1" });
+		assert.deepEqual(cachedLines(state), []);
+		writeStatusCache(state, { w1: { checkedAt: 1, word: "working", report: "/r" } });
+		assert.deepEqual(cachedLines(state), []);
+		writeStatusCache(state, { w1: { checkedAt: 1, word: "reported", report: "/r" } });
+		assert.deepEqual(cachedLines(state), [workerLine("w1", "/r")]);
+	});
+
+	test("a cached report that is empty falls back to the record's report", () => {
+		const { state } = built({ slug: "w1" });
+		writeStatusCache(state, { w1: { checkedAt: 1, word: "reported", report: "" } });
+		assert.deepEqual(cachedLines(state), [workerLine("w1", join(state, "spaces", "demo", "reports", "w1.md"))]);
+	});
+
+	test("a worker the cache does not know is no line", () => {
+		const { state } = built({ slug: "w1" });
+		writeStatusCache(state, { other: { checkedAt: 1, word: "reported", report: "/r" } });
+		assert.deepEqual(cachedLines(state), []);
+	});
+
+	test("a cached open PR is its line and a cached settled one is none", () => {
+		const { state } = built({ worker: false, decisions: [{ pr: 42, repo: REPO }] });
+		assert.deepEqual(cachedLines(state), []);
+		const open = { checkedAt: 1, state: "OPEN", mergeable: "MERGEABLE", rollup: "green" };
+		writeCache(state, { [`${REPO}#42`]: open });
+		assert.deepEqual(cachedLines(state), [prLine(42, REPO, open)]);
+		writeCache(state, { [`${REPO}#42`]: { ...open, state: "MERGED" } });
+		assert.deepEqual(cachedLines(state), []);
+		writeCache(state, { [`${REPO}#42`]: { ...open, state: "CLOSED" } });
+		assert.deepEqual(cachedLines(state), []);
+	});
+
+	test("a candidate the cache does not know is no line", () => {
+		const { state } = built({ worker: false, decisions: [{ pr: 42, repo: REPO }] });
+		writeCache(state, { [`${REPO}#99`]: { checkedAt: 1, state: "OPEN", mergeable: "MERGEABLE", rollup: "green" } });
+		assert.deepEqual(cachedLines(state), []);
+	});
+
+	test("a worker and a PR cached together are two lines, worker first", () => {
+		const { state } = built({ slug: "w1", decisions: [{ pr: 42, repo: REPO }] });
+		writeStatusCache(state, { w1: { checkedAt: 1, word: "reported", report: "/r" } });
+		writeCache(state, { [`${REPO}#42`]: { checkedAt: 1, state: "OPEN", mergeable: "CONFLICTING", rollup: "red" } });
+		assert.deepEqual(cachedLines(state), [
+			workerLine("w1", "/r"),
+			`PR #42 (${REPO}): red, conflicts — next: gh pr view 42 -R ${REPO}`,
+		]);
+	});
+});
+
+describe("open-work: the default async probe", () => {
+	test("it reads the root's state and its own bin/delegate", () => {
+		withoutRootEnv(() => {
+			process.env.PI_BOSS_ROOT = "/somewhere";
+			const probe = defaultAsyncProbe();
+			assert.equal(probe.state, "/somewhere/state");
+			assert.equal(probe.delegate, "/somewhere/bin/delegate");
+		});
+	});
+
+	test("it runs a command and resolves its text, and rejects a command that fails", async () => {
+		const probe = defaultAsyncProbe();
+		// A strict compare: a Buffer handed back under the wrong options is not this text.
+		assert.strictEqual(await probe.run("/bin/echo", ["hi"]), "hi\n");
+		await assert.rejects(() => probe.run("/nonexistent-binary-open-work", []));
+	});
+});
+
+describe("open-work: the background refresh", () => {
+	function asyncProbe(state: string, run: (cmd: string, args: string[]) => Promise<string>, now = () => 1000): any {
+		return { state, delegate: "/s/bin/delegate", now, run };
+	}
+
+	test("statusWordAsync reads the word, and a failing tool is an empty word", async () => {
+		const calls: string[][] = [];
+		const good = asyncProbe("/s", async (cmd, args) => {
+			calls.push([cmd, ...args]);
+			return `${JSON.stringify({ status: "reported", report: "/r" })}\n`;
+		});
+		assert.deepEqual(await statusWordAsync(good, "w1", "/fallback"), { word: "reported", report: "/r" });
+		assert.deepEqual(calls, [["/s/bin/delegate", "status", "w1", "--json"]]);
+		const bad = asyncProbe("/s", async () => {
+			throw new Error("no delegate");
+		});
+		assert.deepEqual(await statusWordAsync(bad, "w1", "/fallback"), { word: "", report: "/fallback" });
+	});
+
+	test("prFactAsync asks gh with the same arguments and keeps the answer", async () => {
+		const calls: string[][] = [];
+		const probe = asyncProbe("/s", async (cmd, args) => {
+			calls.push([cmd, ...args]);
+			return JSON.stringify(openPr());
+		});
+		assert.deepEqual(await prFactAsync(probe, 42, REPO, 5000), {
+			checkedAt: 5000,
+			state: "OPEN",
+			mergeable: "MERGEABLE",
+			rollup: "green",
+		});
+		assert.deepEqual(calls, [["gh", ...ghArgs(42, REPO)]]);
+		const failing = asyncProbe("/s", async () => {
+			throw new Error("gh is not there");
+		});
+		assert.equal(await prFactAsync(failing, 42, REPO, 1), undefined);
+	});
+
+	test("ghArgs is the exact gh invocation", () => {
+		assert.deepEqual(ghArgs(42, REPO), [
+			"pr",
+			"view",
+			"42",
+			"-R",
+			REPO,
+			"--json",
+			"number,state,mergeable,statusCheckRollup",
+		]);
+	});
+
+	test("prFresh is the ttl rule for an open and a settled answer", () => {
+		assert.equal(prFresh(undefined, 0), false);
+		const open = { checkedAt: 1000, state: "OPEN", mergeable: "MERGEABLE", rollup: "green" };
+		assert.equal(prFresh(open, 1000 + 59_999), true);
+		assert.equal(prFresh(open, 1000 + 60_000), false);
+		const merged = { ...open, state: "MERGED" };
+		assert.equal(prFresh(merged, 1000 + 24 * 3600_000 - 1), true);
+		assert.equal(prFresh(merged, 1000 + 24 * 3600_000), false);
+	});
+
+	test("one refresh fills both caches and the next turn reads them", async () => {
+		const { state } = built({ slug: "w1", decisions: [{ pr: 42, repo: REPO }] });
+		const calls: string[][] = [];
+		const probe = asyncProbe(state, async (cmd, args) => {
+			calls.push([cmd, ...args]);
+			if (cmd === "gh") return JSON.stringify(openPr());
+			return `${JSON.stringify({ slug: args[1], status: "reported", report: "/r" })}\n`;
+		});
+		await refreshOpenWork(probe);
+		assert.deepEqual(readStatusCache(state), { w1: { checkedAt: 1000, word: "reported", report: "/r" } });
+		const fact = readCache(state)[`${REPO}#42`];
+		assert.equal(fact.rollup, "green");
+		assert.deepEqual(cachedLines(state), [workerLine("w1", "/r"), prLine(42, REPO, fact)]);
+		assert.equal(calls.length, 2);
+
+		// A second refresh inside the ttl asks nothing at all.
+		await refreshOpenWork(probe);
+		assert.equal(calls.length, 2);
+	});
+
+	test("a worker word is asked again once its minute is up, and dropped when its record is gone", async () => {
+		const { state } = built({ slug: "w1" });
+		const calls: string[][] = [];
+		const run = async (cmd: string, args: string[]) => {
+			calls.push([cmd, ...args]);
+			return `${JSON.stringify({ slug: args[1], status: "reported", report: "/r" })}\n`;
+		};
+		await refreshOpenWork(asyncProbe(state, run, () => 1000));
+		assert.equal(calls.length, 1);
+		await refreshOpenWork(asyncProbe(state, run, () => 1000 + 59_999));
+		assert.equal(calls.length, 1);
+		await refreshOpenWork(asyncProbe(state, run, () => 1000 + 60_000));
+		assert.equal(calls.length, 2);
+		assert.deepEqual(readStatusCache(state), { w1: { checkedAt: 61_000, word: "reported", report: "/r" } });
+
+		rmSync(join(state, "spaces", "demo", "delegations.json"));
+		await refreshOpenWork(asyncProbe(state, run, () => 200_000));
+		assert.deepEqual(readStatusCache(state), {});
+	});
+
+	test("a gh that fails leaves the old answer and writes no cache of its own", async () => {
+		const { state } = built({ worker: false, decisions: [{ pr: 42, repo: REPO }] });
+		const failing = asyncProbe(state, async () => {
+			throw new Error("gh is not there");
+		});
+		await refreshOpenWork(failing);
+		assert.equal(existsSync(cacheFile(state)), false, "a failed probe writes no cache");
+		const stale = { checkedAt: 0, state: "OPEN", mergeable: "MERGEABLE", rollup: "green" };
+		writeCache(state, { [`${REPO}#42`]: stale });
+		await refreshOpenWork(failing);
+		assert.deepEqual(readCache(state), { [`${REPO}#42`]: stale });
+	});
+
+	test("a second refresh while one is still running asks nothing", async () => {
+		const { state } = built({ slug: "w1" });
+		let release!: () => void;
+		const gate = new Promise<void>((resolveGate) => {
+			release = resolveGate;
+		});
+		const calls: string[][] = [];
+		const probe = asyncProbe(state, async (cmd: string, args: string[]) => {
+			calls.push([cmd, ...args]);
+			await gate;
+			return `${JSON.stringify({ slug: args[1], status: "reported", report: "/r" })}\n`;
+		});
+		const first = refreshOpenWork(probe);
+		assert.equal(await refreshOpenWork(probe), undefined);
+		release();
+		await first;
+		assert.equal(calls.length, 1);
+		assert.deepEqual(readStatusCache(state), { w1: { checkedAt: 1000, word: "reported", report: "/r" } });
+	});
+});
+
 describe("open-work: the hook", () => {
 	function withRoot<T>(root: string, fn: () => Promise<T>): Promise<T> {
 		withoutRootEnv(() => undefined);
@@ -865,6 +1108,8 @@ describe("open-work: the hook", () => {
 			`#!/usr/bin/env bash\nprintf '%s\\n' '${JSON.stringify({ slug: "w1", status: "reported", report })}'\n`,
 		);
 		await withRoot(root, async () => {
+			// The refresh fills the cache; the turn itself reads it and waits for nothing.
+			await refreshOpenWork(defaultAsyncProbe());
 			const fake = createFakePi();
 			openWork(fake.pi);
 			const { ctx } = createFakeCtx();
@@ -894,6 +1139,7 @@ describe("open-work: the hook", () => {
 		process.env.PATH = `${bin}:${savedPath}`;
 		try {
 			await withRoot(root, async () => {
+				await refreshOpenWork(defaultAsyncProbe());
 				const fake = createFakePi();
 				openWork(fake.pi);
 				const { ctx } = createFakeCtx();
@@ -912,5 +1158,43 @@ describe("open-work: the hook", () => {
 		} finally {
 			process.env.PATH = savedPath;
 		}
+	});
+
+	test("a slow delegate script does not delay before_agent_start", async () => {
+		// The person's complaint, as a test: pi emits the user's own message only after this
+		// handler returns, so a child process on this path is a delay between Enter and the bubble.
+		// The script sleeps long enough that a blocking probe would be the whole elapsed time.
+		const root = tmp("hook-slow");
+		const state = join(root, "state");
+		const space = join(state, "spaces", "demo");
+		const report = write(join(space, "reports", "w1.md"), "# Report\n");
+		write(join(space, "delegations.json"), `${JSON.stringify({ w1: { slug: "w1", report } })}\n`);
+		const done = join(root, "delegate-finished");
+		script(
+			join(root, "bin", "delegate"),
+			`#!/usr/bin/env bash\nsleep 0.8\ntouch ${JSON.stringify(done)}\nprintf '%s\\n' '${JSON.stringify({ slug: "w1", status: "reported", report })}'\n`,
+		);
+		await withRoot(root, async () => {
+			const fake = createFakePi();
+			openWork(fake.pi);
+			const { ctx } = createFakeCtx();
+			const started = Date.now();
+			const [out] = await fake.emit("before_agent_start", { systemPrompt: "BASE" }, ctx);
+			const took = Date.now() - started;
+			assert.equal(out, undefined, "nothing is cached yet, so there is no line and no waiting");
+			assert.ok(took < 400, `before_agent_start took ${took} ms`);
+			assert.equal(existsSync(done), false, "the handler returned before the probe finished");
+
+			// The refresh the handler began fills the cache beside the turn; the next turn reads it.
+			for (let i = 0; i < 200 && readStatusCache(state).w1?.word !== "reported"; i++) {
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			assert.equal(readStatusCache(state).w1.word, "reported");
+			const [next] = await fake.emit("before_agent_start", { systemPrompt: "BASE" }, ctx);
+			assert.equal(
+				next.systemPrompt,
+				`BASE\n\nworker w1: reported, report at ${report} — next: bin/delegate finish w1`,
+			);
+		});
 	});
 });
