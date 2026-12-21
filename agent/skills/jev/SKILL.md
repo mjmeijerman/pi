@@ -22,7 +22,7 @@ Env overrides: `JEV_MODEL` (default `jev-latest`, currently `jev-1.14.0`), `JEV_
 | `jev mode "<worker task>"` | Which sandbox mode should this worker run in? | `bare` / `sandboxed` / `no-net` |
 | `jev count "<task>"` | How many parallel workers one task would need, if a person asks | `1`–`4` |
 | `jev route "<task>"` | Local or remote at all? | `local` (exit 0) / `remote` (exit 1) |
-| `jev thinking "<task>"` | How much thinking effort does this worker need? | `low` / `medium` / `high` |
+| `jev thinking "<task>"` | How much thinking effort does this worker need? | `low` / `medium` / `high` / `max` |
 | `jev plan "<task>"` | count, mode, route and thinking for one spawn | all four on one line, one request |
 
 `--json` prints `{"decision":…,"reason":…,"confidence":…}` (or `{"mode":…}` / `{"count":…}` / `{"route":…}` / `{"thinking":…}`); `plan` prints `{"count":…,"mode":…,"route":…,"thinking":…,"defaults":[…],"answered":{…},"reason":…,"confidence":…}`. Without it you get one line: `jev: <answer>` (plan: `jev: count=1 mode=sandboxed route=remote thinking=low`).
@@ -45,7 +45,7 @@ Env overrides: `JEV_MODEL` (default `jev-latest`, currently `jev-1.14.0`), `JEV_
 ## When to use it
 
 - **Which mode** a worker gets, before spawning it.
-- **How much thinking** a worker needs, before spawning it. Jev answers an abstract effort, never a pi level name, because it cannot know which levels the model supports: the caller maps `low`/`medium`/`high` onto the levels that model actually has (`bin/delegate` reads `thinkingLevelMap` from the pi model catalogue and picks the nearest supported level, ties to the lower one).
+- **How much thinking** a worker needs, before spawning it. Jev answers an abstract effort, never a pi level name, because it cannot know which levels the model supports: the caller maps `low`/`medium`/`high`/`max` onto the levels that model actually has (`bin/delegate` reads `thinkingLevelMap` from the pi model catalogue and picks the nearest supported level, ties to the lower one).
 - **Yes-no-unsure** questions where guessing would be a policy violation or a costly mistake.
 - **Sandbox permission requests** from a running worker: pipe the request through `permit` instead of deciding yourself.
 - **A whole spawn**: `jev plan` is one request, not four.
@@ -66,7 +66,7 @@ jev mode "read src/, run the test suite, report failures"
 → jev: sandboxed
 ```
 
-Pick the thinking effort before spawning — mechanical work gets low, hard work gets high:
+Pick the thinking effort before spawning — mechanical work gets low, hard work gets high, and `max` is for the hardest debugging or design or when deeper reasoning pays off:
 
 ```
 jev thinking "rename the get_user helper in three files"

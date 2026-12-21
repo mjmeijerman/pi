@@ -286,7 +286,7 @@ fi
 # space's own max_open_prs policy is the only limit.
 #
 # Thinking is the one decision with two halves. Jev answers an abstract effort, low | medium |
-# high: it cannot know which thinking levels the worker's model supports. So the effort is
+# high | max: it cannot know which thinking levels the worker's model supports. So the effort is
 # mapped here, against the model the worker will actually start with
 # (worker_thinking_level): the user's pi settings name that model, the model catalogue says
 # which levels it supports (thinkingLevelMap, where null marks an unsupported level), and the
@@ -2803,7 +2803,7 @@ record_decision() {
 		"$DECISIONS" "$cmd" "$task" "$decision" "$reason" "$overridden" "$slug" "$jev" "$extra"
 }
 
-# worker_thinking_level <effort> — map Jev's abstract effort (low|medium|high) to a thinking
+# worker_thinking_level <effort> — map Jev's abstract effort (low|medium|high|max) to a thinking
 # level the worker's model actually supports; prints {"level":…,"map":…,"model":…,"source":…}.
 #
 # The model is the one a fresh `pi` starts with: settings.json defaultProvider/defaultModel.
