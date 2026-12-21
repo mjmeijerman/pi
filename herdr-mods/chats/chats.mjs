@@ -157,33 +157,52 @@ export function spaceTerminalIds(space, record, panes) {
 }
 
 /**
+ * The agents and terminals of this space that match a status predicate, in list order and
+ * deduped by terminal id: one worker listed as both an agent and a terminal counts once.
+ */
+function spaceItems(space, record, panes, agents, terminals, matches) {
+	if (!space) return [];
+	const ids = spaceTerminalIds(space, record, panes);
+	const spaceId = String(space?.id ?? "").trim();
+	const spaceName = String(space?.name ?? "").trim();
+	const seen = new Set();
+	const out = [];
+	let at = 0;
+	for (const item of [...(Array.isArray(agents) ? agents : []), ...(Array.isArray(terminals) ? terminals : [])]) {
+		const index = at++;
+		if (!matches(item)) continue;
+		const tid = String(item?.terminal ?? item?.address ?? item?.id ?? "").trim();
+		let member = Boolean(tid && ids.has(tid));
+		if (!member) {
+			const where = item?.spaceId ?? item?.space?.id ?? item?.spaceName ?? item?.space?.name ?? item?.space ?? "";
+			const label = typeof where === "string" ? where.trim() : "";
+			member = Boolean(label && (label === spaceId || label === spaceName));
+		}
+		if (!member) continue;
+		const key = tid ? `t:${tid}` : `i:${index}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		out.push(item);
+	}
+	return out;
+}
+
+/** How many workers (agents/terminals) in this space are busy right now, deduped. */
+export function spaceWorkingCount(space, record, panes, agents, terminals) {
+	return spaceItems(space, record, panes, agents, terminals, isWorking).length;
+}
+
+/**
  * Whether anything in this space is working: an agent or terminal whose status says so, named
  * either by a terminal id in the space or by the space itself.
  */
 export function spaceWorking(space, record, panes, agents, terminals) {
-	return spaceHasItem(space, record, panes, agents, terminals, isWorking);
+	return spaceWorkingCount(space, record, panes, agents, terminals) > 0;
 }
 
 /** Whether anything in this space is in error: an agent or terminal with an error status. */
 export function spaceErrored(space, record, panes, agents, terminals) {
-	return spaceHasItem(space, record, panes, agents, terminals, isErrored);
-}
-
-/** True when an agent or terminal in this space matches the status predicate. */
-function spaceHasItem(space, record, panes, agents, terminals, matches) {
-	if (!space) return false;
-	const ids = spaceTerminalIds(space, record, panes);
-	const spaceId = String(space?.id ?? "").trim();
-	const spaceName = String(space?.name ?? "").trim();
-	for (const item of [...(Array.isArray(agents) ? agents : []), ...(Array.isArray(terminals) ? terminals : [])]) {
-		if (!matches(item)) continue;
-		const tid = String(item?.terminal ?? item?.address ?? item?.id ?? "").trim();
-		if (tid && ids.has(tid)) return true;
-		const where = item?.spaceId ?? item?.space?.id ?? item?.spaceName ?? item?.space?.name ?? item?.space ?? "";
-		const label = typeof where === "string" ? where.trim() : "";
-		if (label && (label === spaceId || label === spaceName)) return true;
-	}
-	return false;
+	return spaceItems(space, record, panes, agents, terminals, isErrored).length > 0;
 }
 
 /**
@@ -244,6 +263,69 @@ export function advanceMessageCount(state, chunk) {
 		if (messageFromLine(clean)) added++;
 	}
 	return { count: count + added, pending };
+}
+
+/**
+ * A fresh scan of one session file, starting at byte 1. `target` is the file size at discovery:
+ * the bytes up to `target` are the history that must never show as unread, and only bytes past
+ * it can raise a badge. A big file is scanned in bounded chunks across refreshes; the baseline
+ * is recorded the moment the prefix is consumed, so a message arriving while the scan runs is
+ * still counted as new.
+ */
+export function newScan(file, size) {
+	const target = Number.isFinite(Number(size)) && Number(size) > 0 ? Math.floor(Number(size)) : 0;
+	return {
+		file,
+		offset: 1,
+		count: 0,
+		pending: "",
+		target,
+		baselineDone: target === 0,
+		baseline: 0,
+	};
+}
+
+/**
+ * Consume one bounded chunk: count its complete message lines, keep the unfinished last line,
+ * move the byte offset forward and mark the baseline done once the discovery prefix is read.
+ */
+export function applyScanChunk(state, chunk) {
+	const bytes = utf8Length(chunk);
+	const advanced = advanceMessageCount({ count: state?.count, pending: state?.pending }, chunk);
+	const next = {
+		...state,
+		count: advanced.count,
+		pending: advanced.pending,
+		offset: Math.max(1, Math.floor(Number(state?.offset) || 1)) + bytes,
+	};
+	if (!next.baselineDone && next.offset - 1 >= Number(next.target ?? 0)) {
+		next.baselineDone = true;
+		next.baseline = next.count;
+	}
+	return { state: next, bytes };
+}
+
+/**
+ * Keep a raw byte-chunk ending on a complete line unless it already reaches the file end:
+ * a split multi-byte character or half a JSON line never advances the offset, so the next
+ * read starts on the same line again and no message is lost or double-counted.
+ */
+export function boundedChunk(chunk, atEof) {
+	const text = String(chunk ?? "");
+	if (atEof || !text) return text;
+	const cut = text.lastIndexOf("\n");
+	if (cut < 0) return text;
+	return text.slice(0, cut + 1);
+}
+
+/** How many bytes the next read of this scan may take (0 at the goal, bounded by `budget`). */
+export function nextScanLimit(state, size, budget, chunkBytes) {
+	const consumed = Math.max(0, Math.floor(Number(state?.offset) || 1) - 1);
+	const total = Math.max(0, Math.floor(Number(size) || 0));
+	const goal = state?.baselineDone ? total : Math.min(total, Math.max(0, Math.floor(Number(state?.target) || 0)));
+	if (consumed >= goal) return 0;
+	const room = Math.min(Math.max(1, Math.floor(Number(chunkBytes) || 1)), goal - consumed);
+	return Math.min(room, Math.max(0, Math.floor(Number(budget) || 0)));
 }
 
 /** Braille frames for the sidebar spinner shown while a space is working. */
@@ -350,6 +432,8 @@ export function withOpenRead(reads, key, total) {
  * `lastReadCount` on every poll of any open chat (also a hidden tab in another space), so
  * that number cannot tell a badge whether new messages arrived.
  */
+export const SEEN_VERSION = "v2";
+
 export function parseChatSeen(raw) {
 	let value = raw;
 	if (typeof raw === "string") {
@@ -380,15 +464,79 @@ export function seenCountOf(seen, key) {
 
 /**
  * First sight of a chat in the sidebar: start caught up at the current message count, so an
- * existing chat never opens with a badge. Known chats are left alone.
+ * existing chat never opens with a badge. Known chats are left alone, except when the count
+ * fell below what was seen (the session file was replaced or truncated): then it is repaired
+ * to the new count instead of suppressing every future badge.
  */
 export function syncSeen(seen, key, total) {
 	const base = typeof seen === "string" ? parseChatSeen(seen) : { ...(seen && typeof seen === "object" ? seen : {}) };
 	const id = String(key ?? "").trim();
 	const count = Number.isFinite(Number(total)) ? Math.max(0, Math.floor(Number(total))) : 0;
 	if (!id) return { seen: base, changed: false };
-	if (Object.prototype.hasOwnProperty.call(base, id)) return { seen: base, changed: false };
-	return { seen: { ...base, [id]: count }, changed: true };
+	if (!Object.prototype.hasOwnProperty.call(base, id)) return { seen: { ...base, [id]: count }, changed: true };
+	const prior = Number(base[id]);
+	if (Number.isFinite(prior) && prior > count) return { seen: { ...base, [id]: count }, changed: true };
+	return { seen: base, changed: false };
+}
+
+/**
+ * The seen file as a document: its version and its map. Version `v2` is written with a
+ * reserved `__version` key (ignored by parseChatSeen because it is not a number). A flat
+ * file without it is `v1`: the build that wrote zeros while a big session was still being
+ * counted, so its zero entries are dropped and re-seeded once the real count is known.
+ */
+export function parseSeenFile(raw) {
+	let value = raw;
+	if (typeof raw === "string") {
+		try {
+			value = JSON.parse(raw);
+		} catch {
+			value = {};
+		}
+	}
+	const version =
+		value && typeof value === "object" && !Array.isArray(value) && value.__version === SEEN_VERSION ? SEEN_VERSION : "v1";
+	return { version, seen: parseChatSeen(raw) };
+}
+
+/** The text written to the seen file: the version marker plus the counts, stable order. */
+export function serializeSeenFile(seen) {
+	const base = seen && typeof seen === "object" && !Array.isArray(seen) ? seen : {};
+	return JSON.stringify({ __version: SEEN_VERSION, ...base }, null, 2);
+}
+
+/**
+ * One-time upgrade of a v1 seen map: drop every zero entry (those were written before the
+ * real message count was known) so the first known count seeds it again. `changed` is true
+ * for any v1 file so the version marker is persisted even when no entry was dropped.
+ */
+export function migrateSeenFile(seen, version) {
+	const base = seen && typeof seen === "object" && !Array.isArray(seen) ? seen : {};
+	if (version === SEEN_VERSION) return { seen: { ...base }, changed: false };
+	const next = {};
+	for (const [key, value] of Object.entries(base)) {
+		const n = Number(value);
+		if (Number.isFinite(n) && n > 0) next[key] = Math.floor(n);
+	}
+	return { seen: next, changed: true };
+}
+
+/**
+ * Drop read records that were written before the count was known (`lastReadCount: 0` with no
+ * marker): those made the chat open on an unread divider even though everything was seen.
+ */
+export function dropStaleReads(reads) {
+	const base = parseChatRead(reads);
+	const next = {};
+	let changed = false;
+	for (const [key, rec] of Object.entries(base)) {
+		if (rec.lastReadCount === 0 && rec.unreadFrom === null) {
+			changed = true;
+			continue;
+		}
+		next[key] = rec;
+	}
+	return { reads: next, changed };
 }
 
 /**

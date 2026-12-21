@@ -6,16 +6,24 @@
  * Boss chat: the Chat mod tab for the Boss terminal when one is open, otherwise a new chat
  * tab (`tab.new`, mod chat, props {"terminal": <boss terminal>}, focused), else the Boss
  * terminal tab. The list reads herdr's live `spaces()` and `panes()` on a short timer, and
- * the space records in `~/.pi/state/spaces` for the Boss tab and terminal. Each row shows a
- * spinner while an agent or terminal in that space is working, and a badge with the unread
+ * the space records in `~/.pi/state/spaces` for the Boss tab and terminal. Each row shows the
+ * number of workers (agents/terminals with a working status) busy in that space, wrapped in a
+ * running spinner while it is at least 1 and nothing at 0, and a badge with the unread
  * message count from the Boss chat session since the row was last opened. The unread truth is
  * the sidebar's own seen count in `~/.pi/state/chats-seen.json` (keyed by Boss terminal id):
  * the chat mod advances `lastReadCount` in `~/.pi/state/chat-read.json` on every poll of any
- * open chat, even a hidden tab, so that number alone can never raise a badge. A separate
- * "Nieuw" section above the Chats list shows only the spaces with unread messages, each with
- * its badge; clicking a row there opens that chat and clears its badge at once, and the
- * section disappears when nothing is unread. A row whose agent or terminal reports an error
- * status (herdr/hc status error, blocked, failed) carries a red "error" badge, live.
+ * open chat, even a hidden tab, so that number alone can never raise a badge. Messages are
+ * counted from the same user/assistant text lines the chat mod renders, in bounded byte chunks
+ * (never the whole session in one tick), and a count is only trusted once the file's history
+ * at discovery has been scanned: an unknown count never writes a zero read/seen state. Seen
+ * counts are never updated on a timer while a chat is not opened — only on first sight, on an
+ * explicit click, or when a space becomes active with genuinely unread messages. Opening a
+ * row clears its badge at once, sets `unreadFrom` only when messages were actually unread
+ * (else null) and moves `lastReadCount` to the current count. A separate "Nieuw" section
+ * above the Chats list shows only the spaces with unread messages, each with its badge;
+ * clicking a row there opens that chat and clears its badge at once, and the section
+ * disappears when nothing is unread. A row whose agent or terminal reports an error status
+ * (herdr/hc status error, blocked, failed) carries a red "error" badge, live.
  *
  * Placed in a layout block as `{ "mod": "chats" }`; the shipped `agents` block in the
  * layout is replaced by it (the layout, not mod.json, decides which panel shows).
@@ -28,21 +36,30 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { agents, checking, exec, home, nextCommand, panes, readTextFile, run, spaces, terminals, theme, watchFolder, writeTextFile } from "herdr";
 import {
+	SEEN_VERSION,
 	SPINNER_FRAMES,
-	advanceMessageCount,
+	applyScanChunk,
+	boundedChunk,
 	bossSessionPath,
 	bossTerminal,
 	chatRows,
 	clickPlan,
 	dirnameOf,
+	dropStaleReads,
+	migrateSeenFile,
+	newScan,
 	newestSessionName,
+	nextScanLimit,
 	openReadPlan,
 	parseChatRead,
 	parseChatSeen,
+	parseSeenFile,
 	seenCountOf,
+	serializeSeenFile,
 	sessionsDirFor,
 	spaceErrored,
 	spaceWorking,
+	spaceWorkingCount,
 	spinnerFrame,
 	syncSeen,
 	unreadCount,
@@ -53,6 +70,11 @@ import {
 
 const REFRESH_MS = 1500;
 const SPIN_MS = 120;
+// Counting a session never reads or parses more than a bounded chunk at a time: the app
+// interrupts a task that runs too long ("interrupted" on a promise continuation), so a big
+// Boss session is scanned in slices across refreshes and the progress is saved each slice.
+const CHUNK_BYTES = 128 * 1024;
+const REFRESH_BYTE_BUDGET = 2 * 1024 * 1024;
 const SPACES_DIR = `${home()}/.pi/state/spaces`;
 const READ_FILE = `${home()}/.pi/state/chat-read.json`;
 // The sidebar's own seen count per Boss terminal. Kept apart from chat-read.json because the
@@ -109,6 +131,9 @@ export default class Chats extends View {
 		this.unwatchers = [];
 		this.activeSeen = new Set();
 		this.activeInit = false;
+		this.refreshing = false;
+		this.refreshQueued = false;
+		this.migratedSeen = false;
 		this._cx = null;
 		this._later = null;
 		this.error = "";
@@ -147,60 +172,100 @@ export default class Chats extends View {
 
 	refresh(cx) {
 		this._cx = cx;
+		if (this.refreshing) {
+			this.refreshQueued = true;
+			return;
+		}
+		this.refreshing = true;
 		cx.spawn(async (cx) => {
 			this._cx = cx;
-			this.spaces = await callList(spaces);
-			this.panes = await callList(panes);
-			this.agents = await callList(agents);
-			this.terminals = await callList(terminals);
-			this.records = await this.loadRecords();
-			if (this.readWrites === 0) {
-				let raw = null;
-				try {
-					raw = await readTextFile(READ_FILE);
-				} catch {
-					raw = null;
-				}
-				this.reads = parseChatRead(raw ?? "");
-				this.readsRaw = raw ?? null;
+			try {
+				await this.load(cx);
+			} finally {
+				this.refreshing = false;
+				const again = this.refreshQueued;
+				this.refreshQueued = false;
+				if (again) this.refresh(cx);
 			}
-			if (this.seenWrites === 0) {
-				let seenRaw = null;
-				try {
-					seenRaw = await readTextFile(SEEN_FILE);
-				} catch {
-					seenRaw = null;
-				}
-				this.seen = parseChatSeen(seenRaw ?? "");
-				this.seenRaw = seenRaw ?? null;
+			cx.notify();
+		});
+	}
+
+	async load(cx) {
+		this.spaces = await callList(spaces);
+		this.panes = await callList(panes);
+		this.agents = await callList(agents);
+		this.terminals = await callList(terminals);
+		this.records = await this.loadRecords();
+		if (this.readWrites === 0) {
+			let raw = null;
+			try {
+				raw = await readTextFile(READ_FILE);
+			} catch {
+				raw = null;
 			}
-			this.counts = await this.loadCounts(cx);
-			const rows = chatRows(this.spaces, this.records);
-			let initialChanged = false;
-			let seenChanged = false;
-			for (const row of rows) {
-				const key = this.readKey(row);
-				const total = this.counts[row.id] ?? 0;
-				const plan = withInitialRead(this.reads, key, total);
-				if (plan.changed) {
-					this.reads = plan.reads;
-					initialChanged = true;
-				}
-				// A row first seen under its space id (no panes yet) hands its seen count to the
-				// Boss terminal key, so a message arriving before panes load is not swallowed.
-				if (key !== row.id && !Object.prototype.hasOwnProperty.call(this.seen, key) && Object.prototype.hasOwnProperty.call(this.seen, row.id)) {
-					this.seen = { ...this.seen, [key]: this.seen[row.id] };
-					seenChanged = true;
-					continue;
-				}
-				const seenPlan = syncSeen(this.seen, key, total);
-				if (seenPlan.changed) {
-					this.seen = seenPlan.seen;
-					seenChanged = true;
+			this.reads = parseChatRead(raw ?? "");
+			this.readsRaw = raw ?? null;
+		}
+		let seenDirty = false;
+		let readsDirty = false;
+		if (this.seenWrites === 0) {
+			let seenRaw = null;
+			try {
+				seenRaw = await readTextFile(SEEN_FILE);
+			} catch {
+				seenRaw = null;
+			}
+			const doc = parseSeenFile(seenRaw ?? "");
+			this.seen = doc.seen;
+			this.seenRaw = seenRaw ?? null;
+			if (!this.migratedSeen) {
+				this.migratedSeen = true;
+				const migrated = migrateSeenFile(doc.seen, doc.version);
+				this.seen = migrated.seen;
+				if (migrated.changed) seenDirty = true;
+				if (doc.version !== SEEN_VERSION) {
+					const healed = dropStaleReads(this.reads);
+					if (healed.changed) {
+						this.reads = healed.reads;
+						readsDirty = true;
+					}
 				}
 			}
-			if (initialChanged && this.readWrites === 0) this.persistInitialReads(cx);
-			if (seenChanged && this.seenWrites === 0) this.persistSeen(cx);
+		}
+		this.counts = await this.loadCounts();
+		const rows = chatRows(this.spaces, this.records);
+		let initialChanged = readsDirty;
+		let seenChanged = seenDirty;
+		for (const row of rows) {
+			const key = this.readKey(row);
+			const total = this.counts[row.id];
+			// An unknown count (huge session still being scanned, or no session file yet)
+			// must never seed a zero seen/read state: that turns a whole history unread.
+			if (typeof total !== "number") continue;
+			const plan = withInitialRead(this.reads, key, total);
+			if (plan.changed) {
+				this.reads = plan.reads;
+				initialChanged = true;
+			}
+			// A row first seen under its space id (no panes yet) hands its seen count to the
+			// Boss terminal key, so a message arriving before panes load is not swallowed.
+			if (key !== row.id && !Object.prototype.hasOwnProperty.call(this.seen, key) && Object.prototype.hasOwnProperty.call(this.seen, row.id)) {
+				this.seen = { ...this.seen, [key]: this.seen[row.id] };
+				seenChanged = true;
+				continue;
+			}
+			const seenPlan = syncSeen(this.seen, key, total);
+			if (seenPlan.changed) {
+				this.seen = seenPlan.seen;
+				seenChanged = true;
+			}
+		}
+		if (initialChanged && this.readWrites === 0) this.persistReads(cx);
+		if (seenChanged && this.seenWrites === 0) this.persistSeen(cx);
+		// A transient empty spaces()/panes() answer must not reset the active set: the next
+		// poll would think the active space just became active and silently mark it read.
+		if (rows.length > 0) {
 			const activeNow = new Set(rows.filter((row) => Boolean(row.space?.active)).map((row) => row.id));
 			if (!this.activeInit) {
 				this.activeInit = true;
@@ -210,8 +275,7 @@ export default class Chats extends View {
 				}
 			}
 			this.activeSeen = activeNow;
-			cx.notify();
-		});
+		}
 	}
 
 	/** Refresh soon after a watched session folder changes, coalescing bursts. */
@@ -256,9 +320,14 @@ export default class Chats extends View {
 		return Number.isFinite(size) && size >= 0 ? size : null;
 	}
 
-	/** Read a session file's bytes from a 1-based byte offset onward. */
-	async readFrom(file, offset) {
-		const said = await exec("tail", ["-c", `+${offset}`, file], { timeout: 10000 }).catch(() => null);
+	/** Read at most `limit` bytes from a 1-based byte offset: never the whole big file. */
+	async readChunk(file, offset, limit) {
+		const size = Math.max(1, Math.floor(Number(limit) || 1));
+		const said = await exec(
+			"sh",
+			["-c", 'tail -c +"$1" "$2" | head -c "$3"', "sh", String(offset), file, String(size)],
+			{ timeout: 10000 },
+		).catch(() => null);
 		if (!said || said.code !== 0) return undefined;
 		return typeof said.stdout === "string" ? said.stdout : "";
 	}
@@ -274,37 +343,51 @@ export default class Chats extends View {
 		return name ? `${dir}/${name}` : "";
 	}
 
-	/** Message count per space, reading only bytes appended since the last refresh. */
+	/**
+	 * Message count per space, reading only bounded chunks of bytes appended since the last
+	 * refresh. Progress is stored after every chunk, so an interrupted task loses at most one
+	 * chunk; a count is only reported once the file's discovery prefix has been fully scanned
+	 * (its baseline), and new messages past that prefix raise the badge from there.
+	 */
 	async loadCounts() {
 		const counts = {};
 		const files = {};
+		let budget = REFRESH_BYTE_BUDGET;
 		for (const row of chatRows(this.spaces, this.records)) {
 			const file = await this.sessionFile(row);
 			if (!file) continue;
 			files[row.id] = file;
-			let state = this.sessionStates[row.id];
-			if (!state || state.file !== file) state = { file, offset: 1, count: 0, pending: "" };
 			const size = await this.fileSize(file);
 			if (size === null) {
-				if (state.count > 0) counts[row.id] = state.count;
+				const prior = this.sessionStates[row.id];
+				if (prior && prior.file === file && prior.baselineDone) counts[row.id] = prior.count;
 				continue;
 			}
-			if (size < state.offset - 1) {
-				// The file shrank (truncated or replaced): count it again from the start.
-				state = { file, offset: 1, count: 0, pending: "" };
+			let state = this.sessionStates[row.id];
+			if (!state || state.file !== file || size < state.offset - 1) {
+				// New file, or the old one was truncated/replaced: scan it again from the start.
+				state = newScan(file, size);
+				this.sessionStates[row.id] = state;
 			}
-			if (size >= state.offset) {
-				const start = state.offset;
-				const chunk = await this.readFrom(file, start);
-				if (chunk !== undefined && chunk.length > 0) {
-					const advanced = advanceMessageCount({ count: state.count, pending: state.pending }, chunk);
-					state.count = advanced.count;
-					state.pending = advanced.pending;
-					state.offset = start + utf8Length(chunk);
-				}
+			while (budget > 0) {
+				state = this.sessionStates[row.id];
+				const limit = nextScanLimit(state, size, budget, CHUNK_BYTES);
+				if (limit <= 0) break;
+				const raw = await this.readChunk(file, state.offset, limit);
+				if (raw === undefined || raw.length === 0) break;
+				const atEof = state.offset - 1 + utf8Length(raw) >= size;
+				const chunk = boundedChunk(raw, atEof);
+				if (!chunk) break;
+				const advanced = applyScanChunk(state, chunk);
+				this.sessionStates[row.id] = advanced.state;
+				budget -= advanced.bytes;
 			}
-			this.sessionStates[row.id] = state;
-			counts[row.id] = state.count;
+			const done = this.sessionStates[row.id];
+			if (!done.baselineDone && done.offset - 1 >= done.target) {
+				done.baselineDone = true;
+				done.baseline = done.count;
+			}
+			if (done.baselineDone) counts[row.id] = done.count;
 		}
 		this.sessionFiles = files;
 		this.watchSessions();
@@ -330,7 +413,7 @@ export default class Chats extends View {
 
 	open(row, cx) {
 		// Clear the badge right away, before any open command can throw or take time.
-		this.markRead(row, cx);
+		this.markRead(row, cx, true);
 		try {
 			for (const command of clickPlan({ space: row.space, record: row.record, panes: this.panes })) {
 				run(command.name, command.args);
@@ -342,32 +425,35 @@ export default class Chats extends View {
 		cx.notify();
 	}
 
-	/** Persist first-visit read state without clobbering entries another view wrote meanwhile. */
-	persistInitialReads(cx) {
+	/** Persist read state without clobbering entries another view wrote meanwhile. */
+	persistReads(cx) {
 		const text = JSON.stringify(this.reads, null, 2);
 		const expected = this.readsRaw ?? null;
 		this.readsRaw = text;
+		this.readWrites++;
 		const commit = async () => {
-			this.readWrites++;
-			const written = await writeTextFile(READ_FILE, text, expected).then(() => true).catch(() => false);
-			if (!written) {
-				let current = null;
-				try {
-					current = await readTextFile(READ_FILE);
-				} catch {
-					current = null;
+			try {
+				const written = await writeTextFile(READ_FILE, text, expected).then(() => true).catch(() => false);
+				if (!written) {
+					let current = null;
+					try {
+						current = await readTextFile(READ_FILE);
+					} catch {
+						current = null;
+					}
+					const merged = parseChatRead(current ?? "");
+					let next = merged;
+					for (const [key, rec] of Object.entries(this.reads)) {
+						if (!next[key]) next = { ...next, [key]: rec };
+					}
+					const nextText = JSON.stringify(next, null, 2);
+					this.reads = next;
+					this.readsRaw = nextText;
+					await writeTextFile(READ_FILE, nextText, current ?? null).catch(() => null);
 				}
-				const merged = parseChatRead(current ?? "");
-				let next = merged;
-				for (const [key, rec] of Object.entries(this.reads)) {
-					if (!next[key]) next = { ...next, [key]: rec };
-				}
-				const nextText = JSON.stringify(next, null, 2);
-				this.reads = next;
-				this.readsRaw = nextText;
-				await writeTextFile(READ_FILE, nextText, current ?? null).catch(() => null);
+			} finally {
+				this.readWrites--;
 			}
-			this.readWrites--;
 		};
 		if (cx && typeof cx.spawn === "function") cx.spawn(async () => commit());
 		else void commit();
@@ -378,42 +464,56 @@ export default class Chats extends View {
 		return bossTerminal(row.record, this.panes, row.space) || row.id;
 	}
 
-	/** The unread count of a row from the sidebar's own seen count. */
+	/** The unread count of a row from the sidebar's own seen count; unknown count is 0. */
 	unreadFor(row) {
-		const total = this.counts[row.id] ?? 0;
+		const total = this.counts[row.id];
+		if (typeof total !== "number") return 0;
 		return unreadCount(total, seenCountOf(this.seen, this.readKey(row)));
 	}
 
 	/** Persist the sidebar's seen counts, merging over another writer when one won the race. */
 	persistSeen(cx) {
-		const text = JSON.stringify(this.seen, null, 2);
+		const text = serializeSeenFile(this.seen);
 		const expected = this.seenRaw ?? null;
 		this.seenRaw = text;
+		this.seenWrites++;
 		const commit = async () => {
-			this.seenWrites++;
-			const written = await writeTextFile(SEEN_FILE, text, expected).then(() => true).catch(() => false);
-			if (!written) {
-				let current = null;
-				try {
-					current = await readTextFile(SEEN_FILE);
-				} catch {
-					current = null;
+			try {
+				const written = await writeTextFile(SEEN_FILE, text, expected).then(() => true).catch(() => false);
+				if (!written) {
+					let current = null;
+					try {
+						current = await readTextFile(SEEN_FILE);
+					} catch {
+						current = null;
+					}
+					const merged = { ...parseChatSeen(current ?? ""), ...this.seen };
+					const next = serializeSeenFile(merged);
+					this.seen = merged;
+					this.seenRaw = next;
+					await writeTextFile(SEEN_FILE, next, current ?? null).catch(() => null);
 				}
-				const merged = { ...parseChatSeen(current ?? ""), ...this.seen };
-				const next = JSON.stringify(merged, null, 2);
-				this.seen = merged;
-				this.seenRaw = next;
-				await writeTextFile(SEEN_FILE, next, current ?? null).catch(() => null);
+			} finally {
+				this.seenWrites--;
 			}
-			this.seenWrites--;
 		};
 		if (cx && typeof cx.spawn === "function") cx.spawn(async () => commit());
 		else void commit();
 	}
 
-	markRead(row, cx) {
-		const total = this.counts[row.id] ?? 0;
+	/**
+	 * Mark a chat read. An explicit click always writes (badge 0 at once, unreadFrom only when
+	 * messages were genuinely unread, else null). Becoming the active space writes only when the
+	 * count really grew past what was seen, so the marker an open just set is never cleared and
+	 * a timer never rewrites lastReadCount for a chat nobody opened.
+	 */
+	markRead(row, cx, explicit = false) {
+		const total = this.counts[row.id];
+		if (typeof total !== "number") return;
 		const key = this.readKey(row);
+		const seenBefore = seenCountOf(this.seen, key);
+		const known = Object.prototype.hasOwnProperty.call(this.seen, key);
+		if (!explicit && known && total <= seenBefore) return;
 		const plan = openReadPlan(this.reads, this.seen, key, total);
 		this.reads = plan.reads;
 		this.seen = { ...this.seen, [key]: total };
@@ -421,31 +521,34 @@ export default class Chats extends View {
 		const text = JSON.stringify(this.reads, null, 2);
 		const expected = this.readsRaw ?? null;
 		this.readsRaw = text;
+		this.readWrites++;
 		const commit = async () => {
-			this.readWrites++;
-			const written = await writeTextFile(READ_FILE, text, expected).then(() => true).catch(() => false);
-			if (!written) {
-				// Another view rewrote the file: merge over what is there now, never lose its reads.
-				let current = null;
-				try {
-					current = await readTextFile(READ_FILE);
-				} catch {
-					current = null;
+			try {
+				const written = await writeTextFile(READ_FILE, text, expected).then(() => true).catch(() => false);
+				if (!written) {
+					// Another view rewrote the file: merge over what is there now, never lose its reads.
+					let current = null;
+					try {
+						current = await readTextFile(READ_FILE);
+					} catch {
+						current = null;
+					}
+					const merged = openReadPlan(current ?? "", this.seen, key, total);
+					const next = JSON.stringify(merged.reads, null, 2);
+					this.reads = merged.reads;
+					this.readsRaw = next;
+					await writeTextFile(READ_FILE, next, current ?? null).catch(() => null);
 				}
-				const merged = openReadPlan(current ?? "", this.seen, key, total);
-				const next = JSON.stringify(merged.reads, null, 2);
-				this.reads = merged.reads;
-				this.readsRaw = next;
-				await writeTextFile(READ_FILE, next, current ?? null).catch(() => null);
+			} finally {
+				this.readWrites--;
 			}
-			this.readWrites--;
 		};
 		if (cx && typeof cx.spawn === "function") cx.spawn(async () => commit());
 		else void commit();
 	}
 
 	rowView(row, t, cx, at, zone = "row") {
-		const working = spaceWorking(row.space, row.record, this.panes, this.agents, this.terminals);
+		const workingCount = spaceWorkingCount(row.space, row.record, this.panes, this.agents, this.terminals);
 		const errored = spaceErrored(row.space, row.record, this.panes, this.agents, this.terminals);
 		const unread = this.unreadFor(row);
 		const prefix = zone === "new" ? "chats-new" : "chats";
@@ -461,15 +564,16 @@ export default class Chats extends View {
 			.hover((s) => s.bg(t.hover))
 			.cursor_pointer()
 			.on_click((_e, cx) => this.open(row, cx))
-			.when(working, (el) =>
+			.when(workingCount > 0, (el) =>
 				el.child(
 					div()
 						.id(`${prefix}-activity-${at}`)
-						.w(10)
 						.flex_none()
 						.text_size(12)
 						.text_color(t.working)
-						.child(spinnerFrame(this.spinTick)),
+						.child(
+							`${spinnerFrame(this.spinTick)} ${workingCount} ${spinnerFrame((this.spinTick + 1) % SPINNER_FRAMES.length)}`,
+						),
 				),
 			)
 			.child(div().flex_1().min_w(0).truncate().text_size(12.5).child(row.label))

@@ -1,39 +1,66 @@
 // The Chats sidebar mod: flat one-row-per-space labels, and where a row click lands.
 //
-// Plain node: no herdr-app, no gpui-*, no home folder. The pure helper builds the rows and
-// the click plan from herdr's spaces/panes shapes, and the source pins keep the panel's
-// title and its app calls from drifting away from the spec.
+// Plain node: no herdr-app and no gpui-*. The pure helper builds the rows and the click plan
+// from herdr's spaces/panes shapes; the source pins keep the panel's title and its app calls
+// from drifting; and the functional block at the bottom imports the real main.js with the
+// app's three bare imports mapped to inert stubs (a temp home, a byte-faithful exec, a
+// recording element tree) so refresh(), open() and render() run against simulated session
+// files — a new message raises the badge and the Nieuw section, a click clears them at once.
 
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import {
+	appendFileSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { register } from "node:module";
 import { fileURLToPath } from "node:url";
 
+import { extractSessionMessages } from "../../herdr-mods/chat/chat.mjs";
 import {
+	SEEN_VERSION,
 	SPINNER_FRAMES,
 	advanceMessageCount,
+	applyScanChunk,
 	bossSessionPath,
 	bossTabId,
 	bossTerminal,
+	boundedChunk,
 	chatRows,
 	chatTabId,
 	clickPlan,
+	dropStaleReads,
 	isErrored,
 	isWorking,
 	dirnameOf,
 	messageCount,
+	migrateSeenFile,
+	newScan,
 	newestSessionName,
+	nextScanLimit,
 	openReadPlan,
 	parseChatRead,
 	parseChatSeen,
+	parseSeenFile,
 	readCountOf,
 	rowLabel,
 	seenCountOf,
+	serializeSeenFile,
 	sessionMessages,
 	sessionsDirFor,
 	spaceErrored,
 	spaceTerminalIds,
 	spaceWorking,
+	spaceWorkingCount,
 	spinnerFrame,
 	syncSeen,
 	unreadCount,
@@ -377,7 +404,7 @@ test("the Nieuw section and the seen file are pinned in the mod source", () => {
 	assert.match(MAIN, /persistSeen\(/);
 	const openStart = MAIN.indexOf("open(row, cx)");
 	const openBody = MAIN.slice(openStart, MAIN.indexOf("run(command.name", openStart));
-	assert.ok(openBody.includes("this.markRead(row, cx)"), "clicking a Nieuw row clears the badge before opening");
+	assert.ok(openBody.includes("this.markRead(row, cx"), "clicking a Nieuw row clears the badge before opening");
 });
 
 test("errors: a space with an errored worker shows a red error badge, live, and loses it when fixed", () => {
@@ -452,13 +479,644 @@ test("the mod: rows show a spinner and an unread badge, share chat-read.json, an
 	assert.match(MAIN, /withInitialRead\(/);
 	assert.match(MAIN, /openReadPlan\(/);
 	assert.match(MAIN, /bossTerminal\(row\.record/);
-	assert.match(MAIN, /advanceMessageCount\(/);
+	assert.match(MAIN, /applyScanChunk\(/);
+	assert.match(HELPER, /advanceMessageCount\(/);
 	assert.match(MAIN, /watchFolder\(/);
 	assert.match(MAIN, /refreshLater\(/);
 	assert.match(MAIN, /dirnameOf\(/);
 	assert.match(MAIN, /markRead\(row, cx\)/);
 	const openStart = MAIN.indexOf("open(row, cx)");
 	const openBody = MAIN.slice(openStart, MAIN.indexOf("run(command.name", openStart));
-	assert.ok(openBody.includes("this.markRead(row, cx)"), "the badge clears before the open command runs");
+	assert.ok(openBody.includes("this.markRead(row, cx"), "the badge clears before the open command runs");
 	assert.doesNotMatch(MAIN, /"Agents"/, "the panel is Chats, never a second heading");
+});
+
+
+// ---------------------------------------------------------------------------
+// Functional paths: the real mod module (`main.js`) loaded under plain node
+// with the app's three bare imports stubbed, driven against simulated session
+// files in a temp home. No regex pins: `refresh()`, `open()` and `render()`
+// run as they do in the app, and the rendered tree is read back.
+
+function treeElement(tag) {
+	const self = { tag, props: {}, kids: [], parent: null };
+	const add = (list) => {
+		for (const kid of list) {
+			if (typeof kid === "string" || typeof kid === "number") {
+				self.kids.push(String(kid));
+				continue;
+			}
+			if (kid && typeof kid === "object" && Array.isArray(kid.kids)) {
+				kid.parent = self;
+				self.kids.push(kid);
+			}
+		}
+	};
+	const proxy = new Proxy(self, {
+		get(target, prop) {
+			if (typeof prop === "symbol") return target[prop];
+			if (prop === "then" || prop === "constructor" || prop === "toJSON") return undefined;
+			if (prop === "kids" || prop === "props" || prop === "parent" || prop === "tag") return target[prop];
+			return (...args) => {
+				if (prop === "child" || prop === "children") {
+					add(prop === "child" ? args.slice(0, 1) : args[0] || []);
+					return proxy;
+				}
+				if (prop === "when") {
+					if (args[0]) args[1](proxy);
+					return proxy;
+				}
+				target.props[prop] = args.length === 1 ? args[0] : args;
+				return proxy;
+			};
+		},
+	});
+	return proxy;
+}
+
+function walkTree(node, visit) {
+	if (!node || typeof node !== "object") return;
+	visit(node);
+	for (const kid of node.kids) walkTree(kid, visit);
+}
+
+const treeIds = (root) => {
+	const ids = [];
+	walkTree(root, (node) => {
+		if (node.props?.id) ids.push(String(node.props.id));
+	});
+	return ids;
+};
+
+const treeTexts = (root) => {
+	const out = [];
+	walkTree(root, (node) => {
+		for (const kid of node.kids) if (typeof kid === "string") out.push(kid);
+	});
+	return out;
+};
+
+const byId = (root, id) => {
+	let found = null;
+	walkTree(root, (node) => {
+		if (node.props?.id === id) found = node;
+	});
+	return found;
+};
+
+const TMP = mkdtempSync(path.join(os.tmpdir(), "chats-sidebar-"));
+after(() => {
+	try {
+		rmSync(TMP, { recursive: true, force: true });
+	} catch {
+		// a temp dir already gone never fails the suite
+	}
+});
+
+const stub = {
+	home: TMP,
+	runs: [],
+	watched: [],
+	element: treeElement,
+	spaces: [],
+	panes: [],
+	agents: [],
+	terminals: [],
+	execCalls: [],
+	chunks: [],
+	bytesRead: 0,
+	api: null,
+};
+globalThis.__chatsStub = stub;
+
+function fakeExec() {
+	return async (command, args = []) => {
+		stub.execCalls.push({ command, args });
+		if (command === "ls" && args[0] === "-1") {
+			try {
+				return { code: 0, stdout: `${readdirSync(args[1]).join("\n")}\n` };
+			} catch {
+				return { code: 1, stdout: "" };
+			}
+		}
+		if (command === "wc" && args[0] === "-c") {
+			try {
+				return { code: 0, stdout: `${statSync(args[1]).size} ${args[1]}\n` };
+			} catch {
+				return { code: 1, stdout: "" };
+			}
+		}
+		if (command === "sh") {
+			// sh -c 'tail -c +"$1" "$2" | head -c "$3"' sh <offset> <file> <limit>
+			const offset = Math.max(1, Number(args[3]));
+			const file = args[4];
+			const limit = Math.max(1, Number(args[5]));
+			try {
+				const buffer = readFileSync(file);
+				const slice = buffer.subarray(offset - 1, offset - 1 + limit);
+				stub.chunks.push({ offset, limit, got: slice.length });
+				stub.bytesRead += slice.length;
+				return { code: 0, stdout: slice.toString("utf8") };
+			} catch {
+				return { code: 1, stdout: "" };
+			}
+		}
+		return { code: 1, stdout: "" };
+	};
+}
+
+stub.api = {
+	spaces: () => stub.spaces,
+	panes: () => stub.panes,
+	agents: () => stub.agents,
+	terminals: () => stub.terminals,
+	exec: fakeExec(),
+	readTextFile: async (file) => readFileSync(file, "utf8"),
+	writeTextFile: async (file, text, expected) => {
+		if (expected !== null && expected !== undefined) {
+			const current = existsSync(file) ? readFileSync(file, "utf8") : "";
+			if (current !== expected) throw new Error("conflict");
+		}
+		writeFileSync(file, text);
+		return true;
+	},
+	watchFolder: () => () => {},
+};
+
+const stubs = new Map([
+	["gpui-kit", "data:text/javascript," + encodeURIComponent(`const s = globalThis.__chatsStub; export class View {} export const div = () => s.element("div");`)],
+	[
+		"gpui-base",
+		"data:text/javascript," +
+			encodeURIComponent(
+				`const s = globalThis.__chatsStub; export const v_flex = () => s.element("v_flex"); export const h_flex = () => s.element("h_flex"); export class ScrollHandle {}`,
+			),
+	],
+	[
+		"herdr",
+		"data:text/javascript," +
+			encodeURIComponent(
+				[
+					"const s = globalThis.__chatsStub;",
+					"export const theme = () => new Proxy({}, { get: (t, k) => String(k) });",
+					"export const home = () => s.home;",
+					"export const checking = () => false;",
+					"export const spaces = () => s.api.spaces();",
+					"export const panes = () => s.api.panes();",
+					"export const agents = () => s.api.agents();",
+					"export const terminals = () => s.api.terminals();",
+					"export const exec = (c, a, o) => s.api.exec(c, a, o);",
+					"export const run = (n, a) => s.runs.push({ name: n, args: a });",
+					"export const readTextFile = (f) => s.api.readTextFile(f);",
+					"export const writeTextFile = (f, t, e) => s.api.writeTextFile(f, t, e);",
+					"export const watchFolder = (p, cb) => { s.watched.push(p); return () => {}; };",
+					"export const nextCommand = () => new Promise(() => {});",
+				].join("\n"),
+			),
+	],
+]);
+const loader =
+	"const stubs = " +
+	JSON.stringify(Object.fromEntries(stubs)) +
+	";\nexport async function resolve(specifier, context, next) { const url = stubs[specifier]; if (url) return { url, format: \"module\", shortCircuit: true }; return next(specifier, context); }\n";
+register("data:text/javascript," + encodeURIComponent(loader));
+
+const { default: ChatsMod } = await import("../../herdr-mods/chats/main.js");
+
+const STATE_DIR = `${TMP}/.pi/state`;
+const READ_PATH = `${STATE_DIR}/chat-read.json`;
+const SEEN_PATH = `${STATE_DIR}/chats-seen.json`;
+const SPACES_PATH = `${STATE_DIR}/spaces`;
+
+const msg = (role, text) =>
+	JSON.stringify({ type: "message", timestamp: "2026-12-21T10:00:00Z", message: { role, content: [{ type: "text", text }] } });
+const toolNoise = () => JSON.stringify({ type: "message", message: { role: "toolResult", content: [{ type: "text", text: "x" }] } });
+
+function resetEnv() {
+	rmSync(STATE_DIR, { recursive: true, force: true });
+	mkdirSync(SPACES_PATH, { recursive: true });
+	stub.runs = [];
+	stub.watched = [];
+	stub.execCalls = [];
+	stub.chunks = [];
+	stub.bytesRead = 0;
+	stub.spaces = [];
+	stub.panes = [];
+	stub.agents = [];
+	stub.terminals = [];
+}
+
+/** Two spaces (harness, jury) with their Boss sessions on disk, as the app has them. */
+function twoSpaceEnv() {
+	resetEnv();
+	const sessionA = `${STATE_DIR}/session-a.jsonl`;
+	const sessionB = `${STATE_DIR}/session-b.jsonl`;
+	writeFileSync(sessionA, `${msg("user", "hoi")}\n${msg("assistant", "hallo")}\n`);
+	writeFileSync(sessionB, `${msg("user", "eerste")}\n`);
+	for (const [slug, id, name, terminal, tab, session] of [
+		["harness", "sp-a", "harness", "t-a", "tb-a", sessionA],
+		["jury", "sp-b", "jury", "t-b", "tb-b", sessionB],
+	]) {
+		mkdirSync(`${SPACES_PATH}/${slug}`, { recursive: true });
+		writeFileSync(
+			`${SPACES_PATH}/${slug}/space.json`,
+			JSON.stringify({ id, name, boss: "Boss", uberboss_tab: tab, terminals: [terminal], boss_argv: ["pi", "--session", session] }),
+		);
+	}
+	stub.spaces = [
+		{ id: "sp-a", name: "harness", active: false, tabs: [{ id: "tb-a", name: "Boss" }] },
+		{ id: "sp-b", name: "jury", active: false, tabs: [{ id: "tb-b", name: "Boss" }] },
+	];
+	stub.panes = [
+		{ pane: "pa", terminal: "t-a", tab: "tb-a" },
+		{ pane: "pb", terminal: "t-b", tab: "tb-b" },
+	];
+	return { sessionA, sessionB };
+}
+
+function makeContext() {
+	const pending = [];
+	const cx = {
+		spawn(fn) {
+			const result = fn(cx);
+			if (result && typeof result.then === "function") pending.push(result);
+			return result;
+		},
+		timer: { every() {} },
+		notify() {},
+	};
+	cx.settle = async () => {
+		for (let round = 0; round < 100; round++) {
+			const batch = pending.splice(0);
+			if (batch.length === 0) break;
+			await Promise.allSettled(batch);
+		}
+	};
+	return cx;
+}
+
+function makeView(cx) {
+	const view = Object.create(ChatsMod.prototype);
+	Object.assign(view, {
+		handle: null,
+		spaces: [],
+		panes: [],
+		agents: [],
+		terminals: [],
+		records: [],
+		reads: {},
+		readsRaw: null,
+		readWrites: 0,
+		seen: {},
+		seenRaw: null,
+		seenWrites: 0,
+		spinTick: 0,
+		counts: {},
+		sessionFiles: {},
+		sessionStates: {},
+		watchedDirs: new Set(),
+		unwatchers: [],
+		activeSeen: new Set(),
+		activeInit: false,
+		refreshing: false,
+		refreshQueued: false,
+		migratedSeen: false,
+		_cx: cx,
+		_later: null,
+		error: "",
+	});
+	return view;
+}
+
+const readJson = (file) => JSON.parse(readFileSync(file, "utf8"));
+const rows = (view) => chatRows(view.spaces, view.records);
+const rowOf = (view, id) => rows(view).find((row) => row.id === id);
+
+test("functional: new message in another space raises the badge and the top Nieuw section; opening clears both at once", async () => {
+	const { sessionB } = twoSpaceEnv();
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+
+	// First visit: history is caught up, no badge anywhere, no Nieuw section in the tree.
+	assert.equal(view.unreadFor(rowOf(view, "sp-a")), 0);
+	assert.equal(view.unreadFor(rowOf(view, "sp-b")), 0);
+	let tree = view.render(cx);
+	assert.ok(!treeIds(tree).includes("chats-new-section"), "no unread messages: the Nieuw section is absent");
+
+	// The message count matches the chat mod's own visible-message indexing.
+	const full = readFileSync(sessionB, "utf8");
+	assert.equal(view.counts["sp-b"], extractSessionMessages(full).length);
+
+	// A new visible message lands in jury's Boss session while the window is on harness.
+	appendFileSync(sessionB, `${msg("assistant", "nieuw bericht")}\n`);
+	view.refresh(cx);
+	await cx.settle();
+
+	assert.equal(view.unreadFor(rowOf(view, "sp-b")), 1, "the badge rises live without a reload");
+	assert.equal(view.unreadFor(rowOf(view, "sp-a")), 0, "another space stays at zero");
+	assert.equal(view.counts["sp-b"], extractSessionMessages(readFileSync(sessionB, "utf8")).length);
+
+	// The rendered sidebar shows the Nieuw section above the Chats list with only jury.
+	tree = view.render(cx);
+	const ids = treeIds(tree);
+	assert.ok(ids.includes("chats-new-section"), "the top unread section is in the rendered sidebar");
+	assert.ok(ids.indexOf("chats-new-section") < ids.indexOf("chats-list"), "the Nieuw section sits above the Chats list");
+	assert.ok(ids.includes("chats-new-row-0"), "the unread space has a row in the Nieuw section");
+	assert.ok(treeTexts(tree).includes("Nieuw"), "the section has its own heading");
+	assert.equal(ids.filter((id) => id.startsWith("chats-new-row-")).length, 1, "only unread spaces appear in the Nieuw section");
+	const badge = byId(tree, "chats-new-unread-0");
+	assert.ok(badge && treeTexts(badge).includes("1"), "the Nieuw row carries the badge");
+
+	// A tool/thinking-only entry is not a visible message and does not raise the badge.
+	appendFileSync(sessionB, `${toolNoise()}\n`);
+	view.refresh(cx);
+	await cx.settle();
+	assert.equal(view.unreadFor(rowOf(view, "sp-b")), 1, "tool noise does not count as unread");
+
+	// Clicking the row clears the badge synchronously and leaves a correct read record.
+	const rowB = rowOf(view, "sp-b");
+	view.open(rowB, cx);
+	assert.equal(view.unreadFor(rowB), 0, "the badge is 0 the moment the row opens");
+	await cx.settle();
+	const reads = readJson(READ_PATH);
+	assert.deepEqual(reads["t-b"], { lastReadCount: 2, unreadFrom: 1 }, "unreadFrom marks the first message that was unread");
+	const seen = readJson(SEEN_PATH);
+	assert.equal(seen.__version, SEEN_VERSION);
+	assert.equal(seen["t-b"], 2);
+	assert.ok(stub.runs.some((call) => call.name === "space.select" && call.args.id === "sp-b"), "the click selects the space");
+
+	tree = view.render(cx);
+	assert.ok(!treeIds(tree).includes("chats-new-section"), "the Nieuw section disappears when nothing is unread");
+	assert.ok(stub.watched.length > 0, "session folders are watched for live updates");
+
+	// Opening the same chat again with nothing new clears the marker to null.
+	view.open(rowB, cx);
+	await cx.settle();
+	assert.deepEqual(readJson(READ_PATH)["t-b"], { lastReadCount: 2, unreadFrom: null });
+});
+
+test("functional: lastReadCount is not rewritten while a chat is not opened, and an active space does not swallow new messages", async () => {
+	const { sessionA, sessionB } = twoSpaceEnv();
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+
+	const beforeReads = readFileSync(READ_PATH, "utf8");
+	const beforeSeen = readFileSync(SEEN_PATH, "utf8");
+
+	// Three polls with no new messages: neither file may move.
+	for (let i = 0; i < 3; i++) {
+		view.refresh(cx);
+		await cx.settle();
+	}
+	assert.equal(readFileSync(READ_PATH, "utf8"), beforeReads, "chat-read.json is not rewritten on idle polls");
+	assert.equal(readFileSync(SEEN_PATH, "utf8"), beforeSeen, "chats-seen.json is not rewritten on idle polls");
+
+	// harness becomes the active space; a new message arrives in harness while it is active.
+	stub.spaces = stub.spaces.map((space) => ({ ...space, active: space.id === "sp-a" }));
+	view.refresh(cx);
+	await cx.settle();
+	appendFileSync(sessionA, `${msg("assistant", "antwoord")}\n`);
+
+	// A transient empty spaces() answer (the app restarting) must not reset the active set and
+	// silently mark the active space read on the next poll.
+	stub.spaces = [];
+	view.refresh(cx);
+	await cx.settle();
+	stub.spaces = [
+		{ id: "sp-a", name: "harness", active: true, tabs: [{ id: "tb-a", name: "Boss" }] },
+		{ id: "sp-b", name: "jury", active: false, tabs: [{ id: "tb-b", name: "Boss" }] },
+	];
+	view.refresh(cx);
+	await cx.settle();
+
+	assert.equal(view.unreadFor(rowOf(view, "sp-a")), 1, "the new message in the active space still shows as unread");
+	assert.deepEqual(readJson(READ_PATH)["t-a"], { lastReadCount: 2, unreadFrom: null }, "lastReadCount did not jump to the new count");
+
+	// Switching away and back marks it read then, with the marker at the old count.
+	stub.spaces = stub.spaces.map((space) => ({ ...space, active: space.id === "sp-b" }));
+	view.refresh(cx);
+	await cx.settle();
+	stub.spaces = stub.spaces.map((space) => ({ ...space, active: space.id === "sp-a" }));
+	view.refresh(cx);
+	await cx.settle();
+	assert.deepEqual(readJson(READ_PATH)["t-a"], { lastReadCount: 3, unreadFrom: 2 }, "becoming active marks only the genuinely new message");
+
+	// After an explicit open set unreadFrom, the next poll with the space active keeps it.
+	appendFileSync(sessionB, `${msg("user", "vraag")}\n`);
+	view.refresh(cx);
+	await cx.settle();
+	const rowB = rowOf(view, "sp-b");
+	view.open(rowB, cx);
+	await cx.settle();
+	assert.deepEqual(readJson(READ_PATH)["t-b"], { lastReadCount: 2, unreadFrom: 1 });
+	stub.spaces = stub.spaces.map((space) => ({ ...space, active: space.id === "sp-b" }));
+	view.refresh(cx);
+	await cx.settle();
+	assert.deepEqual(readJson(READ_PATH)["t-b"], { lastReadCount: 2, unreadFrom: 1 }, "the open marker is not wiped by the active-space poll");
+});
+
+test("functional: a big session is counted in bounded chunks, never the whole file per poll, and progress survives each poll", async () => {
+	resetEnv();
+	const big = `${STATE_DIR}/session-big.jsonl`;
+	const totalMessages = 14000;
+	const lines = [];
+	for (let i = 0; i < totalMessages; i++) {
+		lines.push(msg(i % 2 ? "assistant" : "user", `bericht ${i} ${"x".repeat(120)}`));
+		if (i % 5 === 0) lines.push(toolNoise());
+	}
+	writeFileSync(big, `${lines.join("\n")}\n`);
+	const size = statSync(big).size;
+	assert.ok(size > 3 * 1024 * 1024, "the fixture is bigger than one tick's byte budget");
+
+	mkdirSync(`${SPACES_PATH}/big`, { recursive: true });
+	writeFileSync(
+		`${SPACES_PATH}/big/space.json`,
+		JSON.stringify({ id: "sp-big", name: "big", boss: "Boss", uberboss_terminals: [], terminals: ["t-big"], boss_argv: ["pi", "--session", big] }),
+	);
+	stub.spaces = [{ id: "sp-big", name: "big", active: false, tabs: [{ id: "tb-big", name: "Boss" }] }];
+	stub.panes = [{ pane: "pbig", terminal: "t-big", tab: "tb-big" }];
+
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+
+	// First poll: bounded chunks only, never the whole file; the count is not trusted yet.
+	assert.ok(stub.chunks.length > 1, "the file is read in several chunks");
+	assert.ok(stub.chunks.every((chunk) => chunk.got <= 128 * 1024), "no chunk read is larger than the chunk cap");
+	assert.ok(stub.bytesRead <= 2 * 1024 * 1024 + 128 * 1024, "one poll reads at most its byte budget");
+	assert.equal(view.counts["sp-big"], undefined, "the count is unknown while the baseline scan is still running");
+	assert.equal(view.unreadFor(rowOf(view, "sp-big")), 0, "an unknown count shows no badge");
+	assert.ok(!existsSync(SEEN_PATH) || !("t-big" in readJson(SEEN_PATH)), "an unknown count never seeds a zero seen entry");
+	assert.ok(!existsSync(READ_PATH) || !("t-big" in readJson(READ_PATH)), "an unknown count never writes a zero read record");
+
+	// Clicking while the count is unknown must not write a bogus zero read record either.
+	view.open(rowOf(view, "sp-big"), cx);
+	await cx.settle();
+	assert.ok(!existsSync(READ_PATH) || !("t-big" in readJson(READ_PATH)), "no zero read record while the count is unknown");
+
+	// Subsequent polls finish the baseline; the count then equals the chat mod's message count.
+	let polls = 0;
+	while (view.counts["sp-big"] === undefined && polls < 20) {
+		view.refresh(cx);
+		await cx.settle();
+		polls++;
+	}
+	assert.ok(polls < 20, "the baseline scan completes in a bounded number of polls");
+	assert.equal(view.counts["sp-big"], extractSessionMessages(readFileSync(big, "utf8")).length, "the count matches the chat mod's visible messages");
+	assert.equal(view.unreadFor(rowOf(view, "sp-big")), 0, "history at discovery is not unread");
+
+	// A new message appended after the baseline raises the badge, and one poll reads only the tail.
+	stub.bytesRead = 0;
+	stub.chunks = [];
+	appendFileSync(big, `${msg("assistant", "na de scan")}\n`);
+	view.refresh(cx);
+	await cx.settle();
+	assert.equal(view.counts["sp-big"], totalMessages + 1);
+	assert.equal(view.unreadFor(rowOf(view, "sp-big")), 1, "the new message raises the badge");
+	assert.ok(stub.bytesRead < 1024, "only the appended bytes are read after the baseline, not the whole file again");
+
+	const tree = view.render(cx);
+	assert.ok(treeIds(tree).includes("chats-new-section"), "the Nieuw section appears with one unread message");
+});
+
+test("functional: a v1 seen file with bogus zeros is migrated, and stale zero read records no longer open on an unread divider", async () => {
+	const { sessionA, sessionB } = twoSpaceEnv();
+	// What the interrupted whole-file build left behind: zero seen counts keyed by space and
+	// terminal, and read records with lastReadCount 0 and no marker.
+	writeFileSync(SEEN_PATH, JSON.stringify({ "sp-a": 0, "sp-b": 0, "t-a": 0, "t-b": 0 }, null, 2));
+	writeFileSync(
+		READ_PATH,
+		JSON.stringify({ "t-a": { lastReadCount: 0, unreadFrom: null }, "t-b": { lastReadCount: 0, unreadFrom: null } }, null, 2),
+	);
+
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+
+	assert.equal(view.unreadFor(rowOf(view, "sp-a")), 0, "a migrated zero is not a whole history of unread messages");
+	assert.equal(view.unreadFor(rowOf(view, "sp-b")), 0);
+	const seen = readJson(SEEN_PATH);
+	assert.equal(seen.__version, SEEN_VERSION);
+	assert.equal(seen["t-a"], 2, "the real current count seeds the seen entry");
+	assert.equal(seen["t-b"], 1);
+	const reads = readJson(READ_PATH);
+	assert.deepEqual(reads["t-a"], { lastReadCount: 2, unreadFrom: null }, "no divider at message 0 for a fully seen chat");
+	assert.deepEqual(reads["t-b"], { lastReadCount: 1, unreadFrom: null });
+	assert.ok(!treeIds(view.render(cx)).includes("chats-new-section"), "no unread section for fully seen chats");
+
+	// A message arriving after the migration still raises the badge normally.
+	appendFileSync(sessionA, `${msg("assistant", "nieuw")}\n`);
+	view.refresh(cx);
+	await cx.settle();
+	assert.equal(view.unreadFor(rowOf(view, "sp-a")), 1);
+});
+
+test("helpers: versioned seen file, stale reads, chunk math and baseline boundary", () => {
+	assert.deepEqual(parseSeenFile('{"__version":"v2","t-a":4}'), { version: SEEN_VERSION, seen: { "t-a": 4 } });
+	assert.equal(parseSeenFile('{"t-a":4}').version, "v1");
+	assert.equal(parseSeenFile("junk").version, "v1");
+	const text = serializeSeenFile({ "t-a": 4 });
+	assert.deepEqual(parseChatSeen(text), { "t-a": 4 }, "the version marker is not a count");
+	assert.deepEqual(migrateSeenFile({ "t-a": 0, "t-b": 3 }, "v1"), { seen: { "t-b": 3 }, changed: true });
+	assert.deepEqual(migrateSeenFile({ "t-a": 0, "t-b": 3 }, SEEN_VERSION), { seen: { "t-a": 0, "t-b": 3 }, changed: false });
+	assert.deepEqual(dropStaleReads({ "t-a": { lastReadCount: 0, unreadFrom: null }, "t-b": { lastReadCount: 5, unreadFrom: 2 } }), {
+		reads: { "t-b": { lastReadCount: 5, unreadFrom: 2 } },
+		changed: true,
+	});
+	assert.equal(dropStaleReads({ "t-b": { lastReadCount: 5, unreadFrom: null } }).changed, false);
+
+	// Chunk boundaries never split a line; the baseline is taken at the discovery size.
+	assert.equal(boundedChunk("a\nb\npartial", false), "a\nb\n");
+	assert.equal(boundedChunk("a\nb\npartial", true), "a\nb\npartial");
+	assert.equal(boundedChunk("no newline", false), "no newline");
+	const scan = newScan("/tmp/s.jsonl", 10);
+	assert.deepEqual(scan, { file: "/tmp/s.jsonl", offset: 1, count: 0, pending: "", target: 10, baselineDone: false, baseline: 0 });
+	const empty = newScan("/tmp/e.jsonl", 0);
+	assert.equal(empty.baselineDone, true, "an empty file has its baseline at discovery");
+	assert.equal(nextScanLimit(scan, 100, 8, 4), 4, "a chunk is capped by its chunk size");
+	assert.equal(nextScanLimit(scan, 100, 8, 100), 8, "and by the tick's byte budget");
+	assert.equal(nextScanLimit(scan, 6, 8, 100), 6, "and stops at the discovery boundary");
+	const first = applyScanChunk(scan, "1234");
+	assert.equal(first.bytes, 4);
+	assert.equal(first.state.offset, 5);
+	assert.equal(first.state.baselineDone, false, "the baseline is not done before the target byte");
+	const second = applyScanChunk(first.state, "567890");
+	assert.equal(second.state.baselineDone, true, "the baseline completes at the target byte");
+	assert.equal(second.state.baseline, first.state.count);
+	assert.equal(nextScanLimit(second.state, 12, 8, 4), 2, "after the baseline the appended bytes are read");
+	// A line split across chunks counts once, when it completes.
+	const splitScan = newScan("/tmp/x.jsonl", 0);
+	const half = applyScanChunk(splitScan, `${msg("user", "in twee delen").slice(0, 20)}`);
+	const rest = applyScanChunk(half.state, `${msg("user", "in twee delen").slice(20)}\n`);
+	assert.equal(rest.state.count, 1);
+	assert.equal(rest.state.pending, "");
+});
+
+
+test("workers: the sidebar shows how many workers are busy in a space, wrapped in spinner frames, and nothing at 0", async () => {
+	twoSpaceEnv();
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+
+	// Space A has two busy workers, space B one idle agent.
+	stub.panes = [
+		{ pane: "pa", terminal: "t-a", tab: "tb-a" },
+		{ pane: "pa2", terminal: "t-extra", tab: "tb-a" },
+		{ pane: "pb", terminal: "t-b", tab: "tb-b" },
+	];
+	stub.agents = [
+		{ terminal: "t-a", status: "working" },
+		{ terminal: "t-extra", state: "busy" },
+		{ terminal: "t-b", status: "idle" },
+		{ terminal: "t-elsewhere", status: "working" },
+	];
+	view.refresh(cx);
+	await cx.settle();
+
+	const rowA = rowOf(view, "sp-a");
+	const rowB = rowOf(view, "sp-b");
+	assert.equal(spaceWorkingCount(rowA.space, rowA.record, stub.panes, stub.agents, stub.terminals), 2, "two busy workers in space A");
+	assert.equal(spaceWorkingCount(rowB.space, rowB.record, stub.panes, stub.agents, stub.terminals), 0, "an idle agent is not counted");
+	// One worker listed as both agent and terminal counts once.
+	assert.equal(
+		spaceWorkingCount(rowA.space, rowA.record, stub.panes, [{ terminal: "t-a", status: "working" }], [{ terminal: "t-a", status: "working" }]),
+		1,
+		"agent and terminal entries for the same terminal are one worker",
+	);
+
+	const tree = view.render(cx);
+	const activityA = byId(tree, "chats-activity-0");
+	assert.ok(activityA, "the busy row shows the worker count");
+	const textA = treeTexts(activityA).join("");
+	assert.ok(textA.includes("2"), "the rendered indicator contains the busy worker count");
+	const frames = [...textA].filter((ch) => SPINNER_FRAMES.includes(ch));
+	assert.ok(frames.length >= 2, "the count is wrapped in spinner frames");
+	assert.ok(/^\S+ 2 \S+$/.test(textA.trim()), "the text is spinner-count-spinner, never a separate dot");
+	const idleRow = rows(view).findIndex((row) => row.id === "sp-b");
+	assert.equal(byId(tree, `chats-activity-${idleRow}`), null, "a space with 0 busy workers shows no indicator");
+
+	// Turning everything idle removes the indicator entirely.
+	stub.agents = [{ terminal: "t-a", status: "idle" }, { terminal: "t-extra", status: "done" }];
+	view.refresh(cx);
+	await cx.settle();
+	const idleTree = view.render(cx);
+	assert.ok(!treeIds(idleTree).some((id) => id.startsWith("chats-activity-")), "no indicator when nothing is working");
+
+	// One busy worker renders as 1, and the spinner frame changes with the tick.
+	stub.agents = [{ terminal: "t-extra", status: "working" }];
+	view.refresh(cx);
+	await cx.settle();
+	view.spinTick = 3;
+	const oneTree = view.render(cx);
+	const one = treeTexts(byId(oneTree, "chats-activity-0")).join("");
+	assert.ok(one.includes("1"), "a single busy worker renders its count");
+	assert.ok(one.includes(spinnerFrame(3)) && one.includes(spinnerFrame(4)), "the frame follows the spin tick");
 });
