@@ -8,8 +8,14 @@
  * terminal tab. The list reads herdr's live `spaces()` and `panes()` on a short timer, and
  * the space records in `~/.pi/state/spaces` for the Boss tab and terminal. Each row shows a
  * spinner while an agent or terminal in that space is working, and a badge with the unread
- * message count from the Boss chat session since the row was last opened; the read state is
- * shared with the chat mod in `~/.pi/state/chat-read.json`, keyed by Boss terminal id.
+ * message count from the Boss chat session since the row was last opened. The unread truth is
+ * the sidebar's own seen count in `~/.pi/state/chats-seen.json` (keyed by Boss terminal id):
+ * the chat mod advances `lastReadCount` in `~/.pi/state/chat-read.json` on every poll of any
+ * open chat, even a hidden tab, so that number alone can never raise a badge. A separate
+ * "Nieuw" section above the Chats list shows only the spaces with unread messages, each with
+ * its badge; clicking a row there opens that chat and clears its badge at once, and the
+ * section disappears when nothing is unread. A row whose agent or terminal reports an error
+ * status (herdr/hc status error, blocked, failed) carries a red "error" badge, live.
  *
  * Placed in a layout block as `{ "mod": "chats" }`; the shipped `agents` block in the
  * layout is replaced by it (the layout, not mod.json, decides which panel shows).
@@ -30,21 +36,28 @@ import {
 	clickPlan,
 	dirnameOf,
 	newestSessionName,
+	openReadPlan,
 	parseChatRead,
-	readCountOf,
+	parseChatSeen,
+	seenCountOf,
 	sessionsDirFor,
+	spaceErrored,
 	spaceWorking,
 	spinnerFrame,
+	syncSeen,
 	unreadCount,
+	unreadRows,
 	utf8Length,
 	withInitialRead,
-	withOpenRead,
 } from "./chats.mjs";
 
 const REFRESH_MS = 1500;
 const SPIN_MS = 120;
 const SPACES_DIR = `${home()}/.pi/state/spaces`;
 const READ_FILE = `${home()}/.pi/state/chat-read.json`;
+// The sidebar's own seen count per Boss terminal. Kept apart from chat-read.json because the
+// chat mod advances lastReadCount on every poll of any open chat, even a hidden tab.
+const SEEN_FILE = `${home()}/.pi/state/chats-seen.json`;
 
 async function readJson(file) {
 	try {
@@ -85,6 +98,9 @@ export default class Chats extends View {
 		this.reads = {};
 		this.readsRaw = null;
 		this.readWrites = 0;
+		this.seen = {};
+		this.seenRaw = null;
+		this.seenWrites = 0;
 		this.spinTick = 0;
 		this.counts = {};
 		this.sessionFiles = {};
@@ -148,16 +164,43 @@ export default class Chats extends View {
 				this.reads = parseChatRead(raw ?? "");
 				this.readsRaw = raw ?? null;
 			}
+			if (this.seenWrites === 0) {
+				let seenRaw = null;
+				try {
+					seenRaw = await readTextFile(SEEN_FILE);
+				} catch {
+					seenRaw = null;
+				}
+				this.seen = parseChatSeen(seenRaw ?? "");
+				this.seenRaw = seenRaw ?? null;
+			}
 			this.counts = await this.loadCounts(cx);
 			const rows = chatRows(this.spaces, this.records);
 			let initialChanged = false;
+			let seenChanged = false;
 			for (const row of rows) {
-				const plan = withInitialRead(this.reads, this.readKey(row), this.counts[row.id] ?? 0);
-				if (!plan.changed) continue;
-				this.reads = plan.reads;
-				initialChanged = true;
+				const key = this.readKey(row);
+				const total = this.counts[row.id] ?? 0;
+				const plan = withInitialRead(this.reads, key, total);
+				if (plan.changed) {
+					this.reads = plan.reads;
+					initialChanged = true;
+				}
+				// A row first seen under its space id (no panes yet) hands its seen count to the
+				// Boss terminal key, so a message arriving before panes load is not swallowed.
+				if (key !== row.id && !Object.prototype.hasOwnProperty.call(this.seen, key) && Object.prototype.hasOwnProperty.call(this.seen, row.id)) {
+					this.seen = { ...this.seen, [key]: this.seen[row.id] };
+					seenChanged = true;
+					continue;
+				}
+				const seenPlan = syncSeen(this.seen, key, total);
+				if (seenPlan.changed) {
+					this.seen = seenPlan.seen;
+					seenChanged = true;
+				}
 			}
 			if (initialChanged && this.readWrites === 0) this.persistInitialReads(cx);
+			if (seenChanged && this.seenWrites === 0) this.persistSeen(cx);
 			const activeNow = new Set(rows.filter((row) => Boolean(row.space?.active)).map((row) => row.id));
 			if (!this.activeInit) {
 				this.activeInit = true;
@@ -335,11 +378,46 @@ export default class Chats extends View {
 		return bossTerminal(row.record, this.panes, row.space) || row.id;
 	}
 
+	/** The unread count of a row from the sidebar's own seen count. */
+	unreadFor(row) {
+		const total = this.counts[row.id] ?? 0;
+		return unreadCount(total, seenCountOf(this.seen, this.readKey(row)));
+	}
+
+	/** Persist the sidebar's seen counts, merging over another writer when one won the race. */
+	persistSeen(cx) {
+		const text = JSON.stringify(this.seen, null, 2);
+		const expected = this.seenRaw ?? null;
+		this.seenRaw = text;
+		const commit = async () => {
+			this.seenWrites++;
+			const written = await writeTextFile(SEEN_FILE, text, expected).then(() => true).catch(() => false);
+			if (!written) {
+				let current = null;
+				try {
+					current = await readTextFile(SEEN_FILE);
+				} catch {
+					current = null;
+				}
+				const merged = { ...parseChatSeen(current ?? ""), ...this.seen };
+				const next = JSON.stringify(merged, null, 2);
+				this.seen = merged;
+				this.seenRaw = next;
+				await writeTextFile(SEEN_FILE, next, current ?? null).catch(() => null);
+			}
+			this.seenWrites--;
+		};
+		if (cx && typeof cx.spawn === "function") cx.spawn(async () => commit());
+		else void commit();
+	}
+
 	markRead(row, cx) {
 		const total = this.counts[row.id] ?? 0;
 		const key = this.readKey(row);
-		const plan = withOpenRead(this.reads, key, total);
+		const plan = openReadPlan(this.reads, this.seen, key, total);
 		this.reads = plan.reads;
+		this.seen = { ...this.seen, [key]: total };
+		this.persistSeen(cx);
 		const text = JSON.stringify(this.reads, null, 2);
 		const expected = this.readsRaw ?? null;
 		this.readsRaw = text;
@@ -354,7 +432,7 @@ export default class Chats extends View {
 				} catch {
 					current = null;
 				}
-				const merged = withOpenRead(current ?? "", key, total);
+				const merged = openReadPlan(current ?? "", this.seen, key, total);
 				const next = JSON.stringify(merged.reads, null, 2);
 				this.reads = merged.reads;
 				this.readsRaw = next;
@@ -366,11 +444,13 @@ export default class Chats extends View {
 		else void commit();
 	}
 
-	rowView(row, t, cx, at) {
+	rowView(row, t, cx, at, zone = "row") {
 		const working = spaceWorking(row.space, row.record, this.panes, this.agents, this.terminals);
-		const unread = unreadCount(this.counts[row.id] ?? 0, readCountOf(this.reads, this.readKey(row)));
+		const errored = spaceErrored(row.space, row.record, this.panes, this.agents, this.terminals);
+		const unread = this.unreadFor(row);
+		const prefix = zone === "new" ? "chats-new" : "chats";
 		return h_flex()
-			.id(`chats-row-${at}`)
+			.id(`${prefix}-row-${at}`)
 			.w_full()
 			.items_center()
 			.gap(8)
@@ -384,7 +464,7 @@ export default class Chats extends View {
 			.when(working, (el) =>
 				el.child(
 					div()
-						.id(`chats-activity-${at}`)
+						.id(`${prefix}-activity-${at}`)
 						.w(10)
 						.flex_none()
 						.text_size(12)
@@ -393,10 +473,23 @@ export default class Chats extends View {
 				),
 			)
 			.child(div().flex_1().min_w(0).truncate().text_size(12.5).child(row.label))
+			.when(errored, (el) =>
+				el.child(
+					div()
+						.id(`${prefix}-error-${at}`)
+						.px(5)
+						.py(1)
+						.rounded(9)
+						.bg(t.blocked)
+						.text_size(9)
+						.text_color(t.background)
+						.child("error"),
+				),
+			)
 			.when(unread > 0, (el) =>
 				el.child(
 					div()
-						.id(`chats-unread-${at}`)
+						.id(`${prefix}-unread-${at}`)
 						.px(6)
 						.py(1)
 						.rounded(9)
@@ -411,6 +504,7 @@ export default class Chats extends View {
 	render(cx) {
 		const t = theme();
 		const rows = chatRows(this.spaces, this.records);
+		const fresh = unreadRows(rows, (row) => this.unreadFor(row));
 		return v_flex()
 			.id("chats-root")
 			.size_full()
@@ -427,6 +521,24 @@ export default class Chats extends View {
 					.items_center()
 					.gap(8)
 					.child(div().text_size(11).font_semibold().text_color(t.muted).child("Chats")),
+			)
+			.when(fresh.length > 0, (el) =>
+				el.child(
+					v_flex()
+						.id("chats-new-section")
+						.w_full()
+						.gap(2)
+						.px(4)
+						.pb(6)
+						.child(
+							h_flex()
+								.w_full()
+								.px(10)
+								.py(4)
+								.child(div().text_size(11).font_semibold().text_color(t.accent).child("Nieuw")),
+						)
+						.children(fresh.map((row, at) => this.rowView(row, t, cx, at, "new"))),
+				),
 			)
 			.child(
 				v_flex()

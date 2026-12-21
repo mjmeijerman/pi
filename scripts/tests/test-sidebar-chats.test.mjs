@@ -18,19 +18,26 @@ import {
 	chatRows,
 	chatTabId,
 	clickPlan,
+	isErrored,
 	isWorking,
 	dirnameOf,
 	messageCount,
 	newestSessionName,
+	openReadPlan,
 	parseChatRead,
+	parseChatSeen,
 	readCountOf,
 	rowLabel,
+	seenCountOf,
 	sessionMessages,
 	sessionsDirFor,
+	spaceErrored,
 	spaceTerminalIds,
 	spaceWorking,
 	spinnerFrame,
+	syncSeen,
 	unreadCount,
+	unreadRows,
 	utf8Length,
 	withInitialRead,
 	withOpenRead,
@@ -309,6 +316,103 @@ test("live badge: first visit has no unread line, a new message raises the badge
 	assert.equal(reloaded["t-b"].unreadFrom, 1, "the marker stays until the chat opens again");
 });
 
+test("unread survives a hidden chat tab: the sidebar's own seen count drives badge and Nieuw section", () => {
+	const rows = [
+		{ id: "sp-harness", label: "harness" },
+		{ id: "sp-jury", label: "jurysysteem" },
+	];
+	// Both chats seen at their old counts; the sidebar's seen file is the only unread truth.
+	let seen = parseChatSeen(JSON.stringify({ "t-harness": 3, "t-jury": 5 }));
+	const counts = { "sp-harness": 3, "sp-jury": 5 };
+	// A hidden chat tab in another space polls and advances lastReadCount at once.
+	let reads = { "t-harness": { lastReadCount: 3, unreadFrom: null } };
+	const unreadOf = (row) =>
+		unreadCount(counts[row.id] ?? 0, seenCountOf(seen, row.id === "sp-harness" ? "t-harness" : "t-jury"));
+
+	assert.deepEqual(unreadRows(rows, unreadOf), [], "nothing unread: the Nieuw section is gone");
+
+	// A new message lands in the harness Boss chat while the window is on another space.
+	counts["sp-harness"] = 4;
+	reads = { "t-harness": { lastReadCount: 4, unreadFrom: 3 } };
+	assert.equal(
+		unreadOf(rows[0]),
+		1,
+		"the chat mod's lastReadCount=4 does not hide the new message: the sidebar's seen count still says 1",
+	);
+	assert.equal(unreadOf(rows[1]), 0);
+	assert.deepEqual(
+		unreadRows(rows, unreadOf).map((row) => row.id),
+		["sp-harness"],
+		"only the space with unread messages sits in the Nieuw section",
+	);
+
+	// Clicking that row opens it: seen moves to 4, lastReadCount to 4, unreadFrom to 3.
+	const opened = openReadPlan(reads, seen, "t-harness", counts["sp-harness"]);
+	seen = { ...seen, "t-harness": 4 };
+	reads = opened.reads;
+	assert.equal(opened.unreadFrom, 3, "the chat opens on the first unread message");
+	assert.deepEqual(reads["t-harness"], { lastReadCount: 4, unreadFrom: 3 });
+	assert.equal(unreadOf(rows[0]), 0, "the badge clears at once on click");
+	assert.deepEqual(unreadRows(rows, unreadOf), [], "the Nieuw section disappears when nothing is unread");
+
+	// Opening again with no new messages clears the marker; first sight starts caught up.
+	assert.equal(openReadPlan(reads, seen, "t-harness", 4).unreadFrom, null);
+	const first = syncSeen({}, "t-new", 7);
+	assert.deepEqual(first, { seen: { "t-new": 7 }, changed: true });
+	assert.equal(syncSeen(first.seen, "t-new", 9).changed, false, "a known chat keeps its old seen count");
+	assert.deepEqual(parseChatSeen("junk"), {});
+	assert.deepEqual(parseChatSeen({ " t-x ": 3, bad: -1, worse: "x" }), { "t-x": 3 });
+});
+
+test("the Nieuw section and the seen file are pinned in the mod source", () => {
+	assert.match(MAIN, /chats-seen\.json/);
+	assert.match(MAIN, /unreadRows\(/);
+	assert.match(MAIN, /chats-new-section/);
+	assert.match(MAIN, /child\("Nieuw"\)/);
+	assert.match(MAIN, /\.when\(fresh\.length > 0/);
+	assert.match(MAIN, /chats-new-row-|\$\{prefix\}-row-/);
+	assert.match(MAIN, /openReadPlan\(/);
+	assert.match(MAIN, /SEEN_FILE/);
+	assert.match(MAIN, /syncSeen\(/);
+	assert.match(MAIN, /persistSeen\(/);
+	const openStart = MAIN.indexOf("open(row, cx)");
+	const openBody = MAIN.slice(openStart, MAIN.indexOf("run(command.name", openStart));
+	assert.ok(openBody.includes("this.markRead(row, cx)"), "clicking a Nieuw row clears the badge before opening");
+});
+
+test("errors: a space with an errored worker shows a red error badge, live, and loses it when fixed", () => {
+	assert.equal(isErrored({ status: "error" }), true);
+	assert.equal(isErrored({ status: "blocked" }), true);
+	assert.equal(isErrored({ state: "failed" }), true);
+	assert.equal(isErrored({ status: "working" }), false, "working is the spinner, not an error");
+	assert.equal(isErrored({}), false);
+	assert.equal(isErrored(null), false);
+
+	const sp = space("sp-jury", "jurysysteem", [tab("tb-boss", "Boss")]);
+	const rec = record("sp-jury", "jurysysteem", { terminals: ["t-boss"] });
+	const other = space("sp-harness", "harness", [tab("tb-2", "Boss")]);
+	const panes = [
+		{ pane: "p1", terminal: "t-boss", tab: "tb-boss" },
+		{ pane: "p2", terminal: "t-worker", tab: "tb-boss" },
+	];
+	const agents = [{ terminal: "t-worker", status: "error" }];
+	assert.equal(spaceErrored(sp, rec, panes, agents, []), true, "an errored worker in the space marks the row");
+	assert.equal(spaceErrored(other, null, panes, agents, []), false, "another space keeps no error badge");
+	assert.equal(spaceErrored(sp, rec, panes, [{ terminal: "t-worker", status: "working" }], []), false);
+	assert.equal(
+		spaceErrored(sp, rec, panes, [{ terminal: "t-worker", status: "error" }, { terminal: "t-worker", status: "done" }], []),
+		true,
+		"one errored item still counts when another recovered",
+	);
+	assert.equal(spaceErrored(null, rec, panes, agents, []), false);
+
+	// The row renders the error badge, and the mod reads errored status live on every refresh.
+	assert.match(MAIN, /spaceErrored\(/);
+	assert.match(MAIN, /-error-/);
+	assert.match(MAIN, /\.bg\(t\.blocked\)/);
+	assert.match(MAIN, /child\("error"\)/);
+});
+
 test("incremental reads: byte offsets, folders and the mod's live follow hooks", () => {
 	assert.equal(utf8Length("abc"), 3);
 	assert.equal(utf8Length("é"), 2);
@@ -339,14 +443,14 @@ test("the mod: rows show a spinner and an unread badge, share chat-read.json, an
 	assert.match(MAIN, /\bterminals\b/);
 	assert.match(MAIN, /spaceWorking\(/);
 	assert.match(MAIN, /unreadCount\(/);
-	assert.match(MAIN, /readCountOf\(/);
-	assert.match(MAIN, /chats-activity-/);
-	assert.match(MAIN, /chats-unread-/);
+	assert.match(MAIN, /seenCountOf\(/);
+	assert.match(MAIN, /-activity-/);
+	assert.match(MAIN, /-unread-/);
 	assert.match(MAIN, /chat-read\.json/);
 	assert.match(MAIN, /writeTextFile\(READ_FILE/);
 	assert.match(MAIN, /parseChatRead\(/);
 	assert.match(MAIN, /withInitialRead\(/);
-	assert.match(MAIN, /withOpenRead\(/);
+	assert.match(MAIN, /openReadPlan\(/);
 	assert.match(MAIN, /bossTerminal\(row\.record/);
 	assert.match(MAIN, /advanceMessageCount\(/);
 	assert.match(MAIN, /watchFolder\(/);
