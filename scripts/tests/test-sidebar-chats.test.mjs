@@ -10,6 +10,8 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import {
+	SPINNER_FRAMES,
+	advanceMessageCount,
 	bossSessionPath,
 	bossTabId,
 	bossTerminal,
@@ -17,16 +19,21 @@ import {
 	chatTabId,
 	clickPlan,
 	isWorking,
+	dirnameOf,
 	messageCount,
 	newestSessionName,
-	parseReadCounts,
+	parseChatRead,
+	readCountOf,
 	rowLabel,
 	sessionMessages,
 	sessionsDirFor,
 	spaceTerminalIds,
 	spaceWorking,
+	spinnerFrame,
 	unreadCount,
-	withReadCount,
+	utf8Length,
+	withInitialRead,
+	withOpenRead,
 } from "../../herdr-mods/chats/chats.mjs";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
@@ -179,14 +186,44 @@ test("unread: user, assistant and worker messages count; tool noise does not", (
 	assert.equal(unreadCount(3, 0), 3);
 });
 
-test("read state: parses the persisted map, marks a space read and keeps other spaces", () => {
-	assert.deepEqual(parseReadCounts('{"sp-1":4,"sp-2":0,"bad":-1,"x":"nope"}'), { "sp-1": 4, "sp-2": 0 });
-	assert.deepEqual(parseReadCounts(undefined), {});
-	const before = { "sp-1": 2, "sp-2": 5 };
-	const after = withReadCount(before, "sp-1", 9);
-	assert.deepEqual(after, { "sp-1": 9, "sp-2": 5 });
-	assert.deepEqual(before, { "sp-1": 2, "sp-2": 5 }, "the old map is not mutated");
-	assert.equal(unreadCount(9, after["sp-1"]), 0, "opening the chat clears its badge");
+test("read state: first visit records the current count with no unread line; only new messages set unreadFrom", () => {
+	assert.deepEqual(parseChatRead('{"t1z5":{"lastReadCount":4,"unreadFrom":2},"bad":7,"x":{"lastReadCount":-1},"y":{"lastReadCount":3,"unreadFrom":null}}'), {
+		t1z5: { lastReadCount: 4, unreadFrom: 2 },
+		x: { lastReadCount: 0, unreadFrom: null },
+		y: { lastReadCount: 3, unreadFrom: null },
+	});
+	assert.deepEqual(parseChatRead(undefined), {});
+
+	// First visit to a chat with 4 visible messages: all read, no marker at the top.
+	const fresh = withInitialRead({}, "t1z5", 4);
+	assert.equal(fresh.changed, true);
+	assert.deepEqual(fresh.reads.t1z5, { lastReadCount: 4, unreadFrom: null });
+	assert.equal(withInitialRead(fresh.reads, "t1z5", 4).changed, false, "an existing state is left alone");
+	assert.equal(unreadCount(4, readCountOf(fresh.reads, "t1z5")), 0, "first visit shows no badge");
+	assert.equal(fresh.reads.t1z5.unreadFrom, null, "first visit shows no unread line");
+
+	// A new message arrives: badge rises, but unreadFrom stays null until the chat is opened.
+	assert.equal(unreadCount(5, readCountOf(fresh.reads, "t1z5")), 1);
+	assert.equal(fresh.reads.t1z5.unreadFrom, null);
+	const opened = withOpenRead(fresh.reads, "t1z5", 5);
+	assert.equal(opened.unreadFrom, 4, "the marker starts at the old lastReadCount");
+	assert.deepEqual(opened.reads.t1z5, { lastReadCount: 5, unreadFrom: 4 });
+	assert.equal(unreadCount(5, readCountOf(opened.reads, "t1z5")), 0, "opening clears the badge");
+
+	// Opening with no new messages clears the marker to null.
+	const again = withOpenRead(opened.reads, "t1z5", 5);
+	assert.equal(again.unreadFrom, null);
+	assert.deepEqual(again.reads.t1z5, { lastReadCount: 5, unreadFrom: null });
+
+	const before = {
+		t1z5: { lastReadCount: 2, unreadFrom: null },
+		t2gb: { lastReadCount: 5, unreadFrom: 5 },
+	};
+	const openedBefore = withOpenRead(before, "t1z5", 9);
+	assert.equal(openedBefore.unreadFrom, 2);
+	assert.deepEqual(openedBefore.reads.t1z5, { lastReadCount: 9, unreadFrom: 2 });
+	assert.deepEqual(openedBefore.reads.t2gb, { lastReadCount: 5, unreadFrom: 5 }, "other terminals are kept");
+	assert.deepEqual(before.t1z5, { lastReadCount: 2, unreadFrom: null }, "the old map is not mutated");
 });
 
 test("boss session: the record's own argv names the chat session, and falls back cleanly", () => {
@@ -207,16 +244,117 @@ test("boss session: the record's own argv names the chat session, and falls back
 	assert.equal(newestSessionName(["2026-01.jsonl", "2026-02.jsonl", "x.txt"]), "2026-02.jsonl");
 });
 
-test("the mod: rows show an activity dot and an unread badge, and persist reads on click", () => {
+test("live badge: first visit has no unread line, a new message raises the badge, opening sets unreadFrom at its index", () => {
+	const line = (role, text) =>
+		JSON.stringify({ type: "message", message: { role, content: [{ type: "text", text }] } });
+	const states = {};
+	const counts = {};
+	let reads = {};
+	const feed = (id, chunk) => {
+		const previous = states[id] ?? { count: 0, pending: "" };
+		const next = advanceMessageCount(previous, chunk);
+		states[id] = next;
+		counts[id] = next.count;
+	};
+	const total = (id, terminal) => unreadCount(counts[id] ?? 0, readCountOf(reads, terminal));
+
+	feed("sp-a", `${line("user", "hoi")}\n`);
+	feed("sp-b", `${line("assistant", "eerste")}\n`);
+
+	// First visit: both chats start read at their current count, no badge and no unread line.
+	reads = withInitialRead(reads, "t-a", counts["sp-a"]).reads;
+	reads = withInitialRead(reads, "t-b", counts["sp-b"]).reads;
+	assert.equal(reads["t-a"].unreadFrom, null);
+	assert.equal(reads["t-b"].unreadFrom, null);
+	assert.equal(total("sp-a", "t-a"), 0);
+	assert.equal(total("sp-b", "t-b"), 0);
+
+	// jurysysteem (sp-b) gets a new message: its badge rises without a reload; sp-a stays zero.
+	feed("sp-b", `${line("user", "nieuw bericht")}\n`);
+	assert.equal(total("sp-b", "t-b"), 1, "a new message in another space raises that space's badge live");
+	assert.equal(reads["t-b"].unreadFrom, null, "no marker until the chat is opened");
+	assert.equal(total("sp-a", "t-a"), 0);
+
+	// Opening sp-b clears its badge and sets unreadFrom to the old lastReadCount (1).
+	const opened = withOpenRead(reads, "t-b", counts["sp-b"]);
+	reads = opened.reads;
+	assert.equal(opened.unreadFrom, 1);
+	assert.deepEqual(reads["t-b"], { lastReadCount: 2, unreadFrom: 1 });
+	assert.equal(total("sp-b", "t-b"), 0);
+
+	// A tool/thinking-only entry does not count; a message split over two chunks counts once.
+	feed("sp-b", `${JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "thinking", thinking: "stil" }] } })}\n`);
+	assert.equal(counts["sp-b"], 2);
+	const split = line("user", "in twee delen");
+	feed("sp-a", split.slice(0, 25));
+	assert.equal(counts["sp-a"], 1);
+	feed("sp-a", `${split.slice(25)}\n`);
+	assert.equal(counts["sp-a"], 2);
+	assert.equal(total("sp-a", "t-a"), 1, "a new message after the first visit shows up in the badge");
+
+	// Opening sp-a now records unreadFrom 1 (old lastReadCount) and clears its badge.
+	const openedA = withOpenRead(reads, "t-a", counts["sp-a"]);
+	reads = openedA.reads;
+	assert.deepEqual(reads["t-a"], { lastReadCount: 2, unreadFrom: 1 });
+	assert.equal(total("sp-a", "t-a"), 0);
+	// Opening it again with no unread clears the marker.
+	const againA = withOpenRead(reads, "t-a", counts["sp-a"]);
+	reads = againA.reads;
+	assert.equal(reads["t-a"].unreadFrom, null);
+
+	// The persisted shared file restores the cleared badges after a reload.
+	const reloaded = parseChatRead(JSON.stringify(reads));
+	assert.equal(unreadCount(counts["sp-a"], readCountOf(reloaded, "t-a")), 0);
+	assert.equal(unreadCount(counts["sp-b"], readCountOf(reloaded, "t-b")), 0);
+	assert.equal(reloaded["t-b"].unreadFrom, 1, "the marker stays until the chat opens again");
+});
+
+test("incremental reads: byte offsets, folders and the mod's live follow hooks", () => {
+	assert.equal(utf8Length("abc"), 3);
+	assert.equal(utf8Length("é"), 2);
+	assert.equal(utf8Length("😀"), 4);
+	assert.equal(dirnameOf("/home/mark/.pi/agent/sessions/x/s.jsonl"), "/home/mark/.pi/agent/sessions/x");
+	assert.equal(dirnameOf("file.jsonl"), "");
+	assert.deepEqual(advanceMessageCount({ count: 2, pending: "" }, ""), { count: 2, pending: "" });
+	assert.deepEqual(advanceMessageCount(undefined, "\n"), { count: 0, pending: "" });
+});
+
+test("spinner: frames cycle while a space is working and animate only then", () => {
+	assert.ok(SPINNER_FRAMES.length >= 4);
+	const seen = new Set();
+	for (let tick = 0; tick < SPINNER_FRAMES.length; tick++) seen.add(spinnerFrame(tick));
+	assert.equal(seen.size, SPINNER_FRAMES.length, "every tick shows a different frame");
+	assert.equal(spinnerFrame(SPINNER_FRAMES.length), SPINNER_FRAMES[0], "the frames wrap around");
+	assert.equal(spinnerFrame(-1), SPINNER_FRAMES[SPINNER_FRAMES.length - 1]);
+	assert.match(MAIN, /cx\.timer\.every\(SPIN_MS/);
+	assert.match(MAIN, /if \(!this\.anyWorking\(\)\) return;/);
+	assert.match(MAIN, /this\.spinTick = \(this\.spinTick \+ 1\) % SPINNER_FRAMES\.length/);
+	assert.match(MAIN, /spinnerFrame\(this\.spinTick\)/);
+	assert.match(MAIN, /anyWorking\(\)/);
+	assert.doesNotMatch(MAIN, /\.rounded\(4\)\.bg\(t\.working\)/, "the static yellow dot is gone");
+});
+
+test("the mod: rows show a spinner and an unread badge, share chat-read.json, and persist reads on click", () => {
 	assert.match(MAIN, /\bagents\b/);
 	assert.match(MAIN, /\bterminals\b/);
 	assert.match(MAIN, /spaceWorking\(/);
 	assert.match(MAIN, /unreadCount\(/);
+	assert.match(MAIN, /readCountOf\(/);
 	assert.match(MAIN, /chats-activity-/);
 	assert.match(MAIN, /chats-unread-/);
-	assert.match(MAIN, /chats-read\.json/);
+	assert.match(MAIN, /chat-read\.json/);
 	assert.match(MAIN, /writeTextFile\(READ_FILE/);
-	assert.match(MAIN, /messageCount\(/);
+	assert.match(MAIN, /parseChatRead\(/);
+	assert.match(MAIN, /withInitialRead\(/);
+	assert.match(MAIN, /withOpenRead\(/);
+	assert.match(MAIN, /bossTerminal\(row\.record/);
+	assert.match(MAIN, /advanceMessageCount\(/);
+	assert.match(MAIN, /watchFolder\(/);
+	assert.match(MAIN, /refreshLater\(/);
+	assert.match(MAIN, /dirnameOf\(/);
 	assert.match(MAIN, /markRead\(row, cx\)/);
+	const openStart = MAIN.indexOf("open(row, cx)");
+	const openBody = MAIN.slice(openStart, MAIN.indexOf("run(command.name", openStart));
+	assert.ok(openBody.includes("this.markRead(row, cx)"), "the badge clears before the open command runs");
 	assert.doesNotMatch(MAIN, /"Agents"/, "the panel is Chats, never a second heading");
 });
