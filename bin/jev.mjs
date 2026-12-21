@@ -17,7 +17,7 @@
  *   jev mode "<worker task>"  bare | sandboxed | no-net
  *   jev count "<task>"        1..4 workers
  *   jev route "<task>"        local | remote
- *   jev thinking "<task>"     low | medium | high — how much effort the worker needs
+ *   jev thinking "<task>"     low | medium | high | max — how much effort the worker needs
  *   jev plan "<task>"         count + mode + route + thinking in one call
  *
  * The rules do not relax with the transport: every answer is checked against the options that
@@ -139,6 +139,7 @@ const OPTIONS = {
 		low: "Mechanical edits, renames, formatting, single-file tweaks",
 		medium: "Ordinary work that needs some judgement",
 		high: "Hard debugging, multi-file design, migrations, security-sensitive work",
+		max: "Hardest debugging or design, or when deeper reasoning pays off",
 	},
 };
 
@@ -155,14 +156,14 @@ const INSTRUCTIONS = {
 	route:
 		"Should this task run local (a small local model on this machine, no repo and no tools) or remote (a coding agent with the repo and tools)? When in doubt, remote.",
 	thinking:
-		"How much thinking effort does this task need? The lowest effort that still does the task, and the effort the task needs, not a model's level name.",
+		"How much thinking effort does this task need? The lowest effort that still does the task, and the effort the task needs, not a model's level name. low is mechanical work, medium ordinary work, high hard debugging or design, max only for the hardest debugging or design or when deeper reasoning pays off.",
 	plan: {
 		count: "How many parallel workers does this task need? Answer with an integer from 1 to 4.",
 		mode: "Which mode should this worker run in?",
 		route:
 			"Should this task run local (a small local model on this machine, no repo and no tools) or remote (a coding agent with the repo and tools)? When in doubt, remote.",
 		thinking:
-			"How much thinking effort does this task need? The lowest effort that still does the task.",
+			"How much thinking effort does this task need? The lowest effort that still does the task. low is mechanical work, medium ordinary work, high hard debugging or design, max only for the hardest debugging or design or when deeper reasoning pays off.",
 	},
 };
 
@@ -307,7 +308,7 @@ if (opts.kind === "plan") {
 		count: pick(answers, "count", ["1", "2", "3", "4"]),
 		mode: pick(answers, "mode", ["bare", "sandboxed", "no-net"]),
 		route: pick(answers, "route", ["local", "remote"]),
-		thinking: pick(answers, "thinking", ["low", "medium", "high"]),
+		thinking: pick(answers, "thinking", ["low", "medium", "high", "max"]),
 	};
 	const reason = reasonOf(fields);
 	const weakest = Math.min(
@@ -387,7 +388,7 @@ if (opts.kind === "route") {
 }
 
 if (opts.kind === "thinking") {
-	const field = pick(answers, "thinking", ["low", "medium", "high"]);
+	const field = pick(answers, "thinking", ["low", "medium", "high", "max"]);
 	const payload = {
 		thinking: usable(field) ? field.value : null,
 		reason: reasonOf({ thinking: field }),

@@ -27,7 +27,8 @@ command -v node >/dev/null 2>&1 || {
 }
 
 WORK="$(readlink -f "$(mktemp -d)")"
-trap 'rm -rf -- "$WORK"' EXIT
+SERVER_PID=""
+trap '[ -z "$SERVER_PID" ] || kill "$SERVER_PID" 2>/dev/null; rm -rf -- "$WORK"' EXIT
 
 PASS_N=0
 FAIL_N=0
@@ -134,6 +135,86 @@ ERR="$(cat "$WORK/stderr")"
 if [ "$RC" -eq 3 ] && err_has 'decision model unreachable'; then pass 'runs with its siblings beside it'; else fail "rc=$RC out=$OUT err=$ERR"; fi
 if [ -s "$WORK/elsewhere/state/usage.jsonl" ]; then pass 'wrote state/ beside itself, not under the old tree'; else fail "no $WORK/elsewhere/state/usage.jsonl"; fi
 if joined | grep -q "${HOME:?}/[a-z]*-[a-z]*/"; then fail 'the answer mentions a deleted tree'; else pass 'no path from a deleted tree in its output'; fi
+
+# ------------------------------------------- 3b. thinking max is offered and accepted --
+# A loopback mock stands in for TypeSafe: it records the request body so the test can see what
+# options were actually offered, and answers with a fixed choice. Still offline, no key needed
+# beyond a planted fixture and no call leaves the machine.
+start_jev_server() {
+	: >"$WORK/jev-request.json"
+	node -e '
+		const http = require("http"), fs = require("fs");
+		const [portFile, reqFile, respFile] = process.argv.slice(1);
+		const server = http.createServer((req, res) => {
+			let body = "";
+			req.on("data", (chunk) => (body += chunk));
+			req.on("end", () => {
+				fs.writeFileSync(reqFile, body);
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(fs.readFileSync(respFile, "utf8"));
+			});
+		});
+		server.listen(0, "127.0.0.1", () => fs.writeFileSync(portFile, String(server.address().port)));
+		process.on("SIGTERM", () => process.exit(0));
+	' "$WORK/jev-port" "$WORK/jev-request.json" "$WORK/jev-response.json" &
+	SERVER_PID=$!
+	for _ in $(seq 1 100); do [ -s "$WORK/jev-port" ] && break; sleep 0.05; done
+	JEV_ENDPOINT="http://127.0.0.1:$(cat "$WORK/jev-port")/v1/systemone"
+}
+start_jev_server
+
+case_start "jev thinking offers max and accepts it"
+printf '%s\n' '{"model":"jev-test","answers":{"thinking":{"type":"choice","choice":"max","probabilities":{"max":0.92}}}}' >"$WORK/jev-response.json"
+JEV_ARGS='thinking --json need max effort' jev_run "$JEV" \
+	JEV_KEY_FILE="$WORK/key.secret" JEV_ENDPOINT="$JEV_ENDPOINT" JEV_TIMEOUT=3000 PI_BOSS_ROOT="$WORK/state-root"
+if [ "$RC" -eq 0 ] && has '"thinking":"max"'; then pass 'thinking accepts max with exit 0'; else fail "rc=$RC out=$OUT err=$ERR"; fi
+if node -e '
+	const fs=require("node:fs");
+	const body=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));
+	const q=body.questions.thinking;
+	if(!q||!q.criteria||!("max" in q.criteria))process.exit(1);
+	if(!/max/.test(q.instructions||""))process.exit(1);
+' "$WORK/jev-request.json"; then
+	pass 'the thinking question offers max with a description'
+else
+	fail "request body: $(cat "$WORK/jev-request.json")"
+fi
+
+case_start "jev plan offers max and accepts it"
+printf '%s\n' '{"model":"jev-test","answers":{"count":{"type":"choice","choice":"1","probabilities":{"1":0.9}},"mode":{"type":"choice","choice":"sandboxed","probabilities":{"sandboxed":0.9}},"route":{"type":"choice","choice":"remote","probabilities":{"remote":0.9}},"thinking":{"type":"choice","choice":"max","probabilities":{"max":0.9}}}}' >"$WORK/jev-response.json"
+JEV_ARGS='plan --json need max effort' jev_run "$JEV" \
+	JEV_KEY_FILE="$WORK/key.secret" JEV_ENDPOINT="$JEV_ENDPOINT" JEV_TIMEOUT=3000 PI_BOSS_ROOT="$WORK/state-root"
+if [ "$RC" -eq 0 ] && has '"thinking":"max"'; then pass 'plan accepts max with exit 0'; else fail "rc=$RC out=$OUT err=$ERR"; fi
+if node -e '
+	const fs=require("node:fs");
+	const body=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));
+	const q=body.questions.thinking;
+	if(!q||!q.criteria||!("max" in q.criteria))process.exit(1);
+	if(!/max/.test(q.instructions||""))process.exit(1);
+' "$WORK/jev-request.json"; then
+	pass 'the plan thinking question offers max with a description'
+else
+	fail "request body: $(cat "$WORK/jev-request.json")"
+fi
+
+# ------------------------------------------- 3c. worker_thinking_level maps max --
+case_start "worker_thinking_level maps jev max to the model's max level"
+mkdir -p "$WORK/home-max/.pi/agent"
+cp "$ROOT_DIR/agent/models.json" "$WORK/home-max/.pi/agent/models.json"
+printf '%s\n' '{"defaultProvider":"deepseek","defaultModel":"deepseek-v4-flash"}' >"$WORK/home-max/.pi/agent/settings.json"
+OUT=$(env -i PATH="$JEV_PATH" HOME="$WORK/home-max" bash -c '. "$1"; worker_thinking_level max' _ "$ROOT_DIR/bin/delegate" 2>"$WORK/stderr")
+RC=$?
+ERR="$(cat "$WORK/stderr")"
+if [ "$RC" -eq 0 ] && node -e '
+	const j=JSON.parse(process.argv[1]);
+	if(j.level!=="max")process.exit(1);
+	if(!Array.isArray(j.supported)||!j.supported.includes("max"))process.exit(1);
+	if(j.map!=="max (supported)")process.exit(1);
+' "$OUT"; then
+	pass 'maps max to max because models.json maps max'
+else
+	fail "rc=$RC out=$OUT err=$ERR"
+fi
 
 # ------------------------------------------- 4. usage errors --
 case_start "no subcommand is a usage error"
