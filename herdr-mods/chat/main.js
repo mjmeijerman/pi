@@ -20,8 +20,10 @@ import { checking, exec, hc, home, nextCommand, props, readTextFile, spaces, age
 import {
 	buildChatItems,
 	bubbleInset,
+	bottomScrollIndex,
 	chatReadPlan,
 	composerKeyAction,
+	composerSubmitPlan,
 	collectCandidates,
 	containmentLabel,
 	copyMessageText,
@@ -146,6 +148,7 @@ export default class Chat extends View {
 		this.selRange = null;
 		this.unreadFrom = null;
 		this.unreadFor = "";
+		this.unreadConsumedKey = "";
 		this.pendingUnreadScroll = false;
 		this.forceBottom = true;
 		this.sentAt = 0;
@@ -158,15 +161,21 @@ export default class Chat extends View {
 		this.loading = false;
 		this.lastText = null;
 		this.sessionMessages = null;
-		this.wanted = false;
 		this.wantedForce = false;
-		this.wake = null;
+		this.polling = false;
+		this.pendingTick = false;
+		this.tickScheduled = false;
+		this._later = false;
+		this._cx = null;
 		this.watched = "";
 		this.unwatch = null;
 		this.scroll = ScrollHandle.new();
 		this.composer = TextareaState.new({ value: "", placeholder: "Schrijf een bericht…", rows: 1 });
 		if (typeof this.composer.set_auto_grow === "function") this.composer.set_auto_grow(1, 6);
 		if (typeof this.composer.set_soft_wrap === "function") this.composer.set_soft_wrap(true);
+		// Textarea is a NativeElement whose on_key_down never reaches GPUI; the retained text
+		// state's own submit event is where Enter arrives (modifiers in the event payload).
+		this.composer.on("submit", (event, cx) => this.composerSubmit(event, cx));
 
 		cx.spawn(async (cx) => {
 			for (;;) {
@@ -186,37 +195,26 @@ export default class Chat extends View {
 			return;
 		}
 
-		// One poll loop for the life of the view: ticks never overlap and never pile up
-		// host tasks; a failed tick is caught and the next one still runs.
+		// Boot is one short task; polling is the view's own timer, guarded so ticks never
+		// overlap, and a failed tick is caught so the next one still runs. No task or
+		// native setTimeout outlives a mod reload, so no leaked poll reaches the host limit.
 		cx.spawn(async (cx) => {
 			this._cx = cx;
 			try {
 				await this.boot(cx);
 			} catch (e) {
 				this.error = `context: ${e?.message ?? e}`;
-				try {
-					cx.notify();
-				} catch {
-					// A torn-down view does not stop the poll loop.
-				}
+				this.notify(cx);
 			}
-			for (;;) {
-				await this.waitTick();
-				this.wanted = false;
-				await pollSafely(
-					() => this.poll(cx),
-					(e) => {
-						this.error = `poll: ${e?.message ?? e}`;
-						try {
-							cx.notify();
-						} catch {
-							// The next tick still runs.
-						}
-					},
-				);
-			}
+			await this.tick(cx);
 		});
-		cx.timer.every(REFRESH_MS, (cx) => this.refresh(cx));
+		cx.timer.every(REFRESH_MS, (cx) => {
+			if (this.polling) {
+				this.pendingTick = true;
+				return;
+			}
+			this.tick(cx);
+		});
 	}
 
 	async loadContext() {
@@ -346,18 +344,27 @@ export default class Chat extends View {
 		const messages = sessionMessages(text, this.lastText, this.sessionMessages);
 		const count = messages.length;
 		const plan = chatReadPlan(reads, this.terminal, count);
-		const markerChanged = plan.unreadFrom !== this.unreadFrom || this.unreadFor !== file;
+		let marker = plan.unreadFrom;
+		const consumedKey = marker === null ? "" : `${file}#${marker}#${count}`;
+		// A marker read back from disk after it was already shown for this run is stale.
+		if (marker !== null && consumedKey === this.unreadConsumedKey) marker = null;
+		const markerChanged = marker !== this.unreadFrom || this.unreadFor !== file;
 		if (!force && unchanged && !markerChanged) return;
-		if (plan.unreadFrom !== null) {
-			if (this.unreadFor !== file || this.unreadFrom !== plan.unreadFrom) this.pendingUnreadScroll = true;
-			this.unreadFrom = plan.unreadFrom;
-		} else {
+		if (marker !== null) {
+			// Fresh, valid unread run: show the divider once and consume it (reads writes null).
+			this.unreadConsumedKey = consumedKey;
+			this.pendingUnreadScroll = true;
+			this.unreadFrom = marker;
+		} else if (this.unreadFor !== file) {
 			this.unreadFrom = null;
 		}
 		this.unreadFor = file;
 		if (plan.changed) await this.persistReadState(plan.reads, raw);
 		// Apply before recording lastText: a failed apply is retried on the next tick.
 		this.applySession(text, messages);
+		// The divider is now on screen for this unread run; stop treating it as new so a
+		// refocus/return lands at the bottom instead of jumping to the top again.
+		if (marker !== null) this.unreadFrom = null;
 		this.lastText = text;
 		this.sessionMessages = messages;
 		this.updateBoss();
@@ -430,6 +437,7 @@ export default class Chat extends View {
 			this.startWatch();
 			return;
 		}
+		this.pendingUnreadScroll = false;
 		const noUnread = marked.index < 0;
 		const forceBottom = Boolean(this.sentAt) && this.typing;
 		const bottom = (this.forceBottom && noUnread) || forceBottom;
@@ -448,7 +456,8 @@ export default class Chat extends View {
 		this.startWatch();
 	}
 
-	/** Scroll to the newest item (or the typing bubble), using the handle's bottom method when present. */
+	/** Scroll to the newest item (or the typing bubble): the handle's bottom method when present,
+	 * otherwise reveal the last direct child (ScrollHandle's documented API). */
 	scrollToBottom() {
 		const handle = this.scroll;
 		if (!handle) return;
@@ -461,7 +470,7 @@ export default class Chat extends View {
 				// Fall through to the item scroll.
 			}
 		}
-		const last = Math.max(0, this.typingVisible() ? this.items.length : this.items.length - 1);
+		const last = bottomScrollIndex(this.items.length, this.typingVisible());
 		if (typeof handle.scroll_to_item === "function") handle.scroll_to_item(last);
 	}
 
@@ -495,58 +504,93 @@ export default class Chat extends View {
 		}
 	}
 
-	refreshLater() {
-		if (this._later) return;
-		this._later = setTimeout(() => {
-			this._later = null;
-			const cx = this._cx;
-			if (cx) this.refresh(cx);
-		}, 150);
+	notify(cx) {
+		try {
+			if (cx && typeof cx.notify === "function") cx.notify();
+		} catch {
+			// A torn-down view never breaks the tick.
+		}
 	}
 
-	/** Ask the single poll loop for a pass; this never spawns a task. */
+	/** Coalesce a watched-folder burst through the view's own timer (dies with the view). */
+	refreshLater() {
+		if (this._later) return;
+		const ctx = this._cx;
+		if (!ctx || !ctx.timer || typeof ctx.timer.after !== "function") return;
+		this._later = true;
+		try {
+			ctx.timer.after(150, (cx) => {
+				this._later = false;
+				this.refresh(cx);
+			});
+		} catch {
+			this._later = false;
+		}
+	}
+
+	/** Ask for a pass soon; the timer-owned tick does the work and never overlaps. */
+	scheduleTick(cx) {
+		if (this.tickScheduled) return;
+		const ctx = cx && cx.timer ? cx : this._cx;
+		if (!ctx || !ctx.timer || typeof ctx.timer.after !== "function") return;
+		this.tickScheduled = true;
+		try {
+			ctx.timer.after(0, (acx) => {
+				this.tickScheduled = false;
+				this.tick(acx);
+			});
+		} catch {
+			this.tickScheduled = false;
+		}
+	}
+
 	refresh(cx, force = false) {
 		if (!this.session) {
 			// The empty state may gain a terminal while it is open.
 			return;
 		}
-		this._cx = cx;
 		if (force) this.wantedForce = true;
-		this.wanted = true;
-		const wake = this.wake;
-		this.wake = null;
-		if (wake) wake();
+		this.scheduleTick(cx);
 	}
 
-	waitTick() {
-		if (this.wanted) {
-			this.wanted = false;
-			return Promise.resolve();
+	/** One guarded tick: a running tick sets pendingTick instead of overlapping. */
+	async tick(cx) {
+		if (this.polling) {
+			this.pendingTick = true;
+			return;
 		}
-		return new Promise((resolve) => {
-			let timer;
-			const wake = () => {
-				clearTimeout(timer);
-				if (this.wake === wake) this.wake = null;
-				resolve();
-			};
-			timer = setTimeout(wake, REFRESH_MS);
-			this.wake = wake;
-		});
+		this.polling = true;
+		try {
+			await pollSafely(
+				() => this.poll(cx),
+				(e) => {
+					this.error = `poll: ${e?.message ?? e}`;
+					this.notify(cx);
+				},
+			);
+		} finally {
+			this.polling = false;
+			const again = this.pendingTick;
+			this.pendingTick = false;
+			if (again && cx && cx.timer && typeof cx.timer.after === "function") {
+				try {
+					cx.timer.after(0, (acx) => this.tick(acx));
+				} catch {
+					// A torn-down view stops ticking; its timer went with it.
+				}
+			}
+		}
 	}
 
 	async poll(cx) {
+		const force = this.wantedForce;
+		this.wantedForce = false;
+		if (!this.session) return;
 		this._cx = cx;
 		this.ctx.agents = await callList(agents);
 		this.ctx.terminals = await callList(terminals);
-		const force = this.wantedForce;
-		this.wantedForce = false;
-		if (this.session) await this.loadSession(cx, force);
-		try {
-			cx.notify();
-		} catch {
-			// A torn-down view never breaks the loop.
-		}
+		await this.loadSession(cx, force);
+		this.notify(cx);
 	}
 
 	openCandidate(row, cx) {
@@ -562,6 +606,7 @@ export default class Chat extends View {
 			this.reply = null;
 			this.unreadFrom = null;
 			this.unreadFor = "";
+			this.unreadConsumedKey = "";
 			this.pendingUnreadScroll = false;
 			this.forceBottom = true;
 			this.sentAt = 0;
@@ -577,7 +622,21 @@ export default class Chat extends View {
 		});
 	}
 
-	/** Composer keys: Enter sends; Alt+Enter inserts a newline without sending. */
+	/** TextareaState submit: Enter sends; Alt/Shift+Enter inserts or keeps a newline. */
+	composerSubmit(event, cx) {
+		if (!this.session) return;
+		const value = typeof this.composer.value === "function" ? this.composer.value() : "";
+		const plan = composerSubmitPlan(event, value);
+		if (plan.action === "newline") {
+			if (plan.insert && typeof this.composer.replace === "function") this.composer.replace(plan.insert);
+			this.notify(cx);
+			return;
+		}
+		if (plan.strip && typeof this.composer.set_value === "function") this.composer.set_value(plan.value);
+		this.send(cx);
+	}
+
+	/** Key-down fallback for the root wrapper: Enter sends; Alt+Enter inserts a newline. */
 	key(e, cx) {
 		if (!this.session) return;
 		const action = composerKeyAction(e);
@@ -988,8 +1047,7 @@ export default class Chat extends View {
 									.px(12)
 									.py(8)
 									.text_size(12.5)
-									.text_color(t.foreground)
-									.on_key_down((e, cx) => this.key(e, cx)),
+									.text_color(t.foreground),
 							),
 					)
 					.child(div().text_size(10.5).text_color(t.dim).child(this.footer())),

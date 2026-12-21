@@ -527,6 +527,36 @@ export function composerKeyAction(event) {
 	return "send";
 }
 
+/**
+ * What a TextareaState `submit` event does: plain Enter sends, a secondary/shift submit
+ * (Alt+Enter, Shift+Enter) inserts a newline instead. Submit events carry the modifiers
+ * as `secondary`/`shift`; the Textarea itself may already have inserted the newline.
+ */
+export function composerSubmitAction(event) {
+	if (!event || typeof event !== "object") return "send";
+	if (event.secondary || event.shift) return "newline";
+	return "send";
+}
+
+/** The value change and action for one composer submit: strip the Enter newline on send,
+ * never double a newline the Textarea already inserted on Alt+Shift+Enter. */
+export function composerSubmitPlan(event, value) {
+	const text = String(value ?? "");
+	if (composerSubmitAction(event) === "newline") {
+		return { action: "newline", value: text, insert: text.endsWith("\n") ? "" : "\n" };
+	}
+	const strip = text.endsWith("\n");
+	return { action: "send", value: strip ? text.slice(0, -1) : text, strip };
+}
+
+/** Direct-child index of the bottom of a plain scroll area: the typing bubble when it is
+ * drawn after the items, otherwise the last item (0 for an empty chat). */
+export function bottomScrollIndex(itemCount, typingVisible = false) {
+	const count = Number.isFinite(Number(itemCount)) ? Math.max(0, Math.floor(Number(itemCount))) : 0;
+	if (count === 0) return 0;
+	return typingVisible ? count : count - 1;
+}
+
 /** Selected text highlight: a saturated blue that stands off both dark bubbles and black. */
 export const SELECTION_COLOR = "#1d4ed8";
 /**
@@ -561,10 +591,11 @@ export function parseChatRead(raw) {
 
 /**
  * Opening a chat directly updates the shared read state for this Boss terminal.
- * First visit (no record): mark what is visible read, no marker.
- * Existing record: an explicit unreadFrom below the visible count wins; otherwise a real
- * message increase since lastReadCount puts the marker at that old count. lastReadCount
- * moves to the current count, matching what the Chats sidebar writes.
+ * First visit (no record): mark what is visible read, no marker. The unread divider is
+ * only shown for an explicit valid unreadFrom written for the current unread run (the
+ * Chats sidebar is the unread truth); lastReadCount never invents one, so an old or
+ * already-seen record never puts a line at the top. The marker is consumed: reads stores
+ * unreadFrom null so the next open shows no divider and lands at the bottom.
  */
 export function chatReadPlan(reads, terminal, count) {
 	const base = parseChatRead(reads);
@@ -572,14 +603,10 @@ export function chatReadPlan(reads, terminal, count) {
 	const total = Number.isFinite(Number(count)) ? Math.max(0, Math.floor(Number(count))) : 0;
 	if (!key) return { unreadFrom: null, reads: base, changed: false };
 	const current = base[key] ?? null;
-	const last = current ? current.lastReadCount : 0;
 	let marker = null;
-	if (current) {
-		if (current.unreadFrom !== null && current.unreadFrom >= 0 && current.unreadFrom < total) marker = current.unreadFrom;
-		else if (current.unreadFrom === null && total > last) marker = last;
-	}
-	const nextState = { lastReadCount: total, unreadFrom: marker };
-	const changed = !current || current.lastReadCount !== total || current.unreadFrom !== marker;
+	if (current && current.unreadFrom !== null && current.unreadFrom >= 0 && current.unreadFrom < total) marker = current.unreadFrom;
+	const nextState = { lastReadCount: total, unreadFrom: null };
+	const changed = !current || current.lastReadCount !== total || current.unreadFrom !== null;
 	const nextReads = { ...base, [key]: nextState };
 	return { unreadFrom: marker, reads: nextReads, changed };
 }

@@ -9,11 +9,26 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { SELECTION_COLOR, UNREAD_LABEL, chatReadPlan, composerKeyAction, copyMessageText, isCopyChord, parseChatRead, pollSafely, scrollPlan, sessionMessages, withUnreadMarker } from "../../herdr-mods/chat/chat.mjs";
+import { SELECTION_COLOR, UNREAD_LABEL, bottomScrollIndex, chatReadPlan, composerKeyAction, composerSubmitAction, composerSubmitPlan, copyMessageText, isCopyChord, parseChatRead, pollSafely, scrollPlan, sessionMessages, withUnreadMarker } from "../../herdr-mods/chat/chat.mjs";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const MAIN = readFileSync(`${HERE}../../herdr-mods/chat/main.js`, "utf8");
 const PURE = readFileSync(`${HERE}../../herdr-mods/chat/chat.mjs`, "utf8");
+
+/** Extract one method from main.js source (balanced braces) so tests run the real handler. */
+function extractMethod(source, signature) {
+	const start = source.indexOf(signature);
+	assert.ok(start > 0, `missing method: ${signature}`);
+	let depth = 0;
+	for (let at = source.indexOf("{", start); at < source.length; at++) {
+		if (source[at] === "{") depth++;
+		else if (source[at] === "}") {
+			depth--;
+			if (depth === 0) return source.slice(start, at + 1);
+		}
+	}
+	throw new Error(`unbalanced method: ${signature}`);
+}
 
 test("copying takes the message body verbatim, never its sender label", () => {
 	assert.equal(copyMessageText("regel een\nregel twee"), "regel een\nregel twee");
@@ -23,32 +38,38 @@ test("copying takes the message body verbatim, never its sender label", () => {
 	assert.equal(copyMessageText(undefined), "");
 });
 
-test("chat-read state: first visit has no unread marker, new messages and sidebar state do", () => {
+test("chat-read state: first visit has no unread marker, a valid sidebar marker is shown once then cleared", () => {
 	// First direct open with no state yet: mark visible messages read, no marker at the top.
 	const first = chatReadPlan({}, "t1z5", 5);
 	assert.equal(first.unreadFrom, null);
 	assert.deepEqual(first.reads.t1z5, { lastReadCount: 5, unreadFrom: null });
 	assert.equal(first.changed, true);
 
-	// Sidebar already set unreadFrom=2, lastReadCount=5: keep that marker, no rewrite.
+	// Sidebar wrote unreadFrom=2 for the current unread run: show that marker once, then
+	// persist unreadFrom null so the next open never puts it back at the top.
 	const sidebar = chatReadPlan({ t1z5: { lastReadCount: 5, unreadFrom: 2 } }, "t1z5", 5);
 	assert.equal(sidebar.unreadFrom, 2);
-	assert.deepEqual(sidebar.reads.t1z5, { lastReadCount: 5, unreadFrom: 2 });
-	assert.equal(sidebar.changed, false);
+	assert.deepEqual(sidebar.reads.t1z5, { lastReadCount: 5, unreadFrom: null });
+	assert.equal(sidebar.changed, true);
+	const reopened = chatReadPlan(sidebar.reads, "t1z5", 5);
+	assert.equal(reopened.unreadFrom, null);
+	assert.equal(reopened.changed, false);
 
-	// Direct open after new messages: marker at the old count and lastReadCount moves to 5.
+	// A stale lastReadCount never invents a divider when unreadFrom is null.
 	const direct = chatReadPlan({ t1z5: { lastReadCount: 2, unreadFrom: null } }, "t1z5", 5);
-	assert.equal(direct.unreadFrom, 2);
-	assert.deepEqual(direct.reads.t1z5, { lastReadCount: 5, unreadFrom: 2 });
+	assert.equal(direct.unreadFrom, null);
+	assert.deepEqual(direct.reads.t1z5, { lastReadCount: 5, unreadFrom: null });
 	assert.equal(direct.changed, true);
 
-	// Caught up with null from the sidebar: no divider.
+	// Caught up with null from the sidebar: no divider and no rewrite.
 	const caughtUp = chatReadPlan({ t1z5: { lastReadCount: 5, unreadFrom: null } }, "t1z5", 5);
 	assert.equal(caughtUp.unreadFrom, null);
 	assert.equal(caughtUp.changed, false);
 
-	// Stale/out-of-range unreadFrom is ignored; not shown over the top of the chat.
-	assert.equal(chatReadPlan({ t1z5: { lastReadCount: 5, unreadFrom: 5 } }, "t1z5", 5).unreadFrom, null);
+	// Stale/out-of-range unreadFrom is ignored and cleared; never shown over the top.
+	const stale = chatReadPlan({ t1z5: { lastReadCount: 5, unreadFrom: 5 } }, "t1z5", 5);
+	assert.equal(stale.unreadFrom, null);
+	assert.equal(stale.reads.t1z5.unreadFrom, null);
 	assert.equal(chatReadPlan({ t1z5: { lastReadCount: 0, unreadFrom: 0 } }, "t1z5", 0).unreadFrom, null);
 
 	// Junk, missing terminal and null/undefined unreadFrom stay safe.
@@ -82,7 +103,7 @@ test("unread marker sits before the exact message, splitting a same-speaker grou
 	assert.equal(withUnreadMarker(items, 4, 4).index, -1);
 });
 
-test("composer keys: Enter sends, Alt+Enter inserts a newline, shifted Enter is left alone", () => {
+test("composer submit: Enter sends, secondary/shift Enter keeps a newline, and the registered handler does it", () => {
 	assert.equal(composerKeyAction({ key: "enter", modifiers: { alt: false, shift: false, control: false, platform: false } }), "send");
 	assert.equal(composerKeyAction({ key: "enter", modifiers: { alt: true } }), "newline");
 	assert.equal(composerKeyAction({ key: "enter", modifiers: { alt: false, shift: true } }), "ignore");
@@ -94,18 +115,80 @@ test("composer keys: Enter sends, Alt+Enter inserts a newline, shifted Enter is 
 	assert.equal(composerKeyAction({ key: "return", modifiers: { alt: false, shift: false, control: false, platform: false } }), "send");
 	assert.equal(composerKeyAction({ key: "return", modifiers: { alt: true } }), "newline");
 
+	assert.equal(composerSubmitAction({}), "send");
+	assert.equal(composerSubmitAction(null), "send");
+	assert.equal(composerSubmitAction({ secondary: true }), "newline");
+	assert.equal(composerSubmitAction({ shift: true }), "newline");
+	assert.deepEqual(composerSubmitPlan({}, "hallo\n"), { action: "send", value: "hallo", strip: true });
+	assert.deepEqual(composerSubmitPlan({}, "hallo"), { action: "send", value: "hallo", strip: false });
+	assert.deepEqual(composerSubmitPlan({ secondary: true }, "a\n"), { action: "newline", value: "a\n", insert: "" });
+	assert.deepEqual(composerSubmitPlan({ secondary: true }, "a"), { action: "newline", value: "a", insert: "\n" });
+
 	assert.match(MAIN, /import \{[^}]*\bTextareaState\b[^}]*\bTextarea\b[^}]*\} from "gpui-base"/);
 	assert.match(MAIN, /this\.composer = TextareaState\.new\(\{ value: "", placeholder: "Schrijf een bericht…", rows: 1 \}\)/);
 	assert.match(MAIN, /this\.composer\.set_auto_grow\(1, 6\)/);
 	assert.match(MAIN, /Textarea\.new\(this\.composer\)/);
-	assert.match(MAIN, /\.on_key_down\(\(e, cx\) => this\.key\(e, cx\)\)/);
-	// The composer itself handles keys: the Textarea would otherwise swallow Enter as a newline.
-	assert.match(MAIN, /Textarea\.new\(this\.composer\)[\s\S]{0,400}\.on_key_down\(\(e, cx\) => this\.key\(e, cx\)\)/);
-	assert.match(MAIN, /composerKeyAction\(e\)/);
-	assert.match(MAIN, /const NEWLINE = String\.fromCharCode\(10\);/);
-	assert.match(MAIN, /this\.composer\.replace\(NEWLINE\)/);
-	assert.match(MAIN, /this\.send\(cx\)/);
+	// Textarea is a NativeElement: on_key_down there never reaches GPUI. Its retained state's
+	// documented submit event carries the modifiers; the handler is registered on the state.
+	assert.match(MAIN, /this\.composer\.on\("submit", \(event, cx\) => this\.composerSubmit\(event, cx\)\);/);
+	assert.doesNotMatch(MAIN, /Textarea\.new\(this\.composer\)[\s\S]{0,500}\.on_key_down\(/);
 	assert.doesNotMatch(MAIN, /InputState\.new|Input\.new\(this\.composer\)/);
+
+	// Run the real registered handler method from main.js against a fake composer.
+	const method = extractMethod(MAIN, "composerSubmit(event, cx) {");
+	const handlerFor = new Function("composerSubmitPlan", `return ({ ${method} }).composerSubmit;`)(composerSubmitPlan);
+	const fake = (initial) => {
+		const state = { value: initial, replaced: [], set: [], sent: 0, notified: 0 };
+		const chat = {
+			session: "/s.jsonl",
+			composer: {
+				value: () => state.value,
+				replace: (text) => {
+					state.replaced.push(text);
+					state.value += text;
+				},
+				set_value: (next) => {
+					state.set.push(next);
+					state.value = next;
+				},
+			},
+			send: () => {
+				state.sent += 1;
+			},
+			notify: () => {
+				state.notified += 1;
+			},
+		};
+		return { chat, state };
+	};
+	const cx = { notify() {} };
+	// Plain Enter after the Textarea inserted a newline: the newline is stripped and it sends.
+	const plain = fake("hallo\n");
+	handlerFor.call(plain.chat, {}, cx);
+	assert.equal(plain.state.sent, 1);
+	assert.deepEqual(plain.state.set, ["hallo"]);
+	// A send without a trailing newline also sends.
+	const bare = fake("hallo");
+	handlerFor.call(bare.chat, {}, cx);
+	assert.equal(bare.state.sent, 1);
+	// Alt+Enter (secondary) or Shift+Enter never sends; newline not already inserted is added once.
+	const alt = fake("a\n");
+	handlerFor.call(alt.chat, { secondary: true }, cx);
+	assert.equal(alt.state.sent, 0);
+	assert.deepEqual(alt.state.replaced, []);
+	const altBare = fake("a");
+	handlerFor.call(altBare.chat, { secondary: true }, cx);
+	assert.equal(altBare.state.sent, 0);
+	assert.deepEqual(altBare.state.replaced, ["\n"]);
+	const shift = fake("a");
+	handlerFor.call(shift.chat, { shift: true }, cx);
+	assert.equal(shift.state.sent, 0);
+	assert.deepEqual(shift.state.replaced, ["\n"]);
+	// No session: nothing is sent.
+	const noSession = fake("hallo");
+	noSession.chat.session = "";
+	handlerFor.call(noSession.chat, {}, cx);
+	assert.equal(noSession.state.sent, 0);
 });
 
 test("Ctrl+C and Cmd+C are the selection-copy chords, other keys are not", () => {
@@ -171,7 +254,7 @@ test("a bubble has no click-reply: copy/reply are explicit buttons and reply sta
 	assert.ok(replyAt > end, "reply assignment must be after the bubble action chain");
 });
 
-test("the chat reads the shared read state and jumps to the unread marker", () => {
+test("the chat reads the shared read state, shows a fresh valid marker once, and persists it cleared", () => {
 	assert.match(MAIN, /home\(\)\}\/\.pi\/state\/chat-read\.json/);
 	assert.match(MAIN, /const READ_FILE = `\$\{home\(\)\}\/\.pi\/state\/chat-read\.json`/);
 	assert.match(MAIN, /parseChatRead\(raw\)/);
@@ -180,11 +263,19 @@ test("the chat reads the shared read state and jumps to the unread marker", () =
 	assert.match(MAIN, /persistReadState\(plan\.reads, raw\)/);
 	assert.match(MAIN, /writeTextFile\(READ_FILE/);
 	assert.match(MAIN, /withUnreadMarker\(baseItems, this\.unreadFrom, messages\.length\)/);
-	assert.match(MAIN, /this\.scroll\?\.scroll_to_item\(marked\.index\)/);
 	assert.match(MAIN, /item\.type === "unread"/);
 	assert.match(MAIN, /chat-unread-/);
 	assert.match(MAIN, /UNREAD_LABEL|\.child\(item\.label\)/);
-	assert.match(MAIN, /this\.unreadFrom = plan\.unreadFrom/);
+
+	// Only a fresh, valid unreadFrom sets the marker and the one-time jump to it.
+	assert.match(MAIN, /let marker = plan\.unreadFrom;/);
+	assert.match(MAIN, /if \(marker !== null && consumedKey === this\.unreadConsumedKey\) marker = null;/);
+	assert.match(MAIN, /if \(marker !== null\) \{[\s\S]{0,240}this\.unreadConsumedKey = consumedKey;[\s\S]{0,120}this\.pendingUnreadScroll = true;[\s\S]{0,80}this\.unreadFrom = marker;/);
+	assert.match(MAIN, /\} else if \(this\.unreadFor !== file\) \{[\s\S]{0,60}this\.unreadFrom = null;/);
+	assert.match(MAIN, /const markerChanged = marker !== this\.unreadFrom \|\| this\.unreadFor !== file;/);
+	assert.match(MAIN, /if \(marked\.index >= 0 && this\.pendingUnreadScroll\) \{[\s\S]{0,200}this\.scroll\?\.scroll_to_item\(marked\.index\);/);
+	// After that one show the marker is no longer a pending run: a return lands at the bottom.
+	assert.match(MAIN, /this\.applySession\(text, messages\);[\s\S]{0,220}if \(marker !== null\) this\.unreadFrom = null;/);
 });
 
 test("copying writes the clipboard through the app if present, else an X11 clipboard tool", () => {
@@ -206,14 +297,19 @@ test("the chat lands at the bottom without unread and sticks there unless the us
 	assert.match(MAIN, /const bottom = \(this\.forceBottom && noUnread\) \|\| forceBottom;/);
 	assert.match(MAIN, /first: previous === 0 \|\| bottom/);
 	assert.match(MAIN, /force: bottom/);
-	assert.match(MAIN, /scrollToBottom\(\)/);
-	assert.match(MAIN, /"scroll_to_bottom", "scroll_to_end"/);
+	assert.match(MAIN, /if \(follow\) \{[\s\S]{0,80}this\.scrollToBottom\(\);/);
+	// scrollToBottom really calls the handle's bottom method when present, else reveals the last child.
+	assert.match(MAIN, /scrollToBottom\(\) \{[\s\S]{0,260}"scroll_to_bottom", "scroll_to_end"/);
+	assert.match(MAIN, /const last = bottomScrollIndex\(this\.items\.length, this\.typingVisible\(\)\);/);
 	assert.match(MAIN, /handle\.scroll_to_item\(last\)/);
+	assert.equal(bottomScrollIndex(0, false), 0);
+	assert.equal(bottomScrollIndex(3, false), 2);
+	assert.equal(bottomScrollIndex(3, true), 3);
 	// Focus returns to the bottom when there is no unread marker.
 	assert.match(MAIN, /command === "focus"[\s\S]{0,220}this\.unreadFrom === null[\s\S]{0,120}scrollToBottom\(\)/);
-	// A fresh open and a candidate switch both start with forceBottom.
+	// A fresh open and a candidate switch both start with forceBottom and clear the consumed key.
 	assert.match(MAIN, /this\.forceBottom = true;/);
-	assert.match(MAIN, /openCandidate\(row, cx\)[\s\S]{0,1200}this\.forceBottom = true;/);
+	assert.match(MAIN, /openCandidate\(row, cx\)[\s\S]{0,1400}this\.unreadConsumedKey = "";[\s\S]{0,120}this\.forceBottom = true;/);
 	// New messages while scrolled up do not yank: no force unless the user is at the bottom.
 	assert.match(MAIN, /this\.followTail = follow \? true : wasAtBottom;/);
 	assert.equal(scrollPlan({ previous: 3, next: 4, atBottom: true }), true);
@@ -251,21 +347,25 @@ test("an unchanged session file is not reparsed on every poll", () => {
 	assert.doesNotMatch(load, /extractSessionMessages\(text\)/);
 	assert.match(load, /if \(!force && unchanged && !markerChanged\) return;/);
 
-	// Polling is one long-lived loop: refresh and loadSession never spawn host tasks.
+	// Polling is the view's own timer with a non-overlap guard: refresh/loadSession never
+	// spawn host tasks and no long-lived loop or native setTimeout survives a mod reload.
 	const refreshStart = MAIN.indexOf("refresh(cx, force = false) {");
-	const refreshEnd = MAIN.indexOf("waitTick()", refreshStart);
+	const refreshEnd = MAIN.indexOf("async tick(cx) {", refreshStart);
 	const refresh = MAIN.slice(refreshStart, refreshEnd);
 	assert.ok(refreshStart > 0 && refreshEnd > refreshStart);
 	assert.doesNotMatch(refresh, /cx\.spawn/);
 	assert.doesNotMatch(load, /cx\.spawn/);
-	const loopStart = MAIN.indexOf("await this.boot(cx);");
-	const loopEnd = MAIN.indexOf("cx.timer.every(REFRESH_MS", loopStart);
-	const loop = MAIN.slice(loopStart, loopEnd);
-	assert.ok(loopStart > 0 && loopEnd > loopStart);
-	assert.match(loop, /await this\.waitTick\(\);/);
-	assert.match(loop, /await pollSafely\(/);
-	assert.match(MAIN, /this\.wanted = true;/);
-	assert.match(MAIN, /let timer;\s*const wake = \(\) => \{\s*clearTimeout\(timer\);/);
+	assert.match(refresh, /this\.scheduleTick\(cx\);/);
+	assert.match(MAIN, /cx\.timer\.every\(REFRESH_MS, \(cx\) => \{[\s\S]{0,160}if \(this\.polling\) \{[\s\S]{0,80}this\.pendingTick = true;/);
+	const bootStart = MAIN.indexOf("await this.boot(cx);");
+	const bootEnd = MAIN.indexOf("cx.timer.every(REFRESH_MS", bootStart);
+	const boot = MAIN.slice(bootStart, bootEnd);
+	assert.ok(bootStart > 0 && bootEnd > bootStart);
+	assert.doesNotMatch(boot, /for \(;;\)|waitTick/);
+	assert.doesNotMatch(MAIN, /waitTick/);
+	assert.doesNotMatch(MAIN, /\bsetTimeout\s*\(/);
+	// watchFolder bursts go through cx.timer.after, owned by the view.
+	assert.match(MAIN, /refreshLater\(\) \{[\s\S]{0,260}ctx\.timer\.after\(150,/);
 });
 
 test("a failed poll is caught and the next tick still loads new text", async () => {
@@ -288,11 +388,62 @@ test("a failed poll is caught and the next tick still loads new text", async () 
 	const applyAt = load.indexOf("this.applySession(text, messages);");
 	const lastAt = load.indexOf("this.lastText = text;");
 	assert.ok(applyAt > 0 && lastAt > applyAt, "lastText must be recorded only after applySession succeeds");
-	// The single loop catches poll errors itself instead of leaving a rejected task behind.
-	const loopStart = MAIN.indexOf("await this.boot(cx);");
-	const loopEnd = MAIN.indexOf("cx.timer.every(REFRESH_MS", loopStart);
-	const loop = MAIN.slice(loopStart, loopEnd);
-	assert.match(loop, /await pollSafely\(\s*\(\) => this\.poll\(cx\),/);
-	assert.match(loop, /this\.error = `poll: \$\{e\?\.message \?\? e\}`;/);
-	assert.doesNotMatch(loop, /\.spawn\(/);
+	// Each tick catches its own poll error instead of leaving a rejected task behind.
+	const tickStart = MAIN.indexOf("async tick(cx) {");
+	const tickEnd = MAIN.indexOf("async poll(cx) {", tickStart);
+	const tick = MAIN.slice(tickStart, tickEnd);
+	assert.ok(tickStart > 0 && tickEnd > tickStart);
+	assert.match(tick, /if \(this\.polling\) \{[\s\S]{0,120}this\.pendingTick = true;[\s\S]{0,40}return;/);
+	assert.match(tick, /await pollSafely\(\s*\(\) => this\.poll\(cx\),/);
+	assert.match(tick, /this\.error = `poll: \$\{e\?\.message \?\? e\}`;/);
+	assert.match(tick, /\} finally \{[\s\S]{0,160}this\.polling = false;/);
+	assert.match(tick, /if \(again && cx && cx\.timer[\s\S]{0,120}cx\.timer\.after\(0, \(acx\) => this\.tick\(acx\)\);/);
+	assert.doesNotMatch(tick, /\.spawn\(/);
+	// The poll returns before host calls when there is no session to follow.
+	assert.match(MAIN, /async poll\(cx\) \{[\s\S]{0,200}if \(!this\.session\) return;/);
+
+	// Behavioral check of the guard: a second tick while one is running never overlaps and
+	// asks the view timer for one more pass after the first finishes.
+	const method = extractMethod(MAIN, "async tick(cx) {");
+	const tickFor = new Function("pollSafely", `return ({ ${method} }).tick;`)(pollSafely);
+	let release;
+	let polls = 0;
+	const scheduled = [];
+	const fake = {
+		polling: false,
+		pendingTick: false,
+		error: "",
+		notify() {},
+		poll() {
+			polls += 1;
+			return new Promise((resolve) => {
+				release = resolve;
+			});
+		},
+	};
+	const ctx = { timer: { after: (ms, fn) => scheduled.push({ ms, fn }) }, notify() {} };
+	const first = tickFor.call(fake, ctx);
+	const second = tickFor.call(fake, ctx);
+	await second;
+	assert.equal(polls, 1, "the second tick must not poll while the first is running");
+	assert.equal(fake.pendingTick, true);
+	release();
+	await first;
+	assert.equal(fake.polling, false);
+	assert.equal(scheduled.length, 1);
+	assert.equal(scheduled[0].ms, 0);
+
+	// A throwing poll is caught per tick: the error is recorded, polling resets, no rejection.
+	const failing = {
+		polling: false,
+		pendingTick: false,
+		error: "",
+		notify() {},
+		poll() {
+			throw new Error("interrupted");
+		},
+	};
+	await tickFor.call(failing, { timer: { after() {} }, notify() {} });
+	assert.equal(failing.error, "poll: interrupted");
+	assert.equal(failing.polling, false);
 });
