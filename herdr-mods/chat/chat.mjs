@@ -440,9 +440,18 @@ function stampMs(value) {
 
 /** One outbox entry belongs to a session message when the text matches and the timestamps are
  * close (a repeated identical question sent later is a new message, not the old one). */
+/** Normalize text for outbox/session matching: CRLF, newlines and repeated whitespace
+ * collapse to single spaces so an Alt+Enter send and the session copy compare equal. */
+export function normalizeOutgoing(text) {
+	return String(text ?? "")
+		.replace(/\r\n?/g, "\n")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
 function sameOutgoing(entry, message) {
-	const wanted = String(entry?.text ?? "").trim();
-	const got = String(message?.text ?? "").trim();
+	const wanted = normalizeOutgoing(entry?.text);
+	const got = normalizeOutgoing(message?.text);
 	if (!wanted || wanted !== got) return false;
 	const a = stampMs(entry?.timestamp);
 	const b = stampMs(message?.timestamp);
@@ -526,6 +535,35 @@ export function reconcileOutbox(outbox, messages) {
 	return out.filter(Boolean);
 }
 
+/**
+ * Drop outbox entries whose send is already in the session. They are rendered once from the
+ * session itself; keeping them in the live outbox risks a duplicate bubble on the next pass.
+ * One-to-one: a session user message can absorb at most one entry (nearest timestamp).
+ */
+export function dropMatchedOutbox(outbox, messages) {
+	const list = Array.isArray(messages) ? messages : [];
+	const entries = Array.isArray(outbox) ? outbox : [];
+	const claimed = new Set();
+	const keep = [];
+	for (const entry of entries) {
+		let at = -1;
+		let best = Infinity;
+		for (let i = 0; i < list.length; i++) {
+			if (claimed.has(i) || list[i]?.role !== "user" || !sameOutgoing(entry, list[i])) continue;
+			const a = stampMs(entry?.timestamp);
+			const b = stampMs(list[i]?.timestamp);
+			const delta = a !== null && b !== null ? Math.abs(a - b) : 0;
+			if (delta < best) {
+				best = delta;
+				at = i;
+			}
+		}
+		if (at >= 0) claimed.add(at);
+		else keep.push(entry);
+	}
+	return keep;
+}
+
 function itemStamp(item) {
 	if (!item || typeof item !== "object") return null;
 	if (item.type === "date" || item.type === "unread") return null;
@@ -573,23 +611,27 @@ export function withOutbox(items, outbox) {
 		const a = stampMs(entry.timestamp);
 		const provable = entry.status !== "sending" || a !== null;
 		let match = -1;
+		let matchMsg = -1;
 		let best = Infinity;
 		for (let i = 0; provable && i < out.length; i++) {
-			if (claimed.has(i)) continue;
 			const item = out[i];
 			if (item.type !== "group" || item.side !== "right") continue;
-			for (const m of item.messages) {
+			for (let j = 0; j < item.messages.length; j++) {
+				const key = `${i}:${j}`;
+				if (claimed.has(key)) continue;
+				const m = item.messages[j];
 				if (!sameOutgoing(entry, m)) continue;
 				const b = stampMs(m.timestamp);
 				const delta = a !== null && b !== null ? Math.abs(a - b) : 0;
 				if (delta < best) {
 					best = delta;
 					match = i;
+					matchMsg = j;
 				}
 			}
 		}
 		if (match >= 0) {
-			claimed.add(match);
+			claimed.add(`${match}:${matchMsg}`);
 			// Once the session has the message it is never still "sending".
 			const status = strongerStatus(entry.status, "queued");
 			out[match].status = strongerStatus(out[match].status, status);
@@ -819,7 +861,18 @@ export function chatReadPlan(reads, terminal, count) {
 	if (!key) return { unreadFrom: null, reads: base, changed: false };
 	const current = base[key] ?? null;
 	let marker = null;
-	if (current && current.unreadFrom !== null && current.unreadFrom >= 0 && current.unreadFrom < total) marker = current.unreadFrom;
+	// A genuine unread run needs a valid marker index, messages past lastReadCount
+	// (lastReadCount < total), and an unread run that actually starts at lastReadCount.
+	// Stale markers (e.g. unreadFrom 0 with lastReadCount already at total) are ignored.
+	if (
+		current &&
+		current.unreadFrom !== null &&
+		current.unreadFrom >= 0 &&
+		current.unreadFrom < total &&
+		current.lastReadCount < total
+	) {
+		marker = current.lastReadCount;
+	}
 	const nextState = { lastReadCount: total, unreadFrom: null };
 	const changed = !current || current.lastReadCount !== total || current.unreadFrom !== null;
 	const nextReads = { ...base, [key]: nextState };

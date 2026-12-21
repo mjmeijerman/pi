@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { SELECTION_COLOR, UNREAD_LABEL, TYPING_SEND_WINDOW_MS, bottomScrollIndex, buildChatItems, chatMarkdown, chatReadPlan, composerKeyAction, composerSubmitAction, composerSubmitPlan, composerText, copyMessageText, isCopyChord, outgoingText, parseChatRead, pollSafely, quoteReply, reconcileOutbox, scrollPlan, sessionMessages, typingIndicator, withOutbox, withUnreadMarker, markOutboxSent } from "../../herdr-mods/chat/chat.mjs";
+import { SELECTION_COLOR, UNREAD_LABEL, TYPING_SEND_WINDOW_MS, bottomScrollIndex, buildChatItems, chatMarkdown, chatReadPlan, composerKeyAction, composerSubmitAction, composerSubmitPlan, composerText, copyMessageText, dropMatchedOutbox, isCopyChord, normalizeOutgoing, outgoingText, parseChatRead, pollSafely, quoteReply, reconcileOutbox, scrollPlan, sessionMessages, typingIndicator, withOutbox, withUnreadMarker, markOutboxSent } from "../../herdr-mods/chat/chat.mjs";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const MAIN = readFileSync(`${HERE}../../herdr-mods/chat/main.js`, "utf8");
@@ -45,15 +45,36 @@ test("chat-read state: first visit has no unread marker, a valid sidebar marker 
 	assert.deepEqual(first.reads.t1z5, { lastReadCount: 5, unreadFrom: null });
 	assert.equal(first.changed, true);
 
-	// Sidebar wrote unreadFrom=2 for the current unread run: show that marker once, then
-	// persist unreadFrom null so the next open never puts it back at the top.
-	const sidebar = chatReadPlan({ t1z5: { lastReadCount: 5, unreadFrom: 2 } }, "t1z5", 5);
+	// Sidebar wrote unreadFrom=2 for a genuine unread run (2 of 5 seen): show that marker
+	// once at the first unread message, then persist unreadFrom null so the next open never
+	// puts it back at the top.
+	const sidebar = chatReadPlan({ t1z5: { lastReadCount: 2, unreadFrom: 2 } }, "t1z5", 5);
 	assert.equal(sidebar.unreadFrom, 2);
 	assert.deepEqual(sidebar.reads.t1z5, { lastReadCount: 5, unreadFrom: null });
 	assert.equal(sidebar.changed, true);
 	const reopened = chatReadPlan(sidebar.reads, "t1z5", 5);
 	assert.equal(reopened.unreadFrom, null);
 	assert.equal(reopened.changed, false);
+
+	// Stale markers: a lastReadCount already at/past total, an invalid marker index, or an
+	// empty unread run never show a divider and always persist unreadFrom null.
+	const staleZero = chatReadPlan({ t1xq: { lastReadCount: 40, unreadFrom: 0 } }, "t1xq", 40);
+	assert.equal(staleZero.unreadFrom, null);
+	assert.deepEqual(staleZero.reads.t1xq, { lastReadCount: 40, unreadFrom: null });
+	const pastTotal = chatReadPlan({ t29t: { lastReadCount: 88, unreadFrom: 88 } }, "t29t", 80);
+	assert.equal(pastTotal.unreadFrom, null);
+	assert.deepEqual(pastTotal.reads.t29t, { lastReadCount: 80, unreadFrom: null });
+	const badIndex = chatReadPlan({ t1z9: { lastReadCount: 3, unreadFrom: 9 } }, "t1z9", 5);
+	assert.equal(badIndex.unreadFrom, null);
+	assert.deepEqual(badIndex.reads.t1z9, { lastReadCount: 5, unreadFrom: null });
+
+	// A genuine unread run starts at the seen/previous read count, never at 0 just because
+	// the stored marker was 0/missing.
+	const genuine = chatReadPlan({ t1z5: { lastReadCount: 3, unreadFrom: 0 } }, "t1z5", 5);
+	assert.equal(genuine.unreadFrom, 3);
+	assert.deepEqual(genuine.reads.t1z5, { lastReadCount: 5, unreadFrom: null });
+	const markerAtTwo = chatReadPlan({ t1z5: { lastReadCount: 2, unreadFrom: 2 } }, "t1z5", 5);
+	assert.equal(markerAtTwo.unreadFrom, 2);
 
 	// A stale lastReadCount never invents a divider when unreadFrom is null.
 	const direct = chatReadPlan({ t1z5: { lastReadCount: 2, unreadFrom: null } }, "t1z5", 5);
@@ -272,10 +293,41 @@ test("the chat reads the shared read state, shows a fresh valid marker once, and
 	assert.match(MAIN, /if \(marker !== null && consumedKey === this\.unreadConsumedKey\) marker = null;/);
 	assert.match(MAIN, /if \(marker !== null\) \{[\s\S]{0,240}this\.unreadConsumedKey = consumedKey;[\s\S]{0,120}this\.pendingUnreadScroll = true;[\s\S]{0,80}this\.unreadFrom = marker;/);
 	assert.match(MAIN, /\} else if \(this\.unreadFor !== file\) \{[\s\S]{0,60}this\.unreadFrom = null;/);
-	assert.match(MAIN, /const markerChanged = marker !== this\.unreadFrom \|\| this\.unreadFor !== file;/);
+	assert.match(MAIN, /const markerChanged = marker !== null \|\| this\.unreadFor !== file;/);
 	assert.match(MAIN, /if \(marked\.index >= 0 && this\.pendingUnreadScroll\) \{[\s\S]{0,200}this\.scroll\?\.scroll_to_item\(marked\.index\);/);
-	// After that one show the marker is no longer a pending run: a return lands at the bottom.
-	assert.match(MAIN, /this\.applySession\(text, messages\);[\s\S]{0,220}if \(marker !== null\) this\.unreadFrom = null;/);
+	// The cached items are rebuilt without the stale divider and repainted; scrolling to the
+	// bottom or refocusing clears the marker so returning never shows it again.
+	assert.match(MAIN, /clearUnreadMarker\(cx\) \{[\s\S]{0,420}this\.unreadFrom = null;[\s\S]{0,260}this\.items = baseItems;[\s\S]{0,80}this\.notify\(cx \|\| this\._cx\);/);
+	assert.match(MAIN, /this\.unreadFrom !== null && this\.scrollAtBottom\(\)\) this\.clearUnreadMarker\(cx\)/);
+	assert.match(MAIN, /command === "focus"[\s\S]{0,160}this\.unreadFrom !== null\) this\.clearUnreadMarker\(cx\)/);
+	assert.match(MAIN, /this\.applySession\(text, messages\);/);
+});
+
+test("clearing the unread marker rebuilds cached items without it and repaints, no new message", () => {
+	const method = extractMethod(MAIN, "clearUnreadMarker(cx) {");
+	const clear = new Function("withOutbox", "buildChatItems", `return ({ ${method} }).clearUnreadMarker;`)(withOutbox, buildChatItems);
+	const messages = [{ role: "user", text: "hallo", timestamp: "2026-12-21T12:00:00Z" }];
+	let notified = 0;
+	const state = {
+		unreadFrom: 1,
+		pendingUnreadScroll: true,
+		messages,
+		ctx: {},
+		outbox: [],
+		items: [...buildChatItems(messages), { type: "unread", key: "unread:1", label: UNREAD_LABEL }],
+		notify: () => {
+			notified += 1;
+		},
+	};
+	assert.equal(clear.call(state, null), true);
+	assert.equal(state.unreadFrom, null);
+	assert.equal(state.pendingUnreadScroll, false);
+	assert.equal(state.items.some((item) => item.type === "unread"), false);
+	assert.equal(state.items.filter((item) => item.type === "group").length, 1);
+	assert.equal(notified, 1);
+	// No unread marker and no divider: nothing to do.
+	assert.equal(clear.call(state, null), false);
+	assert.equal(notified, 1);
 });
 
 test("copying writes the clipboard through the app if present, else an X11 clipboard tool", () => {
@@ -345,7 +397,7 @@ test("an unchanged session file is not reparsed on every poll", () => {
 	assert.match(load, /const unchanged = text === this\.lastText;/);
 	assert.match(load, /sessionMessages\(text, this\.lastText, this\.sessionMessages\)/);
 	assert.doesNotMatch(load, /extractSessionMessages\(text\)/);
-	assert.match(load, /if \(!force && unchanged && !markerChanged\) return;/);
+	assert.match(load, /if \(!force && unchanged && !markerChanged && !staleUnread\) return;/);
 
 	// Polling is the view's own timer with a non-overlap guard: refresh/loadSession never
 	// spawn host tasks and no long-lived loop or native setTimeout survives a mod reload.
@@ -723,6 +775,49 @@ test("polling skips unchanged reads and never chains a slow tick into a render l
 	assert.doesNotMatch(poll, /this\.notify\(cx\)/);
 	// The long-lived nextCommand listener ends on a rejected transport instead of leaking.
 	assert.match(MAIN, /try \{\s*command = await nextCommand\(\);\s*\} catch \{\s*break;\s*\}/);
+});
+
+test("one session message never gets a duplicate outbox bubble, with normalized multiline matching", () => {
+	// Single outbox send already in the session: exactly one own bubble, no overlay copy.
+	const messages = [{ role: "user", text: "regel een\nregel twee", timestamp: "2026-12-21T12:00:00.000Z" }];
+	const outbox = [{ id: "a", text: "regel een\r\nregel twee\n", status: "queued", timestamp: "2026-12-21T12:00:00.000Z" }];
+	assert.equal(normalizeOutgoing(" regel een\r\n  regel twee\n"), "regel een regel twee");
+	assert.equal(normalizeOutgoing(outbox[0].text), normalizeOutgoing(messages[0].text));
+	const items = withOutbox(buildChatItems(messages), outbox);
+	const ownBubbles = items.flatMap((item) => (item.type === "group" && item.side === "right" ? item.messages : []));
+	assert.equal(ownBubbles.length, 1);
+	assert.equal(ownBubbles[0].text, messages[0].text);
+
+	// Two outbox entries matching two messages in the same own-message group never add a third.
+	const two = [
+		{ role: "user", text: "een", timestamp: "2026-12-21T12:00:00.000Z" },
+		{ role: "user", text: "twee", timestamp: "2026-12-21T12:00:05.000Z" },
+	];
+	const outTwo = [
+		{ id: "1", text: "een", status: "queued", timestamp: "2026-12-21T12:00:00.000Z" },
+		{ id: "2", text: "twee", status: "queued", timestamp: "2026-12-21T12:00:05.000Z" },
+	];
+	const grouped = withOutbox(buildChatItems(two), outTwo);
+	const groupedBubbles = grouped.flatMap((item) => (item.type === "group" && item.side === "right" ? item.messages : []));
+	assert.deepEqual(groupedBubbles.map((m) => m.text), ["een", "twee"]);
+
+	// Repeated identical texts pair one-to-one: the old send matches the old message, a newer
+	// identical send outside the window is genuinely new and gets its own bubble only once.
+	const repeated = [
+		{ role: "user", text: "ja", timestamp: "2026-12-21T12:00:00.000Z" },
+		{ role: "assistant", text: "ok", timestamp: "2026-12-21T12:00:01.000Z" },
+	];
+	const oldSend = { id: "old", text: "ja", status: "read", timestamp: "2026-12-21T12:00:00.000Z" };
+	const newSend = { id: "new", text: "ja", status: "sending", timestamp: "2026-12-21T12:02:00.000Z" };
+	const pair = withOutbox(buildChatItems(repeated), [oldSend, newSend]);
+	const pairBubbles = pair.flatMap((item) => (item.type === "group" && item.side === "right" ? item.messages : []));
+	assert.equal(pairBubbles.filter((m) => m.text === "ja").length, 2);
+	// The matched entry is removed from the live outbox; the still-pending one stays.
+	const pending = dropMatchedOutbox([oldSend, newSend], repeated);
+	assert.deepEqual(pending.map((e) => e.id), ["new"]);
+	// main.js applies that prune after reconciling so the session renders the matched send once.
+	assert.match(MAIN, /const reconciled = reconcileOutbox\(\[\.\.\.this\.outboxSettled, \.\.\.this\.outbox\], messages\);/);
+	assert.match(MAIN, /this\.outbox = dropMatchedOutbox\(reconciled, messages\);/);
 });
 
 test("herdr agent state leaves working on settle even when isIdle is missing or briefly false", async () => {
