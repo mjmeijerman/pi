@@ -207,5 +207,62 @@ else
 fi
 unset HC_SEND_STARTS
 
+# ------------------- a closed Chat tab beside a live Boss comes back on the next pass --
+new_case 'a closed Chat tab beside a live Boss is recreated on the next guard pass'
+rm -rf -- "$(sd livechat)"
+mkdir -p "$(sd livechat)/reports"
+node -e '
+	const fs = require("fs"), path = require("path");
+	const dir = process.argv[1];
+	fs.writeFileSync(path.join(dir, "space.json"), JSON.stringify({
+		name: "livechat", id: "s-live", project: process.env.PROJECT, git: false, remote: "",
+		created: "2026-01-01T00:00:00.000Z", boss: "Boss", boss_argv: [],
+		uberboss_tab: "tb-live", terminals: ["t-live"], chat_terminal: "t-live",
+		tabs: [{ name: "Boss", folder: process.env.PROJECT, argv: [], terminals: ["t-live"] }],
+	}, null, 2) + "\n");
+' "$(sd livechat)"
+# Boss tab carries mod props, so the snapshot proves no chat-mod tab for t-live is open.
+printf '{"spaces":[{"id":"s-live","name":"livechat","tabs":[{"id":"tb-live","name":"Boss","props":{},"terminals":[{"terminal":"t-live"}]}]}]}\n' >"$HERDR_SPACES"
+node -e '
+	const fs = require("fs"), [file, terminal] = process.argv.slice(1);
+	fs.writeFileSync(file, JSON.stringify({ address: terminal, state: "live", argv: ["node.exe", "C:/pi/cli.js"], foreground: { argv: ["node.exe", "C:/pi/cli.js"], pid: 1 }, status: { app: "pi", state: "idle" } }) + "\n");
+' "$HC_FACTS_FILE" t-live
+clear_log
+run "$GUARD" --once --space livechat
+if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
+if [ "$(grep -cF 'do tab.new --name Chat --space s-live --mod chat --props {"terminal":"t-live"} --focus false' "$HERDR_LOG" 2>/dev/null || true)" -eq 1 ]; then
+	pass 'the next pass opens the missing Chat tab for the live Boss terminal'
+else
+	fail 'the missing Chat tab was not recreated' "$(herdr)" "$OUT"
+fi
+
+# ------------------- a live Boss with its Chat tab already open gets no second tab --
+new_case 'a live Boss whose Chat tab is already open gets no duplicate'
+rm -rf -- "$(sd livechat2)"
+mkdir -p "$(sd livechat2)/reports"
+node -e '
+	const fs = require("fs"), path = require("path");
+	const dir = process.argv[1];
+	fs.writeFileSync(path.join(dir, "space.json"), JSON.stringify({
+		name: "livechat2", id: "s-live2", project: process.env.PROJECT, git: false, remote: "",
+		created: "2026-01-01T00:00:00.000Z", boss: "Boss", boss_argv: [],
+		uberboss_tab: "tb-live2", terminals: ["t-live2"], chat_terminal: "t-live2",
+		tabs: [{ name: "Boss", folder: process.env.PROJECT, argv: [], terminals: ["t-live2"] }],
+	}, null, 2) + "\n");
+' "$(sd livechat2)"
+printf '{"spaces":[{"id":"s-live2","name":"livechat2","tabs":[{"id":"tb-live2","name":"Boss","props":{},"terminals":[{"terminal":"t-live2"}]},{"id":"tb-chat-live2","name":"Chat","mod":"chat","props":{"terminal":"t-live2"}}]}]}\n' >"$HERDR_SPACES"
+node -e '
+	const fs = require("fs"), [file, terminal] = process.argv.slice(1);
+	fs.writeFileSync(file, JSON.stringify({ address: terminal, state: "live", argv: ["node.exe", "C:/pi/cli.js"], foreground: { argv: ["node.exe", "C:/pi/cli.js"], pid: 1 }, status: { app: "pi", state: "idle" } }) + "\n");
+' "$HC_FACTS_FILE" t-live2
+clear_log
+run "$GUARD" --once --space livechat2
+if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
+if grep -qF 'do tab.new --name Chat ' "$HERDR_LOG"; then
+	fail 'a duplicate Chat tab was opened for a live Boss that already has one' "$(herdr)"
+else
+	pass 'no second Chat tab was opened for the live Boss terminal'
+fi
+
 printf '\n== test-space-chat-tab: %d passed, %d failed\n' "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]

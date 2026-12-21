@@ -907,10 +907,14 @@ record_chat_terminal() {
 
 # ensure_chat_tab <slug> <space id> <terminal> [force] — the Chat mod tab beside the Boss tab,
 # opened once per Boss terminal: `tab.new --mod chat --props '{"terminal":<term>}' --focus false`.
-# Idempotent against both the live snapshot and the record's `chat_terminal`. It takes the record
-# lock, so two passes racing the same fill open one Chat tab, not two.
+# Idempotent against both the live snapshot and the record's `chat_terminal`:
+#   - `no` from the snapshot is proof the Chat tab is gone (the person closed it), so the record's
+#     `chat_terminal` must not keep it missing: recreate it;
+#   - `unknown` is an app that exposes no mod props, where the record is the only witness that a
+#     Chat tab was already made, so a recorded terminal opens no second one.
+# It takes the record lock, so two passes racing the same fill open one Chat tab, not two.
 ensure_chat_tab() {
-	local slug=${1:-} sid=${2:-} term=${3:-} force=${4:-0} rec state props out rc
+	local slug=${1:-} sid=${2:-} term=${3:-} force=${4:-0} rec state props out rc cur
 	[ -n "$slug" ] && [ -n "$sid" ] && [ -n "$term" ] || return 0
 	rec=$(space_record "$slug")
 	state=$(chat_tab_state "$sid" "$term")
@@ -918,14 +922,15 @@ ensure_chat_tab() {
 		record_chat_terminal "$slug" "$term"
 		return 0
 	fi
-	if [ "$state" = unknown ] && [ "$force" != 1 ] && [ "$(space_field "$slug" chat_terminal)" = "$term" ]; then
+	if [ "$state" = unknown ] && [ "$force" != 1 ] && [ -n "$(space_field "$slug" chat_terminal)" ]; then
 		return 0
 	fi
 	if ! records_lock "$rec"; then
 		say "harness: $slug: the record stayed locked, so no Chat tab was opened this pass"
 		return 0
 	fi
-	if [ "$force" != 1 ] && [ "$(space_field "$slug" chat_terminal)" = "$term" ]; then
+	cur=$(space_field "$slug" chat_terminal)
+	if [ "$force" != 1 ] && [ "$state" = unknown ] && [ -n "$cur" ]; then
 		records_unlock "$rec"
 		return 0
 	fi
@@ -1206,7 +1211,7 @@ start_unlock_watch() {
 
 # one_space <slug> — everything one pass does about one space.
 one_space() {
-	local slug=$1 name project boss match mid other present chg _terms alive adopted_term
+	local slug=$1 name project boss match mid other present chg _terms alive adopted_term chat_term
 	if ! space_exists "$slug"; then
 		say "$slug: no record, left alone — bin/space list"
 		return 0
@@ -1289,6 +1294,10 @@ one_space() {
 		# A Boss tab that is there and running pi is recorded, never opened again: the next pass
 		# must find the same tab by name, and an empty argv keeps whatever argv the record has.
 		record_boss_tab "$slug" ""
+		# Its Chat tab is the same promise as the Boss tab itself: if the person closed it, the
+		# next pass puts it back beside the live Boss terminal.
+		chat_term=$(printf '%s\n' "$_terms" | grep -m1 .)
+		[ -z "$chat_term" ] || ensure_chat_tab "$slug" "$mid" "$chat_term"
 		return 0
 		;;
 	unknown)
