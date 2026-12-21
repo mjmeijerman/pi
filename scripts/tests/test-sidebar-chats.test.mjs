@@ -32,6 +32,7 @@ import {
 	spinnerFrame,
 	unreadCount,
 	utf8Length,
+	withInitialRead,
 	withOpenRead,
 } from "../../herdr-mods/chats/chats.mjs";
 
@@ -185,31 +186,44 @@ test("unread: user, assistant and worker messages count; tool noise does not", (
 	assert.equal(unreadCount(3, 0), 3);
 });
 
-test("read state: shared chat-read map keyed by Boss terminal, opening records unreadFrom and clears the badge", () => {
-	assert.deepEqual(parseChatRead('{"t1z5":{"lastReadCount":4,"unreadFrom":2},"bad":7,"x":{"lastReadCount":-1}}'), {
+test("read state: first visit records the current count with no unread line; only new messages set unreadFrom", () => {
+	assert.deepEqual(parseChatRead('{"t1z5":{"lastReadCount":4,"unreadFrom":2},"bad":7,"x":{"lastReadCount":-1},"y":{"lastReadCount":3,"unreadFrom":null}}'), {
 		t1z5: { lastReadCount: 4, unreadFrom: 2 },
-		x: { lastReadCount: 0, unreadFrom: -1 },
+		x: { lastReadCount: 0, unreadFrom: null },
+		y: { lastReadCount: 3, unreadFrom: null },
 	});
 	assert.deepEqual(parseChatRead(undefined), {});
+
+	// First visit to a chat with 4 visible messages: all read, no marker at the top.
+	const fresh = withInitialRead({}, "t1z5", 4);
+	assert.equal(fresh.changed, true);
+	assert.deepEqual(fresh.reads.t1z5, { lastReadCount: 4, unreadFrom: null });
+	assert.equal(withInitialRead(fresh.reads, "t1z5", 4).changed, false, "an existing state is left alone");
+	assert.equal(unreadCount(4, readCountOf(fresh.reads, "t1z5")), 0, "first visit shows no badge");
+	assert.equal(fresh.reads.t1z5.unreadFrom, null, "first visit shows no unread line");
+
+	// A new message arrives: badge rises, but unreadFrom stays null until the chat is opened.
+	assert.equal(unreadCount(5, readCountOf(fresh.reads, "t1z5")), 1);
+	assert.equal(fresh.reads.t1z5.unreadFrom, null);
+	const opened = withOpenRead(fresh.reads, "t1z5", 5);
+	assert.equal(opened.unreadFrom, 4, "the marker starts at the old lastReadCount");
+	assert.deepEqual(opened.reads.t1z5, { lastReadCount: 5, unreadFrom: 4 });
+	assert.equal(unreadCount(5, readCountOf(opened.reads, "t1z5")), 0, "opening clears the badge");
+
+	// Opening with no new messages clears the marker to null.
+	const again = withOpenRead(opened.reads, "t1z5", 5);
+	assert.equal(again.unreadFrom, null);
+	assert.deepEqual(again.reads.t1z5, { lastReadCount: 5, unreadFrom: null });
+
 	const before = {
-		t1z5: { lastReadCount: 2, unreadFrom: -1 },
+		t1z5: { lastReadCount: 2, unreadFrom: null },
 		t2gb: { lastReadCount: 5, unreadFrom: 5 },
 	};
-	const opened = withOpenRead(before, "t1z5", 9);
-	assert.equal(opened.unreadFrom, 2, "the marker starts at the old lastReadCount");
-	assert.deepEqual(opened.reads.t1z5, { lastReadCount: 9, unreadFrom: 2 });
-	assert.deepEqual(opened.reads.t2gb, { lastReadCount: 5, unreadFrom: 5 }, "other terminals are kept");
-	assert.deepEqual(before.t1z5, { lastReadCount: 2, unreadFrom: -1 }, "the old map is not mutated");
-	assert.equal(readCountOf(opened.reads, "t1z5"), 9);
-	assert.equal(unreadCount(9, readCountOf(opened.reads, "t1z5")), 0, "opening the chat clears its badge");
-
-	// No unread on open keeps the previous marker; a first open marks from 0.
-	const again = withOpenRead(opened.reads, "t1z5", 9);
-	assert.equal(again.unreadFrom, 2);
-	assert.equal(again.changed, false);
-	const first = withOpenRead({}, "t-new", 3);
-	assert.deepEqual(first.reads["t-new"], { lastReadCount: 3, unreadFrom: 0 });
-	assert.equal(unreadCount(3, readCountOf({}, "t-new")), 3);
+	const openedBefore = withOpenRead(before, "t1z5", 9);
+	assert.equal(openedBefore.unreadFrom, 2);
+	assert.deepEqual(openedBefore.reads.t1z5, { lastReadCount: 9, unreadFrom: 2 });
+	assert.deepEqual(openedBefore.reads.t2gb, { lastReadCount: 5, unreadFrom: 5 }, "other terminals are kept");
+	assert.deepEqual(before.t1z5, { lastReadCount: 2, unreadFrom: null }, "the old map is not mutated");
 });
 
 test("boss session: the record's own argv names the chat session, and falls back cleanly", () => {
@@ -230,7 +244,7 @@ test("boss session: the record's own argv names the chat session, and falls back
 	assert.equal(newestSessionName(["2026-01.jsonl", "2026-02.jsonl", "x.txt"]), "2026-02.jsonl");
 });
 
-test("live badge: a new message in another space raises its count, opening its chat clears it and sets unreadFrom", () => {
+test("live badge: first visit has no unread line, a new message raises the badge, opening sets unreadFrom at its index", () => {
 	const line = (role, text) =>
 		JSON.stringify({ type: "message", message: { role, content: [{ type: "text", text }] } });
 	const states = {};
@@ -246,19 +260,27 @@ test("live badge: a new message in another space raises its count, opening its c
 
 	feed("sp-a", `${line("user", "hoi")}\n`);
 	feed("sp-b", `${line("assistant", "eerste")}\n`);
-	assert.equal(total("sp-a", "t-a"), 1);
-	assert.equal(total("sp-b", "t-b"), 1);
 
-	// Opening sp-a from the sidebar clears its badge immediately and records where unread began.
-	const opened = withOpenRead(reads, "t-a", counts["sp-a"]);
-	reads = opened.reads;
-	assert.equal(opened.unreadFrom, 0);
+	// First visit: both chats start read at their current count, no badge and no unread line.
+	reads = withInitialRead(reads, "t-a", counts["sp-a"]).reads;
+	reads = withInitialRead(reads, "t-b", counts["sp-b"]).reads;
+	assert.equal(reads["t-a"].unreadFrom, null);
+	assert.equal(reads["t-b"].unreadFrom, null);
+	assert.equal(total("sp-a", "t-a"), 0);
+	assert.equal(total("sp-b", "t-b"), 0);
+
+	// jurysysteem (sp-b) gets a new message: its badge rises without a reload; sp-a stays zero.
+	feed("sp-b", `${line("user", "nieuw bericht")}\n`);
+	assert.equal(total("sp-b", "t-b"), 1, "a new message in another space raises that space's badge live");
+	assert.equal(reads["t-b"].unreadFrom, null, "no marker until the chat is opened");
 	assert.equal(total("sp-a", "t-a"), 0);
 
-	// jurysysteem (sp-b) gets a new message: its badge rises without a reload; sp-a stays cleared.
-	feed("sp-b", `${line("user", "nieuw bericht")}\n`);
-	assert.equal(total("sp-b", "t-b"), 2, "a new message in another space raises that space's badge live");
-	assert.equal(total("sp-a", "t-a"), 0, "another terminal's read state is untouched");
+	// Opening sp-b clears its badge and sets unreadFrom to the old lastReadCount (1).
+	const opened = withOpenRead(reads, "t-b", counts["sp-b"]);
+	reads = opened.reads;
+	assert.equal(opened.unreadFrom, 1);
+	assert.deepEqual(reads["t-b"], { lastReadCount: 2, unreadFrom: 1 });
+	assert.equal(total("sp-b", "t-b"), 0);
 
 	// A tool/thinking-only entry does not count; a message split over two chunks counts once.
 	feed("sp-b", `${JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "thinking", thinking: "stil" }] } })}\n`);
@@ -268,19 +290,23 @@ test("live badge: a new message in another space raises its count, opening its c
 	assert.equal(counts["sp-a"], 1);
 	feed("sp-a", `${split.slice(25)}\n`);
 	assert.equal(counts["sp-a"], 2);
-	assert.equal(total("sp-a", "t-a"), 1, "a new message after opening shows up again");
+	assert.equal(total("sp-a", "t-a"), 1, "a new message after the first visit shows up in the badge");
 
-	// Opening again moves unreadFrom to the old lastReadCount and clears the badge.
-	const reopened = withOpenRead(reads, "t-a", counts["sp-a"]);
-	reads = reopened.reads;
-	assert.equal(reopened.unreadFrom, 1);
+	// Opening sp-a now records unreadFrom 1 (old lastReadCount) and clears its badge.
+	const openedA = withOpenRead(reads, "t-a", counts["sp-a"]);
+	reads = openedA.reads;
 	assert.deepEqual(reads["t-a"], { lastReadCount: 2, unreadFrom: 1 });
 	assert.equal(total("sp-a", "t-a"), 0);
+	// Opening it again with no unread clears the marker.
+	const againA = withOpenRead(reads, "t-a", counts["sp-a"]);
+	reads = againA.reads;
+	assert.equal(reads["t-a"].unreadFrom, null);
 
-	// The persisted shared file restores the cleared badge after a reload.
+	// The persisted shared file restores the cleared badges after a reload.
 	const reloaded = parseChatRead(JSON.stringify(reads));
 	assert.equal(unreadCount(counts["sp-a"], readCountOf(reloaded, "t-a")), 0);
-	assert.equal(unreadCount(counts["sp-b"], readCountOf(reloaded, "t-b")), 2);
+	assert.equal(unreadCount(counts["sp-b"], readCountOf(reloaded, "t-b")), 0);
+	assert.equal(reloaded["t-b"].unreadFrom, 1, "the marker stays until the chat opens again");
 });
 
 test("incremental reads: byte offsets, folders and the mod's live follow hooks", () => {
@@ -319,6 +345,7 @@ test("the mod: rows show a spinner and an unread badge, share chat-read.json, an
 	assert.match(MAIN, /chat-read\.json/);
 	assert.match(MAIN, /writeTextFile\(READ_FILE/);
 	assert.match(MAIN, /parseChatRead\(/);
+	assert.match(MAIN, /withInitialRead\(/);
 	assert.match(MAIN, /withOpenRead\(/);
 	assert.match(MAIN, /bossTerminal\(row\.record/);
 	assert.match(MAIN, /advanceMessageCount\(/);

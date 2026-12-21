@@ -37,6 +37,7 @@ import {
 	spinnerFrame,
 	unreadCount,
 	utf8Length,
+	withInitialRead,
 	withOpenRead,
 } from "./chats.mjs";
 
@@ -149,6 +150,14 @@ export default class Chats extends View {
 			}
 			this.counts = await this.loadCounts(cx);
 			const rows = chatRows(this.spaces, this.records);
+			let initialChanged = false;
+			for (const row of rows) {
+				const plan = withInitialRead(this.reads, this.readKey(row), this.counts[row.id] ?? 0);
+				if (!plan.changed) continue;
+				this.reads = plan.reads;
+				initialChanged = true;
+			}
+			if (initialChanged && this.readWrites === 0) this.persistInitialReads(cx);
 			const activeNow = new Set(rows.filter((row) => Boolean(row.space?.active)).map((row) => row.id));
 			if (!this.activeInit) {
 				this.activeInit = true;
@@ -288,6 +297,37 @@ export default class Chats extends View {
 			this.error = String(e?.message ?? e).trim().split("\n")[0];
 		}
 		cx.notify();
+	}
+
+	/** Persist first-visit read state without clobbering entries another view wrote meanwhile. */
+	persistInitialReads(cx) {
+		const text = JSON.stringify(this.reads, null, 2);
+		const expected = this.readsRaw ?? null;
+		this.readsRaw = text;
+		const commit = async () => {
+			this.readWrites++;
+			const written = await writeTextFile(READ_FILE, text, expected).then(() => true).catch(() => false);
+			if (!written) {
+				let current = null;
+				try {
+					current = await readTextFile(READ_FILE);
+				} catch {
+					current = null;
+				}
+				const merged = parseChatRead(current ?? "");
+				let next = merged;
+				for (const [key, rec] of Object.entries(this.reads)) {
+					if (!next[key]) next = { ...next, [key]: rec };
+				}
+				const nextText = JSON.stringify(next, null, 2);
+				this.reads = next;
+				this.readsRaw = nextText;
+				await writeTextFile(READ_FILE, nextText, current ?? null).catch(() => null);
+			}
+			this.readWrites--;
+		};
+		if (cx && typeof cx.spawn === "function") cx.spawn(async () => commit());
+		else void commit();
 	}
 
 	/** The shared read state key of a row: its Boss terminal id. */

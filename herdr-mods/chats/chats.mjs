@@ -279,10 +279,11 @@ export function parseChatRead(raw) {
 		const key = String(id ?? "").trim();
 		if (!key || !rec || typeof rec !== "object" || Array.isArray(rec)) continue;
 		const last = Number(rec.lastReadCount);
-		const unread = Number(rec.unreadFrom);
+		const rawUnread = rec.unreadFrom;
+		const unread = rawUnread === null || rawUnread === undefined ? null : Number(rawUnread);
 		out[key] = {
 			lastReadCount: Number.isFinite(last) && last >= 0 ? Math.floor(last) : 0,
-			unreadFrom: Number.isFinite(unread) && unread >= 0 ? Math.floor(unread) : -1,
+			unreadFrom: unread !== null && Number.isFinite(unread) && unread >= 0 ? Math.floor(unread) : null,
 		};
 	}
 	return out;
@@ -296,18 +297,31 @@ export function readCountOf(reads, key) {
 }
 
 /**
- * Opening a chat from the sidebar: unreadFrom becomes the old lastReadCount when there is
- * unread, and lastReadCount becomes the current message count so the badge clears at once.
+ * First visit to a chat with no read state yet: mark the currently visible messages read
+ * (no badge, no unread marker at the top of the chat), instead of starting from zero.
+ */
+export function withInitialRead(reads, key, total) {
+	const base = parseChatRead(reads);
+	const id = String(key ?? "").trim();
+	const count = Number.isFinite(Number(total)) ? Math.max(0, Math.floor(Number(total))) : 0;
+	if (!id) return { reads: base, changed: false };
+	if (base[id]) return { reads: base, changed: false };
+	return { reads: { ...base, [id]: { lastReadCount: count, unreadFrom: null } }, changed: true };
+}
+
+/**
+ * Opening a chat from the sidebar: only when messages actually arrived since lastReadCount does
+ * unreadFrom become the old lastReadCount; otherwise it is cleared to null. lastReadCount moves
+ * to the current message count so the badge clears at once.
  */
 export function withOpenRead(reads, key, total) {
 	const base = parseChatRead(reads);
 	const id = String(key ?? "").trim();
 	const count = Number.isFinite(Number(total)) ? Math.max(0, Math.floor(Number(total))) : 0;
-	if (!id) return { reads: base, unreadFrom: -1, changed: false };
+	if (!id) return { reads: base, unreadFrom: null, changed: false };
 	const before = base[id] ?? null;
-	const oldLast = before ? before.lastReadCount : 0;
-	const oldUnreadFrom = before ? before.unreadFrom : -1;
-	const unreadFrom = count > oldLast ? oldLast : oldUnreadFrom;
+	const hasUnread = Boolean(before) && count > before.lastReadCount;
+	const unreadFrom = hasUnread ? before.lastReadCount : null;
 	const next = { lastReadCount: count, unreadFrom };
 	const changed = !before || before.lastReadCount !== count || before.unreadFrom !== unreadFrom;
 	return { reads: { ...base, [id]: next }, unreadFrom, changed };
