@@ -1122,6 +1122,102 @@ test("functional: persisted scan state survives a reload and is not rescanned fr
 	assert.equal(reloaded.unreadFor(rowOf(reloaded, "sp-big")), 1, "it raises the badge after the reload");
 });
 
+test("functional: loading a persisted baselineDone:false partial state upgrades to one fast baseline on the first poll", async () => {
+	resetEnv();
+	const big = `${STATE_DIR}/session-big.jsonl`;
+	const totalMessages = 14000;
+	const lines = [];
+	for (let i = 0; i < totalMessages; i++) {
+		lines.push(msg(i % 2 ? "assistant" : "user", `bericht ${i} ${"x".repeat(120)}`));
+		if (i % 5 === 0) lines.push(toolNoise());
+	}
+	writeFileSync(big, `${lines.join("\n")}\n`);
+	const size = statSync(big).size;
+	assert.ok(size > 3 * 1024 * 1024, "the fixture is far bigger than one tick's byte budget");
+
+	mkdirSync(`${SPACES_PATH}/big`, { recursive: true });
+	writeFileSync(
+		`${SPACES_PATH}/big/space.json`,
+		JSON.stringify({ id: "sp-big", name: "big", boss: "Boss", uberboss_terminals: [], terminals: ["t-big"], boss_argv: ["pi", "--session", big] }),
+	);
+	stub.spaces = [{ id: "sp-big", name: "big", active: false, tabs: [{ id: "tb-big", name: "Boss" }] }];
+	stub.panes = [{ pane: "pbig", terminal: "t-big", tab: "tb-big" }];
+
+	// What the interrupted chunk scan left behind: a pre-baseline partial state for this space.
+	writeFileSync(
+		SCAN_PATH,
+		JSON.stringify({
+			__version: SCAN_VERSION,
+			"sp-big": { file: big, offset: 64 * 1024 + 1, count: 120, pending: "", target: size, baselineDone: false, baseline: 0 },
+		}),
+	);
+
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+
+	assert.equal(stub.baselineCalls, 1, "the legacy partial state triggers one host baseline exec");
+	assert.equal(stub.bytesRead, 0, "no 64KB chunks are read for the upgrade");
+	assert.equal(view.counts["sp-big"], totalMessages, "the true count is reported on the first poll");
+	assert.equal(view.unreadFor(rowOf(view, "sp-big")), 0, "history at discovery is seeded seen, no badge");
+	const scan = readJson(SCAN_PATH);
+	assert.equal(scan["sp-big"].baselineDone, true, "the upgraded baseline is persisted as done");
+	assert.equal(scan["sp-big"].offset - 1, size, "the persisted offset is the file size");
+	assert.equal(scan["sp-big"].count, totalMessages);
+	assert.equal(scan["sp-big"].file, big);
+
+	// A message appended afterwards is still counted from the tail, raising the badge.
+	stub.bytesRead = 0;
+	stub.chunks = [];
+	appendFileSync(big, `${msg("assistant", "na de upgrade")}\n`);
+	view.refresh(cx);
+	await cx.settle();
+	assert.equal(stub.baselineCalls, 1, "no second baseline exec for an unchanged history");
+	assert.equal(view.counts["sp-big"], totalMessages + 1);
+	assert.equal(view.unreadFor(rowOf(view, "sp-big")), 1, "the appended message raises the badge");
+	assert.ok(stub.bytesRead < 1024, "only the appended tail is read after the upgrade");
+});
+
+test("functional: legacy partial scan states for several spaces all upgrade without a full rescan", async () => {
+	resetEnv();
+	const specs = [];
+	for (const [slug, id, terminal, tab] of [
+		["big-a", "sp-big-a", "t-big-a", "tb-big-a"],
+		["big-b", "sp-big-b", "t-big-b", "tb-big-b"],
+	]) {
+		const file = `${STATE_DIR}/session-${slug}.jsonl`;
+		const lines = [];
+		for (let i = 0; i < 200; i++) lines.push(msg(i % 2 ? "assistant" : "user", `bericht ${i}`));
+		writeFileSync(file, `${lines.join("\n")}\n`);
+		const size = statSync(file).size;
+		mkdirSync(`${SPACES_PATH}/${slug}`, { recursive: true });
+		writeFileSync(
+			`${SPACES_PATH}/${slug}/space.json`,
+			JSON.stringify({ id, name: slug, boss: "Boss", uberboss_terminals: [], terminals: [terminal], boss_argv: ["pi", "--session", file] }),
+		);
+		specs.push({ id, terminal, tab, file, size });
+	}
+	stub.spaces = specs.map((spec) => ({ id: spec.id, name: spec.id, active: false, tabs: [{ id: spec.tab, name: "Boss" }] }));
+	stub.panes = specs.map((spec) => ({ pane: `p-${spec.id}`, terminal: spec.terminal, tab: spec.tab }));
+	const states = { __version: SCAN_VERSION };
+	for (const spec of specs) {
+		states[spec.id] = { file: spec.file, offset: 1, count: 0, pending: "", target: spec.size, baselineDone: false, baseline: 0 };
+	}
+	writeFileSync(SCAN_PATH, JSON.stringify(states));
+
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+
+	assert.equal(stub.baselineCalls, 2, "one baseline exec per partial space, within the per-tick cap");
+	assert.equal(stub.bytesRead, 0, "neither space is rescanned from byte 1");
+	for (const spec of specs) assert.equal(view.counts[spec.id], 200, `${spec.id} reports its true count at once`);
+	const scan = readJson(SCAN_PATH);
+	for (const spec of specs) assert.equal(scan[spec.id].baselineDone, true, `${spec.id} is persisted as done`);
+});
+
 test("functional: a truncated session file resets the count instead of keeping a stale high count", async () => {
 	resetEnv();
 	const file = `${STATE_DIR}/session-trunc.jsonl`;
@@ -1321,43 +1417,63 @@ test("the Chats root stays transparent so the layout gradient runs through the s
 	assert.doesNotMatch(MAIN, /\.id\("chats-root"\)[\s\S]{0,300}?\.bg\(/, "render() sets no bg on #chats-root");
 });
 
-test("functional: a visible chat tab reads messages while its space is not active, and every new message stays badge-less", async () => {
-	const { sessionA, sessionB } = twoSpaceEnv();
+test("functional: only the active space's chat is viewed; background spaces keep their own active tab without raising seen", async () => {
+	resetEnv();
+	const specs = [];
+	for (const [slug, id, terminal, tab] of [
+		["active", "sp-active", "t-active", "tb-active"],
+		["bg-a", "sp-bg-a", "t-bg-a", "tb-bg-a"],
+		["bg-b", "sp-bg-b", "t-bg-b", "tb-bg-b"],
+	]) {
+		const file = `${STATE_DIR}/session-${slug}.jsonl`;
+		writeFileSync(file, `${msg("user", `start ${slug}`)}\n`);
+		mkdirSync(`${SPACES_PATH}/${slug}`, { recursive: true });
+		writeFileSync(
+			`${SPACES_PATH}/${slug}/space.json`,
+			JSON.stringify({ id, name: slug, boss: "Boss", uberboss_terminals: [], terminals: [terminal], boss_argv: ["pi", "--session", file] }),
+		);
+		specs.push({ slug, id, terminal, tab, file });
+	}
+	// Every space has its own tab.active true, as herdr reports it: only sp-active is the active space.
+	stub.spaces = specs.map((spec) => ({
+		id: spec.id,
+		name: spec.slug,
+		active: spec.slug === "active",
+		tabs: [{ id: spec.tab, name: "Boss", active: true }],
+	}));
+	stub.panes = specs.flatMap((spec) => [
+		{ pane: `p-${spec.slug}`, terminal: spec.terminal, tab: spec.tab },
+		{ pane: `p-chat-${spec.slug}`, terminal: null, mod: "chat", tab: spec.tab, props: { terminal: spec.terminal } },
+	]);
+
 	const cx = makeContext();
 	const view = makeView(cx);
 	view.refresh(cx);
 	await cx.settle();
+	for (const spec of specs) assert.equal(view.counts[spec.id], 1);
 
-	// jury (sp-b) is not the active space, but its chat tab is the visible tab in the layout.
-	stub.spaces = stub.spaces.map((space) =>
-		space.id === "sp-b"
-			? { ...space, active: false, tabs: [{ id: "tb-b", name: "Boss", active: true }] }
-			: { ...space, active: true, tabs: [{ id: "tb-a", name: "Boss" }] },
-	);
-	stub.panes = [
-		{ pane: "pa", terminal: "t-a", tab: "tb-a" },
-		{ pane: "pb", terminal: "t-b", tab: "tb-b" },
-		{ pane: "pc", terminal: null, mod: "chat", tab: "tb-b", props: { terminal: "t-b" } },
-	];
+	// New messages arrive in all three spaces while only sp-active is the active space.
+	for (const spec of specs) appendFileSync(spec.file, `${msg("assistant", `nieuw in ${spec.slug}`)}\n`);
 	view.refresh(cx);
 	await cx.settle();
 
-	appendFileSync(sessionB, `${msg("assistant", "gelezen in zichtbaar tabblad")}\n`);
-	view.refresh(cx);
-	await cx.settle();
-	assert.equal(view.unreadFor(rowOf(view, "sp-b")), 0, "the visible chat tab stays read while new messages arrive");
-	assert.ok(!treeIds(view.render(cx)).includes("chats-new-section"), "the visible chat never appears in Nieuw");
-	assert.equal(readJson(SEEN_PATH)["t-b"], 2, "seen follows the total for the visible chat");
-	assert.equal(chatViewed(stub.spaces[1], stub.panes), true, "the helper recognizes a visible chat pane");
-	assert.equal(chatViewed({ ...stub.spaces[1], tabs: [{ id: "tb-b", name: "Boss", active: false }] }, stub.panes), false, "a hidden chat tab is not viewed");
-	assert.equal(chatViewed({ ...stub.spaces[1], active: true, tabs: [] }, []), true, "the active space counts as viewed");
+	assert.equal(chatViewed(stub.spaces[0], stub.panes), true, "the active space with a visible chat pane is viewed");
+	assert.equal(chatViewed(stub.spaces[1], stub.panes), false, "a background space's own tab.active never counts as viewed");
+	assert.equal(chatViewed(stub.spaces[2], stub.panes), false, "nor does the other background space's tab.active");
+	assert.equal(view.unreadFor(rowOf(view, "sp-active")), 0, "the active space stays read while new messages arrive");
+	assert.equal(view.unreadFor(rowOf(view, "sp-bg-a")), 1, "a background space raises its badge");
+	assert.equal(view.unreadFor(rowOf(view, "sp-bg-b")), 1, "a second background space raises its badge too");
+	assert.equal(readJson(SEEN_PATH)["t-bg-a"], 1, "seen of a background space does not advance on refresh");
+	assert.equal(readJson(SEEN_PATH)["t-bg-b"], 1, "seen of the other background space does not advance on refresh");
+	assert.equal(readJson(SEEN_PATH)["t-active"], 2, "seen follows the total only for the active viewed chat");
+	const ids = treeIds(view.render(cx));
+	assert.ok(ids.includes("chats-new-section"), "the background spaces enter the Nieuw section");
+	assert.equal(ids.filter((id) => id.startsWith("chats-new-row-")).length, 2, "only the two background unread spaces are in Nieuw");
+	assert.ok(treeTexts(view.render(cx)).includes("bg-a") && treeTexts(view.render(cx)).includes("bg-b"), "the unread background spaces are named in Nieuw");
 
-	// An inactive space with no visible chat tab still raises its badge on a new message.
-	appendFileSync(sessionA, `${msg("assistant", "ongelezen")}\n`);
-	stub.spaces = stub.spaces.map((space) => ({ ...space, active: false, tabs: (space.tabs || []).map((tab) => ({ ...tab, active: false })) }));
-	view.refresh(cx);
-	await cx.settle();
-	assert.equal(view.unreadFor(rowOf(view, "sp-a")), 1, "an unseen space still gets a badge");
+	// A hidden chat tab inside the active space is not viewed either.
+	assert.equal(chatViewed({ ...stub.spaces[0], tabs: [{ id: "tb-active", name: "Boss", active: false }] }, stub.panes), false, "a hidden chat tab is not viewed");
+	assert.equal(chatViewed({ ...stub.spaces[0], active: true, tabs: [] }, []), true, "an active space with no chat pane yet still counts as viewed");
 });
 
 test("functional: one tick scans at most four spaces with a bounded byte budget and keeps prior counts", async () => {

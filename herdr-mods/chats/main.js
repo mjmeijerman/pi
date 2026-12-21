@@ -460,11 +460,12 @@ export default class Chats extends View {
 
 	/**
 	 * Message count per space. A saved scan state (from `chats-scan.json`, reloaded on start)
-	 * resumes at its byte offset. A fresh or truncated session gets one bounded host baseline
-	 * exec when a tick still has a baseline slot; otherwise it falls back to bounded chunks,
-	 * reading only bytes appended since the last refresh. A count is only reported once the
-	 * file's discovery prefix has been consumed (its baseline), and new messages past that
-	 * prefix raise the badge from there.
+	 * with its baseline done resumes at its byte offset. A fresh or truncated session, and any
+	 * saved state that is still pre-baseline (legacy partial scan), gets one bounded host
+	 * baseline exec when a tick still has a baseline slot; only when that exec fails does the
+	 * scan fall back to bounded chunks, reading only bytes appended since the last refresh. A
+	 * count is only reported once the file's discovery prefix has been consumed (its baseline),
+	 * and new messages past that prefix raise the badge from there.
 	 */
 	async loadCounts() {
 		const allRows = chatRows(this.spaces, this.records);
@@ -491,11 +492,16 @@ export default class Chats extends View {
 				continue;
 			}
 			let state = this.sessionStates[row.id];
-			if (!state || state.file !== file || size < state.offset - 1) {
-				// New file, or the old one was truncated/replaced: scan it again from the start.
-				state = newScan(file, size);
-				this.sessionStates[row.id] = state;
-				this.scanDirty = true;
+			const fresh = !state || state.file !== file || size < state.offset - 1;
+			if (fresh || !state.baselineDone) {
+				// New file or truncated/replaced one: scan it again from the start. Any state that is
+				// still pre-baseline (fresh, or an old partial scan left by an earlier version) is
+				// upgraded in one host exec instead of resuming 64 KiB chunks for tens of minutes.
+				if (fresh) {
+					state = newScan(file, size);
+					this.sessionStates[row.id] = state;
+					this.scanDirty = true;
+				}
 				if (size > 0 && baselines > 0) {
 					baselines--;
 					const fast = await this.fastBaseline(file);
