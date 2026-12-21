@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { SELECTION_COLOR, UNREAD_LABEL, chatReadPlan, composerKeyAction, copyMessageText, isCopyChord, parseChatRead, scrollPlan, sessionMessages, withUnreadMarker } from "../../herdr-mods/chat/chat.mjs";
+import { SELECTION_COLOR, UNREAD_LABEL, chatReadPlan, composerKeyAction, copyMessageText, isCopyChord, parseChatRead, pollSafely, scrollPlan, sessionMessages, withUnreadMarker } from "../../herdr-mods/chat/chat.mjs";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const MAIN = readFileSync(`${HERE}../../herdr-mods/chat/main.js`, "utf8");
@@ -177,7 +177,7 @@ test("the chat reads the shared read state and jumps to the unread marker", () =
 	assert.match(MAIN, /parseChatRead\(raw\)/);
 	assert.match(MAIN, /chatReadPlan\(reads, this\.terminal, count\)/);
 	assert.match(MAIN, /sessionMessages\(text, this\.lastText, this\.sessionMessages\)/);
-	assert.match(MAIN, /persistReadState\(plan\.reads, raw, cx\)/);
+	assert.match(MAIN, /persistReadState\(plan\.reads, raw\)/);
 	assert.match(MAIN, /writeTextFile\(READ_FILE/);
 	assert.match(MAIN, /withUnreadMarker\(baseItems, this\.unreadFrom, messages\.length\)/);
 	assert.match(MAIN, /this\.scroll\?\.scroll_to_item\(marked\.index\)/);
@@ -243,15 +243,56 @@ test("an unchanged session file is not reparsed on every poll", () => {
 
 	// main.js checks unchanged/cached before doing any session parse on the polling path.
 	const start = MAIN.indexOf("async loadSession(");
-	const end = MAIN.indexOf("persistReadState(", start);
+	const end = MAIN.indexOf("\n\tasync persistReadState(", start);
 	const load = MAIN.slice(start, end);
 	assert.ok(start > 0 && end > start);
 	assert.match(load, /const unchanged = text === this\.lastText;/);
 	assert.match(load, /sessionMessages\(text, this\.lastText, this\.sessionMessages\)/);
 	assert.doesNotMatch(load, /extractSessionMessages\(text\)/);
 	assert.match(load, /if \(!force && unchanged && !markerChanged\) return;/);
-	// Poll re-entry is guarded and spawned work catches errors instead of leaving rejections.
-	assert.match(MAIN, /if \(this\.refreshing\) return;/);
-	assert.match(MAIN, /this\.refreshing = true;[\s\S]{0,500}catch \(e\)[\s\S]{0,200}finally \{\s*this\.refreshing = false;/);
-	assert.match(MAIN, /this\.loadingSession = true;[\s\S]{0,300}try \{[\s\S]{0,1500}catch \(e\)[\s\S]{0,200}finally \{\s*this\.loadingSession = false;/);
+
+	// Polling is one long-lived loop: refresh and loadSession never spawn host tasks.
+	const refreshStart = MAIN.indexOf("refresh(cx, force = false) {");
+	const refreshEnd = MAIN.indexOf("waitTick()", refreshStart);
+	const refresh = MAIN.slice(refreshStart, refreshEnd);
+	assert.ok(refreshStart > 0 && refreshEnd > refreshStart);
+	assert.doesNotMatch(refresh, /cx\.spawn/);
+	assert.doesNotMatch(load, /cx\.spawn/);
+	const loopStart = MAIN.indexOf("await this.boot(cx);");
+	const loopEnd = MAIN.indexOf("cx.timer.every(REFRESH_MS", loopStart);
+	const loop = MAIN.slice(loopStart, loopEnd);
+	assert.ok(loopStart > 0 && loopEnd > loopStart);
+	assert.match(loop, /await this\.waitTick\(\);/);
+	assert.match(loop, /await pollSafely\(/);
+	assert.match(MAIN, /this\.wanted = true;/);
+	assert.match(MAIN, /let timer;\s*const wake = \(\) => \{\s*clearTimeout\(timer\);/);
+});
+
+test("a failed poll is caught and the next tick still loads new text", async () => {
+	let calls = 0;
+	const errors = [];
+	const step = async () => {
+		calls += 1;
+		if (calls === 1) throw new Error("interrupted");
+		return "new text";
+	};
+	assert.equal(await pollSafely(step, (e) => errors.push(e.message)), undefined);
+	assert.deepEqual(errors, ["interrupted"]);
+	assert.equal(await pollSafely(step, (e) => errors.push(e.message)), "new text");
+	assert.equal(calls, 2);
+
+	// New text is applied before lastText is recorded, so a throw retries instead of skipping it.
+	const loadStart = MAIN.indexOf("async loadSession(");
+	const loadEnd = MAIN.indexOf("\n\tasync persistReadState(", loadStart);
+	const load = MAIN.slice(loadStart, loadEnd);
+	const applyAt = load.indexOf("this.applySession(text, messages);");
+	const lastAt = load.indexOf("this.lastText = text;");
+	assert.ok(applyAt > 0 && lastAt > applyAt, "lastText must be recorded only after applySession succeeds");
+	// The single loop catches poll errors itself instead of leaving a rejected task behind.
+	const loopStart = MAIN.indexOf("await this.boot(cx);");
+	const loopEnd = MAIN.indexOf("cx.timer.every(REFRESH_MS", loopStart);
+	const loop = MAIN.slice(loopStart, loopEnd);
+	assert.match(loop, /await pollSafely\(\s*\(\) => this\.poll\(cx\),/);
+	assert.match(loop, /this\.error = `poll: \$\{e\?\.message \?\? e\}`;/);
+	assert.doesNotMatch(loop, /\.spawn\(/);
 });

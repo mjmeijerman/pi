@@ -92,6 +92,16 @@ export function extractSessionMessages(jsonl) {
 	return out;
 }
 
+/** Run one poll step, catching a failure so the next tick still runs. */
+export async function pollSafely(step, onError) {
+	try {
+		return await step();
+	} catch (e) {
+		if (typeof onError === "function") onError(e);
+		return undefined;
+	}
+}
+
 /**
  * The messages to render for `text`: reuse the cached parse when the session text is
  * unchanged, so the 1.5s poll does not reparse a multi-megabyte JSONL every tick.

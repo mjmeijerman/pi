@@ -30,6 +30,7 @@ import {
 	dirname,
 	extractSessionMessages,
 	footerLine,
+	pollSafely,
 	matchSessionFile,
 	newestSessionName,
 	sessionMessages,
@@ -155,10 +156,11 @@ export default class Chat extends View {
 		this.error = "";
 		this.notice = "";
 		this.loading = false;
-		this.loadingSession = false;
 		this.lastText = null;
 		this.sessionMessages = null;
-		this.refreshing = false;
+		this.wanted = false;
+		this.wantedForce = false;
+		this.wake = null;
 		this.watched = "";
 		this.unwatch = null;
 		this.scroll = ScrollHandle.new();
@@ -184,7 +186,36 @@ export default class Chat extends View {
 			return;
 		}
 
-		this.boot(cx);
+		// One poll loop for the life of the view: ticks never overlap and never pile up
+		// host tasks; a failed tick is caught and the next one still runs.
+		cx.spawn(async (cx) => {
+			this._cx = cx;
+			try {
+				await this.boot(cx);
+			} catch (e) {
+				this.error = `context: ${e?.message ?? e}`;
+				try {
+					cx.notify();
+				} catch {
+					// A torn-down view does not stop the poll loop.
+				}
+			}
+			for (;;) {
+				await this.waitTick();
+				this.wanted = false;
+				await pollSafely(
+					() => this.poll(cx),
+					(e) => {
+						this.error = `poll: ${e?.message ?? e}`;
+						try {
+							cx.notify();
+						} catch {
+							// The next tick still runs.
+						}
+					},
+				);
+			}
+		});
 		cx.timer.every(REFRESH_MS, (cx) => this.refresh(cx));
 	}
 
@@ -229,39 +260,37 @@ export default class Chat extends View {
 		this.ctx.terminals = await callList(terminals);
 	}
 
-	boot(cx) {
-		cx.spawn(async (cx) => {
-			try {
-				await this.loadContext();
-			} catch (e) {
-				this.error = `context: ${e?.message ?? e}`;
-			}
-			this.candidates = collectCandidates({
-				resumes: this.ctx.resumes,
-				agents: this.ctx.agents,
-				terminals: this.ctx.terminals,
-				spaces: this.ctx.spaces,
-				records: this.ctx.records,
-			});
-			if (!this.session && this.terminal) {
-				const found = this.candidates.find((row) => row.terminal === this.terminal);
-				if (found) this.session = found.session || (await this.newestSession(found.cwd));
-			}
-			if (!this.terminal && this.session) {
-				const hit = Object.entries(this.ctx.resumes).find(([, entry]) => entry?.session_path === this.session);
-				if (hit) this.terminal = hit[0];
-			}
-			if (this.session) this.session = await this.resolveSession(this.session);
-			if (this.session) await this.loadSession(cx, true);
-			else if (!this.session && this.terminal) {
-				const resume = this.ctx.resumes[this.terminal];
-				const cwd = resume?.cwd;
-				if (cwd) this.session = await this.newestSession(cwd);
-				if (this.session) await this.loadSession(cx, true);
-			}
-			this.updateBoss();
-			cx.notify();
+	async boot(cx) {
+		try {
+			await this.loadContext();
+		} catch (e) {
+			this.error = `context: ${e?.message ?? e}`;
+		}
+		this.candidates = collectCandidates({
+			resumes: this.ctx.resumes,
+			agents: this.ctx.agents,
+			terminals: this.ctx.terminals,
+			spaces: this.ctx.spaces,
+			records: this.ctx.records,
 		});
+		if (!this.session && this.terminal) {
+			const found = this.candidates.find((row) => row.terminal === this.terminal);
+			if (found) this.session = found.session || (await this.newestSession(found.cwd));
+		}
+		if (!this.terminal && this.session) {
+			const hit = Object.entries(this.ctx.resumes).find(([, entry]) => entry?.session_path === this.session);
+			if (hit) this.terminal = hit[0];
+		}
+		if (this.session) this.session = await this.resolveSession(this.session);
+		if (this.session) await this.loadSession(cx, true);
+		else if (!this.session && this.terminal) {
+			const resume = this.ctx.resumes[this.terminal];
+			const cwd = resume?.cwd;
+			if (cwd) this.session = await this.newestSession(cwd);
+			if (this.session) await this.loadSession(cx, true);
+		}
+		this.updateBoss();
+		cx.notify();
 	}
 
 	updateBoss() {
@@ -301,62 +330,50 @@ export default class Chat extends View {
 	}
 
 	async loadSession(cx, force = false) {
-		if (!this.session || this.loadingSession) return;
+		if (!this.session) return;
 		this._cx = cx;
-		this.loadingSession = true;
 		const file = this.session;
-		cx.spawn(async (cx) => {
-			try {
-				this._cx = cx;
-				const text = await this.readSession(file);
-				if (file !== this.session) return;
-				if (text === undefined) {
-					this.error = `kan sessie niet lezen: ${file}`;
-					cx.notify();
-					return;
-				}
-				const raw = await readTextFile(READ_FILE).catch(() => null);
-				const reads = parseChatRead(raw);
-				const unchanged = text === this.lastText;
-				const messages = sessionMessages(text, this.lastText, this.sessionMessages);
-				const count = messages.length;
-				const plan = chatReadPlan(reads, this.terminal, count);
-				const markerChanged = plan.unreadFrom !== this.unreadFrom || this.unreadFor !== file;
-				if (!force && unchanged && !markerChanged) return;
-				this.lastText = text;
-				this.sessionMessages = messages;
-				if (plan.unreadFrom !== null) {
-					if (this.unreadFor !== file || this.unreadFrom !== plan.unreadFrom) this.pendingUnreadScroll = true;
-					this.unreadFrom = plan.unreadFrom;
-				} else {
-					this.unreadFrom = null;
-				}
-				this.unreadFor = file;
-				if (plan.changed) this.persistReadState(plan.reads, raw, cx);
-				this.applySession(text, messages);
-				this.updateBoss();
-				cx.notify();
-			} catch (e) {
-				this.error = `sessie: ${e?.message ?? e}`;
-				cx.notify();
-			} finally {
-				this.loadingSession = false;
-			}
-		});
+		const text = await this.readSession(file);
+		if (file !== this.session) return;
+		if (text === undefined) {
+			this.error = `kan sessie niet lezen: ${file}`;
+			cx.notify();
+			return;
+		}
+		const raw = await readTextFile(READ_FILE).catch(() => null);
+		const reads = parseChatRead(raw);
+		const unchanged = text === this.lastText;
+		const messages = sessionMessages(text, this.lastText, this.sessionMessages);
+		const count = messages.length;
+		const plan = chatReadPlan(reads, this.terminal, count);
+		const markerChanged = plan.unreadFrom !== this.unreadFrom || this.unreadFor !== file;
+		if (!force && unchanged && !markerChanged) return;
+		if (plan.unreadFrom !== null) {
+			if (this.unreadFor !== file || this.unreadFrom !== plan.unreadFrom) this.pendingUnreadScroll = true;
+			this.unreadFrom = plan.unreadFrom;
+		} else {
+			this.unreadFrom = null;
+		}
+		this.unreadFor = file;
+		if (plan.changed) await this.persistReadState(plan.reads, raw);
+		// Apply before recording lastText: a failed apply is retried on the next tick.
+		this.applySession(text, messages);
+		this.lastText = text;
+		this.sessionMessages = messages;
+		this.updateBoss();
+		cx.notify();
 	}
 
-	persistReadState(reads, expected, cx) {
+	async persistReadState(reads, expected) {
 		const key = String(this.terminal ?? "").trim();
-		cx.spawn(async () => {
-			const written = await writeTextFile(READ_FILE, JSON.stringify(reads, null, 2), expected)
-				.then(() => true)
-				.catch(() => false);
-			if (written) return;
-			const current = await readTextFile(READ_FILE).catch(() => null);
-			const merged = parseChatRead(current);
-			if (key && reads[key]) merged[key] = reads[key];
-			await writeTextFile(READ_FILE, JSON.stringify(merged, null, 2), current).catch(() => null);
-		});
+		const written = await writeTextFile(READ_FILE, JSON.stringify(reads, null, 2), expected)
+			.then(() => true)
+			.catch(() => false);
+		if (written) return;
+		const current = await readTextFile(READ_FILE).catch(() => null);
+		const merged = parseChatRead(current);
+		if (key && reads[key]) merged[key] = reads[key];
+		await writeTextFile(READ_FILE, JSON.stringify(merged, null, 2), current).catch(() => null);
 	}
 
 	scrollAtBottom() {
@@ -483,32 +500,53 @@ export default class Chat extends View {
 		this._later = setTimeout(() => {
 			this._later = null;
 			const cx = this._cx;
-			if (cx) this.loadSession(cx);
+			if (cx) this.refresh(cx);
 		}, 150);
 	}
 
-	refresh(cx) {
+	/** Ask the single poll loop for a pass; this never spawns a task. */
+	refresh(cx, force = false) {
 		if (!this.session) {
 			// The empty state may gain a terminal while it is open.
 			return;
 		}
-		if (this.refreshing) return;
 		this._cx = cx;
-		this.refreshing = true;
-		cx.spawn(async (cx) => {
-			try {
-				this._cx = cx;
-				this.ctx.agents = await callList(agents);
-				this.ctx.terminals = await callList(terminals);
-				this.loadSession(cx);
-				cx.notify();
-			} catch (e) {
-				this.error = `status: ${e?.message ?? e}`;
-				cx.notify();
-			} finally {
-				this.refreshing = false;
-			}
+		if (force) this.wantedForce = true;
+		this.wanted = true;
+		const wake = this.wake;
+		this.wake = null;
+		if (wake) wake();
+	}
+
+	waitTick() {
+		if (this.wanted) {
+			this.wanted = false;
+			return Promise.resolve();
+		}
+		return new Promise((resolve) => {
+			let timer;
+			const wake = () => {
+				clearTimeout(timer);
+				if (this.wake === wake) this.wake = null;
+				resolve();
+			};
+			timer = setTimeout(wake, REFRESH_MS);
+			this.wake = wake;
 		});
+	}
+
+	async poll(cx) {
+		this._cx = cx;
+		this.ctx.agents = await callList(agents);
+		this.ctx.terminals = await callList(terminals);
+		const force = this.wantedForce;
+		this.wantedForce = false;
+		if (this.session) await this.loadSession(cx, force);
+		try {
+			cx.notify();
+		} catch {
+			// A torn-down view never breaks the loop.
+		}
 	}
 
 	openCandidate(row, cx) {
@@ -534,7 +572,7 @@ export default class Chat extends View {
 				cx.notify();
 				return;
 			}
-			await this.loadSession(cx, true);
+			this.refresh(cx, true);
 			cx.notify();
 		});
 	}
@@ -595,7 +633,7 @@ export default class Chat extends View {
 			this.error = `verzenden mislukt: ${e?.message ?? e}`;
 		}
 		cx.notify();
-		cx.timer.after(250, (cx) => this.loadSession(cx, true));
+		cx.timer.after(250, (cx) => this.refresh(cx, true));
 	}
 
 	terminalForSession() {

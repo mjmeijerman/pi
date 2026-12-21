@@ -300,7 +300,7 @@ test("typing indicator shows while a sent message awaits a reply and clears on t
 	assert.match(MAIN, /aan het typen…/);
 	assert.match(MAIN, /chat-typing/);
 	// The working status is re-read every tick, not only once at boot.
-	assert.match(MAIN, /refresh\(cx\)[\s\S]{0,500}this\.ctx\.agents = await callList\(agents\)/);
+	assert.match(MAIN, /async poll\(cx\)[\s\S]{0,500}this\.ctx\.agents = await callList\(agents\)/);
 	assert.match(MAIN, /this\.ctx\.terminals = await callList\(terminals\)/);
 	// An answer also clears the pending send timestamp so a stale sentAt cannot keep it on.
 	assert.match(MAIN, /lastMessage\?\.role === "assistant"[\s\S]{0,220}this\.sentAt = 0/);
