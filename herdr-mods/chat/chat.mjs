@@ -92,6 +92,25 @@ export function extractSessionMessages(jsonl) {
 	return out;
 }
 
+/** Run one poll step, catching a failure so the next tick still runs. */
+export async function pollSafely(step, onError) {
+	try {
+		return await step();
+	} catch (e) {
+		if (typeof onError === "function") onError(e);
+		return undefined;
+	}
+}
+
+/**
+ * The messages to render for `text`: reuse the cached parse when the session text is
+ * unchanged, so the 1.5s poll does not reparse a multi-megabyte JSONL every tick.
+ */
+export function sessionMessages(text, lastText, cachedMessages, parse = extractSessionMessages) {
+	if (text === lastText && Array.isArray(cachedMessages)) return cachedMessages;
+	return parse(text);
+}
+
 /** Session-level facts the footer needs, read from the JSONL's own change entries. */
 export function parseSessionMeta(jsonl) {
 	const meta = { cwd: "", model: "", thinking: "" };
@@ -502,7 +521,7 @@ export const UNREAD_LABEL = "── ongelezen ──";
 
 /** What Enter does in the composer: Alt+Enter inserts a newline, plain Enter sends. */
 export function composerKeyAction(event) {
-	if (!event || event.key !== "enter") return "ignore";
+	if (!event || (event.key !== "enter" && event.key !== "return")) return "ignore";
 	if (event.modifiers?.alt) return "newline";
 	if (event.modifiers?.shift || event.modifiers?.control || event.modifiers?.platform) return "ignore";
 	return "send";
@@ -610,15 +629,13 @@ export function withUnreadMarker(items, unreadFrom, totalMessages) {
 export function typingIndicator(messages, { sentAt = 0, now = Date.now(), working = false, timeoutMs = 120000 } = {}) {
 	const list = Array.isArray(messages) ? messages : [];
 	const last = list[list.length - 1];
-	if (working) return true;
 	const fresh = Number.isFinite(sentAt) && sentAt > 0 && now - sentAt >= 0 && now - sentAt < timeoutMs;
-	if (last?.role === "user") return true;
 	if (last?.role === "assistant") {
 		if (!fresh) return false;
 		const lastAt = Date.parse(last.timestamp ?? "");
 		return !(Number.isFinite(lastAt) && lastAt >= sentAt);
 	}
-	return fresh;
+	return working || fresh;
 }
 
 /** Groups with a date divider before each day the conversation enters. */

@@ -30,8 +30,10 @@ import {
 	dirname,
 	extractSessionMessages,
 	footerLine,
+	pollSafely,
 	matchSessionFile,
 	newestSessionName,
+	sessionMessages,
 	parseChatRead,
 	SELECTION_COLOR,
 	parseProps,
@@ -145,6 +147,7 @@ export default class Chat extends View {
 		this.unreadFrom = null;
 		this.unreadFor = "";
 		this.pendingUnreadScroll = false;
+		this.forceBottom = true;
 		this.sentAt = 0;
 		this.candidates = [];
 		this.meta = { cwd: "", model: "", thinking: "" };
@@ -153,8 +156,11 @@ export default class Chat extends View {
 		this.error = "";
 		this.notice = "";
 		this.loading = false;
-		this.loadingSession = false;
 		this.lastText = null;
+		this.sessionMessages = null;
+		this.wanted = false;
+		this.wantedForce = false;
+		this.wake = null;
 		this.watched = "";
 		this.unwatch = null;
 		this.scroll = ScrollHandle.new();
@@ -167,6 +173,7 @@ export default class Chat extends View {
 				const command = await nextCommand();
 				if (command === "focus") {
 					this.handle.focus();
+					if (this.session && this.unreadFrom === null) this.scrollToBottom();
 					cx.notify();
 				}
 			}
@@ -179,7 +186,36 @@ export default class Chat extends View {
 			return;
 		}
 
-		this.boot(cx);
+		// One poll loop for the life of the view: ticks never overlap and never pile up
+		// host tasks; a failed tick is caught and the next one still runs.
+		cx.spawn(async (cx) => {
+			this._cx = cx;
+			try {
+				await this.boot(cx);
+			} catch (e) {
+				this.error = `context: ${e?.message ?? e}`;
+				try {
+					cx.notify();
+				} catch {
+					// A torn-down view does not stop the poll loop.
+				}
+			}
+			for (;;) {
+				await this.waitTick();
+				this.wanted = false;
+				await pollSafely(
+					() => this.poll(cx),
+					(e) => {
+						this.error = `poll: ${e?.message ?? e}`;
+						try {
+							cx.notify();
+						} catch {
+							// The next tick still runs.
+						}
+					},
+				);
+			}
+		});
 		cx.timer.every(REFRESH_MS, (cx) => this.refresh(cx));
 	}
 
@@ -224,39 +260,37 @@ export default class Chat extends View {
 		this.ctx.terminals = await callList(terminals);
 	}
 
-	boot(cx) {
-		cx.spawn(async (cx) => {
-			try {
-				await this.loadContext();
-			} catch (e) {
-				this.error = `context: ${e?.message ?? e}`;
-			}
-			this.candidates = collectCandidates({
-				resumes: this.ctx.resumes,
-				agents: this.ctx.agents,
-				terminals: this.ctx.terminals,
-				spaces: this.ctx.spaces,
-				records: this.ctx.records,
-			});
-			if (!this.session && this.terminal) {
-				const found = this.candidates.find((row) => row.terminal === this.terminal);
-				if (found) this.session = found.session || (await this.newestSession(found.cwd));
-			}
-			if (!this.terminal && this.session) {
-				const hit = Object.entries(this.ctx.resumes).find(([, entry]) => entry?.session_path === this.session);
-				if (hit) this.terminal = hit[0];
-			}
-			if (this.session) this.session = await this.resolveSession(this.session);
-			if (this.session) await this.loadSession(cx, true);
-			else if (!this.session && this.terminal) {
-				const resume = this.ctx.resumes[this.terminal];
-				const cwd = resume?.cwd;
-				if (cwd) this.session = await this.newestSession(cwd);
-				if (this.session) await this.loadSession(cx, true);
-			}
-			this.updateBoss();
-			cx.notify();
+	async boot(cx) {
+		try {
+			await this.loadContext();
+		} catch (e) {
+			this.error = `context: ${e?.message ?? e}`;
+		}
+		this.candidates = collectCandidates({
+			resumes: this.ctx.resumes,
+			agents: this.ctx.agents,
+			terminals: this.ctx.terminals,
+			spaces: this.ctx.spaces,
+			records: this.ctx.records,
 		});
+		if (!this.session && this.terminal) {
+			const found = this.candidates.find((row) => row.terminal === this.terminal);
+			if (found) this.session = found.session || (await this.newestSession(found.cwd));
+		}
+		if (!this.terminal && this.session) {
+			const hit = Object.entries(this.ctx.resumes).find(([, entry]) => entry?.session_path === this.session);
+			if (hit) this.terminal = hit[0];
+		}
+		if (this.session) this.session = await this.resolveSession(this.session);
+		if (this.session) await this.loadSession(cx, true);
+		else if (!this.session && this.terminal) {
+			const resume = this.ctx.resumes[this.terminal];
+			const cwd = resume?.cwd;
+			if (cwd) this.session = await this.newestSession(cwd);
+			if (this.session) await this.loadSession(cx, true);
+		}
+		this.updateBoss();
+		cx.notify();
 	}
 
 	updateBoss() {
@@ -296,53 +330,50 @@ export default class Chat extends View {
 	}
 
 	async loadSession(cx, force = false) {
-		if (!this.session || this.loadingSession) return;
+		if (!this.session) return;
 		this._cx = cx;
-		this.loadingSession = true;
 		const file = this.session;
-		cx.spawn(async (cx) => {
-			this._cx = cx;
-			const text = await this.readSession(file);
-			this.loadingSession = false;
-			if (file !== this.session) return;
-			if (text === undefined) {
-				this.error = `kan sessie niet lezen: ${file}`;
-				cx.notify();
-				return;
-			}
-			const raw = await readTextFile(READ_FILE).catch(() => null);
-			const reads = parseChatRead(raw);
-			const count = extractSessionMessages(text).length;
-			const plan = chatReadPlan(reads, this.terminal, count);
-			const markerChanged = plan.unreadFrom !== this.unreadFrom || this.unreadFor !== file;
-			if (!force && text === this.lastText && !markerChanged) return;
-			this.lastText = text;
-			if (plan.unreadFrom !== null) {
-				if (this.unreadFor !== file || this.unreadFrom !== plan.unreadFrom) this.pendingUnreadScroll = true;
-				this.unreadFrom = plan.unreadFrom;
-			} else {
-				this.unreadFrom = null;
-			}
-			this.unreadFor = file;
-			if (plan.changed) this.persistReadState(plan.reads, raw, cx);
-			this.applySession(text);
-			this.updateBoss();
+		const text = await this.readSession(file);
+		if (file !== this.session) return;
+		if (text === undefined) {
+			this.error = `kan sessie niet lezen: ${file}`;
 			cx.notify();
-		});
+			return;
+		}
+		const raw = await readTextFile(READ_FILE).catch(() => null);
+		const reads = parseChatRead(raw);
+		const unchanged = text === this.lastText;
+		const messages = sessionMessages(text, this.lastText, this.sessionMessages);
+		const count = messages.length;
+		const plan = chatReadPlan(reads, this.terminal, count);
+		const markerChanged = plan.unreadFrom !== this.unreadFrom || this.unreadFor !== file;
+		if (!force && unchanged && !markerChanged) return;
+		if (plan.unreadFrom !== null) {
+			if (this.unreadFor !== file || this.unreadFrom !== plan.unreadFrom) this.pendingUnreadScroll = true;
+			this.unreadFrom = plan.unreadFrom;
+		} else {
+			this.unreadFrom = null;
+		}
+		this.unreadFor = file;
+		if (plan.changed) await this.persistReadState(plan.reads, raw);
+		// Apply before recording lastText: a failed apply is retried on the next tick.
+		this.applySession(text, messages);
+		this.lastText = text;
+		this.sessionMessages = messages;
+		this.updateBoss();
+		cx.notify();
 	}
 
-	persistReadState(reads, expected, cx) {
+	async persistReadState(reads, expected) {
 		const key = String(this.terminal ?? "").trim();
-		cx.spawn(async () => {
-			const written = await writeTextFile(READ_FILE, JSON.stringify(reads, null, 2), expected)
-				.then(() => true)
-				.catch(() => false);
-			if (written) return;
-			const current = await readTextFile(READ_FILE).catch(() => null);
-			const merged = parseChatRead(current);
-			if (key && reads[key]) merged[key] = reads[key];
-			await writeTextFile(READ_FILE, JSON.stringify(merged, null, 2), current).catch(() => null);
-		});
+		const written = await writeTextFile(READ_FILE, JSON.stringify(reads, null, 2), expected)
+			.then(() => true)
+			.catch(() => false);
+		if (written) return;
+		const current = await readTextFile(READ_FILE).catch(() => null);
+		const merged = parseChatRead(current);
+		if (key && reads[key]) merged[key] = reads[key];
+		await writeTextFile(READ_FILE, JSON.stringify(merged, null, 2), current).catch(() => null);
 	}
 
 	scrollAtBottom() {
@@ -374,11 +405,15 @@ export default class Chat extends View {
 		return this.followTail !== false;
 	}
 
-	applySession(text) {
+	applySession(text, messages = sessionMessages(text, null, null)) {
 		this.error = "";
 		this.meta = parseSessionMeta(text);
-		const messages = extractSessionMessages(text);
 		this.messages = messages;
+		const lastMessage = messages[messages.length - 1];
+		if (this.sentAt && lastMessage?.role === "assistant") {
+			const answeredAt = Date.parse(lastMessage.timestamp ?? "");
+			if (!Number.isFinite(answeredAt) || answeredAt >= this.sentAt) this.sentAt = 0;
+		}
 		this.typing = typingIndicator(messages, { sentAt: this.sentAt, working: this.agentWorking() });
 		const previous = this.items.length;
 		const wasAtBottom = this.scrollAtBottom();
@@ -389,24 +424,45 @@ export default class Chat extends View {
 		const next = this.items.length;
 		if (marked.index >= 0 && this.pendingUnreadScroll) {
 			this.pendingUnreadScroll = false;
+			this.forceBottom = false;
 			this.followTail = false;
 			this.scroll?.scroll_to_item(marked.index);
 			this.startWatch();
 			return;
 		}
+		const noUnread = marked.index < 0;
+		const forceBottom = Boolean(this.sentAt) && this.typing;
+		const bottom = (this.forceBottom && noUnread) || forceBottom;
 		const follow = scrollPlan({
 			previous,
 			next,
 			atBottom: wasAtBottom,
-			first: previous === 0,
-			force: Boolean(this.sentAt) && this.typing,
+			first: previous === 0 || bottom,
+			force: bottom,
 		});
 		if (follow) {
-			const last = Math.max(0, this.typing ? next : next - 1);
-			this.scroll?.scroll_to_item(last);
+			this.scrollToBottom();
+			this.forceBottom = false;
 		}
-		this.followTail = wasAtBottom;
+		this.followTail = follow ? true : wasAtBottom;
 		this.startWatch();
+	}
+
+	/** Scroll to the newest item (or the typing bubble), using the handle's bottom method when present. */
+	scrollToBottom() {
+		const handle = this.scroll;
+		if (!handle) return;
+		for (const name of ["scroll_to_bottom", "scroll_to_end"]) {
+			if (typeof handle[name] !== "function") continue;
+			try {
+				handle[name]();
+				return;
+			} catch {
+				// Fall through to the item scroll.
+			}
+		}
+		const last = Math.max(0, this.typingVisible() ? this.items.length : this.items.length - 1);
+		if (typeof handle.scroll_to_item === "function") handle.scroll_to_item(last);
 	}
 
 	startWatch() {
@@ -444,17 +500,53 @@ export default class Chat extends View {
 		this._later = setTimeout(() => {
 			this._later = null;
 			const cx = this._cx;
-			if (cx) this.loadSession(cx);
+			if (cx) this.refresh(cx);
 		}, 150);
 	}
 
-	refresh(cx) {
+	/** Ask the single poll loop for a pass; this never spawns a task. */
+	refresh(cx, force = false) {
 		if (!this.session) {
 			// The empty state may gain a terminal while it is open.
 			return;
 		}
 		this._cx = cx;
-		this.loadSession(cx);
+		if (force) this.wantedForce = true;
+		this.wanted = true;
+		const wake = this.wake;
+		this.wake = null;
+		if (wake) wake();
+	}
+
+	waitTick() {
+		if (this.wanted) {
+			this.wanted = false;
+			return Promise.resolve();
+		}
+		return new Promise((resolve) => {
+			let timer;
+			const wake = () => {
+				clearTimeout(timer);
+				if (this.wake === wake) this.wake = null;
+				resolve();
+			};
+			timer = setTimeout(wake, REFRESH_MS);
+			this.wake = wake;
+		});
+	}
+
+	async poll(cx) {
+		this._cx = cx;
+		this.ctx.agents = await callList(agents);
+		this.ctx.terminals = await callList(terminals);
+		const force = this.wantedForce;
+		this.wantedForce = false;
+		if (this.session) await this.loadSession(cx, force);
+		try {
+			cx.notify();
+		} catch {
+			// A torn-down view never breaks the loop.
+		}
 	}
 
 	openCandidate(row, cx) {
@@ -463,6 +555,7 @@ export default class Chat extends View {
 			this.session = await this.resolveSession(row.session || (await this.newestSession(row.cwd)));
 			this.watched = "";
 			this.lastText = null;
+			this.sessionMessages = null;
 			this.items = [];
 			this.messages = [];
 			this.outbox = [];
@@ -470,6 +563,7 @@ export default class Chat extends View {
 			this.unreadFrom = null;
 			this.unreadFor = "";
 			this.pendingUnreadScroll = false;
+			this.forceBottom = true;
 			this.sentAt = 0;
 			this.typing = false;
 			this.followTail = true;
@@ -478,7 +572,7 @@ export default class Chat extends View {
 				cx.notify();
 				return;
 			}
-			await this.loadSession(cx, true);
+			this.refresh(cx, true);
 			cx.notify();
 		});
 	}
@@ -534,10 +628,12 @@ export default class Chat extends View {
 			this.terminal = terminal;
 		} catch (e) {
 			this.outbox = this.outbox.filter((item) => item.id !== id);
+			this.sentAt = 0;
+			this.typing = false;
 			this.error = `verzenden mislukt: ${e?.message ?? e}`;
 		}
 		cx.notify();
-		cx.timer.after(250, (cx) => this.loadSession(cx, true));
+		cx.timer.after(250, (cx) => this.refresh(cx, true));
 	}
 
 	terminalForSession() {
@@ -892,7 +988,8 @@ export default class Chat extends View {
 									.px(12)
 									.py(8)
 									.text_size(12.5)
-									.text_color(t.foreground),
+									.text_color(t.foreground)
+									.on_key_down((e, cx) => this.key(e, cx)),
 							),
 					)
 					.child(div().text_size(10.5).text_color(t.dim).child(this.footer())),
