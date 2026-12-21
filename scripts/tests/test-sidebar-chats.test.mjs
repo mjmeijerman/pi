@@ -37,6 +37,7 @@ import {
 	boundedChunk,
 	chatRows,
 	chatTabId,
+	chatViewed,
 	clickPlan,
 	dropStaleReads,
 	isErrored,
@@ -857,7 +858,7 @@ test("functional: new message in another space raises the badge and the top Nieu
 	assert.deepEqual(readJson(READ_PATH)["t-b"], { lastReadCount: 2, unreadFrom: null });
 });
 
-test("functional: lastReadCount is not rewritten while a chat is not opened, and an active space does not swallow new messages", async () => {
+test("functional: lastReadCount is not rewritten while a chat is not opened, and an active space reads new messages at once", async () => {
 	const { sessionA, sessionB } = twoSpaceEnv();
 	const cx = makeContext();
 	const view = makeView(cx);
@@ -893,17 +894,20 @@ test("functional: lastReadCount is not rewritten while a chat is not opened, and
 	view.refresh(cx);
 	await cx.settle();
 
-	assert.equal(view.unreadFor(rowOf(view, "sp-a")), 1, "the new message in the active space still shows as unread");
-	assert.deepEqual(readJson(READ_PATH)["t-a"], { lastReadCount: 2, unreadFrom: null }, "lastReadCount did not jump to the new count");
+	assert.equal(view.unreadFor(rowOf(view, "sp-a")), 0, "a new message in the active space is read at once, no badge");
+	assert.ok(!treeIds(view.render(cx)).includes("chats-new-section"), "the active space never enters the Nieuw section while viewed");
+	assert.equal(readJson(SEEN_PATH)["t-a"], 3, "the seen count advances to the total while the chat is active");
+	assert.deepEqual(readJson(READ_PATH)["t-a"], { lastReadCount: 3, unreadFrom: 2 }, "only the genuinely new message is marked unread-from");
 
-	// Switching away and back marks it read then, with the marker at the old count.
+	// Switching away and back keeps it read with no new badge or rewrite of the marker.
 	stub.spaces = stub.spaces.map((space) => ({ ...space, active: space.id === "sp-b" }));
 	view.refresh(cx);
 	await cx.settle();
 	stub.spaces = stub.spaces.map((space) => ({ ...space, active: space.id === "sp-a" }));
 	view.refresh(cx);
 	await cx.settle();
-	assert.deepEqual(readJson(READ_PATH)["t-a"], { lastReadCount: 3, unreadFrom: 2 }, "becoming active marks only the genuinely new message");
+	assert.equal(view.unreadFor(rowOf(view, "sp-a")), 0);
+	assert.deepEqual(readJson(READ_PATH)["t-a"], { lastReadCount: 3, unreadFrom: 2 });
 
 	// After an explicit open set unreadFrom, the next poll with the space active keeps it.
 	appendFileSync(sessionB, `${msg("user", "vraag")}\n`);
@@ -1119,4 +1123,110 @@ test("workers: the sidebar shows how many workers are busy in a space, wrapped i
 	const one = treeTexts(byId(oneTree, "chats-activity-0")).join("");
 	assert.ok(one.includes("1"), "a single busy worker renders its count");
 	assert.ok(one.includes(spinnerFrame(3)) && one.includes(spinnerFrame(4)), "the frame follows the spin tick");
+});
+
+test("the Chats root stays transparent so the layout gradient runs through the sidebar", async () => {
+	const { sessionB } = twoSpaceEnv();
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+	appendFileSync(sessionB, `${msg("assistant", "nieuw bericht")}\n`);
+	view.refresh(cx);
+	await cx.settle();
+
+	const tree = view.render(cx);
+	const root = byId(tree, "chats-root");
+	assert.ok(root, "the Chats root renders");
+	assert.equal(root.props.bg, undefined, "the root paints no own background over the layout gradient");
+	assert.equal(root.props.text_color, "foreground", "text contrast stays readable against the gradient");
+	for (const id of ["chats-new-section", "chats-list"]) {
+		const section = byId(tree, id);
+		assert.ok(section, `${id} renders`);
+		assert.equal(section.props.bg, undefined, `${id} does not cover the gradient with its own background`);
+	}
+	// Source pin: the root builder in render() never sets a bg, and no source line re-adds one.
+	assert.doesNotMatch(MAIN, /\.id\("chats-root"\)[\s\S]{0,300}?\.bg\(/, "render() sets no bg on #chats-root");
+});
+
+test("functional: a visible chat tab reads messages while its space is not active, and every new message stays badge-less", async () => {
+	const { sessionA, sessionB } = twoSpaceEnv();
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+
+	// jury (sp-b) is not the active space, but its chat tab is the visible tab in the layout.
+	stub.spaces = stub.spaces.map((space) =>
+		space.id === "sp-b"
+			? { ...space, active: false, tabs: [{ id: "tb-b", name: "Boss", active: true }] }
+			: { ...space, active: true, tabs: [{ id: "tb-a", name: "Boss" }] },
+	);
+	stub.panes = [
+		{ pane: "pa", terminal: "t-a", tab: "tb-a" },
+		{ pane: "pb", terminal: "t-b", tab: "tb-b" },
+		{ pane: "pc", terminal: null, mod: "chat", tab: "tb-b", props: { terminal: "t-b" } },
+	];
+	view.refresh(cx);
+	await cx.settle();
+
+	appendFileSync(sessionB, `${msg("assistant", "gelezen in zichtbaar tabblad")}\n`);
+	view.refresh(cx);
+	await cx.settle();
+	assert.equal(view.unreadFor(rowOf(view, "sp-b")), 0, "the visible chat tab stays read while new messages arrive");
+	assert.ok(!treeIds(view.render(cx)).includes("chats-new-section"), "the visible chat never appears in Nieuw");
+	assert.equal(readJson(SEEN_PATH)["t-b"], 2, "seen follows the total for the visible chat");
+	assert.equal(chatViewed(stub.spaces[1], stub.panes), true, "the helper recognizes a visible chat pane");
+	assert.equal(chatViewed({ ...stub.spaces[1], tabs: [{ id: "tb-b", name: "Boss", active: false }] }, stub.panes), false, "a hidden chat tab is not viewed");
+	assert.equal(chatViewed({ ...stub.spaces[1], active: true, tabs: [] }, []), true, "the active space counts as viewed");
+
+	// An inactive space with no visible chat tab still raises its badge on a new message.
+	appendFileSync(sessionA, `${msg("assistant", "ongelezen")}\n`);
+	stub.spaces = stub.spaces.map((space) => ({ ...space, active: false, tabs: (space.tabs || []).map((tab) => ({ ...tab, active: false })) }));
+	view.refresh(cx);
+	await cx.settle();
+	assert.equal(view.unreadFor(rowOf(view, "sp-a")), 1, "an unseen space still gets a badge");
+});
+
+test("functional: one tick scans at most four spaces with a bounded byte budget and keeps prior counts", async () => {
+	resetEnv();
+	const N = 6;
+	for (let i = 0; i < N; i++) {
+		const id = `sp-${i}`;
+		const file = `${STATE_DIR}/session-${i}.jsonl`;
+		// Each session is 200 KiB: bigger than one 64 KiB chunk, small enough to finish a space.
+		const line = `${msg("user", "x".repeat(180))}\n`;
+		writeFileSync(file, line.repeat(Math.ceil((200 * 1024) / line.length)));
+		mkdirSync(`${SPACES_PATH}/s${i}`, { recursive: true });
+		writeFileSync(
+			`${SPACES_PATH}/s${i}/space.json`,
+			JSON.stringify({ id, name: `s${i}`, boss: "Boss", uberboss_tab: `tb-${i}`, terminals: [`t-${i}`], boss_argv: ["pi", "--session", file] }),
+		);
+	}
+	stub.spaces = Array.from({ length: N }, (_, i) => ({
+		id: `sp-${i}`,
+		name: `s${i}`,
+		active: false,
+		tabs: [{ id: `tb-${i}`, name: "Boss" }],
+	}));
+	stub.panes = Array.from({ length: N }, (_, i) => ({ pane: `p${i}`, terminal: `t-${i}`, tab: `tb-${i}` }));
+
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+
+	const wcCalls = () => stub.execCalls.filter((call) => call.command === "wc").length;
+	assert.ok(wcCalls() >= 1 && wcCalls() <= 4, "at most four spaces are probed with host tasks per tick");
+	assert.ok(stub.bytesRead <= 256 * 1024, "one tick reads at most the 256 KiB budget");
+	assert.ok(Object.keys(view.counts).length > 0, "the scanned spaces have counts");
+	const first = view.counts;
+	const wcFirst = wcCalls();
+	view.refresh(cx);
+	await cx.settle();
+	assert.ok(wcCalls() > wcFirst && wcCalls() - wcFirst <= 4, "the next tick probes further spaces, still at most four");
+	assert.ok(
+		Object.entries(first).every(([id, count]) => view.counts[id] === count),
+		"a count from the previous tick is never dropped while its space waits its turn",
+	);
 });
