@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { SELECTION_COLOR, UNREAD_LABEL, bottomScrollIndex, chatReadPlan, composerKeyAction, composerSubmitAction, composerSubmitPlan, copyMessageText, isCopyChord, parseChatRead, pollSafely, scrollPlan, sessionMessages, withUnreadMarker } from "../../herdr-mods/chat/chat.mjs";
+import { SELECTION_COLOR, UNREAD_LABEL, bottomScrollIndex, buildChatItems, chatMarkdown, chatReadPlan, composerKeyAction, composerSubmitAction, composerSubmitPlan, composerText, copyMessageText, isCopyChord, outgoingText, parseChatRead, pollSafely, quoteReply, reconcileOutbox, scrollPlan, sessionMessages, withOutbox, withUnreadMarker, markOutboxSent } from "../../herdr-mods/chat/chat.mjs";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const MAIN = readFileSync(`${HERE}../../herdr-mods/chat/main.js`, "utf8");
@@ -136,7 +136,7 @@ test("composer submit: Enter sends, secondary/shift Enter keeps a newline, and t
 
 	// Run the real registered handler method from main.js against a fake composer.
 	const method = extractMethod(MAIN, "composerSubmit(event, cx) {");
-	const handlerFor = new Function("composerSubmitPlan", `return ({ ${method} }).composerSubmit;`)(composerSubmitPlan);
+	const handlerFor = new Function("composerSubmitPlan", "composerText", `return ({ ${method} }).composerSubmit;`)(composerSubmitPlan, composerText);
 	const fake = (initial) => {
 		const state = { value: initial, replaced: [], set: [], sent: 0, notified: 0 };
 		const chat = {
@@ -203,7 +203,7 @@ test("Ctrl+C and Cmd+C are the selection-copy chords, other keys are not", () =>
 
 test("message bubbles render markdown with the real selectable TextView, no fake builder names", () => {
 	assert.match(MAIN, /import \{[^}]*\bTextView\b[^}]*\} from "gpui-base"/);
-	assert.match(MAIN, /let textView = TextView\.markdown\(`chat-text-\$\{at\}-\$\{i\}`, String\(message\.text \?\? ""\)\)/);
+	assert.match(MAIN, /let textView = TextView\.markdown\(`chat-text-\$\{at\}-\$\{i\}`, chatMarkdown\(message\.text\)\)/);
 	assert.doesNotMatch(MAIN, /TextView\.html/);
 	assert.doesNotMatch(MAIN, /messageHtml/);
 	assert.match(MAIN, /\.selectable\(true\)/);
@@ -356,7 +356,7 @@ test("an unchanged session file is not reparsed on every poll", () => {
 	assert.doesNotMatch(refresh, /cx\.spawn/);
 	assert.doesNotMatch(load, /cx\.spawn/);
 	assert.match(refresh, /this\.scheduleTick\(cx\);/);
-	assert.match(MAIN, /cx\.timer\.every\(REFRESH_MS, \(cx\) => \{[\s\S]{0,160}if \(this\.polling\) \{[\s\S]{0,80}this\.pendingTick = true;/);
+	assert.match(MAIN, /cx\.timer\.every\(REFRESH_MS, \(cx\) => \{[\s\S]{0,220}if \(this\.polling\) return;/);
 	const bootStart = MAIN.indexOf("await this.boot(cx);");
 	const bootEnd = MAIN.indexOf("cx.timer.every(REFRESH_MS", bootStart);
 	const boot = MAIN.slice(bootStart, bootEnd);
@@ -446,4 +446,211 @@ test("a failed poll is caught and the next tick still loads new text", async () 
 	await tickFor.call(failing, { timer: { after() {} }, notify() {} });
 	assert.equal(failing.error, "poll: interrupted");
 	assert.equal(failing.polling, false);
+});
+
+
+test("the composer is read as full text with newlines, and outgoing text keeps them", async () => {
+	assert.equal(composerText({ value: () => "regel een\nregel twee" }), "regel een\nregel twee");
+	// A state exposing only the tokenized content snapshot still yields its full text.
+	assert.equal(composerText({ value: () => undefined, content: () => ({ text: "a\nb" }) }), "a\nb");
+	assert.equal(composerText({ value: () => undefined, content: () => ["a", "\n", "b"] }), "a\nb");
+	assert.equal(composerText({ content: () => ({ keys: ["a", "\n", "b"] }) }), "a\nb");
+	assert.equal(composerText(null), "");
+	assert.equal(composerText({}), "");
+
+	assert.equal(outgoingText("regel een\nregel twee"), "regel een\nregel twee");
+	assert.equal(outgoingText("regel een\r\nregel twee"), "regel een\nregel twee");
+	assert.equal(outgoingText("regel een\rregel twee"), "regel een\nregel twee");
+	assert.equal(outgoingText("regel een\nregel twee\n"), "regel een\nregel twee");
+	assert.equal(outgoingText("a\nb\n\n"), "a\nb\n");
+
+	// The real send method hands the full multi-line text to hc send and keeps it in the outbox.
+	const method = extractMethod(MAIN, "async send(cx) {");
+	const sent = [];
+	const sendFor = new Function(
+		"hc",
+		"composerText",
+		"outgoingText",
+		"quoteReply",
+		"withOutbox",
+		"markOutboxSent",
+		`return ({ ${method} }).send;`,
+	)(
+		async (args) => {
+			sent.push(args);
+			return { ok: true };
+		},
+		composerText,
+		outgoingText,
+		quoteReply,
+		withOutbox,
+		markOutboxSent,
+	);
+	const state = { value: "regel een\nregel twee", set: [] };
+	const chat = {
+		terminal: "t1",
+		ctx: { resumes: {}, delegations: {} },
+		composer: {
+			value: () => state.value,
+			set_value: (next) => {
+				state.set.push(next);
+				state.value = next;
+			},
+		},
+		outbox: [],
+		items: [],
+		reply: null,
+		error: "",
+		notice: "",
+		sentAt: 0,
+		typing: false,
+		notify() {},
+		terminalForSession: () => "",
+	};
+	const timers = [];
+	const cx = { notify() {}, timer: { after: (ms, fn) => timers.push({ ms, fn }) } };
+	await sendFor.call(chat, cx);
+	assert.deepEqual(sent, [["send", "t1", "regel een\nregel twee"]]);
+	assert.equal(chat.outbox.length, 1);
+	assert.equal(chat.outbox[0].text, "regel een\nregel twee");
+	assert.equal(chat.outbox[0].status, "queued");
+	assert.deepEqual(state.set, [""]);
+	// A trailing newline is not pasted into the terminal before hc presses Enter.
+	state.value = "een\ntwee\n";
+	const sent2 = [];
+	const send2 = new Function("hc", "composerText", "outgoingText", "quoteReply", "withOutbox", "markOutboxSent", `return ({ ${method} }).send;`)(
+		async (args) => {
+			sent2.push(args);
+			return { ok: true };
+		},
+		composerText,
+		outgoingText,
+		quoteReply,
+		withOutbox,
+		markOutboxSent,
+	);
+	chat.composer.value = () => state.value;
+	await send2.call(chat, { notify() {}, timer: { after() {} } });
+	assert.deepEqual(sent2, [["send", "t1", "een\ntwee"]]);
+
+	assert.match(MAIN, /composerText\(this\.composer\)/);
+	assert.match(MAIN, /outgoingText\(quoteReply\(reply, text\)\)/);
+	assert.match(MAIN, /hc\(\["send", terminal, text\]\)/);
+});
+
+test("chat bubbles show every newline as a visible line break, not a markdown softbreak", () => {
+	assert.equal(chatMarkdown("regel een\nregel twee"), "regel een  \nregel twee");
+	assert.equal(chatMarkdown("a\r\nb"), "a  \nb");
+	assert.equal(chatMarkdown("a\n\nb"), "a\n\nb");
+	assert.equal(chatMarkdown("klaar"), "klaar");
+	// Fenced code blocks already preserve their line breaks: no extra trailing spaces inside
+	// or around them (a fence is a block boundary of its own).
+	assert.equal(chatMarkdown("voor\n```\nx = 1\ny = 2\n```\nna"), "voor\n```\nx = 1\ny = 2\n```\nna");
+	// A single newline inside code stays exactly one newline.
+	assert.equal(chatMarkdown("```\na\nb\n```"), "```\na\nb\n```");
+	// Copying the message still yields the original text, newlines and all.
+	assert.equal(copyMessageText({ text: "regel een\nregel twee" }), "regel een\nregel twee");
+	assert.equal(quoteReply({ label: "Boss", text: "vraag" }, "een\ntwee"), "> Boss: vraag\n\neen\ntwee");
+	assert.match(MAIN, /chatMarkdown\(message\.text\)/);
+});
+
+test("opening a chat lands at the newest message even when layout settles after the first scroll", () => {
+	assert.match(MAIN, /settleBottom\(cx\) \{[\s\S]{0,300}\[0, 80, 250\]/);
+	assert.match(MAIN, /if \(follow\) \{[\s\S]{0,160}this\.settleBottom\(this\._cx\);/);
+	assert.match(MAIN, /command === "focus"[\s\S]{0,300}this\.settleBottom\(cx\);/);
+
+	// The real method re-asks the scroll handle after layout and stops when the person leaves.
+	const method = extractMethod(MAIN, "settleBottom(cx) {");
+	const settleFor = new Function(`return ({ ${method} }).settleBottom;`)();
+	let scrolls = 0;
+	const scheduled = [];
+	const fake = {
+		settleId: 0,
+		followTail: true,
+		scrollToBottom() {
+			scrolls += 1;
+		},
+	};
+	const ctx = { timer: { after: (ms, fn) => scheduled.push({ ms, fn }) } };
+	settleFor.call(fake, ctx);
+	assert.deepEqual(scheduled.map((t) => t.ms), [0, 80, 250]);
+	for (const task of scheduled) task.fn();
+	assert.equal(scrolls, 3);
+
+	// A newer settle cancels the older chain, and scrolling up stops the re-asks.
+	scrolls = 0;
+	scheduled.length = 0;
+	settleFor.call(fake, ctx);
+	settleFor.call(fake, ctx);
+	fake.followTail = false;
+	for (const task of scheduled) task.fn();
+	assert.equal(scrolls, 0);
+
+	// scrollToBottom itself reveals the last direct child (typing bubble included) when the
+	// handle has no scroll_to_bottom (plain ScrollHandle only exposes scroll_to_item).
+	const bottomMethod = extractMethod(MAIN, "scrollToBottom() {");
+	const bottomFor = new Function("bottomScrollIndex", `return ({ ${bottomMethod} }).scrollToBottom;`)(bottomScrollIndex);
+	const calls = [];
+	const scroller = {
+		items: [{}, {}, {}],
+		typingVisible: () => false,
+		scroll: { scroll_to_item: (i) => calls.push(i) },
+	};
+	bottomFor.call(scroller);
+	scroller.typingVisible = () => true;
+	bottomFor.call(scroller);
+	assert.deepEqual(calls, [2, 3]);
+});
+
+
+test("outbox entries merge once and stay in chronological order (no stale or duplicate bubble at the bottom)", () => {
+	const messages = [
+		{ role: "assistant", text: "nieuw", timestamp: "2026-12-21T12:08:00" },
+		{ role: "user", text: "die is afgerond?", timestamp: "2026-12-21T12:10:00" },
+		{ role: "assistant", text: "ja", timestamp: "2026-12-21T12:11:00" },
+	];
+	// An old own outbox entry (11:51) belongs before the newer 12:08 message, never under it.
+	const old = [{ id: "old", text: "oud bericht", status: "read", timestamp: "2026-12-21T11:51:00" }];
+	const ordered = withOutbox(buildChatItems(messages.slice(0, 1)), old);
+	assert.deepEqual(
+		ordered.filter((item) => item.type === "group").map((group) => group.messages[0].text),
+		["oud bericht", "nieuw"],
+	);
+	// Two outbox entries with the same text never make a second bubble; the newest assistant
+	// message stays at the bottom.
+	const dupes = [
+		{ id: "a", text: "die is afgerond?", status: "queued", timestamp: "2026-12-21T12:10:00" },
+		{ id: "b", text: "die is afgerond?", status: "read", timestamp: "2026-12-21T12:10:01" },
+	];
+	const once = withOutbox(buildChatItems(messages), dupes);
+	const own = once.filter((item) => item.type === "group" && item.side === "right");
+	assert.equal(own.length, 1);
+	assert.equal(own[0].messages[0].text, "die is afgerond?");
+	assert.equal(own[0].status, "read");
+	assert.equal(once.at(-1).messages[0].text, "ja");
+
+	// Reconcile drops empty entries and unmatched old sends, and marks the matched one read.
+	const rec = reconcileOutbox([...old, ...dupes, { id: "e", text: "   ", status: "queued", timestamp: "2026-12-21T12:00:00" }], messages);
+	assert.equal(rec.some((e) => e.id === "old"), false);
+	assert.equal(rec.some((e) => e.id === "e"), false);
+	assert.equal(rec.filter((e) => e.text === "die is afgerond?").length, 2);
+	assert.equal(rec.every((e) => e.status === "read"), true);
+});
+
+test("polling skips unchanged reads and never chains a slow tick into a render loop", () => {
+	// The timer skips a tick while a poll runs instead of queuing an immediate one.
+	assert.match(MAIN, /cx\.timer\.every\(REFRESH_MS, \(cx\) => \{[\s\S]{0,240}if \(this\.polling\) return;/);
+	// A live folder watch only marks dirty and schedules one coalesced pass.
+	assert.match(MAIN, /const result = watchFolder\(path, \(\) => \{[\s\S]{0,220}this\.watchDirty = true;[\s\S]{0,80}this\.refreshLater\(\);/);
+	// A clean watched session reuses the cached text instead of reading the whole JSONL.
+	assert.match(MAIN, /const watchSkip = !force && this\.watchActive && !this\.watchDirty && this\.lastText !== null;/);
+	assert.match(MAIN, /async loadSession\(cx, force = false\) \{[\s\S]{0,700}if \(watchSkip\) \{[\s\S]{0,80}text = this\.lastText;/);
+	// An unchanged poll does not notify/re-render the chat.
+	const pollStart = MAIN.indexOf("async poll(cx) {");
+	const pollEnd = MAIN.indexOf("openCandidate(", pollStart);
+	const poll = MAIN.slice(pollStart, pollEnd);
+	assert.match(poll, /await this\.loadSession\(cx, force\);/);
+	assert.doesNotMatch(poll, /this\.notify\(cx\)/);
+	// The long-lived nextCommand listener ends on a rejected transport instead of leaking.
+	assert.match(MAIN, /try \{\s*command = await nextCommand\(\);\s*\} catch \{\s*break;\s*\}/);
 });

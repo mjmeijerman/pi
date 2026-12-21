@@ -22,8 +22,10 @@ import {
 	bubbleInset,
 	bottomScrollIndex,
 	chatReadPlan,
+	chatMarkdown,
 	composerKeyAction,
 	composerSubmitPlan,
+	composerText,
 	collectCandidates,
 	containmentLabel,
 	copyMessageText,
@@ -40,6 +42,7 @@ import {
 	SELECTION_COLOR,
 	parseProps,
 	markOutboxSent,
+	outgoingText,
 	parseSessionMeta,
 	quoteReply,
 	reconcileOutbox,
@@ -151,6 +154,7 @@ export default class Chat extends View {
 		this.unreadConsumedKey = "";
 		this.pendingUnreadScroll = false;
 		this.forceBottom = true;
+		this.settleId = 0;
 		this.sentAt = 0;
 		this.candidates = [];
 		this.meta = { cwd: "", model: "", thinking: "" };
@@ -165,6 +169,8 @@ export default class Chat extends View {
 		this.polling = false;
 		this.pendingTick = false;
 		this.tickScheduled = false;
+		this.watchActive = false;
+		this.watchDirty = false;
 		this._later = false;
 		this._cx = null;
 		this.watched = "";
@@ -179,10 +185,16 @@ export default class Chat extends View {
 
 		cx.spawn(async (cx) => {
 			for (;;) {
-				const command = await nextCommand();
+				let command;
+				try {
+					command = await nextCommand();
+				} catch {
+					break;
+				}
 				if (command === "focus") {
 					this.handle.focus();
 					if (this.session && this.unreadFrom === null) this.scrollToBottom();
+					if (this.session && this.unreadFrom === null) this.settleBottom(cx);
 					cx.notify();
 				}
 			}
@@ -209,10 +221,9 @@ export default class Chat extends View {
 			await this.tick(cx);
 		});
 		cx.timer.every(REFRESH_MS, (cx) => {
-			if (this.polling) {
-				this.pendingTick = true;
-				return;
-			}
+			// A slow poll skips this tick instead of chaining an immediate second one; the
+			// next interval or a watch/refresh event starts it again.
+			if (this.polling) return;
 			this.tick(cx);
 		});
 	}
@@ -331,7 +342,16 @@ export default class Chat extends View {
 		if (!this.session) return;
 		this._cx = cx;
 		const file = this.session;
-		const text = await this.readSession(file);
+		// With a live folder watch and no new event there is nothing to re-read: polling the
+		// whole JSONL every tick froze the app on long sessions. A watch event or force reads.
+		const watchSkip = !force && this.watchActive && !this.watchDirty && this.lastText !== null;
+		let text;
+		if (watchSkip) {
+			text = this.lastText;
+		} else {
+			this.watchDirty = false;
+			text = await this.readSession(file);
+		}
 		if (file !== this.session) return;
 		if (text === undefined) {
 			this.error = `kan sessie niet lezen: ${file}`;
@@ -451,6 +471,7 @@ export default class Chat extends View {
 		if (follow) {
 			this.scrollToBottom();
 			this.forceBottom = false;
+			this.settleBottom(this._cx);
 		}
 		this.followTail = follow ? true : wasAtBottom;
 		this.startWatch();
@@ -474,6 +495,27 @@ export default class Chat extends View {
 		if (typeof handle.scroll_to_item === "function") handle.scroll_to_item(last);
 	}
 
+	/** A scroll request is consumed against the layout that exists when it lands. New items
+	 * are laid out after the first call, so re-ask a few times after layout (0, 80, 250 ms)
+	 * while the chat is still pinned to the bottom; a newer settle or the person scrolling
+	 * away stops the old chain. */
+	settleBottom(cx) {
+		const ctx = cx && cx.timer ? cx : this._cx;
+		const token = (this.settleId = (this.settleId || 0) + 1);
+		for (const delay of [0, 80, 250]) {
+			if (!ctx || !ctx.timer || typeof ctx.timer.after !== "function") return;
+			try {
+				ctx.timer.after(delay, () => {
+					if (token !== this.settleId || this.followTail === false) return;
+					this.scrollToBottom();
+				});
+			} catch {
+				// The timer went with the view; nothing to settle.
+				return;
+			}
+		}
+	}
+
 	startWatch() {
 		if (!this.session || this.watched === this.session) return;
 		if (typeof watchFolder !== "function") return;
@@ -486,20 +528,27 @@ export default class Chat extends View {
 		}
 		this.watched = this.session;
 		const path = dirname(this.session) || this.session;
+		this.watchActive = false;
+		this.watchDirty = false;
 		try {
 			const result = watchFolder(path, () => {
 				// The app may hand the change with its own context; a fresh pass reads the file.
+				this.watchDirty = true;
 				this.refreshLater();
 			});
+			this.watchActive = true;
 			if (typeof result === "function") this.unwatch = result;
 			else if (result && typeof result.then === "function") {
 				result
 					.then((fn) => {
 						if (typeof fn === "function") this.unwatch = fn;
 					})
-					.catch(() => {});
+					.catch(() => {
+						this.watchActive = false;
+					});
 			}
 		} catch {
+			this.watchActive = false;
 			// Polling below is the fallback; a refused watch never breaks the view.
 		}
 	}
@@ -583,14 +632,15 @@ export default class Chat extends View {
 	}
 
 	async poll(cx) {
-		const force = this.wantedForce;
+		const force = this.wantedForce || this.watchDirty;
 		this.wantedForce = false;
 		if (!this.session) return;
 		this._cx = cx;
 		this.ctx.agents = await callList(agents);
 		this.ctx.terminals = await callList(terminals);
+		// loadSession notifies only when it applied a change; an unchanged tick never
+		// re-renders the whole chat (twenty tabs doing that pegged the app's CPU).
 		await this.loadSession(cx, force);
-		this.notify(cx);
 	}
 
 	openCandidate(row, cx) {
@@ -625,7 +675,7 @@ export default class Chat extends View {
 	/** TextareaState submit: Enter sends; Alt/Shift+Enter inserts or keeps a newline. */
 	composerSubmit(event, cx) {
 		if (!this.session) return;
-		const value = typeof this.composer.value === "function" ? this.composer.value() : "";
+		const value = composerText(this.composer);
 		const plan = composerSubmitPlan(event, value);
 		if (plan.action === "newline") {
 			if (plan.insert && typeof this.composer.replace === "function") this.composer.replace(plan.insert);
@@ -648,7 +698,7 @@ export default class Chat extends View {
 			return;
 		}
 		cx.stop_propagation();
-		const value = typeof this.composer.value === "function" ? this.composer.value() : "";
+		const value = composerText(this.composer);
 		if (value.endsWith("\n") && typeof this.composer.set_value === "function") {
 			this.composer.set_value(value.slice(0, -1));
 		}
@@ -656,7 +706,7 @@ export default class Chat extends View {
 	}
 
 	async send(cx) {
-		let text = typeof this.composer.value === "function" ? this.composer.value() : "";
+		let text = composerText(this.composer);
 		if (!text || !text.trim()) return;
 		const terminal = this.terminal || this.terminalForSession();
 		this.error = "";
@@ -667,7 +717,7 @@ export default class Chat extends View {
 			return;
 		}
 		const reply = this.reply;
-		text = quoteReply(reply, text);
+		text = outgoingText(quoteReply(reply, text));
 		const id = `sent-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 		const entry = { id, text, status: "sending", timestamp: new Date().toISOString() };
 		this.outbox = [...this.outbox, entry];
@@ -678,7 +728,7 @@ export default class Chat extends View {
 		this.typing = true;
 		cx.notify();
 		try {
-			const said = await hc(["send", terminal, text.replace(/\r\n/g, "\n")]);
+			const said = await hc(["send", terminal, text]);
 			if (said && typeof said === "object" && said.code !== undefined && said.code !== 0) {
 				throw new Error(String(said.stderr || said.stdout || `hc send exited ${said.code}`).trim().split("\n")[0]);
 			}
@@ -826,7 +876,7 @@ export default class Chat extends View {
 		const bubbles = item.messages.map((message, i) => {
 			// Text is selected and copied with a drag; replying is its own action below, so a
 			// drag never turns into a quote by accident.
-			let textView = TextView.markdown(`chat-text-${at}-${i}`, String(message.text ?? ""))
+			let textView = TextView.markdown(`chat-text-${at}-${i}`, chatMarkdown(message.text))
 				.selectable(true)
 				.on_selection_change((selection, cx) => {
 					const selected = selection?.text ?? "";
