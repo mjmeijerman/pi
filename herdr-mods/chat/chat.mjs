@@ -427,7 +427,10 @@ export function markOutboxSent(outbox, id) {
 	return (Array.isArray(outbox) ? outbox : []).map((item) => (item.id === id && item.status === "sending" ? { ...item, status: "queued" } : item));
 }
 
-const OUTBOX_MATCH_MS = 5 * 60 * 1000;
+// A sent message lands in the session file within a second; a matching text from minutes
+// earlier is a different message, not this send.
+const OUTBOX_MATCH_MS = 60 * 1000;
+const OUTBOX_DUPLICATE_MS = 2000;
 const OUTBOX_RANK = { sending: 0, queued: 1, read: 2 };
 
 function stampMs(value) {
@@ -453,11 +456,22 @@ function strongerStatus(current, next) {
 	return b > a ? next : current || next;
 }
 
+/** Two outbox entries with the same text this close together are one logical send. */
+function sameSend(a, b) {
+	const ta = String(a?.text ?? "").trim();
+	if (!ta || ta !== String(b?.text ?? "").trim()) return false;
+	const am = stampMs(a?.timestamp);
+	const bm = stampMs(b?.timestamp);
+	return am !== null && bm !== null && Math.abs(am - bm) <= OUTBOX_DUPLICATE_MS;
+}
+
 /**
- * Reconcile outbox statuses against the session messages: a queued message whose own text is
- * followed by an assistant reply counts as read; sending stays sending until hc accepts it.
- * Empty entries are dropped, and an unmatched queued/read entry older than the newest session
- * message is stale (it would otherwise reappear as a duplicate bubble at the bottom).
+ * Reconcile outbox statuses against the session messages: an entry whose own text appears in
+ * the session is no longer "sending" (at least queued), and a queued message followed by an
+ * assistant reply counts as read. Each session user message is claimed by at most one entry
+ * (nearest timestamp), so repeated identical texts pair one-to-one and a new send never
+ * borrows an older answered message. Empty entries are dropped, and an unmatched queued/read
+ * entry older than the newest session message is stale (a duplicate bubble at the bottom).
  */
 export function reconcileOutbox(outbox, messages) {
 	const list = Array.isArray(messages) ? messages : [];
@@ -466,28 +480,50 @@ export function reconcileOutbox(outbox, messages) {
 		const at = stampMs(message?.timestamp);
 		if (at !== null && (latest === null || at > latest)) latest = at;
 	}
-	const out = [];
-	for (const item of Array.isArray(outbox) ? outbox : []) {
-		const wanted = String(item?.text ?? "").trim();
-		if (!wanted) continue;
+	const entries = (Array.isArray(outbox) ? outbox : []).filter((item) => String(item?.text ?? "").trim());
+	const order = entries
+		.map((item, index) => ({ item, index, at: stampMs(item?.timestamp) ?? Infinity }))
+		.sort((a, b) => a.at - b.at || a.index - b.index);
+	const out = new Array(entries.length);
+	const claimed = new Set();
+	const matched = [];
+	for (const { item, index } of order) {
+		const sent = stampMs(item?.timestamp);
+		// A still-"sending" entry may only land when its own send timestamp proves which
+		// session message is its; without one it never jumps ahead of hc accepting it.
+		const provable = item?.status !== "sending" || sent !== null;
 		let at = -1;
-		for (let i = list.length - 1; i >= 0; i--) {
-			if (list[i]?.role === "user" && sameOutgoing(item, list[i])) {
+		let best = Infinity;
+		for (let i = 0; provable && i < list.length; i++) {
+			if (claimed.has(i) || list[i]?.role !== "user" || !sameOutgoing(item, list[i])) continue;
+			const msgAt = stampMs(list[i]?.timestamp);
+			const delta = sent !== null && msgAt !== null ? Math.abs(sent - msgAt) : 0;
+			if (delta < best) {
+				best = delta;
 				at = i;
-				break;
 			}
 		}
-		if (at < 0) {
-			const sent = stampMs(item?.timestamp);
-			if (item?.status !== "sending" && sent !== null && latest !== null && latest > sent) continue;
-			out.push({ ...item });
+		if (at >= 0) {
+			claimed.add(at);
+			const answered = list.slice(at + 1).some((m) => m?.role === "assistant");
+			const base = strongerStatus(item?.status, "queued");
+			const status = answered ? strongerStatus(base, "read") : base;
+			const next = { ...item, status };
+			out[index] = next;
+			matched.push(next);
 			continue;
 		}
-		const answered = item?.status !== "sending" && list.slice(at + 1).some((m) => m?.role === "assistant");
-		const next = answered ? { ...item, status: "read" } : { ...item };
-		out.push(next);
+		// A double-submitted duplicate (same text within a couple of seconds) shares the send
+		// its twin had already matched.
+		const twin = matched.find((other) => sameSend(item, other));
+		if (twin) {
+			out[index] = { ...item, status: strongerStatus(item?.status, twin.status) };
+			continue;
+		}
+		if (item?.status !== "sending" && sent !== null && latest !== null && latest > sent) continue;
+		out[index] = { ...item };
 	}
-	return out;
+	return out.filter(Boolean);
 }
 
 function itemStamp(item) {
@@ -531,18 +567,42 @@ export function withOutbox(items, outbox) {
 		.map((entry, index) => ({ entry, index, at: stampMs(entry.timestamp) ?? Infinity }))
 		.sort((a, b) => a.at - b.at || a.index - b.index)
 		.map(({ entry }) => entry);
+	const claimed = new Set();
+	const placed = [];
 	for (const entry of entries) {
-		let match = null;
-		for (let i = out.length - 1; i >= 0; i--) {
+		const a = stampMs(entry.timestamp);
+		const provable = entry.status !== "sending" || a !== null;
+		let match = -1;
+		let best = Infinity;
+		for (let i = 0; provable && i < out.length; i++) {
+			if (claimed.has(i)) continue;
 			const item = out[i];
 			if (item.type !== "group" || item.side !== "right") continue;
-			if (item.messages.some((m) => sameOutgoing(entry, m))) {
-				match = item;
-				break;
+			for (const m of item.messages) {
+				if (!sameOutgoing(entry, m)) continue;
+				const b = stampMs(m.timestamp);
+				const delta = a !== null && b !== null ? Math.abs(a - b) : 0;
+				if (delta < best) {
+					best = delta;
+					match = i;
+				}
 			}
 		}
-		if (match) {
-			match.status = strongerStatus(match.status, entry.status);
+		if (match >= 0) {
+			claimed.add(match);
+			// Once the session has the message it is never still "sending".
+			const status = strongerStatus(entry.status, "queued");
+			out[match].status = strongerStatus(out[match].status, status);
+			placed.push({ entry: { ...entry, status }, group: out[match] });
+			continue;
+		}
+		// A double-submitted twin (same text within a couple of seconds) merges into the entry
+		// that already landed instead of adding a second bubble or losing its stronger status.
+		const twin = placed.find((other) => sameSend(entry, other.entry));
+		if (twin) {
+			const status = strongerStatus(entry.status, "queued");
+			if (twin.group) twin.group.status = strongerStatus(twin.group.status, status);
+			twin.entry = { ...twin.entry, status: strongerStatus(twin.entry.status, entry.status) };
 			continue;
 		}
 		const group = {
@@ -559,9 +619,10 @@ export function withOutbox(items, outbox) {
 			time: formatTime(entry.timestamp),
 			messages: [{ text: entry.text, timestamp: entry.timestamp }],
 		};
-		const placed = placeChronological(out, group);
+		const next = placeChronological(out, group);
 		out.length = 0;
-		out.push(...placed);
+		out.push(...next);
+		placed.push({ entry, group });
 	}
 	return out;
 }
@@ -802,12 +863,17 @@ export function withUnreadMarker(items, unreadFrom, totalMessages) {
 	return { items: out, index };
 }
 
+/** How long a just-sent message may show typing before the session or status catches up. */
+export const TYPING_SEND_WINDOW_MS = 10000;
+
 /**
- * Whether the chat should show a "aan het typen…" bubble: a user message is the last thing
- * visible, a fresh send has not yet landed in the session file, or the agent status says it
- * is working. Once an assistant reply is visible after the send, the indicator clears.
+ * Whether the chat should show a "aan het typen…" bubble: the agent status says it is working,
+ * or a fresh send has not yet landed in the session file. The send window is short: a message
+ * that never got an answer clears on its own instead of lingering for minutes. Once an
+ * assistant reply is visible after the send, the indicator clears immediately, even when a
+ * stale working status is still reported.
  */
-export function typingIndicator(messages, { sentAt = 0, now = Date.now(), working = false, timeoutMs = 120000 } = {}) {
+export function typingIndicator(messages, { sentAt = 0, now = Date.now(), working = false, timeoutMs = TYPING_SEND_WINDOW_MS } = {}) {
 	const list = Array.isArray(messages) ? messages : [];
 	const last = list[list.length - 1];
 	const fresh = Number.isFinite(sentAt) && sentAt > 0 && now - sentAt >= 0 && now - sentAt < timeoutMs;

@@ -251,8 +251,22 @@ export default function (pi) {
     publishState();
   });
 
+  pi.on("agent_end", (_event, ctx) => {
+    if (!rootSession) {
+      return;
+    }
+    // Retries, auto-compaction and queued continuations keep isIdle() false; when it is true
+    // the run is really over, so the status clears without waiting for the settle event.
+    if (ctx?.isIdle?.() === true) {
+      agentActive = false;
+      publishState();
+    }
+  });
+
   pi.on("agent_settled", (_event, ctx) => {
-    if (!rootSession || ctx?.isIdle?.() !== true) {
+    // Only an explicit "not idle" withholds idle; a context without isIdle (older pi) is not
+    // a reason to stay "working" forever.
+    if (!rootSession || ctx?.isIdle?.() === false) {
       return;
     }
 

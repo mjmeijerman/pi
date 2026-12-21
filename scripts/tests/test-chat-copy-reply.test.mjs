@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { SELECTION_COLOR, UNREAD_LABEL, bottomScrollIndex, buildChatItems, chatMarkdown, chatReadPlan, composerKeyAction, composerSubmitAction, composerSubmitPlan, composerText, copyMessageText, isCopyChord, outgoingText, parseChatRead, pollSafely, quoteReply, reconcileOutbox, scrollPlan, sessionMessages, withOutbox, withUnreadMarker, markOutboxSent } from "../../herdr-mods/chat/chat.mjs";
+import { SELECTION_COLOR, UNREAD_LABEL, TYPING_SEND_WINDOW_MS, bottomScrollIndex, buildChatItems, chatMarkdown, chatReadPlan, composerKeyAction, composerSubmitAction, composerSubmitPlan, composerText, copyMessageText, isCopyChord, outgoingText, parseChatRead, pollSafely, quoteReply, reconcileOutbox, scrollPlan, sessionMessages, typingIndicator, withOutbox, withUnreadMarker, markOutboxSent } from "../../herdr-mods/chat/chat.mjs";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const MAIN = readFileSync(`${HERE}../../herdr-mods/chat/main.js`, "utf8");
@@ -637,6 +637,76 @@ test("outbox entries merge once and stay in chronological order (no stale or dup
 	assert.equal(rec.every((e) => e.status === "read"), true);
 });
 
+test("chat typing clears on idle, on an answer and after the short send window — never a 2-minute fallback", () => {
+	const sentAt = Date.parse("2026-12-21T10:00:00Z");
+	const old = [{ role: "assistant", text: "eerder", timestamp: "2026-12-21T09:59:50Z" }];
+	// 5 s after the send, before the session caught up: the short send window still shows typing.
+	assert.equal(typingIndicator(old, { sentAt, now: sentAt + 5000, working: false }), true);
+	// 30 s after the send with an idle agent: no typing (the old 120 s fallback would still show it).
+	assert.equal(typingIndicator(old, { sentAt, now: sentAt + 30000, working: false }), false);
+	// The own message is in the session, no reply yet, the agent is working: typing.
+	const own = [...old, { role: "user", text: "die is afgerond?", timestamp: "2026-12-21T10:00:01Z" }];
+	assert.equal(typingIndicator(own, { sentAt, now: sentAt + 30000, working: true }), true);
+	// The assistant reply after the send clears it immediately, even with a stale working status.
+	const answered = [...own, { role: "assistant", text: "ja", timestamp: "2026-12-21T10:00:04Z" }];
+	assert.equal(typingIndicator(answered, { sentAt, now: sentAt + 5000, working: true }), false);
+	assert.equal(typingIndicator(answered, { sentAt, now: sentAt + 5000, working: false }), false);
+	// An aborted or unanswered send clears once the short window passed; a zero sentAt never shows it.
+	assert.equal(typingIndicator(own, { sentAt, now: sentAt + TYPING_SEND_WINDOW_MS + 1, working: false }), false);
+	assert.equal(typingIndicator(own, { sentAt: 0, now: sentAt + 5000, working: false }), false);
+	// The default window is a short send window, not minutes.
+	assert.ok(TYPING_SEND_WINDOW_MS > 0 && TYPING_SEND_WINDOW_MS <= 15000);
+	assert.match(PURE, /timeoutMs = TYPING_SEND_WINDOW_MS/);
+	// main.js drops a stale sentAt on the same window so a forced bottom scroll cannot stick.
+	assert.match(MAIN, /Date\.now\(\) - this\.sentAt > TYPING_SEND_WINDOW_MS[\s\S]{0,60}this\.sentAt = 0/);
+});
+
+test("a sent own message stops saying 'aan het verzenden' once it is in the session", () => {
+	const messages = [{ role: "user", text: "die is afgerond?", timestamp: "2026-12-21T12:10:00.500Z" }];
+	const sending = [{ id: "a", text: "die is afgerond?", status: "sending", timestamp: "2026-12-21T12:10:00.000Z" }];
+	// Still "sending" locally but the session has the message: at least queued, never sending.
+	assert.equal(reconcileOutbox(sending, messages)[0].status, "queued");
+	// withOutbox never paints a session-matched bubble as sending, even without reconcile.
+	const own = withOutbox(buildChatItems(messages), sending).find((item) => item.type === "group" && item.side === "right");
+	assert.equal(own.status, "queued");
+	// An assistant reply after it makes the matched bubble read.
+	const answered = [...messages, { role: "assistant", text: "ja", timestamp: "2026-12-21T12:10:04.000Z" }];
+	assert.equal(reconcileOutbox(sending, answered)[0].status, "read");
+});
+
+test("repeated identical texts pair one-to-one and a newer send never borrows an earlier answer", () => {
+	const messages = [
+		{ role: "user", text: "die is afgerond?", timestamp: "2026-12-21T12:00:00.000Z" },
+		{ role: "assistant", text: "ja", timestamp: "2026-12-21T12:00:05.000Z" },
+	];
+	// The same question sent two minutes later, not in the session yet: it stays sending instead
+	// of matching the answered 12:00 message.
+	const newer = { id: "new", text: "die is afgerond?", status: "sending", timestamp: "2026-12-21T12:02:00.000Z" };
+	assert.equal(reconcileOutbox([newer], messages)[0].status, "sending");
+	// Two session occurrences and two entries: each entry claims its own occurrence, not both.
+	const twice = [...messages, { role: "user", text: "die is afgerond?", timestamp: "2026-12-21T12:02:00.000Z" }];
+	const old = { id: "old", text: "die is afgerond?", status: "queued", timestamp: "2026-12-21T12:00:00.000Z" };
+	const reconciled = reconcileOutbox([newer, old], twice);
+	assert.deepEqual(reconciled.map((e) => [e.id, e.status]), [["new", "queued"], ["old", "read"]]);
+	// Two identical unmatched bubbles collapse to one, and a double-submitted pair shares its twin.
+	const pending = [
+		{ id: "p1", text: "een nieuwe vraag", status: "sending", timestamp: "2026-12-21T12:05:00.000Z" },
+		{ id: "p2", text: "een nieuwe vraag", status: "sending", timestamp: "2026-12-21T12:05:01.000Z" },
+	];
+	const bubbles = withOutbox(buildChatItems(messages), pending).filter(
+		(item) => item.type === "group" && item.messages.some((m) => m.text === "een nieuwe vraag"),
+	);
+	assert.equal(bubbles.length, 1);
+	const twin = reconcileOutbox(
+		[
+			{ id: "a", text: "die is afgerond?", status: "queued", timestamp: "2026-12-21T12:00:00.000Z" },
+			{ id: "b", text: "die is afgerond?", status: "read", timestamp: "2026-12-21T12:00:01.000Z" },
+		],
+		messages,
+	);
+	assert.deepEqual(twin.map((e) => e.status), ["read", "read"]);
+});
+
 test("polling skips unchanged reads and never chains a slow tick into a render loop", () => {
 	// The timer skips a tick while a poll runs instead of queuing an immediate one.
 	assert.match(MAIN, /cx\.timer\.every\(REFRESH_MS, \(cx\) => \{[\s\S]{0,240}if \(this\.polling\) return;/);
@@ -653,4 +723,74 @@ test("polling skips unchanged reads and never chains a slow tick into a render l
 	assert.doesNotMatch(poll, /this\.notify\(cx\)/);
 	// The long-lived nextCommand listener ends on a rejected transport instead of leaking.
 	assert.match(MAIN, /try \{\s*command = await nextCommand\(\);\s*\} catch \{\s*break;\s*\}/);
+});
+
+test("herdr agent state leaves working on settle even when isIdle is missing or briefly false", async () => {
+	const net = await import("node:net");
+	const os = await import("node:os");
+	const path = await import("node:path");
+	const fs = await import("node:fs");
+	const { createFakePi, tick, waitFor } = await import("../../agent/extensions/__tests__/helpers/fake-pi.ts");
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-chat-state-"));
+	const socketPath = path.join(dir, "sock");
+	const messages = [];
+	const sockets = new Set();
+	const server = net.createServer((socket) => {
+		sockets.add(socket);
+		socket.on("close", () => sockets.delete(socket));
+		socket.on("error", () => {});
+		socket.on("data", (chunk) => {
+			for (const line of String(chunk).split("\n")) if (line.trim()) messages.push(JSON.parse(line));
+			socket.write('{"ok":true}\n');
+		});
+	});
+	await new Promise((resolve) => server.listen(socketPath, resolve));
+	const prev = { env: process.env.HERDR_ENV, sock: process.env.HERDR_SOCKET_PATH, pane: process.env.HERDR_PANE_ID };
+	process.env.HERDR_ENV = "1";
+	process.env.HERDR_SOCKET_PATH = socketPath;
+	process.env.HERDR_PANE_ID = "pane-1";
+	try {
+		const mod = await import(`../../agent/extensions/herdr-agent-state.ts?chat-test=${Date.now()}`);
+		const fake = createFakePi();
+		mod.default(fake.pi);
+		await tick();
+		const states = () => messages.filter((m) => m.method === "pane.report_agent").map((m) => m.params.state);
+		const ctx = (idle) => ({
+			mode: "tui",
+			sessionManager: { getSessionFile: () => "/tmp/s.jsonl", getSessionId: () => "s" },
+			...(idle === undefined ? {} : { isIdle: () => idle }),
+		});
+		await fake.emit("session_start", { reason: "startup" }, ctx(true));
+		await waitFor(() => states().length >= 1);
+		await fake.emit("agent_start", {}, ctx(true));
+		await waitFor(() => states().length >= 2);
+		assert.deepEqual(states(), ["idle", "working"]);
+		// A context without isIdle (older pi) must not leave the pane stuck on working.
+		await fake.emit("agent_settled", { aborted: false }, ctx(undefined));
+		await waitFor(() => states().length >= 3);
+		assert.equal(states()[2], "idle");
+		// A settle while a compaction or retry still holds the session busy stays working...
+		await fake.emit("agent_start", {}, ctx(false));
+		await waitFor(() => states().length >= 4);
+		await fake.emit("agent_settled", { aborted: false }, ctx(false));
+		await tick(3);
+		assert.equal(states().length, 4, "not idle yet -> still working");
+		// ...and clears as soon as the session reports idle again (agent_end sees isIdle true).
+		let nowIdle = false;
+		const flipping = { ...ctx(true), isIdle: () => nowIdle };
+		nowIdle = true;
+		await fake.emit("agent_end", {}, flipping);
+		await waitFor(() => states().length >= 5);
+		assert.equal(states()[4], "idle");
+	} finally {
+		if (prev.env === undefined) delete process.env.HERDR_ENV;
+		else process.env.HERDR_ENV = prev.env;
+		if (prev.sock === undefined) delete process.env.HERDR_SOCKET_PATH;
+		else process.env.HERDR_SOCKET_PATH = prev.sock;
+		if (prev.pane === undefined) delete process.env.HERDR_PANE_ID;
+		else process.env.HERDR_PANE_ID = prev.pane;
+		for (const socket of sockets) socket.destroy();
+		await new Promise((resolve) => server.close(() => resolve()));
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 });

@@ -51,6 +51,7 @@ import {
 	settingsDefaults,
 	spaceForFolder,
 	typingIndicator,
+	TYPING_SEND_WINDOW_MS,
 	withOutbox,
 	withUnreadMarker,
 } from "./chat.mjs";
@@ -441,6 +442,9 @@ export default class Chat extends View {
 			const answeredAt = Date.parse(lastMessage.timestamp ?? "");
 			if (!Number.isFinite(answeredAt) || answeredAt >= this.sentAt) this.sentAt = 0;
 		}
+		// A send that was never answered (aborted, failed poll, dropped) does not keep the
+		// indicator or the forced bottom scroll alive past the short send window.
+		if (this.sentAt && Date.now() - this.sentAt > TYPING_SEND_WINDOW_MS) this.sentAt = 0;
 		this.typing = typingIndicator(messages, { sentAt: this.sentAt, working: this.agentWorking() });
 		const previous = this.items.length;
 		const wasAtBottom = this.scrollAtBottom();
