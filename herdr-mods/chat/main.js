@@ -30,6 +30,7 @@ import {
 	containmentLabel,
 	copyMessageText,
 	deliveryMarker,
+	dropMatchedOutbox,
 	isCopyChord,
 	dirname,
 	extractSessionMessages,
@@ -147,6 +148,7 @@ export default class Chat extends View {
 		this.items = [];
 		this.messages = [];
 		this.outbox = [];
+		this.outboxSettled = [];
 		this.reply = null;
 		this.selection = "";
 		this.selRange = null;
@@ -194,6 +196,7 @@ export default class Chat extends View {
 				}
 				if (command === "focus") {
 					this.handle.focus();
+					if (this.session && this.unreadFrom !== null) this.clearUnreadMarker(cx);
 					if (this.session && this.unreadFrom === null) this.scrollToBottom();
 					if (this.session && this.unreadFrom === null) this.settleBottom(cx);
 					cx.notify();
@@ -369,8 +372,9 @@ export default class Chat extends View {
 		const consumedKey = marker === null ? "" : `${file}#${marker}#${count}`;
 		// A marker read back from disk after it was already shown for this run is stale.
 		if (marker !== null && consumedKey === this.unreadConsumedKey) marker = null;
-		const markerChanged = marker !== this.unreadFrom || this.unreadFor !== file;
-		if (!force && unchanged && !markerChanged) return;
+		const markerChanged = marker !== null || this.unreadFor !== file;
+		const staleUnread = this.unreadFrom === null && this.items.some((item) => item?.type === "unread");
+		if (!force && unchanged && !markerChanged && !staleUnread) return;
 		if (marker !== null) {
 			// Fresh, valid unread run: show the divider once and consume it (reads writes null).
 			this.unreadConsumedKey = consumedKey;
@@ -383,9 +387,16 @@ export default class Chat extends View {
 		if (plan.changed) await this.persistReadState(plan.reads, raw);
 		// Apply before recording lastText: a failed apply is retried on the next tick.
 		this.applySession(text, messages);
-		// The divider is now on screen for this unread run; stop treating it as new so a
-		// refocus/return lands at the bottom instead of jumping to the top again.
-		if (marker !== null) this.unreadFrom = null;
+		if (marker !== null && cx && cx.timer && typeof cx.timer.after === "function") {
+			const shownKey = consumedKey;
+			try {
+				cx.timer.after(1500, (acx) => {
+					if (this.unreadConsumedKey === shownKey && this.unreadFrom !== null) this.clearUnreadMarker(acx);
+				});
+			} catch {
+				// A torn-down view has nothing left to clear.
+			}
+		}
 		this.lastText = text;
 		this.sessionMessages = messages;
 		this.updateBoss();
@@ -448,8 +459,13 @@ export default class Chat extends View {
 		this.typing = typingIndicator(messages, { sentAt: this.sentAt, working: this.agentWorking() });
 		const previous = this.items.length;
 		const wasAtBottom = this.scrollAtBottom();
-		this.outbox = reconcileOutbox(this.outbox, messages);
-		const baseItems = withOutbox(buildChatItems(messages, this.ctx), this.outbox);
+		const reconciled = reconcileOutbox([...this.outboxSettled, ...this.outbox], messages);
+		const baseItems = withOutbox(buildChatItems(messages, this.ctx), reconciled);
+		// A send now present in the session renders from the session only; keep its delivery
+		// status separately so the marker stays without an overlay bubble.
+		this.outbox = dropMatchedOutbox(reconciled, messages);
+		const pendingIds = new Set(this.outbox.map((entry) => entry.id));
+		this.outboxSettled = reconciled.filter((entry) => !pendingIds.has(entry.id));
 		const marked = withUnreadMarker(baseItems, this.unreadFrom, messages.length);
 		this.items = marked.items;
 		const next = this.items.length;
@@ -479,6 +495,18 @@ export default class Chat extends View {
 		}
 		this.followTail = follow ? true : wasAtBottom;
 		this.startWatch();
+	}
+
+	/** The unread divider was shown and consumed: rebuild the cached items without it and
+	 * repaint, so no stale line stays at the top until some later message arrives. */
+	clearUnreadMarker(cx) {
+		if (this.unreadFrom === null && !this.items.some((item) => item?.type === "unread")) return false;
+		this.unreadFrom = null;
+		this.pendingUnreadScroll = false;
+		const baseItems = withOutbox(buildChatItems(this.messages, this.ctx), this.outbox);
+		this.items = baseItems;
+		this.notify(cx || this._cx);
+		return true;
 	}
 
 	/** Scroll to the newest item (or the typing bubble): the handle's bottom method when present,
@@ -621,6 +649,8 @@ export default class Chat extends View {
 					this.notify(cx);
 				},
 			);
+			// An open chat whose reader reached the bottom has consumed the unread run.
+			if (this.session && this.unreadFrom !== null && this.scrollAtBottom()) this.clearUnreadMarker(cx);
 		} finally {
 			this.polling = false;
 			const again = this.pendingTick;
@@ -657,6 +687,7 @@ export default class Chat extends View {
 			this.items = [];
 			this.messages = [];
 			this.outbox = [];
+			this.outboxSettled = [];
 			this.reply = null;
 			this.unreadFrom = null;
 			this.unreadFor = "";
