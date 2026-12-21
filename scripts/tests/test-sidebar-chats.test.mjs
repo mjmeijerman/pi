@@ -1187,3 +1187,46 @@ test("functional: a visible chat tab reads messages while its space is not activ
 	await cx.settle();
 	assert.equal(view.unreadFor(rowOf(view, "sp-a")), 1, "an unseen space still gets a badge");
 });
+
+test("functional: one tick scans at most four spaces with a bounded byte budget and keeps prior counts", async () => {
+	resetEnv();
+	const N = 6;
+	for (let i = 0; i < N; i++) {
+		const id = `sp-${i}`;
+		const file = `${STATE_DIR}/session-${i}.jsonl`;
+		// Each session is 200 KiB: bigger than one 64 KiB chunk, small enough to finish a space.
+		const line = `${msg("user", "x".repeat(180))}\n`;
+		writeFileSync(file, line.repeat(Math.ceil((200 * 1024) / line.length)));
+		mkdirSync(`${SPACES_PATH}/s${i}`, { recursive: true });
+		writeFileSync(
+			`${SPACES_PATH}/s${i}/space.json`,
+			JSON.stringify({ id, name: `s${i}`, boss: "Boss", uberboss_tab: `tb-${i}`, terminals: [`t-${i}`], boss_argv: ["pi", "--session", file] }),
+		);
+	}
+	stub.spaces = Array.from({ length: N }, (_, i) => ({
+		id: `sp-${i}`,
+		name: `s${i}`,
+		active: false,
+		tabs: [{ id: `tb-${i}`, name: "Boss" }],
+	}));
+	stub.panes = Array.from({ length: N }, (_, i) => ({ pane: `p${i}`, terminal: `t-${i}`, tab: `tb-${i}` }));
+
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+
+	const wcCalls = () => stub.execCalls.filter((call) => call.command === "wc").length;
+	assert.ok(wcCalls() >= 1 && wcCalls() <= 4, "at most four spaces are probed with host tasks per tick");
+	assert.ok(stub.bytesRead <= 256 * 1024, "one tick reads at most the 256 KiB budget");
+	assert.ok(Object.keys(view.counts).length > 0, "the scanned spaces have counts");
+	const first = view.counts;
+	const wcFirst = wcCalls();
+	view.refresh(cx);
+	await cx.settle();
+	assert.ok(wcCalls() > wcFirst && wcCalls() - wcFirst <= 4, "the next tick probes further spaces, still at most four");
+	assert.ok(
+		Object.entries(first).every(([id, count]) => view.counts[id] === count),
+		"a count from the previous tick is never dropped while its space waits its turn",
+	);
+});

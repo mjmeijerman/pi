@@ -74,8 +74,13 @@ const SPIN_MS = 120;
 // Counting a session never reads or parses more than a bounded chunk at a time: the app
 // interrupts a task that runs too long ("interrupted" on a promise continuation), so a big
 // Boss session is scanned in slices across refreshes and the progress is saved each slice.
-const CHUNK_BYTES = 128 * 1024;
-const REFRESH_BYTE_BUDGET = 2 * 1024 * 1024;
+const CHUNK_BYTES = 64 * 1024;
+// Keep each tick small: parsing too much JSON synchronously, or walking every space's
+// session on one tick, blocks the UI and floods the host with exec tasks. Work is capped
+// per tick and continues on the next refresh; counts carried over stay visible meanwhile.
+const REFRESH_BYTE_BUDGET = 256 * 1024;
+const MAX_SCAN_SPACES = 4;
+const RECORDS_EVERY = 8;
 const SPACES_DIR = `${home()}/.pi/state/spaces`;
 const READ_FILE = `${home()}/.pi/state/chat-read.json`;
 // The sidebar's own seen count per Boss terminal. Kept apart from chat-read.json because the
@@ -132,6 +137,10 @@ export default class Chats extends View {
 		this.unwatchers = [];
 		this.activeSeen = new Set();
 		this.activeInit = false;
+		this.scanCursor = 0;
+		this.recordsTick = 0;
+		this.readsPending = false;
+		this.seenPending = false;
 		this.refreshing = false;
 		this.refreshQueued = false;
 		this.migratedSeen = false;
@@ -182,6 +191,8 @@ export default class Chats extends View {
 			this._cx = cx;
 			try {
 				await this.load(cx);
+			} catch (e) {
+				this.error = String(e?.message ?? e).trim().split("\n")[0];
 			} finally {
 				this.refreshing = false;
 				const again = this.refreshQueued;
@@ -197,7 +208,12 @@ export default class Chats extends View {
 		this.panes = await callList(panes);
 		this.agents = await callList(agents);
 		this.terminals = await callList(terminals);
-		this.records = await this.loadRecords();
+		if (this.records.length === 0 || !(this.recordsTick > 0)) {
+			this.records = await this.loadRecords();
+			this.recordsTick = RECORDS_EVERY - 1;
+		} else {
+			this.recordsTick--;
+		}
 		if (this.readWrites === 0) {
 			let raw = null;
 			try {
@@ -349,10 +365,19 @@ export default class Chats extends View {
 	 * (its baseline), and new messages past that prefix raise the badge from there.
 	 */
 	async loadCounts() {
+		const allRows = chatRows(this.spaces, this.records);
 		const counts = {};
-		const files = {};
+		for (const row of allRows) {
+			if (typeof this.counts[row.id] === "number") counts[row.id] = this.counts[row.id];
+		}
+		const files = { ...this.sessionFiles };
 		let budget = REFRESH_BYTE_BUDGET;
-		for (const row of chatRows(this.spaces, this.records)) {
+		const n = allRows.length;
+		const start = n > 0 ? (this.scanCursor || 0) % n : 0;
+		let visited = 0;
+		for (let step = 0; step < n && visited < MAX_SCAN_SPACES && budget > 0; step++) {
+			const row = allRows[(start + step) % n];
+			visited++;
 			const file = await this.sessionFile(row);
 			if (!file) continue;
 			files[row.id] = file;
@@ -379,7 +404,7 @@ export default class Chats extends View {
 				if (!chunk) break;
 				const advanced = applyScanChunk(state, chunk);
 				this.sessionStates[row.id] = advanced.state;
-				budget -= advanced.bytes;
+				budget -= Math.min(limit, utf8Length(raw));
 			}
 			const done = this.sessionStates[row.id];
 			if (!done.baselineDone && done.offset - 1 >= done.target) {
@@ -388,6 +413,7 @@ export default class Chats extends View {
 			}
 			if (done.baselineDone) counts[row.id] = done.count;
 		}
+		this.scanCursor = n > 0 ? (start + visited) % n : 0;
 		this.sessionFiles = files;
 		this.watchSessions();
 		return counts;
@@ -426,6 +452,11 @@ export default class Chats extends View {
 
 	/** Persist read state without clobbering entries another view wrote meanwhile. */
 	persistReads(cx) {
+		if (this.readWrites > 0) {
+			this.readsPending = true;
+			return;
+		}
+		this._cx = cx ?? this._cx;
 		const text = JSON.stringify(this.reads, null, 2);
 		const expected = this.readsRaw ?? null;
 		this.readsRaw = text;
@@ -450,8 +481,14 @@ export default class Chats extends View {
 					this.readsRaw = nextText;
 					await writeTextFile(READ_FILE, nextText, current ?? null).catch(() => null);
 				}
+			} catch {
+				// A failed write stays unsaved; the next poll retries from the in-memory state.
 			} finally {
 				this.readWrites--;
+				if (this.readWrites === 0 && this.readsPending) {
+					this.readsPending = false;
+					this.persistReads(this._cx);
+				}
 			}
 		};
 		if (cx && typeof cx.spawn === "function") cx.spawn(async () => commit());
@@ -472,6 +509,11 @@ export default class Chats extends View {
 
 	/** Persist the sidebar's seen counts, merging over another writer when one won the race. */
 	persistSeen(cx) {
+		if (this.seenWrites > 0) {
+			this.seenPending = true;
+			return;
+		}
+		this._cx = cx ?? this._cx;
 		const text = serializeSeenFile(this.seen);
 		const expected = this.seenRaw ?? null;
 		this.seenRaw = text;
@@ -492,8 +534,14 @@ export default class Chats extends View {
 					this.seenRaw = next;
 					await writeTextFile(SEEN_FILE, next, current ?? null).catch(() => null);
 				}
+			} catch {
+				// A failed write stays unsaved; the next poll retries from the in-memory state.
 			} finally {
 				this.seenWrites--;
+				if (this.seenWrites === 0 && this.seenPending) {
+					this.seenPending = false;
+					this.persistSeen(this._cx);
+				}
 			}
 		};
 		if (cx && typeof cx.spawn === "function") cx.spawn(async () => commit());
@@ -517,33 +565,7 @@ export default class Chats extends View {
 		this.reads = plan.reads;
 		this.seen = { ...this.seen, [key]: total };
 		this.persistSeen(cx);
-		const text = JSON.stringify(this.reads, null, 2);
-		const expected = this.readsRaw ?? null;
-		this.readsRaw = text;
-		this.readWrites++;
-		const commit = async () => {
-			try {
-				const written = await writeTextFile(READ_FILE, text, expected).then(() => true).catch(() => false);
-				if (!written) {
-					// Another view rewrote the file: merge over what is there now, never lose its reads.
-					let current = null;
-					try {
-						current = await readTextFile(READ_FILE);
-					} catch {
-						current = null;
-					}
-					const merged = openReadPlan(current ?? "", this.seen, key, total);
-					const next = JSON.stringify(merged.reads, null, 2);
-					this.reads = merged.reads;
-					this.readsRaw = next;
-					await writeTextFile(READ_FILE, next, current ?? null).catch(() => null);
-				}
-			} finally {
-				this.readWrites--;
-			}
-		};
-		if (cx && typeof cx.spawn === "function") cx.spawn(async () => commit());
-		else void commit();
+		this.persistReads(cx);
 	}
 
 	rowView(row, t, cx, at, zone = "row") {
