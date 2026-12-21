@@ -490,41 +490,116 @@ export function copyMessageText(message) {
 	return String(message?.text ?? "");
 }
 
-/** gpui-kit's text-selection builder has used more than one name; try each, never guess-crash. */
-export const SELECTABLE_METHODS = [
-	"text_selectable",
-	"selectable",
-	"selectable_text",
-	"text_selection",
-	"allow_selection",
-	"allow_text_selection",
-	"enable_selection",
-	"enable_text_selection",
-	"user_select",
-];
+/** Whether a key event is Ctrl+C / Cmd+C: the chord that copies only the TextView selection. */
+export function isCopyChord(event) {
+	if (!event) return false;
+	if (event.keystroke === "ctrl-c" || event.keystroke === "cmd-c") return true;
+	return event.key === "c" && Boolean(event.modifiers?.control || event.modifiers?.platform);
+}
 
+/** The visible marker where unread messages start. */
+export const UNREAD_LABEL = "── ongelezen ──";
+
+/** What Enter does in the composer: Alt+Enter inserts a newline, plain Enter sends. */
+export function composerKeyAction(event) {
+	if (!event || event.key !== "enter") return "ignore";
+	if (event.modifiers?.alt) return "newline";
+	if (event.modifiers?.shift || event.modifiers?.control || event.modifiers?.platform) return "ignore";
+	return "send";
+}
+
+/** Selected text highlight: a saturated blue that stands off both dark bubbles and black. */
+export const SELECTION_COLOR = "#1d4ed8";
 /**
- * Make a bubble's text selectable and copyable with drag + Ctrl+C. The first builder method the
- * kit offers wins; an element that has none comes back unchanged so the view still renders.
+ * Parse `~/.pi/state/chat-read.json`: `{ "<boss terminal>": { lastReadCount, unreadFrom } }`.
+ * `unreadFrom` is null when there is no pending marker (the sidebar writes null, never -1/0
+ * for a first visit).
  */
-export function selectableElement(el) {
-	if (!el) return el;
-	for (const name of SELECTABLE_METHODS) {
-		const fn = el[name];
-		if (typeof fn !== "function") continue;
+export function parseChatRead(raw) {
+	let value = raw;
+	if (typeof raw === "string") {
 		try {
-			const applied = fn.call(el, true);
-			if (applied) return applied;
+			value = JSON.parse(raw);
 		} catch {
-			try {
-				const applied = fn.call(el);
-				if (applied) return applied;
-			} catch {
-				// Try the next name.
-			}
+			value = {};
 		}
 	}
-	return el;
+	const out = {};
+	if (!value || typeof value !== "object" || Array.isArray(value)) return out;
+	for (const [id, rec] of Object.entries(value)) {
+		const key = String(id ?? "").trim();
+		if (!key || !rec || typeof rec !== "object" || Array.isArray(rec)) continue;
+		const last = Number(rec.lastReadCount);
+		const rawUnread = rec.unreadFrom;
+		const unread = rawUnread === null || rawUnread === undefined ? null : Number(rawUnread);
+		out[key] = {
+			lastReadCount: Number.isFinite(last) && last >= 0 ? Math.floor(last) : 0,
+			unreadFrom: unread !== null && Number.isFinite(unread) && unread >= 0 ? Math.floor(unread) : null,
+		};
+	}
+	return out;
+}
+
+/**
+ * Opening a chat directly updates the shared read state for this Boss terminal.
+ * First visit (no record): mark what is visible read, no marker.
+ * Existing record: an explicit unreadFrom below the visible count wins; otherwise a real
+ * message increase since lastReadCount puts the marker at that old count. lastReadCount
+ * moves to the current count, matching what the Chats sidebar writes.
+ */
+export function chatReadPlan(reads, terminal, count) {
+	const base = parseChatRead(reads);
+	const key = String(terminal ?? "").trim();
+	const total = Number.isFinite(Number(count)) ? Math.max(0, Math.floor(Number(count))) : 0;
+	if (!key) return { unreadFrom: null, reads: base, changed: false };
+	const current = base[key] ?? null;
+	const last = current ? current.lastReadCount : 0;
+	let marker = null;
+	if (current) {
+		if (current.unreadFrom !== null && current.unreadFrom >= 0 && current.unreadFrom < total) marker = current.unreadFrom;
+		else if (current.unreadFrom === null && total > last) marker = last;
+	}
+	const nextState = { lastReadCount: total, unreadFrom: marker };
+	const changed = !current || current.lastReadCount !== total || current.unreadFrom !== marker;
+	const nextReads = { ...base, [key]: nextState };
+	return { unreadFrom: marker, reads: nextReads, changed };
+}
+
+/**
+ * Insert the unread divider before the group (and bubble) holding message index `unreadFrom`.
+ * When the index falls inside a same-speaker group, the group splits so the marker sits before
+ * that exact message. Returns the new item list and the divider's direct-child index (-1 none).
+ */
+export function withUnreadMarker(items, unreadFrom, totalMessages) {
+	const list = Array.isArray(items) ? items : [];
+	if (unreadFrom === null || unreadFrom === undefined) {
+		return { items: list.map((item) => ({ ...item })), index: -1 };
+	}
+	const from = Number(unreadFrom);
+	const total = Number(totalMessages);
+	if (!Number.isFinite(from) || from < 0 || !Number.isFinite(total) || from >= total) {
+		return { items: list.map((item) => ({ ...item })), index: -1 };
+	}
+	let seen = 0;
+	let index = -1;
+	const out = [];
+	for (const item of list) {
+		if (item?.type === "group") {
+			const count = Array.isArray(item.messages) ? item.messages.length : 0;
+			if (index < 0 && from >= seen && from < seen + count) {
+				const offset = from - seen;
+				if (offset > 0) out.push({ ...item, messages: item.messages.slice(0, offset) });
+				index = out.length;
+				out.push({ type: "unread", key: `unread:${from}`, label: UNREAD_LABEL });
+				out.push({ ...item, messages: offset > 0 ? item.messages.slice(offset) : item.messages });
+				seen += count;
+				continue;
+			}
+			seen += count;
+		}
+		out.push({ ...item });
+	}
+	return { items: out, index };
 }
 
 /**
