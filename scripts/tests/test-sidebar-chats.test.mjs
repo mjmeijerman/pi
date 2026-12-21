@@ -27,6 +27,8 @@ import { fileURLToPath } from "node:url";
 
 import { extractSessionMessages } from "../../herdr-mods/chat/chat.mjs";
 import {
+	BASELINE_MARK,
+	SCAN_VERSION,
 	SEEN_VERSION,
 	SPINNER_FRAMES,
 	advanceMessageCount,
@@ -49,12 +51,16 @@ import {
 	newestSessionName,
 	nextScanLimit,
 	openReadPlan,
+	parseBaselineOutput,
 	parseChatRead,
 	parseChatSeen,
+	parseScanFile,
 	parseSeenFile,
 	readCountOf,
 	rowLabel,
+	scanFromBaseline,
 	seenCountOf,
+	serializeScanFile,
 	serializeSeenFile,
 	sessionMessages,
 	sessionsDirFor,
@@ -449,6 +455,16 @@ test("incremental reads: byte offsets, folders and the mod's live follow hooks",
 	assert.equal(dirnameOf("file.jsonl"), "");
 	assert.deepEqual(advanceMessageCount({ count: 2, pending: "" }, ""), { count: 2, pending: "" });
 	assert.deepEqual(advanceMessageCount(undefined, "\n"), { count: 0, pending: "" });
+	assert.deepEqual(parseBaselineOutput('{"count":3,"offset":40,"pending":"x"}'), { count: 3, offset: 40, pending: "x" });
+	assert.equal(parseBaselineOutput("not json"), null);
+	assert.equal(parseBaselineOutput('{"count":-1,"offset":1}'), null);
+	assert.equal(parseBaselineOutput('{"count":1,"offset":0}'), null);
+	const base = scanFromBaseline("/tmp/s.jsonl", { count: 7, offset: 101, pending: "" });
+	assert.deepEqual(base, { file: "/tmp/s.jsonl", offset: 101, count: 7, pending: "", target: 100, baselineDone: true, baseline: 7 });
+	const scanText = serializeScanFile({ "t-a": base, "bad": { file: "" } });
+	assert.deepEqual(parseScanFile(scanText), { version: SCAN_VERSION, states: { "t-a": base } });
+	assert.deepEqual(parseScanFile("junk"), { version: null, states: {} }, "an unreadable file restarts cleanly");
+	assert.deepEqual(parseScanFile(JSON.stringify({ "t-a": base })), { version: null, states: {} }, "a versionless file is ignored");
 });
 
 test("spinner: frames cycle while a space is working and animate only then", () => {
@@ -586,6 +602,8 @@ const stub = {
 	execCalls: [],
 	chunks: [],
 	bytesRead: 0,
+	baselineCalls: 0,
+	failBaseline: false,
 	api: null,
 };
 globalThis.__chatsStub = stub;
@@ -603,6 +621,29 @@ function fakeExec() {
 		if (command === "wc" && args[0] === "-c") {
 			try {
 				return { code: 0, stdout: `${statSync(args[1]).size} ${args[1]}\n` };
+			} catch {
+				return { code: 1, stdout: "" };
+			}
+		}
+		if (command === "sh" && args[2] === BASELINE_MARK) {
+			// sh -c <baseline script> chats-baseline <file>: one host exec counting the whole file.
+			stub.baselineCalls++;
+			if (stub.failBaseline) return { code: 127, stdout: "" };
+			const file = args[3];
+			try {
+				const text = readFileSync(file, "utf8");
+				const cut = text.lastIndexOf("\n");
+				const head = cut < 0 ? "" : text.slice(0, cut);
+				const pending = cut < 0 ? text : text.slice(cut + 1);
+				const bytesConsumed = cut < 0 ? 0 : Buffer.byteLength(head, "utf8") + 1;
+				return {
+					code: 0,
+					stdout: JSON.stringify({
+						count: extractSessionMessages(head).length,
+						offset: bytesConsumed + 1,
+						pending,
+					}),
+				};
 			} catch {
 				return { code: 1, stdout: "" };
 			}
@@ -687,6 +728,7 @@ const { default: ChatsMod } = await import("../../herdr-mods/chats/main.js");
 const STATE_DIR = `${TMP}/.pi/state`;
 const READ_PATH = `${STATE_DIR}/chat-read.json`;
 const SEEN_PATH = `${STATE_DIR}/chats-seen.json`;
+const SCAN_PATH = `${STATE_DIR}/chats-scan.json`;
 const SPACES_PATH = `${STATE_DIR}/spaces`;
 
 const msg = (role, text) =>
@@ -701,6 +743,8 @@ function resetEnv() {
 	stub.execCalls = [];
 	stub.chunks = [];
 	stub.bytesRead = 0;
+	stub.baselineCalls = 0;
+	stub.failBaseline = false;
 	stub.spaces = [];
 	stub.panes = [];
 	stub.agents = [];
@@ -775,6 +819,11 @@ function makeView(cx) {
 		counts: {},
 		sessionFiles: {},
 		sessionStates: {},
+		scanRaw: null,
+		scanWrites: 0,
+		scanPending: false,
+		scanLoaded: false,
+		scanDirty: false,
 		watchedDirs: new Set(),
 		unwatchers: [],
 		activeSeen: new Set(),
@@ -923,7 +972,7 @@ test("functional: lastReadCount is not rewritten while a chat is not opened, and
 	assert.deepEqual(readJson(READ_PATH)["t-b"], { lastReadCount: 2, unreadFrom: 1 }, "the open marker is not wiped by the active-space poll");
 });
 
-test("functional: a big session is counted in bounded chunks, never the whole file per poll, and progress survives each poll", async () => {
+test("functional: a big session gets its baseline from one host exec on the first poll, then only the tail is read", async () => {
 	resetEnv();
 	const big = `${STATE_DIR}/session-big.jsonl`;
 	const totalMessages = 14000;
@@ -934,7 +983,7 @@ test("functional: a big session is counted in bounded chunks, never the whole fi
 	}
 	writeFileSync(big, `${lines.join("\n")}\n`);
 	const size = statSync(big).size;
-	assert.ok(size > 3 * 1024 * 1024, "the fixture is bigger than one tick's byte budget");
+	assert.ok(size > 3 * 1024 * 1024, "the fixture is far bigger than one tick's byte budget");
 
 	mkdirSync(`${SPACES_PATH}/big`, { recursive: true });
 	writeFileSync(
@@ -949,30 +998,19 @@ test("functional: a big session is counted in bounded chunks, never the whole fi
 	view.refresh(cx);
 	await cx.settle();
 
-	// First poll: bounded chunks only, never the whole file; the count is not trusted yet.
-	assert.ok(stub.chunks.length > 1, "the file is read in several chunks");
-	assert.ok(stub.chunks.every((chunk) => chunk.got <= 128 * 1024), "no chunk read is larger than the chunk cap");
-	assert.ok(stub.bytesRead <= 2 * 1024 * 1024 + 128 * 1024, "one poll reads at most its byte budget");
-	assert.equal(view.counts["sp-big"], undefined, "the count is unknown while the baseline scan is still running");
-	assert.equal(view.unreadFor(rowOf(view, "sp-big")), 0, "an unknown count shows no badge");
-	assert.ok(!existsSync(SEEN_PATH) || !("t-big" in readJson(SEEN_PATH)), "an unknown count never seeds a zero seen entry");
-	assert.ok(!existsSync(READ_PATH) || !("t-big" in readJson(READ_PATH)), "an unknown count never writes a zero read record");
-
-	// Clicking while the count is unknown must not write a bogus zero read record either.
-	view.open(rowOf(view, "sp-big"), cx);
-	await cx.settle();
-	assert.ok(!existsSync(READ_PATH) || !("t-big" in readJson(READ_PATH)), "no zero read record while the count is unknown");
-
-	// Subsequent polls finish the baseline; the count then equals the chat mod's message count.
-	let polls = 0;
-	while (view.counts["sp-big"] === undefined && polls < 20) {
-		view.refresh(cx);
-		await cx.settle();
-		polls++;
-	}
-	assert.ok(polls < 20, "the baseline scan completes in a bounded number of polls");
-	assert.equal(view.counts["sp-big"], extractSessionMessages(readFileSync(big, "utf8")).length, "the count matches the chat mod's visible messages");
-	assert.equal(view.unreadFor(rowOf(view, "sp-big")), 0, "history at discovery is not unread");
+	// First poll: one baseline exec, no chunk scan, the count and its badge-ready state at once.
+	assert.equal(stub.baselineCalls, 1, "one host exec computes the baseline");
+	assert.equal(stub.bytesRead, 0, "no byte chunk is read for the baseline");
+	assert.equal(view.counts["sp-big"], totalMessages, "the count is known on the first poll, not after minutes of ticks");
+	assert.equal(view.unreadFor(rowOf(view, "sp-big")), 0, "history at discovery is seeded seen, no badge");
+	assert.equal(readJson(SEEN_PATH)["t-big"], totalMessages, "seen is seeded at the real count, never zero");
+	assert.equal(readJson(READ_PATH)["t-big"].lastReadCount, totalMessages);
+	const scan = readJson(SCAN_PATH);
+	assert.equal(scan.__version, SCAN_VERSION);
+	assert.equal(scan["sp-big"].baselineDone, true, "the baseline is persisted as done");
+	assert.equal(scan["sp-big"].offset - 1, size, "the persisted offset is the file size");
+	assert.equal(scan["sp-big"].count, totalMessages);
+	assert.equal(scan["sp-big"].file, big);
 
 	// A new message appended after the baseline raises the badge, and one poll reads only the tail.
 	stub.bytesRead = 0;
@@ -983,9 +1021,143 @@ test("functional: a big session is counted in bounded chunks, never the whole fi
 	assert.equal(view.counts["sp-big"], totalMessages + 1);
 	assert.equal(view.unreadFor(rowOf(view, "sp-big")), 1, "the new message raises the badge");
 	assert.ok(stub.bytesRead < 1024, "only the appended bytes are read after the baseline, not the whole file again");
+	assert.equal(stub.baselineCalls, 1, "no second baseline exec for an unchanged history");
 
 	const tree = view.render(cx);
 	assert.ok(treeIds(tree).includes("chats-new-section"), "the Nieuw section appears with one unread message");
+});
+
+test("functional: without a working host runtime the baseline falls back to bounded chunks in a bounded number of polls", async () => {
+	resetEnv();
+	stub.failBaseline = true;
+	const big = `${STATE_DIR}/session-big.jsonl`;
+	const totalMessages = 14000;
+	const lines = [];
+	for (let i = 0; i < totalMessages; i++) {
+		lines.push(msg(i % 2 ? "assistant" : "user", `bericht ${i} ${"x".repeat(120)}`));
+		if (i % 5 === 0) lines.push(toolNoise());
+	}
+	writeFileSync(big, `${lines.join("\n")}\n`);
+	assert.ok(statSync(big).size > 3 * 1024 * 1024, "the fixture is bigger than one tick's byte budget");
+
+	mkdirSync(`${SPACES_PATH}/big`, { recursive: true });
+	writeFileSync(
+		`${SPACES_PATH}/big/space.json`,
+		JSON.stringify({ id: "sp-big", name: "big", boss: "Boss", uberboss_terminals: [], terminals: ["t-big"], boss_argv: ["pi", "--session", big] }),
+	);
+	stub.spaces = [{ id: "sp-big", name: "big", active: false, tabs: [{ id: "tb-big", name: "Boss" }] }];
+	stub.panes = [{ pane: "pbig", terminal: "t-big", tab: "tb-big" }];
+
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+
+	assert.equal(stub.baselineCalls, 1, "the baseline exec was tried once");
+	assert.ok(stub.chunks.length > 1, "the fallback reads the file in several chunks");
+	assert.ok(stub.chunks.every((chunk) => chunk.got <= 128 * 1024), "no chunk read is larger than the chunk cap");
+	assert.ok(stub.bytesRead <= 2 * 1024 * 1024 + 128 * 1024, "one poll reads at most its byte budget");
+	assert.equal(view.counts["sp-big"], undefined, "the count stays unknown while the fallback baseline runs");
+	assert.equal(view.unreadFor(rowOf(view, "sp-big")), 0, "an unknown count shows no badge");
+	assert.ok(!existsSync(SEEN_PATH) || !("t-big" in readJson(SEEN_PATH)), "an unknown count never seeds a zero seen entry");
+	assert.ok(!existsSync(READ_PATH) || !("t-big" in readJson(READ_PATH)), "an unknown count never writes a zero read record");
+
+	// Clicking while the count is unknown must not write a bogus zero read record either.
+	view.open(rowOf(view, "sp-big"), cx);
+	await cx.settle();
+	assert.ok(!existsSync(READ_PATH) || !("t-big" in readJson(READ_PATH)), "no zero read record while the count is unknown");
+
+	let polls = 0;
+	while (view.counts["sp-big"] === undefined && polls < 40) {
+		view.refresh(cx);
+		await cx.settle();
+		polls++;
+	}
+	assert.ok(polls < 40, "the fallback baseline scan completes in a bounded number of polls");
+	assert.equal(view.counts["sp-big"], totalMessages, "the count matches the chat mod's visible messages");
+	assert.equal(view.unreadFor(rowOf(view, "sp-big")), 0, "history at discovery is not unread");
+	assert.equal(readJson(SCAN_PATH)["sp-big"].baselineDone, true, "the chunked baseline is persisted as done");
+});
+
+test("functional: persisted scan state survives a reload and is not rescanned from byte 1", async () => {
+	resetEnv();
+	const big = `${STATE_DIR}/session-big.jsonl`;
+	const totalMessages = 14000;
+	const lines = [];
+	for (let i = 0; i < totalMessages; i++) {
+		lines.push(msg(i % 2 ? "assistant" : "user", `bericht ${i} ${"x".repeat(120)}`));
+	}
+	writeFileSync(big, `${lines.join("\n")}\n`);
+	assert.ok(statSync(big).size > 3 * 1024 * 1024, "the fixture is larger than one tick's byte budget");
+
+	mkdirSync(`${SPACES_PATH}/big`, { recursive: true });
+	writeFileSync(
+		`${SPACES_PATH}/big/space.json`,
+		JSON.stringify({ id: "sp-big", name: "big", boss: "Boss", uberboss_terminals: [], terminals: ["t-big"], boss_argv: ["pi", "--session", big] }),
+	);
+	stub.spaces = [{ id: "sp-big", name: "big", active: false, tabs: [{ id: "tb-big", name: "Boss" }] }];
+	stub.panes = [{ pane: "pbig", terminal: "t-big", tab: "tb-big" }];
+
+	const cx1 = makeContext();
+	const first = makeView(cx1);
+	first.refresh(cx1);
+	await cx1.settle();
+	assert.equal(first.counts["sp-big"], totalMessages);
+	assert.equal(stub.baselineCalls, 1);
+
+	// A mod reload or app restart: a brand-new view, empty in-memory state, the same home.
+	stub.baselineCalls = 0;
+	stub.chunks = [];
+	stub.bytesRead = 0;
+	appendFileSync(big, `${msg("assistant", "tijdens de herstart")}\n`);
+	const cx2 = makeContext();
+	const reloaded = makeView(cx2);
+	reloaded.refresh(cx2);
+	await cx2.settle();
+
+	assert.equal(stub.baselineCalls, 0, "a reload resumes from the saved scan state, no new baseline exec");
+	assert.ok(stub.chunks.length > 0, "only the appended tail is read");
+	assert.ok(stub.bytesRead < 1024, "no chunk of the history is rescanned after a reload");
+	assert.equal(reloaded.counts["sp-big"], totalMessages + 1, "the message that arrived during the restart is counted");
+	assert.equal(reloaded.unreadFor(rowOf(reloaded, "sp-big")), 1, "it raises the badge after the reload");
+});
+
+test("functional: a truncated session file resets the count instead of keeping a stale high count", async () => {
+	resetEnv();
+	const file = `${STATE_DIR}/session-trunc.jsonl`;
+	writeFileSync(file, `${msg("user", "een")}\n${msg("assistant", "twee")}\n${msg("user", "drie")}\n${msg("assistant", "vier")}\n`);
+	mkdirSync(`${SPACES_PATH}/trunc`, { recursive: true });
+	writeFileSync(
+		`${SPACES_PATH}/trunc/space.json`,
+		JSON.stringify({ id: "sp-trunc", name: "trunc", boss: "Boss", uberboss_terminals: [], terminals: ["t-trunc"], boss_argv: ["pi", "--session", file] }),
+	);
+	stub.spaces = [{ id: "sp-trunc", name: "trunc", active: false, tabs: [{ id: "tb-trunc", name: "Boss" }] }];
+	stub.panes = [{ pane: "ptrunc", terminal: "t-trunc", tab: "tb-trunc" }];
+
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+	assert.equal(view.counts["sp-trunc"], 4, "the full file is counted");
+	assert.equal(view.unreadFor(rowOf(view, "sp-trunc")), 0);
+
+	// The session file is truncated and replaced by a shorter history.
+	writeFileSync(file, `${msg("user", "opnieuw")}\n`);
+	stub.baselineCalls = 0;
+	view.refresh(cx);
+	await cx.settle();
+	assert.equal(stub.baselineCalls, 1, "the truncated file is baselined again");
+	assert.equal(view.counts["sp-trunc"], 1, "the count resets to the new shorter file");
+	assert.equal(view.unreadFor(rowOf(view, "sp-trunc")), 0, "a truncated history never turns into a bogus badge");
+	assert.equal(readJson(SCAN_PATH)["sp-trunc"].count, 1, "the reset state is persisted");
+	assert.equal(readJson(SEEN_PATH)["t-trunc"], 1, "seen is repaired to the new count, not stuck above it");
+
+	// A new message in the truncated file still raises the badge.
+	appendFileSync(file, `${msg("assistant", "nieuw")}\n`);
+	view.refresh(cx);
+	await cx.settle();
+	assert.equal(view.counts["sp-trunc"], 2);
+	assert.equal(view.unreadFor(rowOf(view, "sp-trunc")), 1);
 });
 
 test("functional: a v1 seen file with bogus zeros is migrated, and stale zero read records no longer open on an unread divider", async () => {

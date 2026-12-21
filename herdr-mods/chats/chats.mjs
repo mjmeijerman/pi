@@ -352,6 +352,129 @@ export function nextScanLimit(state, size, budget, chunkBytes) {
 	return Math.min(room, Math.max(0, Math.floor(Number(budget) || 0)));
 }
 
+/**
+ * The marker argv the sidebar passes to the host baseline exec (`sh -c <script> chats-baseline <file>`),
+ * so a test stub and the real shell command never disagree on which script runs.
+ */
+export const BASELINE_MARK = "chats-baseline";
+
+/**
+ * One bounded host exec that counts a session file's visible messages with exactly the rule of
+ * `messageFromLine`, reading the whole file once: node first, python3 as the fallback. A large
+ * session (tens of MB) then has a baseline in under a second instead of hours of 64 KiB ticks.
+ * Prints JSON `{ count, offset, pending }`: complete lines counted, the byte offset just past
+ * them (1-based, the same offset `applyScanChunk` keeps), and any unfinished trailing line.
+ */
+export const BASELINE_SH = [
+	'f="$1"',
+	"if command -v node >/dev/null 2>&1; then",
+	'  node -e \'const fs=require("fs");const b=fs.readFileSync(process.argv[1]);const t=b.toString("utf8");const i=t.lastIndexOf("\\n");const head=i<0?"":t.slice(0,i);const pending=i<0?t:t.slice(i+1);let n=0;for(const line of head.split("\\n")){const c=line.endsWith("\\r")?line.slice(0,-1):line;if(!c.trim())continue;let e;try{e=JSON.parse(c)}catch{continue}if(!e||e.type!=="message")continue;const m=e.message||e;const r=m.role;if(r!=="user"&&r!=="assistant")continue;let x="";if(typeof m.content==="string")x=m.content;else if(Array.isArray(m.content))x=m.content.filter(p=>p&&p.type==="text"&&typeof p.text==="string").map(p=>p.text).join("");if(!x.trim())continue;n++}const off=(i<0?0:Buffer.byteLength(head,"utf8")+1)+1;process.stdout.write(JSON.stringify({count:n,offset:off,pending}))\' "$f"',
+	"elif command -v python3 >/dev/null 2>&1; then",
+	'  python3 -c \'import json,sys\nb=open(sys.argv[1],"rb").read()\ni=b.rfind(b"\\n")\nhead=b if i<0 else b[:i]\npend=b"" if i<0 else b[i+1:]\nn=0\nfor raw in head.split(b"\\n"):\n    s=raw.rstrip(b"\\r").decode("utf-8","replace")\n    if not s.strip(): continue\n    try: e=json.loads(s)\n    except Exception: continue\n    if not isinstance(e,dict) or e.get("type")!="message": continue\n    m=e.get("message") if isinstance(e.get("message"),dict) else e\n    r=m.get("role")\n    if r!="user" and r!="assistant": continue\n    c=m.get("content")\n    x=""\n    if isinstance(c,str): x=c\n    elif isinstance(c,list): x="".join(p.get("text","") for p in c if isinstance(p,dict) and p.get("type")=="text" and isinstance(p.get("text"),str))\n    if not x.strip(): continue\n    n+=1\noff=(len(head)+1 if i>=0 else 0)+1\nsys.stdout.write(json.dumps({"count":n,"offset":off,"pending":pend.decode("utf-8","replace")}))\' "$f"',
+	"else",
+	"  exit 127",
+	"fi",
+].join("\n");
+
+/** The JSON a baseline exec printed: `{ count, offset, pending }`, or null when unusable. */
+export function parseBaselineOutput(stdout) {
+	let value;
+	try {
+		value = JSON.parse(String(stdout ?? "").trim());
+	} catch {
+		return null;
+	}
+	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+	const count = Number(value.count);
+	const offset = Number(value.offset);
+	if (!Number.isFinite(count) || count < 0) return null;
+	if (!Number.isFinite(offset) || offset < 1) return null;
+	return {
+		count: Math.floor(count),
+		offset: Math.floor(offset),
+		pending: typeof value.pending === "string" ? value.pending : "",
+	};
+}
+
+/**
+ * The scan state after a fast baseline: the whole discovery prefix is counted and consumed at
+ * once, so the badge reflects seen vs total on the first poll and only later bytes are new.
+ */
+export function scanFromBaseline(file, parsed) {
+	const offset = Math.max(1, Math.floor(Number(parsed?.offset) || 1));
+	const count = Math.max(0, Math.floor(Number(parsed?.count) || 0));
+	return {
+		file,
+		offset,
+		count,
+		pending: String(parsed?.pending ?? ""),
+		target: offset - 1,
+		baselineDone: true,
+		baseline: count,
+	};
+}
+
+/** Version of the persisted per-row scan file (`~/.pi/state/chats-scan.json`). */
+export const SCAN_VERSION = "v1";
+
+function cleanScanState(rec) {
+	if (!rec || typeof rec !== "object" || Array.isArray(rec)) return null;
+	const file = String(rec.file ?? "").trim();
+	if (!file) return null;
+	const whole = (value, min) => {
+		const n = Number(value);
+		return Number.isFinite(n) ? Math.max(min, Math.floor(n)) : null;
+	};
+	const offset = whole(rec.offset, 1);
+	const count = whole(rec.count, 0);
+	const target = whole(rec.target, 0);
+	const baseline = whole(rec.baseline, 0);
+	if (offset === null || count === null || target === null || baseline === null) return null;
+	return {
+		file,
+		offset,
+		count,
+		pending: typeof rec.pending === "string" ? rec.pending : "",
+		target,
+		baselineDone: Boolean(rec.baselineDone),
+		baseline,
+	};
+}
+
+/** The persisted scan file: `{ __version, "<row id>": { file, offset, count, pending, target, baselineDone, baseline } }`. */
+export function parseScanFile(raw) {
+	let value = raw;
+	if (typeof raw === "string") {
+		try {
+			value = JSON.parse(raw);
+		} catch {
+			value = {};
+		}
+	}
+	if (!value || typeof value !== "object" || Array.isArray(value) || value.__version !== SCAN_VERSION) {
+		return { version: null, states: {} };
+	}
+	const states = {};
+	for (const [id, rec] of Object.entries(value)) {
+		if (id === "__version") continue;
+		const key = String(id ?? "").trim();
+		const state = key ? cleanScanState(rec) : null;
+		if (state) states[key] = state;
+	}
+	return { version: SCAN_VERSION, states };
+}
+
+/** The text written to the scan file: the version marker plus every row's scan state. */
+export function serializeScanFile(states) {
+	const out = { __version: SCAN_VERSION };
+	for (const [id, rec] of Object.entries(states ?? {})) {
+		const key = String(id ?? "").trim();
+		const state = key ? cleanScanState(rec) : null;
+		if (state) out[key] = state;
+	}
+	return JSON.stringify(out, null, 2);
+}
+
 /** Braille frames for the sidebar spinner shown while a space is working. */
 export const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
