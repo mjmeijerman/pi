@@ -120,11 +120,18 @@ export function clickPlan({ space, record, panes } = {}) {
 }
 
 const WORKING_STATUS = /^(working|busy|running|thinking|generating)$/i;
+const ERROR_STATUS = /^(error|errors|errored|failed|failure|blocked|dead|crashed|unhealthy|exited-with-error)$/i;
 
 /** An agent/terminal item is busy when herdr says its status is working. */
 export function isWorking(item) {
 	const raw = item?.status ?? item?.state ?? item?.activity ?? item?.phase ?? "";
 	return WORKING_STATUS.test(String(raw).trim());
+}
+
+/** An agent/terminal item is in error when herdr or hc ls says error/blocked/failed/dead. */
+export function isErrored(item) {
+	const raw = item?.status ?? item?.state ?? item?.activity ?? item?.phase ?? item?.health ?? "";
+	return ERROR_STATUS.test(String(raw).trim());
 }
 
 /** The terminal ids that live in a space: live panes in its tabs, its record's terminals and tabs. */
@@ -154,12 +161,22 @@ export function spaceTerminalIds(space, record, panes) {
  * either by a terminal id in the space or by the space itself.
  */
 export function spaceWorking(space, record, panes, agents, terminals) {
+	return spaceHasItem(space, record, panes, agents, terminals, isWorking);
+}
+
+/** Whether anything in this space is in error: an agent or terminal with an error status. */
+export function spaceErrored(space, record, panes, agents, terminals) {
+	return spaceHasItem(space, record, panes, agents, terminals, isErrored);
+}
+
+/** True when an agent or terminal in this space matches the status predicate. */
+function spaceHasItem(space, record, panes, agents, terminals, matches) {
 	if (!space) return false;
 	const ids = spaceTerminalIds(space, record, panes);
 	const spaceId = String(space?.id ?? "").trim();
 	const spaceName = String(space?.name ?? "").trim();
 	for (const item of [...(Array.isArray(agents) ? agents : []), ...(Array.isArray(terminals) ? terminals : [])]) {
-		if (!isWorking(item)) continue;
+		if (!matches(item)) continue;
 		const tid = String(item?.terminal ?? item?.address ?? item?.id ?? "").trim();
 		if (tid && ids.has(tid)) return true;
 		const where = item?.spaceId ?? item?.space?.id ?? item?.spaceName ?? item?.space?.name ?? item?.space ?? "";
@@ -325,6 +342,82 @@ export function withOpenRead(reads, key, total) {
 	const next = { lastReadCount: count, unreadFrom };
 	const changed = !before || before.lastReadCount !== count || before.unreadFrom !== unreadFrom;
 	return { reads: { ...base, [id]: next }, unreadFrom, changed };
+}
+
+/**
+ * Parse the sidebar's own seen counts: `{ "<boss terminal id>": <messages seen> }`.
+ * The sidebar keeps this apart from `chat-read.json` on purpose: the chat mod advances
+ * `lastReadCount` on every poll of any open chat (also a hidden tab in another space), so
+ * that number cannot tell a badge whether new messages arrived.
+ */
+export function parseChatSeen(raw) {
+	let value = raw;
+	if (typeof raw === "string") {
+		try {
+			value = JSON.parse(raw);
+		} catch {
+			value = {};
+		}
+	}
+	const out = {};
+	if (!value || typeof value !== "object" || Array.isArray(value)) return out;
+	for (const [id, n] of Object.entries(value)) {
+		const key = String(id ?? "").trim();
+		const count = Number(n);
+		if (!key || !Number.isFinite(count) || count < 0) continue;
+		out[key] = Math.floor(count);
+	}
+	return out;
+}
+
+/** How many messages of this terminal's chat the sidebar has already seen. */
+export function seenCountOf(seen, key) {
+	const id = String(key ?? "").trim();
+	const map = typeof seen === "string" ? parseChatSeen(seen) : seen;
+	const rec = map && typeof map === "object" ? map[id] : undefined;
+	return Number.isFinite(Number(rec)) && Number(rec) >= 0 ? Math.floor(Number(rec)) : 0;
+}
+
+/**
+ * First sight of a chat in the sidebar: start caught up at the current message count, so an
+ * existing chat never opens with a badge. Known chats are left alone.
+ */
+export function syncSeen(seen, key, total) {
+	const base = typeof seen === "string" ? parseChatSeen(seen) : { ...(seen && typeof seen === "object" ? seen : {}) };
+	const id = String(key ?? "").trim();
+	const count = Number.isFinite(Number(total)) ? Math.max(0, Math.floor(Number(total))) : 0;
+	if (!id) return { seen: base, changed: false };
+	if (Object.prototype.hasOwnProperty.call(base, id)) return { seen: base, changed: false };
+	return { seen: { ...base, [id]: count }, changed: true };
+}
+
+/**
+ * Opening a row: the messages since the sidebar's own seen count become the chat's
+ * unreadFrom (the divider), and lastReadCount moves to now so both files agree it is read.
+ * The sidebar's seen count moves with it, which clears the badge at once.
+ */
+export function openReadPlan(reads, seen, key, total) {
+	const base = parseChatRead(reads);
+	const id = String(key ?? "").trim();
+	const count = Number.isFinite(Number(total)) ? Math.max(0, Math.floor(Number(total))) : 0;
+	if (!id) return { reads: base, unreadFrom: null, changed: false, seen: {} };
+	const before = base[id] ?? null;
+	const seenBefore = seenCountOf(seen, id);
+	const hasUnread = count > seenBefore;
+	const unreadFrom = hasUnread ? seenBefore : null;
+	const next = { lastReadCount: count, unreadFrom };
+	const changed = !before || before.lastReadCount !== count || before.unreadFrom !== unreadFrom;
+	return { reads: { ...base, [id]: next }, unreadFrom, changed, seen: seenBefore };
+}
+
+/** The rows with unread messages, in order — the "Nieuw" section above the Chats list. */
+export function unreadRows(rows, unreadOf) {
+	const list = Array.isArray(rows) ? rows : [];
+	const read = typeof unreadOf === "function" ? unreadOf : () => 0;
+	return list.filter((row) => {
+		const n = Number(read(row));
+		return Number.isFinite(n) && n > 0;
+	});
 }
 
 /** `--session <path>` (or `--session=<path>`) from an argv array, else empty. */
