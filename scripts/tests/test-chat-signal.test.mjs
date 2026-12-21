@@ -285,13 +285,25 @@ test("typing indicator shows while a sent message awaits a reply and clears on t
 	// Reply arrived after the send: indicator disappears.
 	const answered = [...own, { role: "assistant", text: "antwoord", timestamp: "2026-12-20T10:00:04" }];
 	assert.equal(typingIndicator(answered, { sentAt, now, working: false }), false);
-	// A stale send times out; a working terminal status shows it without timestamps.
+	// A stale send times out.
 	assert.equal(typingIndicator(answered, { sentAt, now: sentAt + 200000, working: false }), false);
-	assert.equal(typingIndicator(before, { sentAt: 0, working: true }), true);
+	// A visible assistant answer always clears the indicator, even if the working status is stale.
+	assert.equal(typingIndicator(before, { sentAt: 0, working: true }), false);
+	assert.equal(typingIndicator(answered, { sentAt, now, working: true }), false);
 	assert.equal(typingIndicator([{ role: "assistant", text: "klaar", timestamp: "2026-12-20T10:00:04" }], { sentAt: 0, working: false }), false);
+	// A user or relayed-worker message left at the end does not mean the Boss is typing when idle.
+	assert.equal(typingIndicator([{ role: "user", text: "hoi", timestamp: "2026-12-20T10:00:01" }], { sentAt: 0, working: false }), false);
+	assert.equal(typingIndicator([{ role: "user", text: "delegate: worker klaar", timestamp: "2026-12-20T10:00:01" }], { sentAt: 1000, now: 500000, working: false }), false);
+	// It still shows when Herdr reports the Boss working on an unanswered user message.
+	assert.equal(typingIndicator([{ role: "user", text: "hoi", timestamp: "2026-12-20T10:00:01" }], { sentAt: 0, working: true }), true);
 	assert.match(MAIN, /typingIndicator\(/);
 	assert.match(MAIN, /aan het typen…/);
 	assert.match(MAIN, /chat-typing/);
+	// The working status is re-read every tick, not only once at boot.
+	assert.match(MAIN, /refresh\(cx\)[\s\S]{0,500}this\.ctx\.agents = await callList\(agents\)/);
+	assert.match(MAIN, /this\.ctx\.terminals = await callList\(terminals\)/);
+	// An answer also clears the pending send timestamp so a stale sentAt cannot keep it on.
+	assert.match(MAIN, /lastMessage\?\.role === "assistant"[\s\S]{0,220}this\.sentAt = 0/);
 });
 
 test("worker colors fill the palette without collisions and the 9th wraps deterministically", () => {

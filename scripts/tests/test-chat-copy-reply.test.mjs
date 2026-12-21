@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { SELECTION_COLOR, UNREAD_LABEL, chatReadPlan, composerKeyAction, copyMessageText, isCopyChord, parseChatRead, withUnreadMarker } from "../../herdr-mods/chat/chat.mjs";
+import { SELECTION_COLOR, UNREAD_LABEL, chatReadPlan, composerKeyAction, copyMessageText, isCopyChord, parseChatRead, scrollPlan, sessionMessages, withUnreadMarker } from "../../herdr-mods/chat/chat.mjs";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const MAIN = readFileSync(`${HERE}../../herdr-mods/chat/main.js`, "utf8");
@@ -90,12 +90,17 @@ test("composer keys: Enter sends, Alt+Enter inserts a newline, shifted Enter is 
 	assert.equal(composerKeyAction({ key: "enter", modifiers: { alt: false, platform: true } }), "ignore");
 	assert.equal(composerKeyAction({ key: "a", modifiers: { alt: true } }), "ignore");
 	assert.equal(composerKeyAction(null), "ignore");
+	// GPUI may report the Return key as "return"; it sends exactly like "enter".
+	assert.equal(composerKeyAction({ key: "return", modifiers: { alt: false, shift: false, control: false, platform: false } }), "send");
+	assert.equal(composerKeyAction({ key: "return", modifiers: { alt: true } }), "newline");
 
 	assert.match(MAIN, /import \{[^}]*\bTextareaState\b[^}]*\bTextarea\b[^}]*\} from "gpui-base"/);
 	assert.match(MAIN, /this\.composer = TextareaState\.new\(\{ value: "", placeholder: "Schrijf een bericht…", rows: 1 \}\)/);
 	assert.match(MAIN, /this\.composer\.set_auto_grow\(1, 6\)/);
 	assert.match(MAIN, /Textarea\.new\(this\.composer\)/);
 	assert.match(MAIN, /\.on_key_down\(\(e, cx\) => this\.key\(e, cx\)\)/);
+	// The composer itself handles keys: the Textarea would otherwise swallow Enter as a newline.
+	assert.match(MAIN, /Textarea\.new\(this\.composer\)[\s\S]{0,400}\.on_key_down\(\(e, cx\) => this\.key\(e, cx\)\)/);
 	assert.match(MAIN, /composerKeyAction\(e\)/);
 	assert.match(MAIN, /const NEWLINE = String\.fromCharCode\(10\);/);
 	assert.match(MAIN, /this\.composer\.replace\(NEWLINE\)/);
@@ -171,7 +176,7 @@ test("the chat reads the shared read state and jumps to the unread marker", () =
 	assert.match(MAIN, /const READ_FILE = `\$\{home\(\)\}\/\.pi\/state\/chat-read\.json`/);
 	assert.match(MAIN, /parseChatRead\(raw\)/);
 	assert.match(MAIN, /chatReadPlan\(reads, this\.terminal, count\)/);
-	assert.match(MAIN, /extractSessionMessages\(text\)\.length/);
+	assert.match(MAIN, /sessionMessages\(text, this\.lastText, this\.sessionMessages\)/);
 	assert.match(MAIN, /persistReadState\(plan\.reads, raw, cx\)/);
 	assert.match(MAIN, /writeTextFile\(READ_FILE/);
 	assert.match(MAIN, /withUnreadMarker\(baseItems, this\.unreadFrom, messages\.length\)/);
@@ -192,4 +197,61 @@ test("copying writes the clipboard through the app if present, else an X11 clipb
 	assert.match(MAIN, /async copyText\(text, cx\)/);
 	assert.match(MAIN, /this\.notice = ok \? "gekopieerd"/);
 	assert.match(MAIN, /kopiëren naar klembord mislukt/);
+});
+
+
+test("the chat lands at the bottom without unread and sticks there unless the user scrolled up", () => {
+	// No unread marker anywhere -> open/load/return forces the newest message into view.
+	assert.match(MAIN, /const noUnread = marked\.index < 0;/);
+	assert.match(MAIN, /const bottom = \(this\.forceBottom && noUnread\) \|\| forceBottom;/);
+	assert.match(MAIN, /first: previous === 0 \|\| bottom/);
+	assert.match(MAIN, /force: bottom/);
+	assert.match(MAIN, /scrollToBottom\(\)/);
+	assert.match(MAIN, /"scroll_to_bottom", "scroll_to_end"/);
+	assert.match(MAIN, /handle\.scroll_to_item\(last\)/);
+	// Focus returns to the bottom when there is no unread marker.
+	assert.match(MAIN, /command === "focus"[\s\S]{0,220}this\.unreadFrom === null[\s\S]{0,120}scrollToBottom\(\)/);
+	// A fresh open and a candidate switch both start with forceBottom.
+	assert.match(MAIN, /this\.forceBottom = true;/);
+	assert.match(MAIN, /openCandidate\(row, cx\)[\s\S]{0,1200}this\.forceBottom = true;/);
+	// New messages while scrolled up do not yank: no force unless the user is at the bottom.
+	assert.match(MAIN, /this\.followTail = follow \? true : wasAtBottom;/);
+	assert.equal(scrollPlan({ previous: 3, next: 4, atBottom: true }), true);
+	assert.equal(scrollPlan({ previous: 3, next: 4, atBottom: false }), false);
+});
+
+
+test("an unchanged session file is not reparsed on every poll", () => {
+	let parses = 0;
+	const parse = (text) => {
+		parses += 1;
+		return [{ role: "user", text }];
+	};
+	const cached = [{ role: "assistant", text: "klaar" }];
+	assert.equal(sessionMessages("same", "same", cached, parse), cached);
+	assert.equal(parses, 0);
+	assert.equal(sessionMessages("same", "same", null, parse).length, 1);
+	assert.equal(parses, 1);
+	parses = 0;
+	const changed = sessionMessages("new", "same", cached, parse);
+	assert.deepEqual(changed, [{ role: "user", text: "new" }]);
+	assert.equal(parses, 1);
+	// No cache yet or a different text always parses.
+	parses = 0;
+	sessionMessages("x", null, null, parse);
+	assert.equal(parses, 1);
+
+	// main.js checks unchanged/cached before doing any session parse on the polling path.
+	const start = MAIN.indexOf("async loadSession(");
+	const end = MAIN.indexOf("persistReadState(", start);
+	const load = MAIN.slice(start, end);
+	assert.ok(start > 0 && end > start);
+	assert.match(load, /const unchanged = text === this\.lastText;/);
+	assert.match(load, /sessionMessages\(text, this\.lastText, this\.sessionMessages\)/);
+	assert.doesNotMatch(load, /extractSessionMessages\(text\)/);
+	assert.match(load, /if \(!force && unchanged && !markerChanged\) return;/);
+	// Poll re-entry is guarded and spawned work catches errors instead of leaving rejections.
+	assert.match(MAIN, /if \(this\.refreshing\) return;/);
+	assert.match(MAIN, /this\.refreshing = true;[\s\S]{0,500}catch \(e\)[\s\S]{0,200}finally \{\s*this\.refreshing = false;/);
+	assert.match(MAIN, /this\.loadingSession = true;[\s\S]{0,300}try \{[\s\S]{0,1500}catch \(e\)[\s\S]{0,200}finally \{\s*this\.loadingSession = false;/);
 });

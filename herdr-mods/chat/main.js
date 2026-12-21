@@ -32,6 +32,7 @@ import {
 	footerLine,
 	matchSessionFile,
 	newestSessionName,
+	sessionMessages,
 	parseChatRead,
 	SELECTION_COLOR,
 	parseProps,
@@ -145,6 +146,7 @@ export default class Chat extends View {
 		this.unreadFrom = null;
 		this.unreadFor = "";
 		this.pendingUnreadScroll = false;
+		this.forceBottom = true;
 		this.sentAt = 0;
 		this.candidates = [];
 		this.meta = { cwd: "", model: "", thinking: "" };
@@ -155,6 +157,8 @@ export default class Chat extends View {
 		this.loading = false;
 		this.loadingSession = false;
 		this.lastText = null;
+		this.sessionMessages = null;
+		this.refreshing = false;
 		this.watched = "";
 		this.unwatch = null;
 		this.scroll = ScrollHandle.new();
@@ -167,6 +171,7 @@ export default class Chat extends View {
 				const command = await nextCommand();
 				if (command === "focus") {
 					this.handle.focus();
+					if (this.session && this.unreadFrom === null) this.scrollToBottom();
 					cx.notify();
 				}
 			}
@@ -301,33 +306,42 @@ export default class Chat extends View {
 		this.loadingSession = true;
 		const file = this.session;
 		cx.spawn(async (cx) => {
-			this._cx = cx;
-			const text = await this.readSession(file);
-			this.loadingSession = false;
-			if (file !== this.session) return;
-			if (text === undefined) {
-				this.error = `kan sessie niet lezen: ${file}`;
+			try {
+				this._cx = cx;
+				const text = await this.readSession(file);
+				if (file !== this.session) return;
+				if (text === undefined) {
+					this.error = `kan sessie niet lezen: ${file}`;
+					cx.notify();
+					return;
+				}
+				const raw = await readTextFile(READ_FILE).catch(() => null);
+				const reads = parseChatRead(raw);
+				const unchanged = text === this.lastText;
+				const messages = sessionMessages(text, this.lastText, this.sessionMessages);
+				const count = messages.length;
+				const plan = chatReadPlan(reads, this.terminal, count);
+				const markerChanged = plan.unreadFrom !== this.unreadFrom || this.unreadFor !== file;
+				if (!force && unchanged && !markerChanged) return;
+				this.lastText = text;
+				this.sessionMessages = messages;
+				if (plan.unreadFrom !== null) {
+					if (this.unreadFor !== file || this.unreadFrom !== plan.unreadFrom) this.pendingUnreadScroll = true;
+					this.unreadFrom = plan.unreadFrom;
+				} else {
+					this.unreadFrom = null;
+				}
+				this.unreadFor = file;
+				if (plan.changed) this.persistReadState(plan.reads, raw, cx);
+				this.applySession(text, messages);
+				this.updateBoss();
 				cx.notify();
-				return;
+			} catch (e) {
+				this.error = `sessie: ${e?.message ?? e}`;
+				cx.notify();
+			} finally {
+				this.loadingSession = false;
 			}
-			const raw = await readTextFile(READ_FILE).catch(() => null);
-			const reads = parseChatRead(raw);
-			const count = extractSessionMessages(text).length;
-			const plan = chatReadPlan(reads, this.terminal, count);
-			const markerChanged = plan.unreadFrom !== this.unreadFrom || this.unreadFor !== file;
-			if (!force && text === this.lastText && !markerChanged) return;
-			this.lastText = text;
-			if (plan.unreadFrom !== null) {
-				if (this.unreadFor !== file || this.unreadFrom !== plan.unreadFrom) this.pendingUnreadScroll = true;
-				this.unreadFrom = plan.unreadFrom;
-			} else {
-				this.unreadFrom = null;
-			}
-			this.unreadFor = file;
-			if (plan.changed) this.persistReadState(plan.reads, raw, cx);
-			this.applySession(text);
-			this.updateBoss();
-			cx.notify();
 		});
 	}
 
@@ -374,11 +388,15 @@ export default class Chat extends View {
 		return this.followTail !== false;
 	}
 
-	applySession(text) {
+	applySession(text, messages = sessionMessages(text, null, null)) {
 		this.error = "";
 		this.meta = parseSessionMeta(text);
-		const messages = extractSessionMessages(text);
 		this.messages = messages;
+		const lastMessage = messages[messages.length - 1];
+		if (this.sentAt && lastMessage?.role === "assistant") {
+			const answeredAt = Date.parse(lastMessage.timestamp ?? "");
+			if (!Number.isFinite(answeredAt) || answeredAt >= this.sentAt) this.sentAt = 0;
+		}
 		this.typing = typingIndicator(messages, { sentAt: this.sentAt, working: this.agentWorking() });
 		const previous = this.items.length;
 		const wasAtBottom = this.scrollAtBottom();
@@ -389,24 +407,45 @@ export default class Chat extends View {
 		const next = this.items.length;
 		if (marked.index >= 0 && this.pendingUnreadScroll) {
 			this.pendingUnreadScroll = false;
+			this.forceBottom = false;
 			this.followTail = false;
 			this.scroll?.scroll_to_item(marked.index);
 			this.startWatch();
 			return;
 		}
+		const noUnread = marked.index < 0;
+		const forceBottom = Boolean(this.sentAt) && this.typing;
+		const bottom = (this.forceBottom && noUnread) || forceBottom;
 		const follow = scrollPlan({
 			previous,
 			next,
 			atBottom: wasAtBottom,
-			first: previous === 0,
-			force: Boolean(this.sentAt) && this.typing,
+			first: previous === 0 || bottom,
+			force: bottom,
 		});
 		if (follow) {
-			const last = Math.max(0, this.typing ? next : next - 1);
-			this.scroll?.scroll_to_item(last);
+			this.scrollToBottom();
+			this.forceBottom = false;
 		}
-		this.followTail = wasAtBottom;
+		this.followTail = follow ? true : wasAtBottom;
 		this.startWatch();
+	}
+
+	/** Scroll to the newest item (or the typing bubble), using the handle's bottom method when present. */
+	scrollToBottom() {
+		const handle = this.scroll;
+		if (!handle) return;
+		for (const name of ["scroll_to_bottom", "scroll_to_end"]) {
+			if (typeof handle[name] !== "function") continue;
+			try {
+				handle[name]();
+				return;
+			} catch {
+				// Fall through to the item scroll.
+			}
+		}
+		const last = Math.max(0, this.typingVisible() ? this.items.length : this.items.length - 1);
+		if (typeof handle.scroll_to_item === "function") handle.scroll_to_item(last);
 	}
 
 	startWatch() {
@@ -453,8 +492,23 @@ export default class Chat extends View {
 			// The empty state may gain a terminal while it is open.
 			return;
 		}
+		if (this.refreshing) return;
 		this._cx = cx;
-		this.loadSession(cx);
+		this.refreshing = true;
+		cx.spawn(async (cx) => {
+			try {
+				this._cx = cx;
+				this.ctx.agents = await callList(agents);
+				this.ctx.terminals = await callList(terminals);
+				this.loadSession(cx);
+				cx.notify();
+			} catch (e) {
+				this.error = `status: ${e?.message ?? e}`;
+				cx.notify();
+			} finally {
+				this.refreshing = false;
+			}
+		});
 	}
 
 	openCandidate(row, cx) {
@@ -463,6 +517,7 @@ export default class Chat extends View {
 			this.session = await this.resolveSession(row.session || (await this.newestSession(row.cwd)));
 			this.watched = "";
 			this.lastText = null;
+			this.sessionMessages = null;
 			this.items = [];
 			this.messages = [];
 			this.outbox = [];
@@ -470,6 +525,7 @@ export default class Chat extends View {
 			this.unreadFrom = null;
 			this.unreadFor = "";
 			this.pendingUnreadScroll = false;
+			this.forceBottom = true;
 			this.sentAt = 0;
 			this.typing = false;
 			this.followTail = true;
@@ -534,6 +590,8 @@ export default class Chat extends View {
 			this.terminal = terminal;
 		} catch (e) {
 			this.outbox = this.outbox.filter((item) => item.id !== id);
+			this.sentAt = 0;
+			this.typing = false;
 			this.error = `verzenden mislukt: ${e?.message ?? e}`;
 		}
 		cx.notify();
@@ -892,7 +950,8 @@ export default class Chat extends View {
 									.px(12)
 									.py(8)
 									.text_size(12.5)
-									.text_color(t.foreground),
+									.text_color(t.foreground)
+									.on_key_down((e, cx) => this.key(e, cx)),
 							),
 					)
 					.child(div().text_size(10.5).text_color(t.dim).child(this.footer())),
