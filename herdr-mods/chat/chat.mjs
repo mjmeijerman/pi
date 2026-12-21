@@ -111,6 +111,106 @@ export function sessionMessages(text, lastText, cachedMessages, parse = extractS
 	return parse(text);
 }
 
+/** How many trailing JSONL lines the bounded host read returns for a large session. */
+export const SESSION_TAIL_LINES = 400;
+/** Above this many bytes a session is always read by the host (tail), never whole into QuickJS.
+ * The host's direct read caps at 1 MiB and answers null beyond it. */
+export const SESSION_DIRECT_LIMIT_BYTES = 1024 * 1024;
+
+/** Whether a direct read result is real session text; null/empty means the host refused or the file is empty. */
+export function usableSessionText(text) {
+	return typeof text === "string" && text.trim().length > 0;
+}
+
+/** Which read a session file needs: a small (or unmeasured) file is read directly, a large one by tail. */
+export function sessionReadMode(size) {
+	return Number.isFinite(size) && size >= SESSION_DIRECT_LIMIT_BYTES ? "tail" : "direct";
+}
+
+/** The text of a bounded host tail read, or undefined when the read failed or came back empty. */
+export function sessionTailText(result) {
+	return result && result.code === 0 && typeof result.stdout === "string" && result.stdout.trim() ? result.stdout : undefined;
+}
+
+/**
+ * Host-side extraction for a large session: python3 reads only the newest ~400 JSONL lines
+ * and prints the user/assistant messages plus the session/model/thinking meta as compact
+ * JSONL. QuickJS then parses kilobytes, not a multi-megabyte raw tail (which froze the app).
+ */
+export const COMPACT_SESSION_SCRIPT = `import json, sys, os
+
+path = sys.argv[1]
+size = os.path.getsize(path)
+CH = 256 * 1024
+with open(path, "rb") as f:
+    pos = size
+    chunks = []
+    newlines = 0
+    while pos > 0 and newlines < 402 and size - pos < 16 * 1024 * 1024:
+        n = min(CH, pos)
+        pos -= n
+        f.seek(pos)
+        data = f.read(n)
+        chunks.append(data)
+        newlines += data.count(b"\\n")
+buf = b"".join(reversed(chunks)).decode("utf-8", "replace")
+lines = buf.splitlines()
+if pos > 0 and lines:
+    lines = lines[1:]
+lines = lines[-400:]
+out = []
+for line in lines:
+    try:
+        e = json.loads(line)
+    except Exception:
+        continue
+    typ = e.get("type")
+    if typ == "message":
+        m = e.get("message") or {}
+        role = m.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            text = c
+        elif isinstance(c, list):
+            text = "".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str))
+        else:
+            text = ""
+        if not text.strip():
+            continue
+        out.append(json.dumps({"type": "message", "timestamp": e.get("timestamp", ""), "message": {"role": role, "content": [{"type": "text", "text": text}]}}, ensure_ascii=False))
+    elif typ in ("session", "model_change", "thinking_level_change"):
+        out.append(line)
+sys.stdout.write("\\n".join(out))
+`;
+
+/**
+ * Whether this chat pane is on screen right now: its pane is focused, or its tab is the
+ * active tab of the active space. Unknown panes/spaces answer true, so a transient API gap
+ * never stops a visible chat from polling; only a known hidden pane is skipped.
+ */
+export function paneVisible(panes, spaces, paneId) {
+	const id = String(paneId ?? "").trim();
+	const rows = Array.isArray(panes) ? panes : [];
+	if (!id || rows.length === 0) return true;
+	const pane = rows.find((p) => String(p?.pane ?? "").trim() === id);
+	if (!pane) return true;
+	if (pane.focused === true) return true;
+	const tab = String(pane.tab ?? "").trim();
+	if (!tab) return false;
+	const all = Array.isArray(spaces) ? spaces : [];
+	if (all.length === 0) return true;
+	for (const space of all) {
+		if (!(space?.active === true || space?.is_active === true)) continue;
+		const tabs = Array.isArray(space.tabs) ? space.tabs : [];
+		const activeTab = String(space.activeTab ?? space.active_tab ?? "").trim();
+		const hit = tabs.find((t) => String(t?.id ?? "").trim() === tab);
+		if (hit && (hit.active === true || (activeTab && activeTab === tab))) return true;
+	}
+	return false;
+}
+
 /** Session-level facts the footer needs, read from the JSONL's own change entries. */
 export function parseSessionMeta(jsonl) {
 	const meta = { cwd: "", model: "", thinking: "" };
@@ -924,12 +1024,15 @@ export const TYPING_SEND_WINDOW_MS = 10000;
  * or a fresh send has not yet landed in the session file. The send window is short: a message
  * that never got an answer clears on its own instead of lingering for minutes. Once an
  * assistant reply is visible after the send, the indicator clears immediately, even when a
- * stale working status is still reported.
+ * stale working status is still reported. A session that never loaded shows no indicator
+ * unless a fresh send is still inside its send window, so an unreadable session cannot sit
+ * on an endless "aan het typen…".
  */
-export function typingIndicator(messages, { sentAt = 0, now = Date.now(), working = false, timeoutMs = TYPING_SEND_WINDOW_MS } = {}) {
+export function typingIndicator(messages, { sentAt = 0, now = Date.now(), working = false, timeoutMs = TYPING_SEND_WINDOW_MS, loaded = true } = {}) {
 	const list = Array.isArray(messages) ? messages : [];
 	const last = list[list.length - 1];
 	const fresh = Number.isFinite(sentAt) && sentAt > 0 && now - sentAt >= 0 && now - sentAt < timeoutMs;
+	if (!loaded && !fresh) return false;
 	if (last?.role === "assistant") {
 		if (!fresh) return false;
 		const lastAt = Date.parse(last.timestamp ?? "");

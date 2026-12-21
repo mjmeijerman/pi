@@ -6,10 +6,13 @@
 // scripts/tests/test-chat-copy-reply.test.mjs` runs it on a machine that never opened the app.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { SELECTION_COLOR, UNREAD_LABEL, TYPING_SEND_WINDOW_MS, bottomScrollIndex, buildChatItems, chatMarkdown, chatReadPlan, composerKeyAction, composerSubmitAction, composerSubmitPlan, composerText, copyMessageText, dropMatchedOutbox, isCopyChord, normalizeOutgoing, outgoingText, parseChatRead, pollSafely, quoteReply, reconcileOutbox, scrollPlan, sessionMessages, typingIndicator, withOutbox, withUnreadMarker, markOutboxSent } from "../../herdr-mods/chat/chat.mjs";
+import { SELECTION_COLOR, UNREAD_LABEL, TYPING_SEND_WINDOW_MS, SESSION_TAIL_LINES, COMPACT_SESSION_SCRIPT, bottomScrollIndex, buildChatItems, chatMarkdown, chatReadPlan, composerKeyAction, composerSubmitAction, composerSubmitPlan, composerText, copyMessageText, dropMatchedOutbox, isCopyChord, normalizeOutgoing, extractSessionMessages, outgoingText, paneVisible, parseChatRead, parseSessionMeta, pollSafely, quoteReply, reconcileOutbox, scrollPlan, sessionMessages, sessionReadMode, sessionTailText, typingIndicator, usableSessionText, withOutbox, withUnreadMarker, markOutboxSent } from "../../herdr-mods/chat/chat.mjs";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const MAIN = readFileSync(`${HERE}../../herdr-mods/chat/main.js`, "utf8");
@@ -713,6 +716,254 @@ test("chat typing clears on idle, on an answer and after the short send window �
 	assert.match(MAIN, /Date\.now\(\) - this\.sentAt > TYPING_SEND_WINDOW_MS[\s\S]{0,60}this\.sentAt = 0/);
 });
 
+test("an unloaded or failed session shows no endless 'aan het typen…'", () => {
+	assert.equal(typingIndicator([], { sentAt: 0, working: true, loaded: false }), false);
+	assert.equal(typingIndicator([], { sentAt: 0, working: true, loaded: true }), true);
+	const sentAt = Date.parse("2026-12-21T10:00:00Z");
+	// A fresh send still shows typing for its short window even before the first load lands.
+	assert.equal(typingIndicator([], { sentAt, now: sentAt + 1000, working: true, loaded: false }), true);
+	assert.equal(typingIndicator([], { sentAt, now: sentAt + 30000, working: true, loaded: false }), false);
+	assert.match(MAIN, /typingVisible\(\) \{[\s\S]{0,260}loaded: this\.lastText !== null && !this\.error/);
+});
+
+test("a large or null session read falls back to a bounded host tail instead of empty chat", async () => {
+	// The gpui host caps readTextFile at 1 MiB and resolves null beyond it; null must never be
+	// accepted as text, and a large session must not be pulled whole into QuickJS per poll.
+	const readMethod = extractMethod(MAIN, "async readSession(file) {");
+	const make = (exec, readTextFile) =>
+		new Function(
+			"exec",
+			"readTextFile",
+			"usableSessionText",
+			"sessionReadMode",
+			"sessionTailText",
+			"SESSION_TAIL_LINES",
+			"COMPACT_SESSION_SCRIPT",
+			`return ({ ${readMethod} }).readSession;`,
+		)(exec, readTextFile, usableSessionText, sessionReadMode, sessionTailText, SESSION_TAIL_LINES, COMPACT_SESSION_SCRIPT);
+
+	const compactText = '{"type":"message","timestamp":"2026-12-21T14:35:00.000Z","message":{"role":"user","content":[{"type":"text","text":"nieuwste"}]}}\n';
+	// Small file whose readTextFile resolves null (the 1 MiB host cap): the host extractor
+	// supplies compact JSONL, never raw tail lines, and the raw tail is only the last resort.
+	const calls = [];
+	const smallNull = make(
+		async (cmd, args) => {
+			calls.push([cmd, args]);
+			return cmd === "stat" ? { code: 0, stdout: "1024\n" } : cmd === "python3" ? { code: 0, stdout: compactText } : { code: 0, stdout: "raw" };
+		},
+		async () => null,
+	);
+	assert.equal(await smallNull("/tmp/s.jsonl"), compactText);
+	assert.deepEqual(calls.map((c) => c[0]), ["stat", "python3"]);
+	assert.equal(calls[1][1][0], "-c");
+	assert.equal(calls[1][1][1], COMPACT_SESSION_SCRIPT);
+	assert.equal(calls[1][1][2], "/tmp/s.jsonl");
+
+	// 31 MB session: readTextFile is never called, only stat + the host-side compact extractor.
+	const bigCalls = [];
+	let directReads = 0;
+	const big = make(
+		async (cmd, args) => {
+			bigCalls.push([cmd, args]);
+			return cmd === "stat" ? { code: 0, stdout: "32505856\n" } : { code: 0, stdout: compactText };
+		},
+		async () => {
+			directReads += 1;
+			return null;
+		},
+	);
+	assert.equal(await big("/tmp/s.jsonl"), compactText);
+	assert.equal(directReads, 0);
+	assert.deepEqual(bigCalls.map((c) => c[0]), ["stat", "python3"]);
+
+	// Without python3 the raw tail is the documented fallback (not an empty chat).
+	const fallbackCalls = [];
+	const tailOnly = make(
+		async (cmd, args) => {
+			fallbackCalls.push([cmd, args]);
+			if (cmd === "stat") return { code: 0, stdout: "32505856\n" };
+			if (cmd === "tail") return { code: 0, stdout: "raw-tail\n" };
+			return { code: 1, stdout: "" };
+		},
+		async () => null,
+	);
+	assert.equal(await tailOnly("/tmp/s.jsonl"), "raw-tail\n");
+	assert.deepEqual(fallbackCalls.find((c) => c[0] === "tail")[1], ["-n", "400", "/tmp/s.jsonl"]);
+	assert.equal(SESSION_TAIL_LINES, 400);
+
+	// An unreadable file returns undefined so loadSession shows an error instead of empty chat.
+	const broken = make(
+		async (cmd) => (cmd === "stat" ? { code: 1, stdout: "" } : { code: 1, stdout: "" }),
+		async () => null,
+	);
+	assert.equal(await broken("/tmp/s.jsonl"), undefined);
+	assert.doesNotMatch(MAIN, /if \(text !== undefined\) return text;/);
+	assert.match(MAIN, /usableSessionText\(direct\)/);
+	assert.equal(usableSessionText(null), false);
+	assert.equal(usableSessionText(""), false);
+	assert.equal(usableSessionText(" "), false);
+	assert.equal(usableSessionText("x"), true);
+	assert.equal(sessionReadMode(32505856), "tail");
+	assert.equal(sessionReadMode(1024), "direct");
+	assert.equal(sessionTailText({ code: 0, stdout: "" }), undefined);
+});
+
+test("a large session loads its newest messages and refreshes when the tail grows", async () => {
+	const loadMethod = extractMethod(MAIN, "async loadSession(cx, force = false) {");
+	const loadSession = new Function(
+		"readTextFile",
+		"parseChatRead",
+		"sessionMessages",
+		"chatReadPlan",
+		"READ_FILE",
+		`return ({ ${loadMethod} }).loadSession;`,
+	)(async () => null, parseChatRead, sessionMessages, chatReadPlan, "/tmp/chat-read.json");
+
+	const line = (text) =>
+		'{"type":"message","timestamp":"2026-12-21T14:35:00.000Z","message":{"role":"user","content":' +
+		JSON.stringify(text) +
+		"}}\n";
+	const first = line("een") + line("twee");
+	const second = first + line("drie");
+	let reads = 0;
+	let tail = first;
+	let stamp = "100:2026-12-21 14:35:00";
+	const applied = [];
+	const view = {
+		session: "/tmp/big.jsonl",
+		terminal: "t1",
+		watchActive: true,
+		watchDirty: false,
+		lastText: null,
+		lastStamp: "",
+		sessionMessages: null,
+		items: [],
+		messages: [],
+		error: "",
+		unreadFrom: null,
+		unreadFor: "",
+		unreadConsumedKey: "",
+		pendingUnreadScroll: false,
+		forceBottom: true,
+		sentAt: 0,
+		async readSession() {
+			reads += 1;
+			return tail;
+		},
+		async sessionStamp() {
+			return stamp;
+		},
+		async persistReadState() {},
+		applySession(_text, messages) {
+			applied.push(messages);
+			this.messages = messages;
+		},
+		updateBoss() {},
+		notify() {},
+		loadSession,
+	};
+	const cx = { notify() {}, timer: { after() {} } };
+
+	await view.loadSession(cx, true);
+	assert.equal(reads, 1);
+	assert.deepEqual(view.messages.map((m) => m.text), ["een", "twee"]);
+	assert.equal(view.error, "");
+	assert.equal(view.lastText, first);
+
+	// A clean watch with an unchanged host stamp reuses the cached text, without a read.
+	await view.loadSession(cx, false);
+	assert.equal(reads, 1);
+	assert.equal(applied.length, 1);
+
+	// watchFolder never fires (watchDirty stays false), but the poll's own stat sees the new
+	// tail: the new message loads instead of the chat freezing on the old text.
+	tail = second;
+	stamp = "150:2026-12-21 14:36:00";
+	await view.loadSession(cx, false);
+	assert.equal(reads, 2);
+	assert.deepEqual(view.messages.map((m) => m.text), ["een", "twee", "drie"]);
+	assert.equal(view.lastText, second);
+	assert.equal(view.error, "");
+
+	// An unreadable session sets an error and keeps the last loaded messages.
+	view.watchDirty = true;
+	view.readSession = async () => undefined;
+	await view.loadSession(cx, false);
+	assert.match(view.error, /kan sessie niet lezen/);
+	assert.deepEqual(view.messages.map((m) => m.text), ["een", "twee", "drie"]);
+});
+
+test("poll clears the typing bubble when the terminal goes idle without a new message", async () => {
+	const pollMethod = extractMethod(MAIN, "async poll(cx) {");
+	const poll = new Function(
+		"callList",
+		"agents",
+		"terminals",
+		"panes",
+		"spaces",
+		"paneVisible",
+		`return ({ ${pollMethod} }).poll;`,
+	)(
+		async () => [],
+		async () => [],
+		async () => [],
+		async () => [],
+		async () => [],
+		paneVisible,
+	);
+	// Loader that applies nothing: the session text is unchanged for the whole poll.
+	let loadCalls = 0;
+	const view = {
+		session: "/tmp/big.jsonl",
+		terminal: "t1",
+		wantedForce: false,
+		watchDirty: false,
+		paneId: "p1",
+		visible: true,
+		ctx: { agents: [], terminals: [] },
+		messages: [{ role: "user", text: "die is afgerond?", timestamp: "2026-12-21T14:35:00.000Z" }],
+		sentAt: 0,
+		typing: false,
+		typingShown: false,
+		async loadSession() {
+			loadCalls += 1;
+		},
+		agentWorking: () => false,
+		typingVisible() {
+			return typingIndicator(this.messages, {
+				sentAt: this.sentAt,
+				working: this.agentWorking(),
+				loaded: this.lastText !== null && !this.error,
+			});
+		},
+		lastText: "loaded",
+		error: "",
+	};
+	let notifies = 0;
+	const cx = { notify() { notifies += 1; } };
+
+	// Agent was working from a stale render with a fresh send: one poll sees it idle.
+	view.sentAt = Date.parse("2026-12-21T14:35:01Z");
+	view.typingShown = true;
+	view.agentWorking = () => true;
+	await poll.call(view, cx);
+	assert.equal(loadCalls, 1);
+	assert.equal(view.typingShown, true);
+	assert.equal(notifies, 0, "a still-working agent with no change needs no repaint");
+	// The turn ends without any new assistant message in the file: typing clears, sentAt is
+	// dropped (no 120 s wait), and the view repaints.
+	view.agentWorking = () => false;
+	await poll.call(view, cx);
+	assert.equal(view.sentAt, 0);
+	assert.equal(view.typingShown, false);
+	assert.equal(view.typing, false);
+	assert.equal(notifies, 1);
+	// A second idle poll is quiet again.
+	await poll.call(view, cx);
+	assert.equal(notifies, 1);
+});
+
+
 test("a sent own message stops saying 'aan het verzenden' once it is in the session", () => {
 	const messages = [{ role: "user", text: "die is afgerond?", timestamp: "2026-12-21T12:10:00.500Z" }];
 	const sending = [{ id: "a", text: "die is afgerond?", status: "sending", timestamp: "2026-12-21T12:10:00.000Z" }];
@@ -888,4 +1139,111 @@ test("herdr agent state leaves working on settle even when isIdle is missing or 
 		await new Promise((resolve) => server.close(() => resolve()));
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("the host extractor compacts a huge tail: newest messages survive, huge tool lines do not", () => {
+	const dir = mkdtempSync(join(tmpdir(), "chat-compact-"));
+	try {
+		const lines = [
+			'{"type":"session","id":"s1","cwd":"/home/mark/.pi"}',
+			'{"type":"model_change","provider":"deepseek","modelId":"deepseek-flash"}',
+			'{"type":"thinking_level_change","thinkingLevel":"high"}',
+		];
+		// 20 huge tool results (~60 KB each) dominate the raw tail; the compact output drops them.
+		for (let i = 0; i < 20; i++) {
+			lines.push(JSON.stringify({ type: "message", timestamp: `2026-12-21T14:3${i % 10}:00.000Z`, message: { role: "toolResult", content: [{ type: "text", text: "x".repeat(60000) }] } }));
+		}
+		// A message split across the 256 KB read chunks is still found.
+		lines.push(JSON.stringify({ type: "message", timestamp: "2026-12-21T14:35:00.000Z", message: { role: "assistant", content: "a".repeat(300000) } }));
+		lines.push(JSON.stringify({ type: "message", timestamp: "2026-12-21T14:35:01.000Z", message: { role: "user", content: "<hc from=\"t1\">laatste vraag</hc>" } }));
+		lines.push(JSON.stringify({ type: "message", timestamp: "2026-12-21T14:35:02.000Z", message: { role: "assistant", content: [{ type: "text", text: "laatste antwoord ✓" }] } }));
+		const file = join(dir, "huge.jsonl");
+		writeFileSync(file, lines.join("\n") + "\n");
+
+		const run = spawnSync("python3", ["--version"]);
+		assert.equal(run.status, 0, "python3 is needed for the host extractor");
+		const out = spawnSync("python3", ["-c", COMPACT_SESSION_SCRIPT, file], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+		assert.equal(out.status, 0, out.stderr);
+		// The raw tail's 300 KB assistant line dominates; the tool results are gone and the
+		// newest messages parse back exactly.
+		const parsed = extractSessionMessages(out.stdout);
+		assert.deepEqual(parsed.map((m) => [m.role, m.text.slice(0, 14)]), [
+			["assistant", "aaaaaaaaaaaaaa"],
+			["user", "<hc from=\"t1\">"],
+			["assistant", "laatste antwoo"],
+		]);
+		assert.equal(parsed[2].text, "laatste antwoord ✓");
+		const meta = parseSessionMeta(out.stdout);
+		assert.equal(meta.cwd, "/home/mark/.pi");
+		assert.equal(meta.model, "deepseek/deepseek-flash");
+		assert.equal(meta.thinking, "high");
+		assert.doesNotMatch(out.stdout, /toolResult/);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("hidden chat panes skip polling; the focused or active-tab chat polls", async () => {
+	const spaces = [{ id: "s1", active: true, tabs: [{ id: "tab1", active: true }, { id: "tab2", active: false }] }];
+	const panes = [
+		{ pane: "p1", tab: "tab1", focused: false, mod: "chat" },
+		{ pane: "p2", tab: "tab2", focused: false, mod: "chat" },
+		{ pane: "p3", tab: "tab2", focused: true, mod: "chat" },
+	];
+	assert.equal(paneVisible(panes, spaces, "p1"), true);
+	assert.equal(paneVisible(panes, spaces, "p2"), false);
+	assert.equal(paneVisible(panes, spaces, "p3"), true);
+	assert.equal(paneVisible(panes, [{ id: "s2", active: false, tabs: [{ id: "tab2", active: true }] }], "p2"), false);
+	assert.equal(paneVisible([], spaces, "p2"), true, "an unknown pane list never stops polling");
+	assert.equal(paneVisible(panes, spaces, ""), true, "a mod without a pane prop keeps polling");
+
+	// The poll itself: a hidden pane returns before loadSession or any repaint.
+	const pollMethod = extractMethod(MAIN, "async poll(cx) {");
+	const hiddenPanes = [{ pane: "p2", tab: "tab2", focused: false, mod: "chat" }];
+	const poll = new Function(
+		"callList",
+		"agents",
+		"terminals",
+		"panes",
+		"spaces",
+		"paneVisible",
+		`return ({ ${pollMethod} }).poll;`,
+	)(
+		async (fn) => {
+			const value = await fn();
+			return Array.isArray(value) ? value : [];
+		},
+		async () => [],
+		async () => [],
+		async () => hiddenPanes,
+		async () => spaces,
+		paneVisible,
+	);
+	let loads = 0;
+	let notifies = 0;
+	const view = {
+		session: "/tmp/big.jsonl",
+		paneId: "p2",
+		visible: true,
+		wantedForce: false,
+		watchDirty: false,
+		ctx: { agents: [], terminals: [] },
+		messages: [],
+		sentAt: 0,
+		typingShown: false,
+		async loadSession() {
+			loads += 1;
+		},
+		agentWorking: () => true,
+		typingVisible: () => false,
+	};
+	const cx = { notify() { notifies += 1; } };
+	await poll.call(view, cx);
+	assert.equal(loads, 0);
+	assert.equal(notifies, 0);
+	assert.equal(view.visible, false);
+	// A forced pass (open/focus) still loads once even while the pane list lags.
+	view.wantedForce = true;
+	await poll.call(view, cx);
+	assert.equal(loads, 1);
 });

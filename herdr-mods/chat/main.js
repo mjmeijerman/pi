@@ -16,7 +16,7 @@ import * as gpuiKit from "gpui-kit";
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, TextareaState, Textarea, TextView } from "gpui-base";
 import * as herdrApi from "herdr";
-import { checking, exec, hc, home, nextCommand, props, readTextFile, spaces, agents, terminals, theme, watchFolder, writeTextFile } from "herdr";
+import { checking, exec, hc, home, nextCommand, panes, props, readTextFile, spaces, agents, terminals, theme, watchFolder, writeTextFile } from "herdr";
 import {
 	buildChatItems,
 	bubbleInset,
@@ -27,6 +27,7 @@ import {
 	composerSubmitPlan,
 	composerText,
 	collectCandidates,
+	COMPACT_SESSION_SCRIPT,
 	containmentLabel,
 	copyMessageText,
 	deliveryMarker,
@@ -44,15 +45,19 @@ import {
 	parseProps,
 	markOutboxSent,
 	outgoingText,
+	paneVisible,
 	parseSessionMeta,
 	quoteReply,
 	reconcileOutbox,
 	replySnippet,
 	scrollPlan,
+	sessionReadMode,
+	sessionTailText,
 	settingsDefaults,
 	spaceForFolder,
 	typingIndicator,
 	TYPING_SEND_WINDOW_MS,
+	usableSessionText,
 	withOutbox,
 	withUnreadMarker,
 } from "./chat.mjs";
@@ -142,7 +147,10 @@ export default class Chat extends View {
 	init(_props, cx) {
 		this.handle = cx.focus_handle();
 		this._cx = cx;
-		const start = parseProps(props());
+		const rawProps = props();
+		const start = parseProps(rawProps);
+		this.paneId = String(rawProps?.pane ?? "");
+		this.visible = true;
 		this.terminal = start.terminal;
 		this.session = start.session;
 		this.items = [];
@@ -166,7 +174,9 @@ export default class Chat extends View {
 		this.error = "";
 		this.notice = "";
 		this.loading = false;
+		this.typingShown = false;
 		this.lastText = null;
+		this.lastStamp = "";
 		this.sessionMessages = null;
 		this.wantedForce = false;
 		this.polling = false;
@@ -196,6 +206,7 @@ export default class Chat extends View {
 				}
 				if (command === "focus") {
 					this.handle.focus();
+					if (this.session) this.refresh(cx, true);
 					if (this.session && this.unreadFrom !== null) this.clearUnreadMarker(cx);
 					if (this.session && this.unreadFrom === null) this.scrollToBottom();
 					if (this.session && this.unreadFrom === null) this.settleBottom(cx);
@@ -335,11 +346,29 @@ export default class Chat extends View {
 	}
 
 	async readSession(file) {
-		const text = await readTextFile(file).catch(() => undefined);
-		if (text !== undefined) return text;
+		if (!file) return undefined;
+		// gpui's readTextFile caps at 1 MiB and returns null beyond it; a 31 MB JSONL handed
+		// whole to QuickJS on every poll froze the chat. Ask the host for the size first, read
+		// small files directly, and let the host tail large ones. null/empty is never text.
+		const stat = await exec("stat", ["-c", "%s", file], { timeout: 5000 }).catch(() => null);
+		const size = stat && stat.code === 0 ? Number(String(stat.stdout ?? "").trim()) : null;
+		if (size === 0) return "";
+		let direct;
+		if (sessionReadMode(size) === "direct") direct = await readTextFile(file).catch(() => null);
+		if (usableSessionText(direct)) return direct;
+		// Large or refused direct read: the host extracts only the newest messages into compact
+		// JSONL, so QuickJS parses kilobytes instead of multi-megabyte raw tail lines.
+		const compact = await exec("python3", ["-c", COMPACT_SESSION_SCRIPT, file], { timeout: 10000 }).catch(() => null);
+		if (compact && compact.code === 0 && usableSessionText(compact.stdout)) return compact.stdout;
 		const said = await exec("tail", ["-n", "400", file], { timeout: 10000 }).catch(() => null);
-		if (said && said.code === 0 && typeof said.stdout === "string" && said.stdout) return said.stdout;
-		return undefined;
+		return sessionTailText(said);
+	}
+
+	/** Cheap host fingerprint of the session file (size and mtime): one stat per poll. */
+	async sessionStamp(file) {
+		const result = await exec("stat", ["-c", "%s:%y", file], { timeout: 5000 }).catch(() => null);
+		if (!result || result.code !== 0 || typeof result.stdout !== "string") return "";
+		return result.stdout.trim();
 	}
 
 	async loadSession(cx, force = false) {
@@ -350,11 +379,21 @@ export default class Chat extends View {
 		// whole JSONL every tick froze the app on long sessions. A watch event or force reads.
 		const watchSkip = !force && this.watchActive && !this.watchDirty && this.lastText !== null;
 		let text;
+		let stamp = this.lastStamp || "";
 		if (watchSkip) {
 			text = this.lastText;
+			// The folder watch is only a hint: the cheap host stat on every poll notices a new
+			// tail even when watchFolder never fired.
+			const fresh = await this.sessionStamp(file);
+			if (!fresh || fresh !== stamp) {
+				this.watchDirty = false;
+				text = await this.readSession(file);
+				stamp = fresh;
+			}
 		} else {
 			this.watchDirty = false;
 			text = await this.readSession(file);
+			stamp = await this.sessionStamp(file);
 		}
 		if (file !== this.session) return;
 		if (text === undefined) {
@@ -398,6 +437,7 @@ export default class Chat extends View {
 			}
 		}
 		this.lastText = text;
+		this.lastStamp = stamp;
 		this.sessionMessages = messages;
 		this.updateBoss();
 		cx.notify();
@@ -456,7 +496,12 @@ export default class Chat extends View {
 		// A send that was never answered (aborted, failed poll, dropped) does not keep the
 		// indicator or the forced bottom scroll alive past the short send window.
 		if (this.sentAt && Date.now() - this.sentAt > TYPING_SEND_WINDOW_MS) this.sentAt = 0;
-		this.typing = typingIndicator(messages, { sentAt: this.sentAt, working: this.agentWorking() });
+		this.typing = typingIndicator(messages, {
+			sentAt: this.sentAt,
+			working: this.agentWorking(),
+			loaded: this.lastText !== null && !this.error,
+		});
+		this.typingShown = this.typing;
 		const previous = this.items.length;
 		const wasAtBottom = this.scrollAtBottom();
 		const reconciled = reconcileOutbox([...this.outboxSettled, ...this.outbox], messages);
@@ -670,11 +715,25 @@ export default class Chat extends View {
 		this.wantedForce = false;
 		if (!this.session) return;
 		this._cx = cx;
+		// Hidden chat tabs (a tab per space, most not visible) must not read the session or
+		// repaint: check pane visibility first and skip everything when off screen.
+		this.visible = paneVisible(await callList(panes), await callList(spaces), this.paneId);
+		if (!this.visible && !force) return;
 		this.ctx.agents = await callList(agents);
 		this.ctx.terminals = await callList(terminals);
 		// loadSession notifies only when it applied a change; an unchanged tick never
 		// re-renders the whole chat (twenty tabs doing that pegged the app's CPU).
 		await this.loadSession(cx, force);
+		// Typing follows the live terminal status on every poll: a turn that goes idle without
+		// a new session message clears the bubble and repaints instead of lingering.
+		const lastMessage = this.messages[this.messages.length - 1];
+		if (this.sentAt && !this.agentWorking() && lastMessage?.role !== "assistant") this.sentAt = 0;
+		const typingNow = this.typingVisible();
+		if (typingNow !== this.typingShown) {
+			this.typingShown = typingNow;
+			this.typing = typingNow;
+			cx.notify();
+		}
 	}
 
 	openCandidate(row, cx) {
@@ -683,7 +742,9 @@ export default class Chat extends View {
 			this.session = await this.resolveSession(row.session || (await this.newestSession(row.cwd)));
 			this.watched = "";
 			this.lastText = null;
+			this.lastStamp = "";
 			this.sessionMessages = null;
+			this.typingShown = false;
 			this.items = [];
 			this.messages = [];
 			this.outbox = [];
@@ -807,7 +868,11 @@ export default class Chat extends View {
 	}
 
 	typingVisible() {
-		return typingIndicator(this.messages, { sentAt: this.sentAt, working: this.agentWorking() });
+		return typingIndicator(this.messages, {
+			sentAt: this.sentAt,
+			working: this.agentWorking(),
+			loaded: this.lastText !== null && !this.error,
+		});
 	}
 
 	containment() {
