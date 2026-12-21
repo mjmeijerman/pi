@@ -13,9 +13,14 @@
  * the sidebar's own seen count in `~/.pi/state/chats-seen.json` (keyed by Boss terminal id):
  * the chat mod advances `lastReadCount` in `~/.pi/state/chat-read.json` on every poll of any
  * open chat, even a hidden tab, so that number alone can never raise a badge. Messages are
- * counted from the same user/assistant text lines the chat mod renders, in bounded byte chunks
- * (never the whole session in one tick), and a count is only trusted once the file's history
- * at discovery has been scanned: an unknown count never writes a zero read/seen state. Seen
+ * counted from the same user/assistant text lines the chat mod renders. A fresh or truncated
+ * session is baselined by one bounded host exec (node/python reading the file once, at most two
+ * per tick) so a huge session has its count and badge on the first poll, with a bounded-chunk
+ * fallback across refreshes (never the whole session in one tick). Per-row scan progress
+ * (offset, count, pending, baseline) is saved in `~/.pi/state/chats-scan.json` and reloaded on
+ * start, so a restart or mod reload resumes instead of rescanning. A count is only trusted once
+ * the file's history at discovery has been consumed: an unknown count never writes a zero
+ * read/seen state. Seen
  * counts are never updated on a timer while a chat is not opened — only on first sight, on an
  * explicit click, or while a chat is being viewed (active space or visible chat tab). Opening a
  * row clears its badge at once, sets `unreadFrom` only when messages were actually unread
@@ -36,6 +41,9 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { agents, checking, exec, home, nextCommand, panes, readTextFile, run, spaces, terminals, theme, watchFolder, writeTextFile } from "herdr";
 import {
+	BASELINE_MARK,
+	BASELINE_SH,
+	SCAN_VERSION,
 	SEEN_VERSION,
 	SPINNER_FRAMES,
 	applyScanChunk,
@@ -52,10 +60,14 @@ import {
 	newestSessionName,
 	nextScanLimit,
 	openReadPlan,
+	parseBaselineOutput,
 	parseChatRead,
 	parseChatSeen,
+	parseScanFile,
 	parseSeenFile,
+	scanFromBaseline,
 	seenCountOf,
+	serializeScanFile,
 	serializeSeenFile,
 	sessionsDirFor,
 	spaceErrored,
@@ -80,9 +92,17 @@ const CHUNK_BYTES = 64 * 1024;
 // per tick and continues on the next refresh; counts carried over stay visible meanwhile.
 const REFRESH_BYTE_BUDGET = 256 * 1024;
 const MAX_SCAN_SPACES = 4;
+// A fresh or truncated session gets one bounded host exec (node/python reading the file once)
+// for its baseline, so a 47 MB session is counted on the first poll instead of hours of ticks.
+// At most two such execs per tick keep the UI responsive; the chunked scan stays as fallback.
+const MAX_BASELINES_PER_TICK = 2;
+const BASELINE_TIMEOUT_MS = 20000;
 const RECORDS_EVERY = 8;
 const SPACES_DIR = `${home()}/.pi/state/spaces`;
 const READ_FILE = `${home()}/.pi/state/chat-read.json`;
+// Per-row scan progress (offset, count, pending, baseline) so a restart or mod reload resumes
+// where it stopped instead of rescanning a large session from byte 1.
+const SCAN_FILE = `${home()}/.pi/state/chats-scan.json`;
 // The sidebar's own seen count per Boss terminal. Kept apart from chat-read.json because the
 // chat mod advances lastReadCount on every poll of any open chat, even a hidden tab.
 const SEEN_FILE = `${home()}/.pi/state/chats-seen.json`;
@@ -133,6 +153,11 @@ export default class Chats extends View {
 		this.counts = {};
 		this.sessionFiles = {};
 		this.sessionStates = {};
+		this.scanRaw = null;
+		this.scanWrites = 0;
+		this.scanPending = false;
+		this.scanLoaded = false;
+		this.scanDirty = false;
 		this.watchedDirs = new Set();
 		this.unwatchers = [];
 		this.activeSeen = new Set();
@@ -250,7 +275,27 @@ export default class Chats extends View {
 				}
 			}
 		}
+		if (!this.scanLoaded && this.scanWrites === 0) {
+			let scanRaw = null;
+			try {
+				scanRaw = await readTextFile(SCAN_FILE);
+			} catch {
+				scanRaw = null;
+			}
+			this.scanRaw = scanRaw ?? null;
+			this.scanLoaded = true;
+			const doc = parseScanFile(scanRaw ?? "");
+			if (doc.version === SCAN_VERSION) {
+				for (const [id, state] of Object.entries(doc.states)) {
+					if (!this.sessionStates[id]) this.sessionStates[id] = state;
+				}
+			}
+		}
 		this.counts = await this.loadCounts();
+		if (this.scanDirty) {
+			this.scanDirty = false;
+			this.persistScan(cx);
+		}
 		const rows = chatRows(this.spaces, this.records);
 		let initialChanged = readsDirty;
 		let seenChanged = seenDirty;
@@ -364,6 +409,63 @@ export default class Chats extends View {
 	 * chunk; a count is only reported once the file's discovery prefix has been fully scanned
 	 * (its baseline), and new messages past that prefix raise the badge from there.
 	 */
+	/** One bounded host exec counting the whole file, or null when no runtime could run it. */
+	async fastBaseline(file) {
+		const said = await exec("sh", ["-c", BASELINE_SH, BASELINE_MARK, file], { timeout: BASELINE_TIMEOUT_MS }).catch(() => null);
+		if (!said || said.code !== 0) return null;
+		const parsed = parseBaselineOutput(said.stdout);
+		if (!parsed) return null;
+		return scanFromBaseline(file, parsed);
+	}
+
+	/** Persist per-row scan progress, merging over another writer when one won the race. */
+	persistScan(cx) {
+		if (this.scanWrites > 0) {
+			this.scanPending = true;
+			return;
+		}
+		this._cx = cx ?? this._cx;
+		const text = serializeScanFile(this.sessionStates);
+		const expected = this.scanRaw ?? null;
+		this.scanRaw = text;
+		this.scanWrites++;
+		const commit = async () => {
+			try {
+				const written = await writeTextFile(SCAN_FILE, text, expected).then(() => true).catch(() => false);
+				if (!written) {
+					let current = null;
+					try {
+						current = await readTextFile(SCAN_FILE);
+					} catch {
+						current = null;
+					}
+					const merged = { ...parseScanFile(current ?? "").states, ...this.sessionStates };
+					const next = serializeScanFile(merged);
+					this.scanRaw = next;
+					await writeTextFile(SCAN_FILE, next, current ?? null).catch(() => null);
+				}
+			} catch {
+				// A failed write stays unsaved; the next poll retries from the in-memory state.
+			} finally {
+				this.scanWrites--;
+				if (this.scanWrites === 0 && this.scanPending) {
+					this.scanPending = false;
+					this.persistScan(this._cx);
+				}
+			}
+		};
+		if (cx && typeof cx.spawn === "function") cx.spawn(async () => commit());
+		else void commit();
+	}
+
+	/**
+	 * Message count per space. A saved scan state (from `chats-scan.json`, reloaded on start)
+	 * resumes at its byte offset. A fresh or truncated session gets one bounded host baseline
+	 * exec when a tick still has a baseline slot; otherwise it falls back to bounded chunks,
+	 * reading only bytes appended since the last refresh. A count is only reported once the
+	 * file's discovery prefix has been consumed (its baseline), and new messages past that
+	 * prefix raise the badge from there.
+	 */
 	async loadCounts() {
 		const allRows = chatRows(this.spaces, this.records);
 		const counts = {};
@@ -372,10 +474,11 @@ export default class Chats extends View {
 		}
 		const files = { ...this.sessionFiles };
 		let budget = REFRESH_BYTE_BUDGET;
+		let baselines = MAX_BASELINES_PER_TICK;
 		const n = allRows.length;
 		const start = n > 0 ? (this.scanCursor || 0) % n : 0;
 		let visited = 0;
-		for (let step = 0; step < n && visited < MAX_SCAN_SPACES && budget > 0; step++) {
+		for (let step = 0; step < n && visited < MAX_SCAN_SPACES && (budget > 0 || baselines > 0); step++) {
 			const row = allRows[(start + step) % n];
 			visited++;
 			const file = await this.sessionFile(row);
@@ -392,6 +495,17 @@ export default class Chats extends View {
 				// New file, or the old one was truncated/replaced: scan it again from the start.
 				state = newScan(file, size);
 				this.sessionStates[row.id] = state;
+				this.scanDirty = true;
+				if (size > 0 && baselines > 0) {
+					baselines--;
+					const fast = await this.fastBaseline(file);
+					if (fast) {
+						this.sessionStates[row.id] = fast;
+						this.scanDirty = true;
+						counts[row.id] = fast.count;
+						continue;
+					}
+				}
 			}
 			while (budget > 0) {
 				state = this.sessionStates[row.id];
@@ -404,14 +518,28 @@ export default class Chats extends View {
 				if (!chunk) break;
 				const advanced = applyScanChunk(state, chunk);
 				this.sessionStates[row.id] = advanced.state;
+				this.scanDirty = true;
 				budget -= Math.min(limit, utf8Length(raw));
 			}
 			const done = this.sessionStates[row.id];
 			if (!done.baselineDone && done.offset - 1 >= done.target) {
 				done.baselineDone = true;
 				done.baseline = done.count;
+				this.scanDirty = true;
 			}
 			if (done.baselineDone) counts[row.id] = done.count;
+		}
+		if (n > 0) {
+			// Drop scan states for rows that no longer exist, so the file stays bounded.
+			const live = new Set(allRows.map((row) => row.id));
+			let pruned = false;
+			for (const id of Object.keys(this.sessionStates)) {
+				if (!live.has(id)) {
+					delete this.sessionStates[id];
+					pruned = true;
+				}
+			}
+			if (pruned) this.scanDirty = true;
 		}
 		this.scanCursor = n > 0 ? (start + visited) % n : 0;
 		this.sessionFiles = files;
