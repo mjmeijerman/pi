@@ -17,7 +17,7 @@
  * (never the whole session in one tick), and a count is only trusted once the file's history
  * at discovery has been scanned: an unknown count never writes a zero read/seen state. Seen
  * counts are never updated on a timer while a chat is not opened — only on first sight, on an
- * explicit click, or when a space becomes active with genuinely unread messages. Opening a
+ * explicit click, or while a chat is being viewed (active space or visible chat tab). Opening a
  * row clears its badge at once, sets `unreadFrom` only when messages were actually unread
  * (else null) and moves `lastReadCount` to the current count. A separate "Nieuw" section
  * above the Chats list shows only the spaces with unread messages, each with its badge;
@@ -43,6 +43,7 @@ import {
 	bossSessionPath,
 	bossTerminal,
 	chatRows,
+	chatViewed,
 	clickPlan,
 	dirnameOf,
 	dropStaleReads,
@@ -263,18 +264,16 @@ export default class Chats extends View {
 		}
 		if (initialChanged && this.readWrites === 0) this.persistReads(cx);
 		if (seenChanged && this.seenWrites === 0) this.persistSeen(cx);
-		// A transient empty spaces()/panes() answer must not reset the active set: the next
-		// poll would think the active space just became active and silently mark it read.
+		// A chat being viewed right now (its space is active, or its chat tab is the visible
+		// one) is read on every poll: new messages never raise a badge or enter Nieuw while the
+		// person is looking at the chat. A transient empty spaces()/panes() answer has no rows
+		// and therefore resets nothing.
 		if (rows.length > 0) {
-			const activeNow = new Set(rows.filter((row) => Boolean(row.space?.active)).map((row) => row.id));
-			if (!this.activeInit) {
-				this.activeInit = true;
-			} else {
-				for (const row of rows) {
-					if (activeNow.has(row.id) && !this.activeSeen.has(row.id)) this.markRead(row, cx);
-				}
+			const viewed = new Set(rows.filter((row) => chatViewed(row.space, this.panes)).map((row) => row.id));
+			for (const row of rows) {
+				if (viewed.has(row.id)) this.markRead(row, cx);
 			}
-			this.activeSeen = activeNow;
+			this.activeSeen = viewed;
 		}
 	}
 
@@ -613,7 +612,6 @@ export default class Chats extends View {
 			.id("chats-root")
 			.size_full()
 			.min_h(0)
-			.bg(t.surface)
 			.text_size(12.5)
 			.text_color(t.foreground)
 			.track_focus(this.handle)

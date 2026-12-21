@@ -93,6 +93,30 @@ export function chatTabId(space, panes, bossTerminal) {
 }
 
 /**
+ * Whether a chat is being viewed right now: its space is the active space, or one of its
+ * tabs with a chat pane is the visible (active) tab. A viewed chat is read at once, so new
+ * messages never raise its badge or put it in the Nieuw section while the person reads it.
+ */
+export function chatViewed(space, panes) {
+	if (!space) return false;
+	if (space.active === true || space.is_active === true) return true;
+	const tabs = Array.isArray(space.tabs) ? space.tabs : [];
+	const activeTab = String(space.activeTab ?? space.active_tab ?? "").trim();
+	const visibleTabs = new Set();
+	for (const tab of tabs) {
+		const id = String(tab?.id ?? "").trim();
+		if (!id) continue;
+		if (tab?.active === true || (activeTab && id === activeTab)) visibleTabs.add(id);
+	}
+	for (const pane of Array.isArray(panes) ? panes : []) {
+		if (String(pane?.mod ?? "") !== "chat") continue;
+		const tab = String(pane?.tab ?? "").trim();
+		if (pane?.active === true || (tab && visibleTabs.has(tab))) return true;
+	}
+	return false;
+}
+
+/**
  * What clicking a Chats row does, as the app commands to run in order: select the space;
  * select its Chat mod tab when one exists; else open a Chat mod tab for the Boss terminal
  * (focused); else focus the Boss terminal tab; else leave the space selected.
