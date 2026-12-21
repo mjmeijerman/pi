@@ -250,3 +250,64 @@ test("report sequence numbers strictly increase", async () => {
 		await harness.close();
 	}
 });
+
+test("agent_end clears working when the run is idle and ignores a retry still pending", async () => {
+	const harness = await startHarness();
+	try {
+		await harness.fake.emit("session_start", {}, makeCtx());
+		await harness.fake.emit("agent_start", {}, makeCtx());
+		await waitForStates(harness, 2);
+
+		// A retry/compaction is still pending: isIdle is false, so agent_end changes nothing.
+		await harness.fake.emit("agent_end", {}, makeCtx({ idle: false }));
+		await tick(3);
+		assert.equal(harness.stateMessages().length, 2, "retry pending -> still working");
+		// A context without isIdle (or no context at all) must not flip or throw on agent_end.
+		await harness.fake.emit("agent_end", {}, { mode: "tui", sessionManager: makeCtx().sessionManager });
+		await harness.fake.emit("agent_end", {}, undefined as any);
+		await tick(3);
+		assert.equal(harness.stateMessages().length, 2, "no isIdle means no idle claim");
+
+		// The run really ends idle: the status clears without waiting for the settle event.
+		await harness.fake.emit("agent_end", {}, makeCtx({ idle: true }));
+		await waitForStates(harness, 3);
+		assert.equal(harness.stateMessages()[2].params.state, "idle");
+	} finally {
+		await harness.close();
+	}
+});
+
+test("agent_end and agent_settled before a root TUI session stay silent", async () => {
+	const harness = await startHarness();
+	try {
+		await harness.fake.emit("agent_end", {}, makeCtx({ idle: true }));
+		await harness.fake.emit("agent_settled", {}, makeCtx({ idle: true }));
+		await tick(3);
+		assert.equal(harness.messages.length, 0, "no session started -> nothing reported");
+	} finally {
+		await harness.close();
+	}
+});
+
+test("agent_settled clears working even when the context has no isIdle or is absent", async () => {
+	const harness = await startHarness();
+	try {
+		await harness.fake.emit("session_start", {}, makeCtx());
+		await harness.fake.emit("agent_start", {}, makeCtx());
+		await waitForStates(harness, 2);
+
+		// An older pi context without isIdle must not leave the pane stuck on "working".
+		await harness.fake.emit("agent_settled", {}, { mode: "tui", sessionManager: makeCtx().sessionManager });
+		await waitForStates(harness, 3);
+		assert.equal(harness.stateMessages()[2].params.state, "idle");
+
+		// And a settle with no context object at all is still idle, never a throw.
+		await harness.fake.emit("agent_start", {}, makeCtx());
+		await waitForStates(harness, 4);
+		await harness.fake.emit("agent_settled", {}, undefined as any);
+		await waitForStates(harness, 5);
+		assert.equal(harness.stateMessages()[4].params.state, "idle");
+	} finally {
+		await harness.close();
+	}
+});
