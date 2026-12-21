@@ -93,27 +93,36 @@ export function chatTabId(space, panes, bossTerminal) {
 }
 
 /**
- * Whether a chat is being viewed right now: its space is the active space, or one of its
- * tabs with a chat pane is the visible (active) tab. A viewed chat is read at once, so new
- * messages never raise its badge or put it in the Nieuw section while the person reads it.
+ * Whether a chat is being viewed right now: its space is the active space AND its visible
+ * (active) tab is the chat mod pane (or that pane is marked active). A non-active space's
+ * remembered active tab is never viewed — every space keeps its own tab.active flag, so a
+ * chat in the background must not count. A viewed chat is read at once, so new messages
+ * never raise its badge or put it in the Nieuw section while the person reads it.
  */
 export function chatViewed(space, panes) {
 	if (!space) return false;
-	if (space.active === true || space.is_active === true) return true;
+	if (!(space.active === true || space.is_active === true)) return false;
 	const tabs = Array.isArray(space.tabs) ? space.tabs : [];
 	const activeTab = String(space.activeTab ?? space.active_tab ?? "").trim();
+	const tabIds = new Set();
 	const visibleTabs = new Set();
 	for (const tab of tabs) {
 		const id = String(tab?.id ?? "").trim();
 		if (!id) continue;
+		tabIds.add(id);
 		if (tab?.active === true || (activeTab && id === activeTab)) visibleTabs.add(id);
 	}
+	let chatPanes = false;
 	for (const pane of Array.isArray(panes) ? panes : []) {
 		if (String(pane?.mod ?? "") !== "chat") continue;
 		const tab = String(pane?.tab ?? "").trim();
+		if (tab && tabIds.size > 0 && !tabIds.has(tab)) continue;
+		chatPanes = true;
 		if (pane?.active === true || (tab && visibleTabs.has(tab))) return true;
 	}
-	return false;
+	// An active space with no chat pane in the pane list yet (layout still loading) is still
+	// the space the person is on; with a known chat pane only the visible one counts.
+	return !chatPanes;
 }
 
 /**
