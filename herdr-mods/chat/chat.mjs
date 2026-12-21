@@ -427,49 +427,125 @@ export function markOutboxSent(outbox, id) {
 	return (Array.isArray(outbox) ? outbox : []).map((item) => (item.id === id && item.status === "sending" ? { ...item, status: "queued" } : item));
 }
 
+const OUTBOX_MATCH_MS = 5 * 60 * 1000;
+const OUTBOX_RANK = { sending: 0, queued: 1, read: 2 };
+
+function stampMs(value) {
+	const ms = Date.parse(String(value ?? ""));
+	return Number.isFinite(ms) ? ms : null;
+}
+
+/** One outbox entry belongs to a session message when the text matches and the timestamps are
+ * close (a repeated identical question sent later is a new message, not the old one). */
+function sameOutgoing(entry, message) {
+	const wanted = String(entry?.text ?? "").trim();
+	const got = String(message?.text ?? "").trim();
+	if (!wanted || wanted !== got) return false;
+	const a = stampMs(entry?.timestamp);
+	const b = stampMs(message?.timestamp);
+	if (a !== null && b !== null && Math.abs(a - b) > OUTBOX_MATCH_MS) return false;
+	return true;
+}
+
+function strongerStatus(current, next) {
+	const a = OUTBOX_RANK[String(current ?? "")] ?? -1;
+	const b = OUTBOX_RANK[String(next ?? "")] ?? -1;
+	return b > a ? next : current || next;
+}
+
 /**
  * Reconcile outbox statuses against the session messages: a queued message whose own text is
  * followed by an assistant reply counts as read; sending stays sending until hc accepts it.
+ * Empty entries are dropped, and an unmatched queued/read entry older than the newest session
+ * message is stale (it would otherwise reappear as a duplicate bubble at the bottom).
  */
 export function reconcileOutbox(outbox, messages) {
 	const list = Array.isArray(messages) ? messages : [];
-	return (Array.isArray(outbox) ? outbox : []).map((item) => {
-		if (item.status === "sending") return { ...item };
-		const wanted = String(item.text ?? "").trim();
-		if (!wanted) return { ...item };
+	let latest = null;
+	for (const message of list) {
+		const at = stampMs(message?.timestamp);
+		if (at !== null && (latest === null || at > latest)) latest = at;
+	}
+	const out = [];
+	for (const item of Array.isArray(outbox) ? outbox : []) {
+		const wanted = String(item?.text ?? "").trim();
+		if (!wanted) continue;
 		let at = -1;
 		for (let i = list.length - 1; i >= 0; i--) {
-			if (list[i]?.role === "user" && String(list[i]?.text ?? "").trim() === wanted) {
+			if (list[i]?.role === "user" && sameOutgoing(item, list[i])) {
 				at = i;
 				break;
 			}
 		}
-		if (at >= 0 && list.slice(at + 1).some((m) => m.role === "assistant")) return { ...item, status: "read" };
-		return { ...item };
-	});
+		if (at < 0) {
+			const sent = stampMs(item?.timestamp);
+			if (item?.status !== "sending" && sent !== null && latest !== null && latest > sent) continue;
+			out.push({ ...item });
+			continue;
+		}
+		const answered = item?.status !== "sending" && list.slice(at + 1).some((m) => m?.role === "assistant");
+		const next = answered ? { ...item, status: "read" } : { ...item };
+		out.push(next);
+	}
+	return out;
 }
 
-/** Merge the optimistic outbox into chat items: attach status to matching own messages, append
- * still-unseen sends on the right so they appear immediately. */
+function itemStamp(item) {
+	if (!item || typeof item !== "object") return null;
+	if (item.type === "date" || item.type === "unread") return null;
+	if (item.timestamp) return stampMs(item.timestamp);
+	const messages = Array.isArray(item.messages) ? item.messages : [];
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const at = stampMs(messages[i]?.timestamp);
+		if (at !== null) return at;
+	}
+	return null;
+}
+
+/** Insert a group chronologically (newest at the bottom), before the first later group and
+ * before any date/unread divider that belongs to that later group. */
+function placeChronological(items, group) {
+	const at = stampMs(group.timestamp);
+	if (at === null) return [...items, group];
+	let index = -1;
+	for (let i = 0; i < items.length; i++) {
+		const other = itemStamp(items[i]);
+		if (other !== null && other > at) {
+			index = i;
+			break;
+		}
+	}
+	if (index < 0) return [...items, group];
+	while (index > 0 && (items[index - 1]?.type === "date" || items[index - 1]?.type === "unread")) index--;
+	return [...items.slice(0, index), group, ...items.slice(index)];
+}
+
+/** Merge the optimistic outbox into chat items: attach status to the matching own message
+ * when the session already has it (once per message, even for duplicate entries), otherwise
+ * place the still-unseen own bubble at its chronological spot so the newest message stays at
+ * the bottom. Empty/stale entries never render. */
 export function withOutbox(items, outbox) {
 	const out = (Array.isArray(items) ? items : []).map((item) => ({ ...item }));
-	const added = [];
-	for (const entry of Array.isArray(outbox) ? outbox : []) {
-		const wanted = String(entry.text ?? "").trim();
+	const entries = (Array.isArray(outbox) ? outbox : [])
+		.filter((entry) => String(entry?.text ?? "").trim())
+		.map((entry, index) => ({ entry, index, at: stampMs(entry.timestamp) ?? Infinity }))
+		.sort((a, b) => a.at - b.at || a.index - b.index)
+		.map(({ entry }) => entry);
+	for (const entry of entries) {
 		let match = null;
 		for (let i = out.length - 1; i >= 0; i--) {
 			const item = out[i];
-			if (item.type !== "group" || item.side !== "right" || item.status) continue;
-			if (item.messages.some((m) => String(m.text ?? "").trim() === wanted)) {
+			if (item.type !== "group" || item.side !== "right") continue;
+			if (item.messages.some((m) => sameOutgoing(entry, m))) {
 				match = item;
 				break;
 			}
 		}
 		if (match) {
-			match.status = entry.status;
+			match.status = strongerStatus(match.status, entry.status);
 			continue;
 		}
-		added.push({
+		const group = {
 			type: "group",
 			speakerKey: "own",
 			kind: "own",
@@ -482,9 +558,12 @@ export function withOutbox(items, outbox) {
 			timestamp: entry.timestamp,
 			time: formatTime(entry.timestamp),
 			messages: [{ text: entry.text, timestamp: entry.timestamp }],
-		});
+		};
+		const placed = placeChronological(out, group);
+		out.length = 0;
+		out.push(...placed);
 	}
-	return [...out, ...added];
+	return out;
 }
 
 /** Short single-line quote of a message for the reply bar and the outgoing context. */
@@ -547,6 +626,81 @@ export function composerSubmitPlan(event, value) {
 	}
 	const strip = text.endsWith("\n");
 	return { action: "send", value: strip ? text.slice(0, -1) : text, strip };
+}
+
+/**
+ * The full composer text, newlines included. `TextareaState.value()` is the documented
+ * plain-text read; when a state only exposes the tokenized `content()` snapshot, fall back
+ * to its text (never its keys alone), so a pasted/Alt+Enter multi-line value is never
+ * flattened to one line.
+ */
+export function composerText(state) {
+	if (!state) return "";
+	let plain = "";
+	if (typeof state.value === "function") {
+		const value = state.value();
+		if (typeof value === "string") plain = value;
+	}
+	if (!plain && typeof state.text === "function") {
+		const value = state.text();
+		if (typeof value === "string") plain = value;
+	}
+	if (plain) return plain;
+	if (typeof state.content === "function") {
+		const content = state.content();
+		if (typeof content === "string") return content;
+		if (Array.isArray(content)) {
+			return content
+				.map((part) => (typeof part === "string" ? part : String(part?.text ?? part?.value ?? part?.key ?? "")))
+				.join("");
+		}
+		if (content && typeof content === "object") {
+			if (typeof content.text === "string") return content.text;
+			if (typeof content.value === "string") return content.value;
+			if (Array.isArray(content.keys)) {
+				return content.keys
+					.map((key) => (typeof key === "string" ? key : String(key?.text ?? key?.value ?? key?.key ?? "")))
+					.join("");
+			}
+		}
+	}
+	return "";
+}
+
+/** The text handed to `hc send`: LF endings, every internal newline kept intact, and no
+ * trailing newline because `hc send` presses Enter itself. */
+export function outgoingText(text) {
+	return String(text ?? "")
+		.replace(/\r\n?/g, "\n")
+		.replace(/\n$/, "");
+}
+
+/** Markdown for a chat bubble: every single newline in the message is a visible line break.
+ * CommonMark treats a single newline as a space (a soft break), which silently collapses an
+ * Alt+Enter message to one line; two trailing spaces make it a hard break. Fenced code
+ * blocks already keep their newlines, so they are left untouched. */
+export function chatMarkdown(text) {
+	const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+	const inCode = [];
+	let fence = null;
+	for (const line of lines) {
+		const match = /^\s*(`{3,}|~{3,})/.exec(line);
+		if (match) {
+			if (!fence) fence = match[1];
+			else if (match[1][0] === fence[0]) fence = null;
+		}
+		inCode.push(Boolean(fence) || Boolean(match));
+	}
+	let out = "";
+	for (let i = 0; i < lines.length; i++) {
+		out += lines[i];
+		if (i < lines.length - 1) {
+			const next = lines[i + 1];
+			const breakHere = lines[i] !== "" && next !== "" && !inCode[i] && !inCode[i + 1];
+			out += breakHere ? "  \n" : "\n";
+		}
+	}
+	return out;
 }
 
 /** Direct-child index of the bottom of a plain scroll area: the typing bubble when it is
