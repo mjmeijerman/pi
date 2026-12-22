@@ -3249,6 +3249,39 @@ export function sandboxBlocksSpawn(env: NodeJS.ProcessEnv = process.env): string
 	return `this session is sandboxed (${mode}) and a sandbox never mounts herdr-app — no visible space can be made here, so start the learner from a bare session (PI_BARE=1 pi)`;
 }
 
+/** The directories `too_broad` in `sandbox/pi-sandbox.sh` refuses as absolute paths. */
+export const SANDBOX_BROAD_ROOTS = ["/", "/home", "/root", "/tmp", "/var", "/var/tmp", "/run", "/dev", "/proc", "/sys"];
+/** The `$HOME`-relative credential trees `too_broad` in `sandbox/pi-sandbox.sh` refuses. */
+export const SANDBOX_BROAD_UNDER_HOME = [".local", ".config", ".cache", ".docker", ".ssh", ".gnupg", ".aws", ".kube"];
+
+/**
+ * Why `pi-sandbox.sh --rw <project>` would refuse to bind this directory, or null
+ * when it binds.
+ *
+ * The mirror of `too_broad` in `sandbox/pi-sandbox.sh` (`sandbox-binds.test.ts`
+ * compares the two lists). A project space rooted at too broad a path — space
+ * `debian` records `/home/mark`, the whole home directory — cannot have a
+ * sandboxed space learner: `learn-21-03-s`, `learn-12-10-s` and `learn-08-06-s`
+ * each died at startup with `pi-sandbox.sh: error: refusing to bind '/home/mark'
+ * read-write`, and each `spawn-failed` row was read as a dead learner, so the
+ * gate asked again every 12 h for a launch the sandbox refuses by design. Naming
+ * the refusal before the tab is made turns that death into a skip row.
+ */
+export function sandboxRefusesProject(project: string, home: string): string | null {
+	const p = trimSlashes(normalisePath(String(project ?? "").trim()));
+	const h = trimSlashes(normalisePath(String(home ?? "").trim()));
+	const refusal = `the sandbox refuses to bind '${p}' read-write: it exposes credentials or the whole home directory — bind a project directory instead`;
+	if (SANDBOX_BROAD_ROOTS.includes(p)) return refusal;
+	if (!h) return null;
+	if (p === h) return refusal;
+	for (const rel of SANDBOX_BROAD_UNDER_HOME) {
+		const dir = `${h}/${rel}`;
+		if (p === dir || p.startsWith(`${dir}/`)) return refusal;
+	}
+	if (h.startsWith(`${p}/`)) return refusal;
+	return null;
+}
+
 /**
  * The learner's launch, or a named reason why this machine cannot start one.
  *
@@ -4876,25 +4909,41 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 				turns: personTurns(external.transcriptText ?? null),
 			});
 			if (gate.launch) {
-				spaceGateReason = gate.reason;
-				const slug = learnerSlug(hhmm, spacePlan.suffix);
-				const { queue: queuePath, proposal: proposalPath } = runPaths(at, undefined, `-${spacePlan.suffix}`);
-				runs.push({
-					learner: spacePlan,
-					slug,
-					queuePath,
-					proposalPath,
-					reason: gate.reason,
-					judged: [],
-					evidence: spaceEvidenceMarkdown({
-						at,
+				// The space learner is sandboxed with its project bound read-write. A
+				// project the sandbox refuses (`debian`: `/home/mark`) dies at startup
+				// every 12 h as a `spawn-failed` the gate reads as a dead learner, so
+				// it is skipped here with the refusal named, not launched to die.
+				const refused = sandboxRefusesProject(spacePlan.space.project, homedir());
+				if (refused) {
+					spaceReason = refused;
+					await record({
+						ts: new Date(at).toISOString(),
+						kind: "space-learner-skipped",
+						space: spacePlan.space.slug,
+						reason: refused,
+						stderr: refused,
+					});
+				} else {
+					spaceGateReason = gate.reason;
+					const slug = learnerSlug(hhmm, spacePlan.suffix);
+					const { queue: queuePath, proposal: proposalPath } = runPaths(at, undefined, `-${spacePlan.suffix}`);
+					runs.push({
+						learner: spacePlan,
 						slug,
+						queuePath,
 						proposalPath,
-						space: spacePlan.space,
-						people: gate.people,
-						errors,
-					}),
-				});
+						reason: gate.reason,
+						judged: [],
+						evidence: spaceEvidenceMarkdown({
+							at,
+							slug,
+							proposalPath,
+							space: spacePlan.space,
+							people: gate.people,
+							errors,
+						}),
+					});
+				}
 			} else {
 				spaceReason = gate.reason;
 				await record({

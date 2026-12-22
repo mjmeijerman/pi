@@ -24,6 +24,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { SANDBOX_BROAD_ROOTS, SANDBOX_BROAD_UNDER_HOME } from "../self-learn.ts";
 
 // The harness root is found, not assumed. `make mutate-full` copies only `agent/` into
 // `.stryker-tmp/sandbox-*`, so a fixed `../../../` lands above the copy and this file
@@ -352,6 +353,19 @@ describe("the bind list and the refusals in docs/threat-model.md match sandbox/p
 		assert.ok(
 			paragraph.includes("$HOME") && script.includes('[ "$p" = "$home" ]'),
 			"both sides must still refuse $HOME itself",
+		);
+	});
+
+	test("self-learn's sandboxRefusesProject mirrors to_broad()'s lists", () => {
+		assert.deepEqual(
+			sorted(SANDBOX_BROAD_ROOTS),
+			sorted(broad.absolute),
+			"SANDBOX_BROAD_ROOTS in agent/extensions/self-learn.ts and to_broad() differ in the absolute paths",
+		);
+		assert.deepEqual(
+			sorted(SANDBOX_BROAD_UNDER_HOME),
+			sorted(broad.relative.map((path) => path.replace(/^~\//, ""))),
+			"SANDBOX_BROAD_UNDER_HOME in agent/extensions/self-learn.ts and to_broad() differ in the $HOME-relative paths",
 		);
 	});
 });
