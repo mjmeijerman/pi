@@ -260,8 +260,10 @@ test("scrolling follows new messages only at the bottom and keeps reading positi
 	assert.equal(scrollPlan({ previous: 0, next: 12, atBottom: false, first: true }), true);
 	// At the bottom with new items: follow.
 	assert.equal(scrollPlan({ previous: 12, next: 14, atBottom: true }), true);
-	// Same item count: nothing to chase.
-	assert.equal(scrollPlan({ previous: 14, next: 14, atBottom: true }), false);
+	// Same item count at the bottom: the tail window slides forward, so still follow —
+	// otherwise GPUI resets the new list to offset 0 and the chat jumps to the top.
+	assert.equal(scrollPlan({ previous: 14, next: 14, atBottom: true }), true);
+	assert.equal(scrollPlan({ previous: 14, next: 12, atBottom: true }), true);
 	// Reading back higher up: new replies must not jump the view away.
 	assert.equal(scrollPlan({ previous: 14, next: 16, atBottom: false }), false);
 	// Sending a message yourself always returns to the bottom.

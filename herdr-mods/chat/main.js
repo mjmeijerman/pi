@@ -163,7 +163,6 @@ export default class Chat extends View {
 		this.unreadFrom = null;
 		this.unreadFor = "";
 		this.unreadConsumedKey = "";
-		this.pendingUnreadScroll = false;
 		this.forceBottom = true;
 		this.settleId = 0;
 		this.sentAt = 0;
@@ -207,10 +206,7 @@ export default class Chat extends View {
 				if (command === "focus") {
 					this.handle.focus();
 					if (this.session) this.refresh(cx, true);
-					if (this.session && this.unreadFrom !== null) this.clearUnreadMarker(cx);
-					if (this.session && this.unreadFrom === null) this.scrollToBottom();
-					if (this.session && this.unreadFrom === null) this.settleBottom(cx);
-					if (this.session && this.unreadFrom === null) { this.forceBottom = true; this.followTail = true; }
+					this.landOnFocus(cx);
 					cx.notify();
 				}
 			}
@@ -417,8 +413,8 @@ export default class Chat extends View {
 		if (!force && unchanged && !markerChanged && !staleUnread) return;
 		if (marker !== null) {
 			// Fresh, valid unread run: show the divider once and consume it (reads writes null).
+			// The divider is visual only; it never scrolls the viewport back to the first unread.
 			this.unreadConsumedKey = consumedKey;
-			this.pendingUnreadScroll = true;
 			this.unreadFrom = marker;
 		} else if (this.unreadFor !== file) {
 			this.unreadFrom = null;
@@ -469,6 +465,30 @@ export default class Chat extends View {
 				}
 			}
 		}
+		// ScrollHandle's documented API: offset() -> {x, y} (no max), content_size() and
+		// viewport_size() -> {width, height}. The end is y + viewport >= content - tolerance.
+		const dimension = (fn, prop) => {
+			if (typeof fn !== "function") return null;
+			try {
+				const value = fn.call(handle);
+				const raw = typeof value === "number" ? value : value && typeof value === "object" ? value[prop] : null;
+				return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+			} catch {
+				return null;
+			}
+		};
+		const y = dimension(handle.offset, "y");
+		const viewport = dimension(handle.viewport_size, "height");
+		const content = dimension(handle.content_size, "height");
+		if (y !== null && viewport !== null && content !== null) {
+			// Not laid out yet (zero viewport/content): nothing to measure, keep following.
+			if (viewport <= 0 || content <= 0) return this.followTail !== false;
+			// scroll_to_item(last) reveals the last child but leaves the container's ~10px bottom
+			// padding below the viewport, so an exact end check reads not-at-bottom right after a
+			// bottom landing. 48px still tells a real scroll-up apart.
+			return y + viewport >= content - 48;
+		}
+		// Legacy object offset carrying its own max still works when the API is partial.
 		let offset = handle.offset;
 		if (typeof offset === "function") {
 			try {
@@ -478,9 +498,9 @@ export default class Chat extends View {
 			}
 		}
 		if (offset && typeof offset === "object") {
-			const y = offset.y ?? offset.top ?? offset.offset_y ?? offset.scroll_top;
+			const top = offset.y ?? offset.top ?? offset.offset_y ?? offset.scroll_top;
 			const max = offset.max_y ?? offset.maxY ?? offset.max ?? offset.scroll_max ?? offset.content_height;
-			if (Number.isFinite(y) && Number.isFinite(max)) return max - y <= 40;
+			if (Number.isFinite(top) && Number.isFinite(max)) return max - top <= 48;
 		}
 		return this.followTail !== false;
 	}
@@ -515,18 +535,10 @@ export default class Chat extends View {
 		const marked = withUnreadMarker(baseItems, this.unreadFrom, messages.length);
 		this.items = marked.items;
 		const next = this.items.length;
-		if (marked.index >= 0 && this.pendingUnreadScroll) {
-			this.pendingUnreadScroll = false;
-			this.forceBottom = false;
-			this.followTail = false;
-			this.scroll?.scroll_to_item(marked.index);
-			this.startWatch();
-			return;
-		}
-		this.pendingUnreadScroll = false;
-		const noUnread = marked.index < 0;
+		// The unread divider is a visual marker only: opening, refocusing and sending always
+		// land at the bottom and never scroll up to the first unread message.
 		const forceBottom = Boolean(this.sentAt) && this.typing;
-		const bottom = (this.forceBottom && noUnread) || forceBottom;
+		const bottom = this.forceBottom || forceBottom;
 		const follow = scrollPlan({
 			previous,
 			next,
@@ -543,12 +555,22 @@ export default class Chat extends View {
 		this.startWatch();
 	}
 
+	/** Refocusing always lands at the bottom: an unread divider may be cleared on the way,
+	 * but it never drags the viewport up to the first unread message. */
+	landOnFocus(cx) {
+		if (!this.session) return;
+		if (this.unreadFrom !== null || this.items.some((item) => item?.type === "unread")) this.clearUnreadMarker(cx);
+		this.forceBottom = true;
+		this.followTail = true;
+		this.scrollToBottom();
+		this.settleBottom(cx);
+	}
+
 	/** The unread divider was shown and consumed: rebuild the cached items without it and
 	 * repaint, so no stale line stays at the top until some later message arrives. */
 	clearUnreadMarker(cx) {
 		if (this.unreadFrom === null && !this.items.some((item) => item?.type === "unread")) return false;
 		this.unreadFrom = null;
-		this.pendingUnreadScroll = false;
 		const baseItems = withOutbox(buildChatItems(this.messages, this.ctx), this.outbox);
 		this.items = baseItems;
 		this.notify(cx || this._cx);
@@ -559,7 +581,7 @@ export default class Chat extends View {
 	 * otherwise reveal the last direct child (ScrollHandle's documented API). */
 	scrollToBottom() {
 		const handle = this.scroll;
-		if (!handle) return;
+		if (!handle || this.items.length === 0) return;
 		for (const name of ["scroll_to_bottom", "scroll_to_end"]) {
 			if (typeof handle[name] !== "function") continue;
 			try {
@@ -754,7 +776,6 @@ export default class Chat extends View {
 			this.unreadFrom = null;
 			this.unreadFor = "";
 			this.unreadConsumedKey = "";
-			this.pendingUnreadScroll = false;
 			this.forceBottom = true;
 			this.sentAt = 0;
 			this.typing = false;
