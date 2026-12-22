@@ -291,18 +291,20 @@ test("the chat reads the shared read state, shows a fresh valid marker once, and
 	assert.match(MAIN, /chat-unread-/);
 	assert.match(MAIN, /UNREAD_LABEL|\.child\(item\.label\)/);
 
-	// Only a fresh, valid unreadFrom sets the marker and the one-time jump to it.
+	// Only a fresh, valid unreadFrom sets the marker; the divider never scrolls the view.
 	assert.match(MAIN, /let marker = plan\.unreadFrom;/);
 	assert.match(MAIN, /if \(marker !== null && consumedKey === this\.unreadConsumedKey\) marker = null;/);
-	assert.match(MAIN, /if \(marker !== null\) \{[\s\S]{0,240}this\.unreadConsumedKey = consumedKey;[\s\S]{0,120}this\.pendingUnreadScroll = true;[\s\S]{0,80}this\.unreadFrom = marker;/);
+	assert.match(MAIN, /if \(marker !== null\) \{[\s\S]{0,260}this\.unreadConsumedKey = consumedKey;[\s\S]{0,80}this\.unreadFrom = marker;/);
 	assert.match(MAIN, /\} else if \(this\.unreadFor !== file\) \{[\s\S]{0,60}this\.unreadFrom = null;/);
 	assert.match(MAIN, /const markerChanged = marker !== null \|\| this\.unreadFor !== file;/);
-	assert.match(MAIN, /if \(marked\.index >= 0 && this\.pendingUnreadScroll\) \{[\s\S]{0,200}this\.scroll\?\.scroll_to_item\(marked\.index\);/);
+	// Nothing scrolls to the divider: no pendingUnreadScroll flag, no scroll_to_item(marked.index).
+	assert.doesNotMatch(MAIN, /pendingUnreadScroll/);
+	assert.doesNotMatch(MAIN, /scroll_to_item\(marked\.index\)/);
 	// The cached items are rebuilt without the stale divider and repainted; scrolling to the
 	// bottom or refocusing clears the marker so returning never shows it again.
 	assert.match(MAIN, /clearUnreadMarker\(cx\) \{[\s\S]{0,420}this\.unreadFrom = null;[\s\S]{0,260}this\.items = baseItems;[\s\S]{0,80}this\.notify\(cx \|\| this\._cx\);/);
 	assert.match(MAIN, /this\.unreadFrom !== null && this\.scrollAtBottom\(\)\) this\.clearUnreadMarker\(cx\)/);
-	assert.match(MAIN, /command === "focus"[\s\S]{0,160}this\.unreadFrom !== null\) this\.clearUnreadMarker\(cx\)/);
+	assert.match(MAIN, /command === "focus"[\s\S]{0,160}this\.landOnFocus\(cx\)/);
 	assert.match(MAIN, /this\.applySession\(text, messages\);/);
 });
 
@@ -313,7 +315,6 @@ test("clearing the unread marker rebuilds cached items without it and repaints, 
 	let notified = 0;
 	const state = {
 		unreadFrom: 1,
-		pendingUnreadScroll: true,
 		messages,
 		ctx: {},
 		outbox: [],
@@ -324,7 +325,6 @@ test("clearing the unread marker rebuilds cached items without it and repaints, 
 	};
 	assert.equal(clear.call(state, null), true);
 	assert.equal(state.unreadFrom, null);
-	assert.equal(state.pendingUnreadScroll, false);
 	assert.equal(state.items.some((item) => item.type === "unread"), false);
 	assert.equal(state.items.filter((item) => item.type === "group").length, 1);
 	assert.equal(notified, 1);
@@ -347,9 +347,9 @@ test("copying writes the clipboard through the app if present, else an X11 clipb
 
 
 test("the chat lands at the bottom without unread and sticks there unless the user scrolled up", () => {
-	// No unread marker anywhere -> open/load/return forces the newest message into view.
-	assert.match(MAIN, /const noUnread = marked\.index < 0;/);
-	assert.match(MAIN, /const bottom = \(this\.forceBottom && noUnread\) \|\| forceBottom;/);
+	// The unread divider never gates the bottom landing: open/load/return still force it.
+	assert.match(MAIN, /const bottom = this\.forceBottom \|\| forceBottom;/);
+	assert.doesNotMatch(MAIN, /noUnread/);
 	assert.match(MAIN, /first: previous === 0 \|\| bottom/);
 	assert.match(MAIN, /force: bottom/);
 	assert.match(MAIN, /if \(follow\) \{[\s\S]{0,80}this\.scrollToBottom\(\);/);
@@ -360,8 +360,8 @@ test("the chat lands at the bottom without unread and sticks there unless the us
 	assert.equal(bottomScrollIndex(0, false), 0);
 	assert.equal(bottomScrollIndex(3, false), 2);
 	assert.equal(bottomScrollIndex(3, true), 3);
-	// Focus returns to the bottom when there is no unread marker.
-	assert.match(MAIN, /command === "focus"[\s\S]{0,220}this\.unreadFrom === null[\s\S]{0,120}scrollToBottom\(\)/);
+	// Focus lands at the bottom with and without an unread marker.
+	assert.match(MAIN, /landOnFocus\(cx\) \{[\s\S]{0,300}this\.forceBottom = true;[\s\S]{0,80}this\.followTail = true;[\s\S]{0,120}this\.scrollToBottom\(\);[\s\S]{0,80}this\.settleBottom\(cx\);/);
 	// A fresh open and a candidate switch both start with forceBottom and clear the consumed key.
 	assert.match(MAIN, /this\.forceBottom = true;/);
 	assert.match(MAIN, /openCandidate\(row, cx\)[\s\S]{0,1400}this\.unreadConsumedKey = "";[\s\S]{0,120}this\.forceBottom = true;/);
@@ -369,6 +369,12 @@ test("the chat lands at the bottom without unread and sticks there unless the us
 	assert.match(MAIN, /this\.followTail = follow \? true : wasAtBottom;/);
 	assert.equal(scrollPlan({ previous: 3, next: 4, atBottom: true }), true);
 	assert.equal(scrollPlan({ previous: 3, next: 4, atBottom: false }), false);
+	// Tail-window slide: the same or a smaller item count while at the bottom still follows,
+	// otherwise GPUI resets the new list to offset 0 (the chat jumps to the top of the window).
+	assert.equal(scrollPlan({ previous: 4, next: 4, atBottom: true }), true);
+	assert.equal(scrollPlan({ previous: 4, next: 3, atBottom: true }), true);
+	assert.equal(scrollPlan({ previous: 4, next: 0, atBottom: true }), false);
+	assert.equal(scrollPlan({ previous: 4, next: 3, atBottom: false }), false);
 });
 
 
@@ -612,7 +618,7 @@ test("chat bubbles show every newline as a visible line break, not a markdown so
 test("opening a chat lands at the newest message even when layout settles after the first scroll", () => {
 	assert.match(MAIN, /settleBottom\(cx\) \{[\s\S]{0,300}\[0, 80, 250\]/);
 	assert.match(MAIN, /if \(follow\) \{[\s\S]{0,160}this\.settleBottom\(this\._cx\);/);
-	assert.match(MAIN, /command === "focus"[\s\S]{0,300}this\.settleBottom\(cx\);/);
+	assert.match(MAIN, /landOnFocus\(cx\) \{[\s\S]{0,300}this\.settleBottom\(cx\);/);
 
 	// The real method re-asks the scroll handle after layout and stops when the person leaves.
 	const method = extractMethod(MAIN, "settleBottom(cx) {");
@@ -843,7 +849,6 @@ test("a large session loads its newest messages and refreshes when the tail grow
 		unreadFrom: null,
 		unreadFor: "",
 		unreadConsumedKey: "",
-		pendingUnreadScroll: false,
 		forceBottom: true,
 		sentAt: 0,
 		async readSession() {
@@ -1248,10 +1253,10 @@ test("hidden chat panes skip polling; the focused or active-tab chat polls", asy
 	assert.equal(loads, 1);
 });
 
-test("refocus/opening lands at the bottom even when the scroll handle resets to 0; a genuine unread divider still wins", () => {
+test("refocus/opening lands at the bottom even when the scroll handle resets to 0", () => {
 	// Focus arms a bottom landing independent of the handle's offset, so a re-layout that
 	// resets the handle to 0 (or focus before the first frame) cannot park the chat at the top.
-	assert.match(MAIN, /command === "focus"[\s\S]{0,400}this\.forceBottom = true; this\.followTail = true;/);
+	assert.match(MAIN, /landOnFocus\(cx\) \{[\s\S]{0,320}this\.forceBottom = true;[\s\S]{0,60}this\.followTail = true;[\s\S]{0,120}this\.scrollToBottom\(\);/);
 
 	const method = extractMethod(MAIN, "applySession(text, messages = sessionMessages(text, null, null)) {");
 	const apply = new Function(
@@ -1292,7 +1297,6 @@ test("refocus/opening lands at the bottom even when the scroll handle resets to 
 		error: "",
 		meta: {},
 		unreadFrom: null,
-		pendingUnreadScroll: false,
 		forceBottom: true,
 		followTail: true,
 		sentAt: 0,
@@ -1318,7 +1322,7 @@ test("refocus/opening lands at the bottom even when the scroll handle resets to 
 	assert.equal(base.followTail, true);
 	assert.equal(base.forceBottom, false);
 
-	// A genuine unread divider is landed on instead of the bottom.
+	// An unread divider is visual only: the landing still reaches the bottom, never the divider.
 	bottoms = 0;
 	settles = 0;
 	itemScrolls = [];
@@ -1326,15 +1330,32 @@ test("refocus/opening lands at the bottom even when the scroll handle resets to 
 		...base,
 		items: buildChatItems(messages, {}).slice(0, 1),
 		unreadFrom: 1,
-		pendingUnreadScroll: true,
 		forceBottom: true,
 		followTail: false,
 	};
 	apply.call(unread, "text", messages);
-	assert.equal(bottoms, 0, "the bottom landing never overrides a genuine unread divider");
-	assert.equal(itemScrolls.length, 1, "the unread divider is revealed");
-	assert.equal(unread.followTail, false);
+	assert.equal(bottoms, 1, "an unread divider never suppresses the bottom landing");
+	assert.equal(settles, 1);
+	assert.equal(itemScrolls.length, 0, "the view is never scrolled up to the divider");
+	assert.equal(unread.followTail, true);
 	assert.equal(unread.forceBottom, false);
+	assert.equal(unread.items.some((item) => item.type === "unread"), true, "the divider is still shown as a visual marker");
+
+	// Sticky-bottom: new messages while scrolled up do not yank the viewport down.
+	bottoms = 0;
+	settles = 0;
+	itemScrolls = [];
+	const reading = {
+		...base,
+		forceBottom: false,
+		followTail: false,
+		items: buildChatItems(messages, {}),
+		scrollAtBottom: () => false,
+	};
+	apply.call(reading, "text", messages.slice(0, 2));
+	assert.equal(bottoms, 0, "a reader higher up is not pulled to the bottom by a new message");
+	assert.equal(settles, 0);
+	assert.equal(reading.followTail, false);
 
 	// A handle reset to 0 during the settle chain is still re-asked until the chain ends.
 	const settleMethod = extractMethod(MAIN, "settleBottom(cx) {");
@@ -1351,4 +1372,179 @@ test("refocus/opening lands at the bottom even when the scroll handle resets to 
 	settleFor.call(resetFake, { timer: { after: (ms, fn) => queued.push({ ms, fn }) } });
 	for (const task of queued) task.fn();
 	assert.equal(resetBottoms, 3, "all three layout settles re-ask the bottom after a reset");
+});
+
+test("scrollAtBottom reads ScrollHandle's offset/content_size/viewport_size API", () => {
+	const method = extractMethod(MAIN, "scrollAtBottom() {");
+	const atBottom = new Function(`return ({ ${method} }).scrollAtBottom;`)();
+	const handleFor = (y, viewportHeight, contentHeight) => ({
+		offset: () => ({ x: 0, y }),
+		viewport_size: () => ({ width: 600, height: viewportHeight }),
+		content_size: () => ({ width: 600, height: contentHeight }),
+	});
+	// Scrolled to the very end, and within the 48px bottom-padding tolerance: at bottom.
+	assert.equal(atBottom.call({ scroll: handleFor(400, 200, 600), followTail: false }), true);
+	// scroll_to_item(last) leaves the 10px bottom padding below the viewport: still at bottom.
+	assert.equal(atBottom.call({ scroll: handleFor(390, 200, 600), followTail: false }), true);
+	assert.equal(atBottom.call({ scroll: handleFor(352, 200, 600), followTail: false }), true);
+	// A real scroll-up is still detected even with followTail true.
+	assert.equal(atBottom.call({ scroll: handleFor(351, 200, 600), followTail: false }), false);
+	assert.equal(atBottom.call({ scroll: handleFor(300, 200, 600), followTail: true }), false);
+	assert.equal(atBottom.call({ scroll: handleFor(0, 200, 600), followTail: true }), false);
+	// Zero sizes (not laid out yet) fall back to followTail instead of claiming the end.
+	assert.equal(atBottom.call({ scroll: handleFor(0, 0, 600), followTail: true }), true);
+	assert.equal(atBottom.call({ scroll: handleFor(0, 0, 600), followTail: false }), false);
+	assert.equal(atBottom.call({ scroll: handleFor(0, 200, 0), followTail: false }), false);
+	// The API is absent: fall back to followTail, no crash on null or partial handles.
+	assert.equal(atBottom.call({ scroll: null, followTail: false }), true);
+	assert.equal(atBottom.call({ scroll: {}, followTail: false }), false);
+	assert.equal(atBottom.call({ scroll: {}, followTail: true }), true);
+	// A legacy object offset carrying its own max still works.
+	const legacy = { offset: () => ({ y: 500, max: 600 }) };
+	assert.equal(atBottom.call({ scroll: legacy, followTail: false }), false);
+	legacy.offset = () => ({ y: 600, max: 600 });
+	assert.equal(atBottom.call({ scroll: legacy, followTail: false }), true);
+	// A boolean handle probe wins when the handle exposes one.
+	assert.equal(atBottom.call({ scroll: { at_bottom: () => true }, followTail: false }), true);
+	assert.equal(atBottom.call({ scroll: { at_bottom: () => false }, followTail: true }), false);
+});
+
+test("scrollToBottom does nothing on an empty chat and lands on the newest item otherwise", () => {
+	const method = extractMethod(MAIN, "scrollToBottom() {");
+	const scrollToBottom = new Function("bottomScrollIndex", `return ({ ${method} }).scrollToBottom;`)(bottomScrollIndex);
+	let calls = [];
+	const handle = {
+		scroll_to_item: (i) => calls.push(i),
+	};
+	const empty = { items: [], scroll: handle, typingVisible: () => false };
+	scrollToBottom.call(empty);
+	assert.deepEqual(calls, [], "an empty chat never scrolls to item 0");
+	const full = { items: [{ type: "group" }, { type: "group" }], scroll: handle, typingVisible: () => false };
+	scrollToBottom.call(full);
+	assert.deepEqual(calls, [1]);
+	const typing = { items: [{ type: "group" }], scroll: handle, typingVisible: () => true };
+	scrollToBottom.call(typing);
+	assert.deepEqual(calls, [1, 1]);
+	assert.match(MAIN, /scrollToBottom\(\) \{[\s\S]{0,120}this\.items\.length === 0\) return;/);
+});
+
+test("a sliding tail window at the bottom still follows the newest message", () => {
+	const method = extractMethod(MAIN, "applySession(text, messages = sessionMessages(text, null, null)) {");
+	const apply = new Function(
+		"parseSessionMeta",
+		"typingIndicator",
+		"TYPING_SEND_WINDOW_MS",
+		"reconcileOutbox",
+		"withOutbox",
+		"dropMatchedOutbox",
+		"buildChatItems",
+		"withUnreadMarker",
+		"scrollPlan",
+		`return ({ ${method} }).applySession;`,
+	)(
+		parseSessionMeta,
+		typingIndicator,
+		TYPING_SEND_WINDOW_MS,
+		reconcileOutbox,
+		withOutbox,
+		dropMatchedOutbox,
+		buildChatItems,
+		withUnreadMarker,
+		scrollPlan,
+	);
+	// Page of three messages, already rendered and at the bottom.
+	const window = [
+		{ role: "user", text: "een", timestamp: "2026-12-21T12:00:00Z" },
+		{ role: "assistant", text: "twee", timestamp: "2026-12-21T12:01:00Z" },
+		{ role: "user", text: "drie", timestamp: "2026-12-21T12:02:00Z" },
+	];
+	let bottoms = 0;
+	let settles = 0;
+	const view = {
+		messages: window,
+		items: buildChatItems(window, {}),
+		outbox: [],
+		outboxSettled: [],
+		error: "",
+		meta: {},
+		unreadFrom: null,
+		forceBottom: false,
+		followTail: true,
+		sentAt: 0,
+		typing: false,
+		typingShown: false,
+		lastText: "oud",
+		ctx: {},
+		unreadFor: "file",
+		agentWorking: () => false,
+		scrollAtBottom: () => true,
+		scrollToBottom() {
+			bottoms += 1;
+		},
+		settleBottom() {
+			settles += 1;
+		},
+		startWatch() {},
+		scroll: { scroll_to_item() {} },
+	};
+	const before = view.items.length;
+	// The compact tail slides forward: oldest message dropped, one new assistant line appended.
+	const slid = [...window.slice(1), { role: "assistant", text: "vier", timestamp: "2026-12-21T12:03:00Z" }];
+	apply.call(view, "text", slid);
+	assert.equal(view.items.length, before, "the visible item count stayed equal while the window moved");
+	assert.equal(bottoms, 1, "at the bottom a same-count tail slide still lands on the newest message");
+	assert.equal(settles, 1);
+	assert.equal(view.followTail, true);
+	// And a manual scroll-up is still not interrupted by the same slide.
+	bottoms = 0;
+	const up = { ...view, forceBottom: false, followTail: false, scrollAtBottom: () => false };
+	const shorter = slid.slice(1);
+	apply.call(up, "text", shorter);
+	assert.equal(bottoms, 0, "a reader scrolled up is never yanked by a sliding tail window");
+	assert.equal(up.followTail, false);
+});
+
+test("refocusing lands at the bottom with and without an unreadFrom marker", () => {
+	const method = extractMethod(MAIN, "landOnFocus(cx) {");
+	const land = new Function(`return ({ ${method} }).landOnFocus;`)();
+	const run = (state) => {
+		const calls = { scrolls: 0, settles: 0, cleared: 0 };
+		const view = {
+			session: "sessie.jsonl",
+			items: [],
+			...state,
+			clearUnreadMarker() {
+				calls.cleared += 1;
+				view.unreadFrom = null;
+				return true;
+			},
+			scrollToBottom() {
+				calls.scrolls += 1;
+			},
+			settleBottom() {
+				calls.settles += 1;
+			},
+		};
+		land.call(view, { notify() {} });
+		return { view, calls };
+	};
+	// No unread marker: straight to the bottom, marker untouched.
+	const plain = run({ unreadFrom: null, forceBottom: false, followTail: false });
+	assert.equal(plain.calls.scrolls, 1);
+	assert.equal(plain.calls.settles, 1);
+	assert.equal(plain.calls.cleared, 0);
+	assert.equal(plain.view.forceBottom, true);
+	assert.equal(plain.view.followTail, true);
+	// With an unreadFrom marker: cleared, and the bottom landing still happens.
+	const marked = run({ unreadFrom: 2, forceBottom: false, followTail: false });
+	assert.equal(marked.calls.cleared, 1, "the unread marker is cleared on refocus");
+	assert.equal(marked.view.unreadFrom, null);
+	assert.equal(marked.calls.scrolls, 1, "refocus still lands at the bottom after clearing the marker");
+	assert.equal(marked.calls.settles, 1);
+	assert.equal(marked.view.forceBottom, true);
+	assert.equal(marked.view.followTail, true);
+	// No session: nothing to scroll or clear.
+	const idle = run({ session: null, unreadFrom: 2, forceBottom: false, followTail: false });
+	assert.equal(idle.calls.scrolls, 0);
+	assert.equal(idle.calls.cleared, 0);
 });

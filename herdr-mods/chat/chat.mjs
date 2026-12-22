@@ -505,10 +505,15 @@ export function groupMessages(messages, ctx = {}) {
  * Sticky-bottom policy: follow new items only when the reader is already at the bottom (or on
  * the first render / a message they just sent). Reading back higher up is never interrupted.
  */
+/** Should the viewport follow the newest item? At the bottom it always does when there is
+ * something to show: the compact tail window slides forward as new lines arrive, so the item
+ * count can stay equal or shrink while the visible list still changed — comparing counts
+ * would leave GPUI to reset the new list to offset 0 (the chat jumped to the top of the tail
+ * window). A reader scrolled up is never moved (`atBottom` false), unless they just sent. */
 export function scrollPlan({ previous = 0, next = 0, atBottom = true, first = false, force = false } = {}) {
 	if (first || force) return next > 0;
 	if (!atBottom) return false;
-	return next > previous;
+	return next > 0;
 }
 
 /** Outgoing-message states: sending (hc not accepted yet), queued (accepted), read (answered). */
