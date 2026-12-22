@@ -210,6 +210,7 @@ export default class Chat extends View {
 					if (this.session && this.unreadFrom !== null) this.clearUnreadMarker(cx);
 					if (this.session && this.unreadFrom === null) this.scrollToBottom();
 					if (this.session && this.unreadFrom === null) this.settleBottom(cx);
+					if (this.session && this.unreadFrom === null) { this.forceBottom = true; this.followTail = true; }
 					cx.notify();
 				}
 			}

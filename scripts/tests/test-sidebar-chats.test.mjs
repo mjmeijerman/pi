@@ -38,6 +38,7 @@ import {
 	bossTerminal,
 	boundedChunk,
 	chatRows,
+	chatTerminal,
 	chatTabId,
 	chatViewed,
 	clickPlan,
@@ -57,6 +58,8 @@ import {
 	parseScanFile,
 	parseSeenFile,
 	readCountOf,
+	resumeEntryFile,
+	resumeSessionPath,
 	rowLabel,
 	scanFromBaseline,
 	seenCountOf,
@@ -283,6 +286,16 @@ test("boss session: the record's own argv names the chat session, and falls back
 	assert.equal(bossSessionPath(record("sp-2", "kaal"), space("sp-2", "kaal")), "");
 	assert.equal(sessionsDirFor("/home/mark", "/home/mark/.pi"), "/home/mark/.pi/agent/sessions/--home-mark-.pi--");
 	assert.equal(newestSessionName(["2026-01.jsonl", "2026-02.jsonl", "x.txt"]), "2026-02.jsonl");
+
+	// The Boss terminal and its herdr-resume entry are the second source for the session.
+	const rec2 = record("sp-3", "discord", { terminals: ["t2r5"], chat_terminal: "t2r5" });
+	assert.equal(chatTerminal(rec2, [], space("sp-3", "discord")), "t2r5");
+	assert.equal(chatTerminal({ ...rec2, terminals: [], chat_terminal: "t-fallback" }, [], null), "t-fallback");
+	assert.equal(resumeEntryFile("/home/mark", "t2r5"), "/home/mark/.pi/agent/herdr-resume/t2r5.json");
+	assert.equal(resumeEntryFile("/home/mark", ""), "");
+	assert.equal(resumeSessionPath({ session_path: " /tmp/boss.jsonl " }), "/tmp/boss.jsonl");
+	assert.equal(resumeSessionPath({}), "");
+	assert.equal(resumeSessionPath(null), "");
 });
 
 test("live badge: first visit has no unread line, a new message raises the badge, opening sets unreadFrom at its index", () => {
@@ -737,6 +750,8 @@ const toolNoise = () => JSON.stringify({ type: "message", message: { role: "tool
 
 function resetEnv() {
 	rmSync(STATE_DIR, { recursive: true, force: true });
+	rmSync(`${TMP}/.pi/agent/herdr-resume`, { recursive: true, force: true });
+	rmSync(`${TMP}/.pi/agent/sessions`, { recursive: true, force: true });
 	mkdirSync(SPACES_PATH, { recursive: true });
 	stub.runs = [];
 	stub.watched = [];
@@ -1517,4 +1532,56 @@ test("functional: one tick scans at most four spaces with a bounded byte budget 
 		Object.entries(first).every(([id, count]) => view.counts[id] === count),
 		"a count from the previous tick is never dropped while its space waits its turn",
 	);
+});
+
+test("functional: without --session the Boss terminal's herdr-resume session wins over a newer session file", async () => {
+	resetEnv();
+	const folder = "/home/mark/projects/discord";
+	const dir = sessionsDirFor(TMP, folder);
+	mkdirSync(dir, { recursive: true });
+	const bossFile = `${dir}/2026-12-21T20-37-54-467Z_boss.jsonl`;
+	const learnerFile = `${dir}/2026-12-22T08-00-37-877Z_learner.jsonl`;
+	writeFileSync(bossFile, `${msg("user", "een")}\n${msg("assistant", "twee")}\n${msg("user", "drie")}\n`);
+	writeFileSync(learnerFile, `${msg("user", "leer")}\n`);
+	const resumeDir = `${TMP}/.pi/agent/herdr-resume`;
+	mkdirSync(resumeDir, { recursive: true });
+	writeFileSync(
+		`${resumeDir}/t2r5.json`,
+		JSON.stringify({ version: 1, terminal: "t2r5", session_path: bossFile, cwd: folder }),
+	);
+	mkdirSync(`${SPACES_PATH}/discord`, { recursive: true });
+	writeFileSync(
+		`${SPACES_PATH}/discord/space.json`,
+		JSON.stringify({
+			id: "sp-discord",
+			name: "discord",
+			project: folder,
+			boss: "Boss",
+			uberboss_tab: "tb-discord",
+			terminals: ["t2r5"],
+			chat_terminal: "t2r5",
+			boss_argv: ["/home/mark/.pi/bin/pi-bare"],
+			tabs: [{ name: "Boss", folder, argv: [] }],
+		}),
+	);
+	stub.spaces = [{ id: "sp-discord", name: "discord", active: false, tabs: [{ id: "tb-discord", name: "Boss" }] }];
+	stub.panes = [{ pane: "pd", terminal: "t2r5", tab: "tb-discord" }];
+
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+
+	assert.equal(view.sessionFiles["sp-discord"], bossFile, "the resume entry names the Boss session, not the newest file");
+	assert.equal(view.counts["sp-discord"], 3, "the count comes from the resumed Boss session");
+	assert.equal(view.unreadFor(rowOf(view, "sp-discord")), 0, "history at discovery is caught up in that session");
+	assert.equal(readJson(SEEN_PATH)["t2r5"], 3, "seen is seeded from the same Boss session the chat mod shows");
+
+	// No resume entry: the newest session in the project folder is still the fallback.
+	rmSync(`${resumeDir}/t2r5.json`, { force: true });
+	appendFileSync(learnerFile, `${msg("assistant", "nieuwer")}\n`);
+	view.refresh(cx);
+	await cx.settle();
+	assert.equal(view.sessionFiles["sp-discord"], learnerFile, "the newest file is used only when no resume entry names one");
+	assert.equal(view.counts["sp-discord"], 2, "the fallback count matches that newest file");
 });
