@@ -51,6 +51,9 @@ const {
 	parseSpawnRequest,
 	learnerPaths,
 	planLearners,
+	sandboxRefusesProject,
+	SANDBOX_BROAD_ROOTS,
+	SANDBOX_BROAD_UNDER_HOME,
 	HARNESS_PATHS,
 	snippet,
 	MAX_SNIPPET_CHARS,
@@ -74,6 +77,31 @@ function line(role: string, text: string, at: number): string {
 function transcript(entries: { role: string; text: string; at: number }[]): string {
 	return `${entries.map((entry) => line(entry.role, entry.text, entry.at)).join("\n")}\n`;
 }
+
+describe("sandboxRefusesProject mirrors sandbox/pi-sandbox.sh's too_broad rule", () => {
+	test("refuses $HOME itself, broad roots, credential trees, and ancestors of $HOME", () => {
+		const home = "/home/mark";
+		assert.match(sandboxRefusesProject("/home/mark", home) ?? "", /refuses to bind '\/home\/mark' read-write/);
+		assert.match(sandboxRefusesProject("/home", home) ?? "", /refuses to bind '\/home' read-write/);
+		assert.match(sandboxRefusesProject("/", home) ?? "", /refuses to bind '\/' read-write/);
+		for (const root of SANDBOX_BROAD_ROOTS) {
+			assert.ok(sandboxRefusesProject(root, home), `${root} is refused`);
+		}
+		for (const rel of SANDBOX_BROAD_UNDER_HOME) {
+			assert.ok(sandboxRefusesProject(`/home/mark/${rel}`, home), `${rel} is refused`);
+			assert.ok(sandboxRefusesProject(`/home/mark/${rel}/sub`, home), `${rel}/sub is refused`);
+			assert.equal(sandboxRefusesProject(`/home/mark/${rel}-ok`, home), null, `${rel}-ok is not inside ${rel}`);
+		}
+	});
+	test("binds a project directory, including under /tmp and inside ~/.pi", () => {
+		const home = "/home/mark";
+		assert.equal(sandboxRefusesProject("/home/mark/projects/web", home), null);
+		assert.equal(sandboxRefusesProject("/home/mark/.pi", home), null);
+		assert.equal(sandboxRefusesProject("/tmp/scratch/proj", home), null);
+		assert.equal(sandboxRefusesProject("/home/mark/projects/web/", home), null, "trailing slash is the same folder");
+		assert.equal(sandboxRefusesProject("/home/mark", ""), null, "without a home there is no home refusal");
+	});
+});
 
 describe("the space learner's helpers", () => {
 	test("parseSpawnRequest reads the learner purpose, defaulting to harness", () => {
@@ -262,7 +290,7 @@ async function waitRow(predicate: (row: any) => boolean, from = 0, timeoutMs = 3
 	}
 }
 
-function setup(options: { proposal?: string; transcriptText?: string | null; now?: number; deps?: Record<string, unknown> } = {}) {
+function setup(options: { proposal?: string; transcriptText?: string | null; now?: number; cwd?: string; deps?: Record<string, unknown> } = {}) {
 	const started: { launcher: any; env: NodeJS.ProcessEnv }[] = [];
 	const proposal = options.proposal ?? "nothing new\n";
 	const fake = createFakePi();
@@ -290,7 +318,7 @@ function setup(options: { proposal?: string; transcriptText?: string | null; now
 		publishWindowMs: 0,
 		...options.deps,
 	});
-	const { ctx, notices } = createFakeCtx({ mode: "tui", hasUI: true, cwd: project });
+	const { ctx, notices } = createFakeCtx({ mode: "tui", hasUI: true, cwd: options.cwd ?? project });
 	return { ...fake, ctx, notices, started, api };
 }
 
@@ -544,6 +572,30 @@ describe("wiring the space learner", () => {
 		const row = await waitRow((r) => r.kind === "space-learner-outcome" && r.space === "proj", before);
 		assert.equal(row.outcome, "nothing");
 		assert.equal(await readFile(rules, "utf8"), template);
+	});
+
+	test("6b. a project space rooted at $HOME is skipped with the sandbox refusal, never spawned to die", async () => {
+		const { homedir } = await import("node:os");
+		const homeSlug = `home-${process.pid}`;
+		await mkdir(join(scratch, "state", "spaces", homeSlug), { recursive: true });
+		await writeFile(
+			join(scratch, "state", "spaces", homeSlug, "space.json"),
+			JSON.stringify({ name: homeSlug, project: homedir(), kind: "project" }),
+			"utf8",
+		);
+		await clearStamp(homeSlug);
+		const started = setup({
+			cwd: homedir(),
+			transcriptText: transcript([{ role: "user", text: "hello", at: NOW - 1000 }]),
+		});
+		const before = (await readRuns()).length;
+		await started.emit("session_compact", { reason: "threshold" }, started.ctx);
+		const row = await waitRow((r) => r.kind === "space-learner-skipped" && r.space === homeSlug, before);
+		assert.match(row.reason, /refuses to bind .* read-write/);
+		assert.equal(started.started.length, 0, "no spawn, so no spawn-failed row the gate reads as a death");
+		const fatal = (await readRuns()).slice(before).filter((r) => r.kind === "spawn-failed");
+		assert.deepEqual(fatal, []);
+		await rm(join(scratch, "state", "spaces", homeSlug), { recursive: true, force: true });
 	});
 
 	test("7. the harness learner (-h) still starts on a failure signal as before", async () => {
