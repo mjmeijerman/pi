@@ -1247,3 +1247,108 @@ test("hidden chat panes skip polling; the focused or active-tab chat polls", asy
 	await poll.call(view, cx);
 	assert.equal(loads, 1);
 });
+
+test("refocus/opening lands at the bottom even when the scroll handle resets to 0; a genuine unread divider still wins", () => {
+	// Focus arms a bottom landing independent of the handle's offset, so a re-layout that
+	// resets the handle to 0 (or focus before the first frame) cannot park the chat at the top.
+	assert.match(MAIN, /command === "focus"[\s\S]{0,400}this\.forceBottom = true; this\.followTail = true;/);
+
+	const method = extractMethod(MAIN, "applySession(text, messages = sessionMessages(text, null, null)) {");
+	const apply = new Function(
+		"parseSessionMeta",
+		"typingIndicator",
+		"TYPING_SEND_WINDOW_MS",
+		"reconcileOutbox",
+		"withOutbox",
+		"dropMatchedOutbox",
+		"buildChatItems",
+		"withUnreadMarker",
+		"scrollPlan",
+		`return ({ ${method} }).applySession;`,
+	)(
+		parseSessionMeta,
+		typingIndicator,
+		TYPING_SEND_WINDOW_MS,
+		reconcileOutbox,
+		withOutbox,
+		dropMatchedOutbox,
+		buildChatItems,
+		withUnreadMarker,
+		scrollPlan,
+	);
+	const messages = [
+		{ role: "user", text: "een", timestamp: "2026-12-21T12:00:00Z" },
+		{ role: "assistant", text: "twee", timestamp: "2026-12-21T12:01:00Z" },
+		{ role: "user", text: "drie", timestamp: "2026-12-21T12:02:00Z" },
+	];
+	let bottoms = 0;
+	let settles = 0;
+	let itemScrolls = [];
+	const base = {
+		messages: [],
+		items: [{ type: "group" }],
+		outbox: [],
+		outboxSettled: [],
+		error: "",
+		meta: {},
+		unreadFrom: null,
+		pendingUnreadScroll: false,
+		forceBottom: true,
+		followTail: true,
+		sentAt: 0,
+		typing: false,
+		typingShown: false,
+		lastText: "oud",
+		ctx: {},
+		unreadFor: "file",
+		agentWorking: () => false,
+		scrollAtBottom: () => false,
+		scrollToBottom() {
+			bottoms += 1;
+		},
+		settleBottom() {
+			settles += 1;
+		},
+		startWatch() {},
+		scroll: { scroll_to_item: (i) => itemScrolls.push(i) },
+	};
+	apply.call(base, "text", messages);
+	assert.equal(bottoms, 1, "a focus-armed landing reaches the bottom although the handle reads 0");
+	assert.equal(settles, 1, "and re-asks after layout");
+	assert.equal(base.followTail, true);
+	assert.equal(base.forceBottom, false);
+
+	// A genuine unread divider is landed on instead of the bottom.
+	bottoms = 0;
+	settles = 0;
+	itemScrolls = [];
+	const unread = {
+		...base,
+		items: buildChatItems(messages, {}).slice(0, 1),
+		unreadFrom: 1,
+		pendingUnreadScroll: true,
+		forceBottom: true,
+		followTail: false,
+	};
+	apply.call(unread, "text", messages);
+	assert.equal(bottoms, 0, "the bottom landing never overrides a genuine unread divider");
+	assert.equal(itemScrolls.length, 1, "the unread divider is revealed");
+	assert.equal(unread.followTail, false);
+	assert.equal(unread.forceBottom, false);
+
+	// A handle reset to 0 during the settle chain is still re-asked until the chain ends.
+	const settleMethod = extractMethod(MAIN, "settleBottom(cx) {");
+	const settleFor = new Function(`return ({ ${settleMethod} }).settleBottom;`)();
+	const queued = [];
+	let resetBottoms = 0;
+	const resetFake = {
+		settleId: 0,
+		followTail: true,
+		scrollToBottom() {
+			resetBottoms += 1;
+		},
+	};
+	settleFor.call(resetFake, { timer: { after: (ms, fn) => queued.push({ ms, fn }) } });
+	for (const task of queued) task.fn();
+	assert.equal(resetBottoms, 3, "all three layout settles re-ask the bottom after a reset");
+});

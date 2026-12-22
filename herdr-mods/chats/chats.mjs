@@ -748,6 +748,27 @@ export function bossSessionPath(record, space) {
 	return sessionArg(space?.argv);
 }
 
+/** The Boss chat's terminal: the live/recorded Boss terminal, else the record's chat_terminal. */
+export function chatTerminal(record, panes, space) {
+	const boss = bossTerminal(record, panes, space);
+	if (boss) return boss;
+	return String(record?.chat_terminal ?? "").trim();
+}
+
+/** The herdr-resume entry file for a terminal: `~/.pi/agent/herdr-resume/<terminal>.json`. */
+export function resumeEntryFile(home, terminal) {
+	const id = String(terminal ?? "").trim();
+	if (!id) return "";
+	const root = String(home ?? "").replace(/\/+$/, "");
+	return `${root}/.pi/agent/herdr-resume/${id}.json`;
+}
+
+/** The session file recorded in a herdr-resume entry, empty when the entry names none. */
+export function resumeSessionPath(entry) {
+	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return "";
+	return String(entry.session_path ?? entry.sessionPath ?? "").trim();
+}
+
 /** The pi sessions folder for a project folder, without importing node:path. */
 export function sessionsDirFor(home, cwd) {
 	const text = String(cwd ?? "").trim().replace(/^\/+/, "").replace(/\/+$/, "").replace(/[\\/]/g, "-");

@@ -51,6 +51,7 @@ import {
 	bossSessionPath,
 	bossTerminal,
 	chatRows,
+	chatTerminal,
 	chatViewed,
 	clickPlan,
 	dirnameOf,
@@ -65,6 +66,8 @@ import {
 	parseChatSeen,
 	parseScanFile,
 	parseSeenFile,
+	resumeEntryFile,
+	resumeSessionPath,
 	scanFromBaseline,
 	seenCountOf,
 	serializeScanFile,
@@ -392,10 +395,17 @@ export default class Chats extends View {
 		return typeof said.stdout === "string" ? said.stdout : "";
 	}
 
-	/** The Boss chat's session file for a row: the record's argv first, else the newest session. */
+	/** The Boss chat's session file for a row: the record's argv, the Boss terminal's herdr-resume
+	 * session_path (the same source the chat mod uses), else the newest session in the folder. */
 	async sessionFile(row) {
 		const fromRecord = bossSessionPath(row.record, row.space);
 		if (fromRecord) return fromRecord;
+		const terminal = chatTerminal(row.record, this.panes, row.space);
+		const resumeFile = resumeEntryFile(home(), terminal);
+		if (resumeFile) {
+			const fromResume = resumeSessionPath(await readJson(resumeFile));
+			if (fromResume) return fromResume;
+		}
 		const folder = String(row.record?.project ?? row.space?.folder ?? "").trim();
 		const dir = sessionsDirFor(home(), folder);
 		if (!dir) return "";
