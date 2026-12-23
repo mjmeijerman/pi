@@ -119,6 +119,61 @@ Output (last 20 lines):
 Commit: `e8d8358`
 REPORT
 
+# A report that quotes the Dutch compound "todo-teksten" in prose: every required field is
+# filled and the word is ordinary prose, not a placeholder marker.
+cat >"$WORK/todo-prose.md" <<'REPORT'
+# Report — w1
+
+Mission: the person can stop waiting, because `bin/delegate status w1` says one word
+
+Review tier: Low
+
+Test change: none: no test file changed
+
+Now possible: run `bin/delegate status w1` and act on the word.
+
+De check controleert de todo-teksten in de repository en vindt geen open punten.
+
+## Evidence
+
+Command: `bash scripts/ci-offline.sh`
+
+Output (last 20 lines):
+
+```
+== ci-offline: 1 suite(s), 0 failed
+```
+
+Commit: `e8d8358`
+REPORT
+
+# The same five fields, but a genuine uppercase TODO placeholder is still open.
+cat >"$WORK/skeleton-todo.md" <<'REPORT'
+# Report — w1
+
+Mission: the person can stop waiting, because `bin/delegate status w1` says one word
+
+Review tier: Low
+
+Test change: none: no test file changed
+
+Now possible: run `bin/delegate status w1` and act on the word.
+
+Still open: TODO fix the remaining check
+
+## Evidence
+
+Command: `bash scripts/ci-offline.sh`
+
+Output (last 20 lines):
+
+```
+== ci-offline: 1 suite(s), 0 failed
+```
+
+Commit: `e8d8358`
+REPORT
+
 PASS_N=0
 FAIL_N=0
 CASE=""
@@ -173,6 +228,20 @@ case $OUT in
 *w1*working*) pass 'delegate list calls it working too' ;;
 *) fail 'delegate list does not call it working' "$OUT" ;;
 esac
+
+# ------------------------------- 3b. Dutch prose with "todo-teksten" is written --
+new_case 'a report with "todo-teksten" in prose'
+write_record
+cp "$WORK/todo-prose.md" "$REPORT"
+run "$DELEGATE" status w1
+if [ "$OUT" = reported ]; then pass 'it says reported, not working, for ordinary prose'; else fail "it said '$OUT', not 'reported'" "$OUT"; fi
+
+# ------------------------------------- 3c. a genuine uppercase TODO placeholder --
+new_case 'a report with a genuine uppercase TODO placeholder'
+write_record
+cp "$WORK/skeleton-todo.md" "$REPORT"
+run "$DELEGATE" status w1
+if [ "$OUT" = working ]; then pass 'it says working, not reported, for a real TODO'; else fail "it said '$OUT', not 'working'" "$OUT"; fi
 
 # ------------------------------------------------------ 4. a closed worker --
 new_case 'a closed worker'
