@@ -3870,7 +3870,11 @@ It is a bash this Windows can spell: install Git for Windows, or set PI_GIT_BASH
 			e.kind="tab"; e.space=space; e.tab=tab||""; e.terminal=terminal||"";
 			// A restart is a fresh skeleton and a fresh terminal: the tell that reopened the dead run
 			// says nothing about this one, and leaving it behind would make the new report look stale.
+			// It is also a fresh assignment, so the notice record goes: the new report is told once.
 			delete e.toldAt; delete e.toldAtISO;
+			delete e.noticedWord; delete e.noticedAt; delete e.noticedTerminal;
+			delete e.noticedToldAt; delete e.noticedToldCount;
+			delete e.reportedNoticedAt; delete e.reportedToldAt; delete e.reportedToldCount;
 			e.restarts=Number(e.restarts||0)+1;
 			e.restartList=Array.isArray(e.restartList)?e.restartList:[];
 			e.restartList.push({attempt:Number(attempt),space,terminal:terminal||"",at:new Date().toISOString()});
@@ -4474,26 +4478,70 @@ notify_text() {
 		"$prog" "$slug" "$word" "$next" "$ports" "$(space_dir "$space")" "$slug"
 }
 
+# notify_epoch <iso> -- the ISO instant as whole epoch seconds, or nothing when it cannot be read.
+notify_epoch() {
+	node -e 'const t=Date.parse(process.argv[1]);process.stdout.write(Number.isFinite(t)?String(Math.floor(t/1000)):"")' "${1:-}" 2>/dev/null || true
+}
+
 # notify_is_news <slug> <word> -- true when the boss has not been told this about this worker yet.
 #
-# Deduped on the record, not on a clock: the same word about the same report is old news, and a
-# report written after the notice, or a `delegate tell` after it, makes the same word news again. A
-# record with no `noticedAt` has never been told, so the first sweep after an upgrade says everything
-# once, which is the honest answer -- nothing recorded is not nothing to say.
+# `reported` is told at most once per worker assignment. A report's mtime is not news: `finish`
+# rewrites the file while it runs and three duplicate notices came from treating that touch as a
+# new fact. Only an explicit `delegate tell` (recorded as toldAt/toldCount, so a tell inside the
+# noticed second still counts) or a fresh assignment (spawn writes a new record, restart clears
+# the notice fields) makes `reported` news again; an intervening `gone` or `unknown` notice does
+# not reset it. `gone` and `unknown` keep their rules: a different word, a newer report or a tell
+# after the notice is news, a repeat against the same facts is not. A record with no `noticedAt`
+# has never been told, so the first sweep after an upgrade says everything once.
 notify_is_news() {
-	local slug=${1:-} word=${2:-} noticed at epoch mtime told
+	local slug=${1:-} word=${2:-} noticed at epoch mtime
+	local told_at told_count rep_at rep_told_at rep_told_count snap_at snap_count
 	noticed=$(delegation_field "$slug" noticedWord)
+	told_at=$(delegation_field "$slug" toldAt)
+	case $told_at in '' | *[!0-9]*) told_at=0 ;; esac
+	told_count=$(delegation_field "$slug" toldCount)
+	case $told_count in '' | *[!0-9]*) told_count=0 ;; esac
+	if [ "$word" = reported ]; then
+		rep_at=$(delegation_field "$slug" reportedNoticedAt)
+		if [ -z "$rep_at" ]; then
+			# A record written before reportedNoticedAt existed: read the flat notice once, and
+			# compare the tell's whole seconds against it (a same-second tell is news).
+			[ "$noticed" = reported ] || return 0
+			rep_at=$(delegation_field "$slug" noticedAt)
+			[ -n "$rep_at" ] || return 0
+			epoch=$(notify_epoch "$rep_at")
+			[ -n "$epoch" ] || return 0
+			[ "$told_at" -gt 0 ] || return 1
+			[ "$told_at" -ge "$epoch" ] || return 1
+			return 0
+		fi
+		rep_told_at=$(delegation_field "$slug" reportedToldAt)
+		rep_told_count=$(delegation_field "$slug" reportedToldCount)
+		case $rep_told_at in '' | *[!0-9]*) rep_told_at=0 ;; esac
+		case $rep_told_count in '' | *[!0-9]*) rep_told_count=0 ;; esac
+		[ "$told_at" = "$rep_told_at" ] || return 0
+		[ "$told_count" = "$rep_told_count" ] || return 0
+		return 1
+	fi
 	[ "$noticed" = "$word" ] || return 0
 	at=$(delegation_field "$slug" noticedAt)
 	[ -n "$at" ] || return 0
-	epoch=$(node -e 'const t=Date.parse(process.argv[1]);process.stdout.write(Number.isFinite(t)?String(Math.floor(t/1000)):"")' "$at" 2>/dev/null) || epoch=""
+	epoch=$(notify_epoch "$at")
 	[ -n "$epoch" ] || return 0
 	mtime=$(file_epoch "$(report_path "$slug")")
 	[ "$mtime" -le "$epoch" ] || return 0
-	told=$(delegation_field "$slug" toldAt)
-	told=${told:-0}
-	case $told in '' | *[!0-9]*) told=0 ;; esac
-	[ "$told" -le "$epoch" ] || return 0
+	snap_at=$(delegation_field "$slug" noticedToldAt)
+	snap_count=$(delegation_field "$slug" noticedToldCount)
+	if [ -z "$snap_at" ] && [ -z "$snap_count" ]; then
+		# An old record without a snapshot: a tell in or after the noticed second is news.
+		[ "$told_at" -gt 0 ] || return 1
+		[ "$told_at" -ge "$epoch" ] || return 1
+		return 0
+	fi
+	case $snap_at in '' | *[!0-9]*) snap_at=0 ;; esac
+	case $snap_count in '' | *[!0-9]*) snap_count=0 ;; esac
+	[ "$told_at" = "$snap_at" ] || return 0
+	[ "$told_count" = "$snap_count" ] || return 0
 	return 1
 }
 
@@ -4536,7 +4584,13 @@ learner_notice_rows() {
 			const o = outcomes.get(slug);
 			const space = spaces.get(slug) || "";
 			if (!o.outcome || !o.proposal || !space) continue;
-			if (noticed[slug]) continue;
+			const seen = noticed[slug];
+			if (seen) {
+				const pending = seen.pending === true;
+				const ms = Date.parse(String(seen.at || ""));
+				const stale = pending && Number.isFinite(ms) && (Date.now() - ms) > 60000;
+				if (!stale) continue;
+			}
 			process.stdout.write([slug, space, o.outcome, o.proposal].join("\t") + "\n");
 		}'
 }
@@ -4561,7 +4615,7 @@ learner_notice_rows() {
 # verb exists for the boss that is not.
 cmd_notify_boss() {
 	local all=0 target="" merged rows learners terms slug space word terminal text summary
-	local record outcome proposal notified=0 quiet=0 nobody=0 failed=0
+	local record outcome proposal notified=0 quiet=0 nobody=0 failed=0 token claim_rc now
 	while [ "$#" -gt 0 ]; do
 		case $1 in
 		--all) all=1; shift ;;
@@ -4602,21 +4656,58 @@ cmd_notify_boss() {
 			failed=$((failed + 1))
 			continue
 		fi
+		mkdir -p -- "$(dirname -- "$LEARN_NOTICED")" 2>/dev/null || true
+		token="$$-$RANDOM-$RANDOM"
+		now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+		# Claim before sending: two sweeps at once must not both announce one learner. A failed
+		# send releases the claim, so the next sweep retries it.
+		if records_mutate "$LEARN_NOTICED" '
+			const fs=require("fs");
+			const [file,slug,space,outcome,terminal,token,now]=process.argv.slice(1);
+			let j={};try{j=JSON.parse(fs.readFileSync(file,"utf8"))}catch{}
+			if (!j || typeof j!=="object" || Array.isArray(j)) j={};
+			const cur=j[slug];
+			const ms=Date.parse(String((cur&&cur.at)||""));
+			const stale=cur&&cur.pending===true&&(!Number.isFinite(ms)||(Date.parse(now)-ms)>60000);
+			if (cur&&!stale) process.exit(3);
+			j[slug]={pending:true,at:now,token:token,space:space,outcome:outcome,terminal:terminal};
+			process.stdout.write(JSON.stringify(j,null,2)+"\n");' \
+			"$slug" "$space" "$outcome" "$terminal" "$token" "$now"; then
+			claim_rc=0
+		else
+			claim_rc=$?
+		fi
+		if [ "$claim_rc" -ne 0 ]; then
+			if [ "$claim_rc" -eq 3 ]; then
+				quiet=$((quiet + 1))
+			else
+				printf '%s: cannot mark learner %s as being announced in %s\n' "$prog" "$slug" "$LEARN_NOTICED" >&2
+				failed=$((failed + 1))
+			fi
+			continue
+		fi
 		if ! hc send "$terminal" "$text" >/dev/null 2>&1; then
 			printf '%s: cannot tell the boss about learner %s: hc did not accept a message for terminal %s\n' \
 				"$prog" "$slug" "$terminal" >&2
+			records_mutate "$LEARN_NOTICED" '
+				const fs=require("fs");
+				const [file,slug,token]=process.argv.slice(1);
+				let j={};try{j=JSON.parse(fs.readFileSync(file,"utf8"))}catch{}
+				if (!j||typeof j!=="object"||Array.isArray(j)) j={};
+				if (j[slug]&&j[slug].pending===true&&j[slug].token===token) delete j[slug];
+				process.stdout.write(JSON.stringify(j,null,2)+"\n");' "$slug" "$token" >/dev/null 2>&1 || true
 			failed=$((failed + 1))
 			continue
 		fi
-		mkdir -p -- "$(dirname -- "$LEARN_NOTICED")" 2>/dev/null || true
+		now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 		if records_mutate "$LEARN_NOTICED" '
 			const fs=require("fs");
-			const [file,slug,space,outcome,terminal]=process.argv.slice(1);
+			const [file,slug,space,outcome,terminal,at]=process.argv.slice(1);
 			let j={};try{j=JSON.parse(fs.readFileSync(file,"utf8"))}catch{}
 			if (!j || typeof j!=="object" || Array.isArray(j)) j={};
-			j[slug]={at:new Date().toISOString(),space:space,outcome:outcome,terminal:terminal};
+			j[slug]={at:at,space:space,outcome:outcome,terminal:terminal};
 			process.stdout.write(JSON.stringify(j,null,2)+"\n");' \
-			"$slug" "$space" "$outcome" "$terminal"; then
+			"$slug" "$space" "$outcome" "$terminal" "$now"; then
 			record_decision notify-boss "$text" sent "told the boss terminal $terminal that learner $slug is done" false "$slug"
 			say "notified $slug: learner $outcome -> $terminal"
 			notified=$((notified + 1))
@@ -4656,30 +4747,108 @@ cmd_notify_boss() {
 				nobody=$((nobody + 1))
 				continue
 			fi
-			text=$(notify_text "$slug" "$word" "$space")
 			if ! command -v hc >/dev/null 2>&1; then
 				printf '%s: cannot tell the boss about %s: hc is not on PATH\n' "$prog" "$slug" >&2
 				failed=$((failed + 1))
 				continue
 			fi
-			if ! hc send "$terminal" "$text" >/dev/null 2>&1; then
-				printf '%s: cannot tell the boss about %s: hc did not accept a message for terminal %s\n' \
-					"$prog" "$slug" "$terminal" >&2
-				failed=$((failed + 1))
-				continue
-			fi
+			text=$(notify_text "$slug" "$word" "$space")
 			record=$(delegation_file "$slug") || record=$DELEGATIONS_WRITE
+			token="$$-$RANDOM-$RANDOM"
+			now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+			# One claim at a time: two sweeps that both read "news" must not both send. The claim is
+			# released on a failed send, so the next sweep retries it, and expires after 60 s so a
+			# killed sweep cannot silence a worker for good.
 			if records_mutate "$record" '
 				const fs=require("fs");
-				const [file,slug,word,terminal,at]=process.argv.slice(1);
+				const [file,slug,word,token,now]=process.argv.slice(1);
 				let j={};try{j=JSON.parse(fs.readFileSync(file,"utf8"))}catch{}
 				if (!j[slug]) process.exit(1);
 				const e=j[slug];
+				const ms=Date.parse(String(e.noticingAt||""));
+				const stale=!e.noticingWord||!Number.isFinite(ms)||(Date.parse(now)-ms)>60000;
+				if (e.noticingWord&&!stale) process.exit(3);
+				e.noticingWord=word;
+				e.noticingAt=now;
+				e.noticingToken=token;
+				e.noticingToldAt=Number(e.toldAt||0);
+				e.noticingToldCount=Number(e.toldCount||0);
+				process.stdout.write(JSON.stringify(j,null,2)+"\n");' \
+				"$slug" "$word" "$token" "$now"; then
+				claim_rc=0
+			else
+				claim_rc=$?
+			fi
+			if [ "$claim_rc" -ne 0 ]; then
+				if [ "$claim_rc" -eq 3 ]; then
+					quiet=$((quiet + 1))
+				else
+					printf '%s: cannot mark the notice for %s in progress in %s\n' "$prog" "$slug" "$record" >&2
+					failed=$((failed + 1))
+				fi
+				continue
+			fi
+			# Re-check under the claim: another sweep may have finished sending while we waited.
+			if ! notify_is_news "$slug" "$word"; then
+				records_mutate "$record" '
+					const fs=require("fs");
+					const [file,slug,token]=process.argv.slice(1);
+					let j={};try{j=JSON.parse(fs.readFileSync(file,"utf8"))}catch{}
+					if (!j[slug]) process.exit(1);
+					const e=j[slug];
+					if (e.noticingToken===token) {
+						delete e.noticingWord; delete e.noticingAt; delete e.noticingToken;
+						delete e.noticingToldAt; delete e.noticingToldCount;
+					}
+					process.stdout.write(JSON.stringify(j,null,2)+"\n");' \
+					"$slug" "$token" >/dev/null 2>&1 || true
+				quiet=$((quiet + 1))
+				continue
+			fi
+			if ! hc send "$terminal" "$text" >/dev/null 2>&1; then
+				printf '%s: cannot tell the boss about %s: hc did not accept a message for terminal %s\n' \
+					"$prog" "$slug" "$terminal" >&2
+				records_mutate "$record" '
+					const fs=require("fs");
+					const [file,slug,token]=process.argv.slice(1);
+					let j={};try{j=JSON.parse(fs.readFileSync(file,"utf8"))}catch{}
+					if (!j[slug]) process.exit(1);
+					const e=j[slug];
+					if (e.noticingToken===token) {
+						delete e.noticingWord; delete e.noticingAt; delete e.noticingToken;
+						delete e.noticingToldAt; delete e.noticingToldCount;
+					}
+					process.stdout.write(JSON.stringify(j,null,2)+"\n");' \
+					"$slug" "$token" >/dev/null 2>&1 || true
+				failed=$((failed + 1))
+				continue
+			fi
+			now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+			if records_mutate "$record" '
+				const fs=require("fs");
+				const [file,slug,word,terminal,token,at]=process.argv.slice(1);
+				let j={};try{j=JSON.parse(fs.readFileSync(file,"utf8"))}catch{}
+				if (!j[slug]) process.exit(1);
+				const e=j[slug];
+				const mine=!e.noticingToken||e.noticingToken===token;
+				const snapAt=mine&&e.noticingToldAt!==undefined?Number(e.noticingToldAt):Number(e.toldAt||0);
+				const snapCount=mine&&e.noticingToldCount!==undefined?Number(e.noticingToldCount):Number(e.toldCount||0);
 				e.noticedWord=word;
 				e.noticedAt=at;
 				e.noticedTerminal=terminal;
+				e.noticedToldAt=snapAt;
+				e.noticedToldCount=snapCount;
+				if (word==="reported") {
+					e.reportedNoticedAt=at;
+					e.reportedToldAt=snapAt;
+					e.reportedToldCount=snapCount;
+				}
+				if (mine) {
+					delete e.noticingWord; delete e.noticingAt; delete e.noticingToken;
+					delete e.noticingToldAt; delete e.noticingToldCount;
+				}
 				process.stdout.write(JSON.stringify(j,null,2)+"\n");' \
-				"$slug" "$word" "$terminal" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; then
+				"$slug" "$word" "$terminal" "$token" "$now"; then
 				record_decision notify-boss "$text" sent "told the boss terminal $terminal that $slug is $word" false "$slug"
 				say "notified $slug: $word -> $terminal"
 				notified=$((notified + 1))
