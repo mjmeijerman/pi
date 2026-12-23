@@ -7,9 +7,10 @@
 # remembers a session; it does not get to decide a command. So each case below parks a stale entry,
 # runs one pass, and reads the argv a stub `herdr-app` was asked to open:
 #
-#   1. an entry carrying `["pi"]` opens this tree's `bin/pi-bare`;
+#   1. an entry carrying `["pi"]` opens this tree's `bin/pi-bare` with the default model/thinking;
 #   2. an entry carrying a sandbox wrapper (`pisandbox -- pi`) opens the same bare argv;
-#   3. an entry carrying `--thinking high` opens bare, with no flag of the entry's;
+#   3. an entry carrying `--thinking high` opens bare, with the default `medium`, no flag of the
+#      entry's;
 #   4. an entry that already carried `--session` opens the newest session, exactly once.
 #
 # Every case also checks the record: `boss_argv` and the Boss tab's argv are the argv that was
@@ -42,6 +43,8 @@ done
 # The tree the tools live in: that is where a bare Boss is, and the guard reads its own `..`.
 PI_HOME=$(cd -- "$BINDIR/.." && pwd)
 BARE="$PI_HOME/bin/pi-bare"
+BOSS_MODEL="openai/gpt-6.3-astra"
+BOSS_THINKING="medium"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf -- "$WORK"' EXIT
@@ -156,7 +159,7 @@ opened_argv() {
 }
 expect_bare() { # <case label> <expected session>
 	local want argv
-	want=$(node -e 'process.stdout.write(JSON.stringify([process.argv[1], "--session", process.argv[2]]))' "$BARE" "$2")
+	want=$(node -e 'process.stdout.write(JSON.stringify([process.argv[1], "--model", process.argv[3], "--thinking", process.argv[4], "--session", process.argv[2]]))' "$BARE" "$2" "$BOSS_MODEL" "$BOSS_THINKING")
 	argv=$(opened_argv "$1")
 	if [ "$argv" = "$want" ]; then
 		pass "the Boss tab is opened as $want"
@@ -216,10 +219,15 @@ clear_log
 run "$GUARD" --once --space flag
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
 expect_bare flag "$NEW"
-if printf '%s\n' "$(herdr)" | grep -qF -- '--thinking'; then
-	fail 'the entry'"'"'s --thinking survived into the opened argv' "$(herdr)"
+if printf '%s\n' "$(herdr)" | grep -qF -- '"--thinking","high"'; then
+	fail 'the entry'"'"'s --thinking high survived into the opened argv' "$(herdr)"
 else
-	pass 'the entry'"'"'s --thinking is dropped: a flag from an entry is the same stale trust'
+	pass 'the entry'"'"'s --thinking high is dropped: a flag from an entry is the same stale trust'
+fi
+if printf '%s\n' "$(herdr)" | grep -qF -- '"--thinking","medium"'; then
+	pass 'the opened argv carries the default thinking level medium, not the entry'"'"'s flag'
+else
+	fail 'the default --thinking medium is missing from the opened argv' "$(herdr)"
 fi
 
 # ------------------------------------------------------- one --session, even from an entry --

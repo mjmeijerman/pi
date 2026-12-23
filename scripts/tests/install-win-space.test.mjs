@@ -112,10 +112,14 @@ test('with Git Bash the space step runs bin/space through it, and the record nam
 	assert.ok(logged.includes('--kind harness'), `the arguments the step passed lost --kind: ${logged}`);
 
 	// And the record Herdr reopens after a reboot names the `.cmd`, never the
-	// extensionless script: Windows starts a program, not a shebang.
+	// extensionless script, followed by the Boss's default model and thinking flags.
 	assert.ok(fs.existsSync(RECORD(home)), `no space record:\n${out}`);
 	const record = JSON.parse(fs.readFileSync(RECORD(home), 'utf8'));
-	assert.deepEqual(record.boss_argv, [path.join(BIN_DIR(home), 'pi-bare.cmd')], `the Boss argv is not the .cmd on PATH: ${JSON.stringify(record.boss_argv)}`);
+	assert.deepEqual(
+		record.boss_argv,
+		[path.join(BIN_DIR(home), 'pi-bare.cmd'), '--model', 'openai/gpt-6.3-astra', '--thinking', 'medium'],
+		`the Boss argv is not the .cmd on PATH with the new defaults: ${JSON.stringify(record.boss_argv)}`,
+	);
 	assert.ok(fs.existsSync(record.boss_argv[0]), `the recorded Boss argv does not exist: ${record.boss_argv[0]}`);
 });
 

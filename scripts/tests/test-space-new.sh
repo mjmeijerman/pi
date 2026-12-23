@@ -501,16 +501,18 @@ if [ "$(tab_names tabspace)" = "Boss,logs" ]; then pass 'the record is unchanged
 new_case 'the Boss argv is the .cmd in the bin directory when there is one'
 # Windows starts a program, not a shebang: the install writes `<bin dir>/pi-bare.cmd`
 # and Herdr cannot start the extensionless script the record used to carry. The
-# file only exists there on Windows, so its presence is the whole test.
+# file only exists there on Windows, so its presence is the whole test. The default
+# argv now also carries the Boss's model and thinking level (OpenAI gpt-6.3-astra,
+# medium) after the bare entry.
 PC="$WORK/projcmd"
 project "$PC"
 run "$SPACE" new --name posixboss --project "$PC"
-if grep -qF "\"$ROOT/bin/pi-bare\"" "$(record posixboss)"; then pass 'without a .cmd the bare script is recorded'; else fail 'the default Boss argv is not the script beside bin/' "$(cat "$(record posixboss)")"; fi
+if node -e 'const j=require(process.argv[1]);process.exit(JSON.stringify(j.boss_argv)===JSON.stringify([process.argv[2],"--model","openai/gpt-6.3-astra","--thinking","medium"])?0:1)' "$(record posixboss)" "$ROOT/bin/pi-bare"; then pass 'without a .cmd the bare script plus the model/thinking flags is recorded'; else fail 'the default Boss argv is not the script beside bin/ plus the new defaults' "$(cat "$(record posixboss)")"; fi
 mkdir -p "$HOME/.local/bin"
 printf '@echo off\r\n' >"$HOME/.local/bin/pi-bare.cmd"
 run "$SPACE" new --name winboss --project "$PC"
 if [ "$RC" -eq 0 ]; then pass 'the space is made with a .cmd present'; else fail 'space new failed with a .cmd present' "$OUT"; fi
-if grep -qF "\"$HOME/.local/bin/pi-bare.cmd\"" "$(record winboss)"; then pass 'the .cmd is recorded as the Boss argv'; else fail 'the record does not name the .cmd' "$(cat "$(record winboss)")"; fi
+if node -e 'const j=require(process.argv[1]);process.exit(JSON.stringify(j.boss_argv)===JSON.stringify([process.argv[2],"--model","openai/gpt-6.3-astra","--thinking","medium"])?0:1)' "$(record winboss)" "$HOME/.local/bin/pi-bare.cmd"; then pass 'the .cmd plus the model/thinking flags is recorded as the Boss argv'; else fail 'the record does not name the .cmd with the new defaults' "$(cat "$(record winboss)")"; fi
 rm -f "$HOME/.local/bin/pi-bare.cmd"
 
 printf '\n%d passed, %d failed\n' "$PASS_N" "$FAIL_N"
