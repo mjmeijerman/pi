@@ -39,6 +39,9 @@ done
 # The tree the tools live in: that is where a bare Boss is, and the guard reads its own `..`.
 PI_HOME=$(cd -- "$BINDIR/.." && pwd)
 BARE="$PI_HOME/bin/pi-bare"
+BOSS_MODEL="openai/gpt-6.3-astra"
+BOSS_THINKING="medium"
+BOSS_ARGV_JSON="[\"$BARE\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\"]"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf -- "$WORK"' EXIT
@@ -212,7 +215,7 @@ spaces '{"spaces":[{"id":"sp-resume","name":"resume","folder":"'"$PROJ"'","tabs"
 clear_log
 run "$GUARD" --once --space resume
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
-if grep -qF "do tab.new --name Boss --space sp-resume --folder $PROJ --argv [\"$BARE\",\"--session\",\"$NEWER\"] --focus false" "$HERDR_LOG"; then
+if grep -qF "do tab.new --name Boss --space sp-resume --folder $PROJ --argv [\"$BARE\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\",\"--session\",\"$NEWER\"] --focus false" "$HERDR_LOG"; then
 	pass 'the Boss tab is opened bare on the newest session of the record folder'
 else
 	fail 'the newest session for the folder was not opened' "$(herdr)"
@@ -246,7 +249,7 @@ spaces '{"spaces":[]}'
 clear_log
 run "$GUARD" --once --space closed
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
-if grep -qF "do space.new --name closed --folder $PROJ --tab Boss --argv [\"$BARE\",\"--session\",\"$BOSSSESS\"] --focus false" "$HERDR_LOG"; then
+if grep -qF "do space.new --name closed --folder $PROJ --tab Boss --argv [\"$BARE\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\",\"--session\",\"$BOSSSESS\"] --focus false" "$HERDR_LOG"; then
 	pass 'a rebuilt space opens the Boss on the newest session of its folder'
 else
 	fail 'the rebuilt Boss tab carries no session' "$(herdr)"
@@ -256,7 +259,7 @@ if printf '%s\n' "$(herdr)" | grep -qF -- "$DISPATCH"; then
 else
 	pass 'a finished worker session in the same folder is never picked'
 fi
-if [ "$(field "$(record closed)" boss_argv)" = "[\"$BARE\",\"--session\",\"$BOSSSESS\"]" ]; then
+if [ "$(field "$(record closed)" boss_argv)" = "[\"$BARE\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\",\"--session\",\"$BOSSSESS\"]" ]; then
 	pass 'the record keeps the argv the tab was opened with, session included'
 else
 	fail 'the record lost the session it opened' "$(cat "$(record closed)")"
@@ -277,8 +280,8 @@ new_case 'space new writes pi-bare and refuses a sandboxed --argv'
 clear_log
 run "$SPACE" new --name bare --project "$PROJ"
 if [ "$RC" -eq 0 ]; then pass 'the space is made'; else fail 'space new failed' "$OUT"; fi
-if [ "$(field "$(record bare)" boss_argv)" = "[\"$BARE\"]" ]; then pass 'the record keeps a bare Boss'; else fail 'the record does not keep a bare Boss' "$(cat "$(record bare)")"; fi
-if grep -qF -- "--argv [\"$BARE\"]" "$HERDR_LOG"; then pass 'space.new is asked to open it bare'; else fail 'space.new was not given the bare argv' "$(herdr)"; fi
+if [ "$(field "$(record bare)" boss_argv)" = "$BOSS_ARGV_JSON" ]; then pass 'the record keeps a bare Boss with the default model/thinking'; else fail 'the record does not keep a bare Boss with the new defaults' "$(cat "$(record bare)")"; fi
+if grep -qF -- "--argv $BOSS_ARGV_JSON" "$HERDR_LOG"; then pass 'space.new is asked to open it bare with the new defaults'; else fail 'space.new was not given the bare argv with the new defaults' "$(herdr)"; fi
 for sandboxed in "pi" "/home/mark/.pi/bin/pi-sandboxed" "pisandbox"; do
 	clear_log
 	run "$SPACE" new --name "sand-${sandboxed##*/}" --project "$PROJ" --argv "[\"$sandboxed\"]"
@@ -300,8 +303,8 @@ spaces '{"spaces":[{"id":"sp-retired","name":"retired","folder":"'"$PROJ"'","tab
 clear_log
 run "$GUARD" --once --space retired
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
-if [ "$(field "$(record retired)" boss_argv)" = "[\"$BARE\"]" ]; then pass 'boss_argv is this tree'"'"'s pi-bare'; else fail 'boss_argv still points at the retired checkout' "$(cat "$(record retired)")"; fi
-if [ "$(tab_argv "$(record retired)")" = "[\"$BARE\"]" ]; then pass 'the recorded Boss tab is bare too'; else fail 'the recorded Boss tab was left in the retired checkout' "$(cat "$(record retired)")"; fi
+if [ "$(field "$(record retired)" boss_argv)" = "$BOSS_ARGV_JSON" ]; then pass 'boss_argv is this tree'"'"'s pi-bare with the default model/thinking'; else fail 'boss_argv still points at the retired checkout' "$(cat "$(record retired)")"; fi
+if [ "$(tab_argv "$(record retired)")" = "$BOSS_ARGV_JSON" ]; then pass 'the recorded Boss tab is bare with the defaults too'; else fail 'the recorded Boss tab was left in the retired checkout' "$(cat "$(record retired)")"; fi
 if [ -s "$HERDR_LOG" ]; then fail 'a space whose Boss tab is there had something opened' "$(herdr)"; else pass 'nothing is opened: the rewrite is not a repair'; fi
 if [ "$(printf '%s\n' "$OUT" | grep -c 'Boss argv was not bare')" -eq 1 ]; then pass 'it says so, once'; else fail 'the rewrite is said zero or twice' "$OUT"; fi
 clear_log
@@ -313,7 +316,7 @@ make_record wrapped wrapped "$PROJ" sp-wrapped '{"boss_argv":["pi"]}'
 spaces '{"spaces":[{"id":"sp-wrapped","name":"wrapped","folder":"'"$PROJ"'","tabs":[{"id":"tb-boss","name":"Boss"}]}]}'
 clear_log
 run "$GUARD" --once --space wrapped
-if [ "$(field "$(record wrapped)" boss_argv)" = "[\"$BARE\"]" ]; then pass 'a record holding ["pi"] is rewritten to the bare Boss'; else fail '["pi"] survived the pass' "$(cat "$(record wrapped)")"; fi
+if [ "$(field "$(record wrapped)" boss_argv)" = "$BOSS_ARGV_JSON" ]; then pass 'a record holding ["pi"] is rewritten to the bare Boss with the defaults'; else fail '["pi"] survived the pass' "$(cat "$(record wrapped)")"; fi
 if grep -qF 'do tab.new' "$HERDR_LOG"; then fail 'a tab was opened to fix a record' "$(herdr)"; else pass 'no tab is opened for it'; fi
 
 # ------------------------------------------------------ --dry-run: the plan, no space.new --

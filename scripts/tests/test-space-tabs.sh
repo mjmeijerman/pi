@@ -158,6 +158,23 @@ case $TABLINE in
 *"--name w1"*) pass 'the tab is named after the worker' ;;
 *) fail 'the tab is not named after the worker' "$TABLINE" ;;
 esac
+# The Boss's new OpenAI default is the Boss's alone: a worker still runs its own model from
+# agent/settings.json (deepseek-flash) with its own --thinking level and never a --model flag.
+case $TABLINE in
+*"--model"*) fail 'the Boss model flag leaked into the worker argv' "$TABLINE" ;;
+*) pass 'the worker argv carries no --model flag' ;;
+esac
+case $TABLINE in
+*"--thinking"*) pass 'the worker keeps its own --thinking level' ;;
+*) fail 'the worker argv lost its --thinking level' "$TABLINE" ;;
+esac
+# The Boss's OpenAI model is the Boss's alone: neither the spawn nor the restart argv names a
+# --model, so a worker keeps the deepseek-flash default from its own settings and jev's level.
+if grep -qF -- '--model' "$DELEGATE"; then
+	fail 'bin/delegate names a --model, so workers would no longer take their own settings model' "$(grep -n -- '--model' "$DELEGATE" | head -5)"
+else
+	pass 'delegate spawn and restart still pass no --model: workers stay on deepseek-flash'
+fi
 if grep -qF 'do space.new' "$HERDR_LOG"; then
 	fail 'spawn still makes a space of its own' "$(cat "$HERDR_LOG")"
 else

@@ -120,9 +120,15 @@ tabs_name() { # <record> — every recorded tab name, one per line
 }
 
 ID="tbe0cd445bff056584e86051e0c782ea74"
-# The Boss is bare: when --argv is not given, what `space new` opens is this tree's `bin/pi-bare`,
-# so that is what the record keeps and what every assertion below compares against.
+# The Boss is bare and, since the OpenAI default, opens on OpenAI gpt-6.3-astra at medium thinking:
+# when --argv is not given, what `space new` opens is this tree's `bin/pi-bare` plus those two
+# flags, so that is what the record keeps and what every assertion below compares against. A custom
+# --argv is kept as given, and the guard adds the same defaults to one that carries neither.
 BARE="$ROOT/bin/pi-bare"
+BOSS_MODEL="openai/gpt-6.3-astra"
+BOSS_THINKING="medium"
+BOSS_ARGV_JSON="[\"$BARE\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\"]"
+CUSTOM_ARGV_JSON="[\"sh\",\"-lc\",\"pi\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\"]"
 PROJ="$WORK/proj"
 mkdir -p "$PROJ"
 printf 'x\n' >"$PROJ/a.txt"
@@ -133,22 +139,22 @@ clear_log
 run "$SPACE" new --name demo --project "$PROJ" --kind harness
 if [ "$RC" -eq 0 ]; then pass 'the space is made'; else fail 'space new failed' "$OUT"; fi
 if grep -q '"boss": "Boss"' "$(record demo)"; then pass 'the record names the Boss tab'; else fail 'the record has no boss name' "$(cat "$(record demo)")"; fi
-if [ "$(argv_of "$(record demo)" boss_argv)" = "[\"$BARE\"]" ]; then pass 'the argv it was opened with is recorded'; else fail 'boss_argv is missing or wrong' "$(cat "$(record demo)")"; fi
+if [ "$(argv_of "$(record demo)" boss_argv)" = "$BOSS_ARGV_JSON" ]; then pass 'the argv it was opened with is recorded'; else fail 'boss_argv is missing or wrong' "$(cat "$(record demo)")"; fi
 if [ "$(argv_of "$(record demo)" uberboss_tab)" = "$ID" ]; then pass 'uberboss_tab is still the tab id'; else fail 'uberboss_tab is no longer the id' "$(cat "$(record demo)")"; fi
 case $(herdr) in
-*"do space.new --name demo --folder $PROJ --tab Boss --argv [\"$BARE\"]"*)
+*"do space.new --name demo --folder $PROJ --tab Boss --argv $BOSS_ARGV_JSON"*)
 	pass 'space.new is asked to open the Boss tab with that argv'
 	;;
 *) fail 'space.new was not given --argv' "$(herdr)" ;;
 esac
 if node -e '
 	const j = require(process.argv[1]);
-	const want = [process.argv[2]], got = j.boss_argv || [];
+	const want = JSON.parse(process.argv[2]), got = j.boss_argv || [];
 	process.exit(JSON.stringify(want) === JSON.stringify(got) ? 0 : 1);
-' "$(record demo)" "$BARE"; then
-	pass 'the file holds the argv as an array, not as text'
+' "$(record demo)" "$BOSS_ARGV_JSON"; then
+	pass 'the file holds the argv as an array with the model and thinking flags'
 else
-	fail 'boss_argv is not a JSON array' "$(cat "$(record demo)")"
+	fail 'boss_argv is not a JSON array with the new defaults' "$(cat "$(record demo)")"
 fi
 
 new_case '--tab-name and --argv are both kept'
@@ -233,7 +239,7 @@ clear_log
 run "$GUARD" --once --space shadow
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
 case $(herdr) in
-*"--argv [\"sh\",\"-lc\",\"pi\"]"*) pass 'the Boss tab comes back with the argv space new opened it with' ;;
+*"--argv $CUSTOM_ARGV_JSON"*) pass 'the Boss tab comes back with the argv space new opened it with, plus the default model/thinking flags' ;;
 *) fail 'the empty tabs[] argv shadowed boss_argv, so the tab came back bare' "$(herdr)" ;;
 esac
 if grep -qF -- '--focus false' "$HERDR_LOG"; then pass 'the tab it repairs is opened without taking the focus'; else fail 'tab.new would steal the focus' "$(herdr)"; fi
@@ -260,8 +266,8 @@ spaces '{"spaces":[]}'
 clear_log
 run "$GUARD" --once --space rebuild
 case $(herdr) in
-*"do space.new --name rebuild --folder $PROJ --tab Rebuild Boss --argv [\"sh\",\"-lc\",\"pi\"]"*)
-	pass 'space.new is given the name and the argv the record kept'
+*"do space.new --name rebuild --folder $PROJ --tab Rebuild Boss --argv $CUSTOM_ARGV_JSON"*)
+	pass 'space.new is given the name and the argv the record kept, plus the default model/thinking flags'
 	;;
 *) fail 'the rebuild did not use the recorded name and argv' "$(herdr)" ;;
 esac
