@@ -12,9 +12,9 @@
   ],
   "hideThinkingBlock": true,
   "observational-memory": {
-    "compactAtContextTokens": 120000,
-    "tailTokens": 20000,
-    "maxTailTokens": 40000,
+    "compactAtContextTokens": 40000,
+    "tailTokens": 6000,
+    "maxTailTokens": 12000,
     "models": {
       "observer": { "provider": "deepseek", "id": "deepseek-flash", "thinking": "medium" },
       "consolidator": { "provider": "deepseek", "id": "deepseek-flash", "thinking": "high" }
