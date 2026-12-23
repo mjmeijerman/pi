@@ -10,8 +10,12 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { createFakeCtx, createFakePi } from "./helpers/fake-pi.ts";
+import { loadRealModule } from "./stubs/real-packages.mjs";
 
 const mod = await import("../boss-oauth-only.ts");
+const realModelRegistry = await loadRealModule("pi-coding-agent", "dist/core/model-registry.js");
+const RealModelRegistry = realModelRegistry?.ModelRegistry;
+const missingRegistry = "real @earendil-works/pi-coding-agent dist/core/model-registry.js not found";
 const bossOauthOnly = mod.default;
 const {
 	BOSS_MODEL_ID,
@@ -255,10 +259,17 @@ describe("bossAstraBlocked — blocks", () => {
 		assert.match(message, /stored OpenAI credential does not resolve/);
 	});
 
-	test("unknown auth state fails closed", () => {
+	test("unknown auth state fails closed without claiming it is an API key", () => {
 		const message = bossAstraBlocked(allowed({ openaiOAuth: false, openaiAuth: undefined }));
 		assert.ok(message);
-		assert.match(message, /API key, not a ChatGPT sign-in/);
+		assert.match(message, /not authenticated with a ChatGPT sign-in/);
+		assert.doesNotMatch(message, /API key/);
+	});
+
+	test("an empty auth status is unknown, not an API key", () => {
+		const message = bossAstraBlocked(allowed({ openaiOAuth: false, openaiAuth: {} }));
+		assert.ok(message);
+		assert.match(message, /not authenticated with a ChatGPT sign-in/);
 	});
 
 	test("an inline --api-key is refused even when OAuth is present", () => {
@@ -328,11 +339,17 @@ describe("bossAstraBlocked — blocks", () => {
 
 describe("factsFromContext", () => {
 	function registry(overrides: Record<string, unknown> = {}) {
-		return {
+		const runtime = {
 			getError: () => undefined,
 			isUsingOAuth: (provider: string) => provider === BOSS_PROVIDER,
 			getProviderAuthStatus: (provider: string) =>
 				provider === BOSS_PROVIDER ? { configured: true, source: "stored" } : { configured: false },
+		};
+		return {
+			getError: runtime.getError,
+			// Mirrors the public ModelRegistry wrapper: it takes a model and reads model.provider.
+			isUsingOAuth: (model: any) => runtime.isUsingOAuth(model?.provider),
+			getProviderAuthStatus: runtime.getProviderAuthStatus,
 			...overrides,
 		};
 	}
@@ -361,7 +378,8 @@ describe("factsFromContext", () => {
 	});
 
 	test("a registry that answers a truthy non-true value is not OAuth", () => {
-		assert.equal(factsFromContext({ modelRegistry: registry({ isUsingOAuth: () => "yes" }) }).openaiOAuth, false);
+		const facts = factsFromContext({ model: ASTRA, modelRegistry: registry({ isUsingOAuth: () => "yes" }) });
+		assert.equal(facts.openaiOAuth, false);
 	});
 
 	test("a throwing registry answers are recorded as an error, never a pass", () => {
@@ -383,6 +401,7 @@ describe("factsFromContext", () => {
 
 	test("only the first failure names the registry error", () => {
 		const facts = factsFromContext({
+			model: ASTRA,
 			modelRegistry: registry({
 				isUsingOAuth: () => {
 					throw new Error("one");
@@ -421,6 +440,125 @@ describe("factsFromContext", () => {
 			assert.ok(bossAstraBlocked({ ...facts, asked: { model: BOSS_MODEL_ID } }));
 		}
 	});
+
+	test("a model that is not an object never calls isUsingOAuth and records no error", () => {
+		for (const model of [undefined, null, "openai", 42]) {
+			const facts = factsFromContext({
+				model,
+				modelRegistry: registry({
+					isUsingOAuth: () => {
+						throw new Error("must not be called without a model object");
+					},
+				}),
+			});
+			assert.equal(facts.openaiOAuth, false, `model ${String(model)} must not be read as OAuth`);
+			assert.equal(facts.registryError, undefined, `model ${String(model)} must not raise a registry error`);
+		}
+	});
+
+	test("a registry without isUsingOAuth leaves OAuth false and records no error", () => {
+		const facts = factsFromContext({ model: ASTRA, modelRegistry: { getProviderAuthStatus: () => ({ configured: true }) } });
+		assert.equal(facts.openaiOAuth, false);
+		assert.equal(facts.registryError, undefined);
+		assert.ok(bossAstraBlocked({ ...facts, asked: { model: BOSS_MODEL_ID } }));
+	});
+});
+
+describe("real ModelRegistry wrapper semantics", () => {
+	type RealOptions = {
+		oauth?: boolean;
+		status?: { configured: boolean; source?: string } | undefined;
+		error?: string;
+		throwOn?: "getError" | "isUsingOAuth" | "getProviderAuthStatus";
+	};
+
+	function realRegistry(options: RealOptions = {}) {
+		const calls: { method: string; arg?: string }[] = [];
+		const oauth = options.oauth === true;
+		const runtime = {
+			getError: () => {
+				calls.push({ method: "getError" });
+				if (options.throwOn === "getError") throw new Error("getError boom");
+				return options.error;
+			},
+			isUsingOAuth: (provider: string) => {
+				calls.push({ method: "isUsingOAuth", arg: provider });
+				if (options.throwOn === "isUsingOAuth") throw new Error("isUsingOAuth boom");
+				return oauth && provider === BOSS_PROVIDER;
+			},
+			getProviderAuthStatus: (provider: string) => {
+				calls.push({ method: "getProviderAuthStatus", arg: provider });
+				if (options.throwOn === "getProviderAuthStatus") throw new Error("status boom");
+				return options.status ?? (oauth && provider === BOSS_PROVIDER ? { configured: true, source: "stored" } : { configured: false });
+			},
+		};
+		return { registry: new RealModelRegistry(runtime), calls };
+	}
+
+	test("the real wrapper takes a model object: a provider string reads as no OAuth", { skip: RealModelRegistry ? false : missingRegistry }, () => {
+		const { registry } = realRegistry({ oauth: true });
+		assert.equal(registry.isUsingOAuth(BOSS_PROVIDER), false, "the old string call reproduces the false API-key block");
+		assert.equal(registry.isUsingOAuth(ASTRA), true, "the model object is the supported contract");
+	});
+
+	test("a signed-in Boss passes through the real wrapper", { skip: RealModelRegistry ? false : missingRegistry }, () => {
+		const { registry, calls } = realRegistry({ oauth: true });
+		const facts = factsFromContext({ model: ASTRA, modelRegistry: registry });
+		assert.equal(facts.openaiOAuth, true);
+		assert.equal(facts.registryError, undefined);
+		assert.equal(bossAstraBlocked({ ...facts, asked: { model: BOSS_MODEL_ID } }), undefined);
+		assert.deepEqual(calls.filter((c) => c.method === "isUsingOAuth"), [{ method: "isUsingOAuth", arg: BOSS_PROVIDER }]);
+		assert.equal(registry.isUsingOAuth(BOSS_PROVIDER), false);
+	});
+
+	test("an API-key-only OpenAI credential still blocks through the real wrapper", { skip: RealModelRegistry ? false : missingRegistry }, () => {
+		const { registry } = realRegistry({ oauth: false, status: { configured: true, source: "stored" } });
+		const facts = factsFromContext({ model: ASTRA, modelRegistry: registry });
+		assert.equal(facts.openaiOAuth, false);
+		const message = bossAstraBlocked({ ...facts, asked: { model: BOSS_MODEL_ID } });
+		assert.ok(message);
+		assert.match(message, /API key, not a ChatGPT sign-in/);
+	});
+
+	test("no OpenAI credential at all blocks as missing sign-in through the real wrapper", { skip: RealModelRegistry ? false : missingRegistry }, () => {
+		const { registry } = realRegistry({ oauth: false });
+		const facts = factsFromContext({ model: ASTRA, modelRegistry: registry });
+		assert.equal(facts.openaiOAuth, false);
+		const message = bossAstraBlocked({ ...facts, asked: { model: BOSS_MODEL_ID } });
+		assert.ok(message);
+		assert.match(message, /no OpenAI ChatGPT sign-in is configured/);
+	});
+
+	test("a throwing real wrapper records the registry error and fails closed", { skip: RealModelRegistry ? false : missingRegistry }, () => {
+		const { registry } = realRegistry({ throwOn: "isUsingOAuth" });
+		const facts = factsFromContext({ model: ASTRA, modelRegistry: registry });
+		assert.equal(facts.registryError, "isUsingOAuth failed: isUsingOAuth boom");
+		const message = bossAstraBlocked({ ...facts, asked: { model: BOSS_MODEL_ID } });
+		assert.ok(message);
+		assert.match(message, /model registry reported an error \(isUsingOAuth failed: isUsingOAuth boom\)/);
+	});
+
+	test("the real wrapper blocks an API-key-only Boss at input and allows a signed-in one", { skip: RealModelRegistry ? false : missingRegistry }, async () => {
+		const saved = process.argv;
+		process.argv = ["node", "pi", "--provider", "openai", "--model", BOSS_MODEL_ID];
+		try {
+			const denied = realRegistry({ oauth: false, status: { configured: true, source: "stored" } });
+			const deniedPi = createFakePi();
+			bossOauthOnly(deniedPi.pi);
+			const deniedCtx = createFakeCtx({ mode: "tui", hasUI: true, model: ASTRA, modelRegistry: denied.registry });
+			assert.deepEqual(await deniedPi.emit("input", { text: "go" }, deniedCtx.ctx), [{ action: "handled" }]);
+			assert.match(deniedCtx.notices[0].message, /API key, not a ChatGPT sign-in/);
+
+			const allowed = realRegistry({ oauth: true });
+			const allowedPi = createFakePi();
+			bossOauthOnly(allowedPi.pi);
+			const allowedCtx = createFakeCtx({ mode: "tui", hasUI: true, model: ASTRA, modelRegistry: allowed.registry });
+			assert.deepEqual(await allowedPi.emit("input", { text: "go" }, allowedCtx.ctx), [{ action: "continue" }]);
+			assert.equal(allowedCtx.notices.length, 0);
+		} finally {
+			process.argv = saved;
+		}
+	});
 });
 
 describe("wiring", () => {
@@ -431,7 +569,8 @@ describe("wiring", () => {
 		bossOauthOnly(fake.pi);
 		const registry = {
 			getError: () => options.error,
-			isUsingOAuth: (provider: string) => options.oauth === true && provider === BOSS_PROVIDER,
+			// Mirrors the public ModelRegistry wrapper: it takes a model and reads model.provider.
+			isUsingOAuth: (model: any) => options.oauth === true && model?.provider === BOSS_PROVIDER,
 			getProviderAuthStatus: () => (options.oauth === true ? { configured: true, source: "stored" } : { configured: false }),
 		};
 		const made = createFakeCtx({ mode: "tui", hasUI: true, model: options.model ?? ASTRA, modelRegistry: registry });
@@ -686,7 +825,7 @@ describe("wiring", () => {
 			assert.match(t.statuses.get(STATUS_KEY) ?? "", /Boss Astra blocked/);
 			t.ctx.modelRegistry = {
 				getError: () => undefined,
-				isUsingOAuth: () => true,
+				isUsingOAuth: (model: any) => model?.provider === BOSS_PROVIDER,
 				getProviderAuthStatus: () => ({ configured: true, source: "stored" }),
 			};
 			await t.emit("session_start", { type: "session_start" }, t.ctx);
@@ -726,7 +865,7 @@ describe("wiring", () => {
 			assert.deepEqual(await t.emit("input", { text: "one" }, t.ctx), [{ action: "handled" }]);
 			t.ctx.modelRegistry = {
 				getError: () => undefined,
-				isUsingOAuth: () => true,
+				isUsingOAuth: (model: any) => model?.provider === BOSS_PROVIDER,
 				getProviderAuthStatus: () => ({ configured: true, source: "stored" }),
 			};
 			assert.deepEqual(await t.emit("input", { text: "two" }, t.ctx), [{ action: "continue" }]);
