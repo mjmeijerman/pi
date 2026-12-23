@@ -39,9 +39,10 @@ done
 # The tree the tools live in: that is where a bare Boss is, and the guard reads its own `..`.
 PI_HOME=$(cd -- "$BINDIR/.." && pwd)
 BARE="$PI_HOME/bin/pi-bare"
-BOSS_MODEL="openai/gpt-6.3-astra"
+BOSS_PROVIDER="openai"
+BOSS_MODEL="gpt-6.3-astra"
 BOSS_THINKING="medium"
-BOSS_ARGV_JSON="[\"$BARE\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\"]"
+BOSS_ARGV_JSON="[\"$BARE\",\"--provider\",\"$BOSS_PROVIDER\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\"]"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf -- "$WORK"' EXIT
@@ -215,7 +216,7 @@ spaces '{"spaces":[{"id":"sp-resume","name":"resume","folder":"'"$PROJ"'","tabs"
 clear_log
 run "$GUARD" --once --space resume
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
-if grep -qF "do tab.new --name Boss --space sp-resume --folder $PROJ --argv [\"$BARE\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\",\"--session\",\"$NEWER\"] --focus false" "$HERDR_LOG"; then
+if grep -qF "do tab.new --name Boss --space sp-resume --folder $PROJ --argv [\"$BARE\",\"--provider\",\"$BOSS_PROVIDER\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\",\"--session\",\"$NEWER\"] --focus false" "$HERDR_LOG"; then
 	pass 'the Boss tab is opened bare on the newest session of the record folder'
 else
 	fail 'the newest session for the folder was not opened' "$(herdr)"
@@ -249,7 +250,7 @@ spaces '{"spaces":[]}'
 clear_log
 run "$GUARD" --once --space closed
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
-if grep -qF "do space.new --name closed --folder $PROJ --tab Boss --argv [\"$BARE\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\",\"--session\",\"$BOSSSESS\"] --focus false" "$HERDR_LOG"; then
+if grep -qF "do space.new --name closed --folder $PROJ --tab Boss --argv [\"$BARE\",\"--provider\",\"$BOSS_PROVIDER\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\",\"--session\",\"$BOSSSESS\"] --focus false" "$HERDR_LOG"; then
 	pass 'a rebuilt space opens the Boss on the newest session of its folder'
 else
 	fail 'the rebuilt Boss tab carries no session' "$(herdr)"
@@ -259,7 +260,7 @@ if printf '%s\n' "$(herdr)" | grep -qF -- "$DISPATCH"; then
 else
 	pass 'a finished worker session in the same folder is never picked'
 fi
-if [ "$(field "$(record closed)" boss_argv)" = "[\"$BARE\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\",\"--session\",\"$BOSSSESS\"]" ]; then
+if [ "$(field "$(record closed)" boss_argv)" = "[\"$BARE\",\"--provider\",\"$BOSS_PROVIDER\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\",\"--session\",\"$BOSSSESS\"]" ]; then
 	pass 'the record keeps the argv the tab was opened with, session included'
 else
 	fail 'the record lost the session it opened' "$(cat "$(record closed)")"

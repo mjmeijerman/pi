@@ -82,10 +82,12 @@ for boss_cmd in "$here/pi-bare.cmd" "${HOME:-}/.local/bin/pi-bare.cmd"; do
 		break
 	fi
 done
-# A new Boss's default model and thinking level: OpenAI gpt-6.3-astra at medium thinking. Workers
-# keep their own model (`bin/delegate`, deepseek-flash); these two flags are the Boss's default only,
-# and an explicit `--argv` is recorded as given, never rewritten.
-boss_model=openai/gpt-6.3-astra
+# A new Boss's default model, provider and thinking level: OpenAI gpt-6.3-astra at medium thinking,
+# pinned to the provider: `--provider openai` keeps pi's resolver from picking OpenRouter's paid
+# `openai/gpt-6.3-astra` when OpenAI has no login (the $26.16 incident). Workers keep their own
+# model (`bin/delegate`, deepseek-flash); an explicit `--argv` is recorded as given, never rewritten.
+boss_provider=openai
+boss_model=gpt-6.3-astra
 boss_thinking=medium
 
 prog=space
@@ -101,10 +103,10 @@ usage: bin/space new [<slug>] [--project PATH | --here | --clone URL] [--kind ha
                                 project; with nothing to read it prints this and exits 1, the
                                 script path)
        The name is the one positional: `bin/space new demo` in a project folder means --project $PWD.
-       --argv is the Boss tab's command as a JSON array (default ["<pi home>/bin/pi-bare","--model",
-       "openai/gpt-6.3-astra","--thinking","medium"]); it is opened with it and the record keeps it,
-       so the guard reopens the same command. The Boss is bare: an --argv naming pi, pisandbox or
-       pi-sandboxed is refused.
+       --argv is the Boss tab's command as a JSON array (default ["<pi home>/bin/pi-bare","--provider",
+       "openai","--model","gpt-6.3-astra","--thinking","medium"]); it is opened with it and the record
+       keeps it, so the guard reopens the same command. The Boss is bare: an --argv naming pi,
+       pisandbox or pi-sandboxed is refused.
        bin/space list [--json]
        bin/space show <slug>
        bin/space policy <slug> [--max-open-prs <n|unbounded>] [--json]
@@ -301,7 +303,7 @@ cmd_new() {
 	# with after a reboot: a broken one is refused here, not written down and replayed later. The
 	# default carries the Boss's model and thinking level; an explicit --argv stays exactly as given.
 	if [ -z "$boss_argv" ]; then
-		boss_argv=$(BARE=$pi_bare MODEL=$boss_model THINK=$boss_thinking node -e 'process.stdout.write(JSON.stringify([process.env.BARE,"--model",process.env.MODEL,"--thinking",process.env.THINK]))')
+		boss_argv=$(BARE=$pi_bare PROVIDER=$boss_provider MODEL=$boss_model THINK=$boss_thinking node -e 'process.stdout.write(JSON.stringify([process.env.BARE,"--provider",process.env.PROVIDER,"--model",process.env.MODEL,"--thinking",process.env.THINK]))')
 	else
 		boss_argv=$(node -e '
 			let a;

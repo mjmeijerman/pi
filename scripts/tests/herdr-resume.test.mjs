@@ -516,6 +516,20 @@ test("a paste that lands in a wrapped pi marks the entry for this boot, and is n
 	assert.match(second, /typed into a program that was not a shell earlier in this boot/);
 });
 
+test("a legacy combined Boss entry is resumed with the pinned provider and medium thinking", () => {
+	writeState(recoveredTerminal(), { afterSend: runningPi() });
+	writeEntry({ argv: [wrapper, "--model", "openai/gpt-6.3-astra"] });
+
+	run();
+	assert.equal(sends().length, 1);
+	const text = sends()[0][2];
+	assert.ok(
+		text.includes(`${wrapper} --provider openai --model gpt-6.3-astra --thinking medium --session ${sessionPath}`),
+		text,
+	);
+	assert.ok(!text.includes("openai/gpt-6.3-astra"), `the legacy combined model survived: ${text}`);
+});
+
 test("a swallowed line in a real shell is still retried on the next pass", () => {
 	// The first-run-prompt case is safe to retype, so it must not be marked for the boot.
 	writeState(recoveredTerminal(), { afterSend: runningPi(), ignoreSends: 99 });
