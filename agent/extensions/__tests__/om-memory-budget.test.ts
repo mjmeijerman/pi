@@ -505,6 +505,33 @@ describe("archive preservation, index consistency and journey", () => {
 		assert.ok(existsSync((outcome as { archiveDir: string }).archiveDir));
 	});
 
+	test("a missing or empty JOURNEY.md gets only the maintenance note", async () => {
+		const missing = makeProject();
+		fixtureWithMapLength(missing.root, 40_001);
+		const missingOutcome = await runCleanup(missing.root, {
+			callModel: async () => cleanJson(),
+			now: Date.UTC(2026, 11, 1, 12, 0, 0),
+			lockRoot: tempDir("om-lock-"),
+		});
+		assert.equal(missingOutcome.status, "cleaned");
+		const missingJourney = readFileSync(join(missing.root, "JOURNEY.md"), "utf8");
+		assert.ok(missingJourney.startsWith("Maintenance 2026-12-01T12:00:00.000Z: compressed the memory map from 10001 to "));
+		assert.match(missingJourney, /originals archived in archive\/[^\s]+\.\n$/);
+		assert.equal(missingJourney.trimEnd().split("\n").length, 1);
+
+		const empty = makeProject();
+		fixtureWithMapLength(empty.root, 40_001);
+		writeFileSync(join(empty.root, "JOURNEY.md"), "");
+		const emptyOutcome = await runCleanup(empty.root, {
+			callModel: async () => cleanJson(),
+			now: Date.UTC(2026, 11, 1, 12, 0, 0),
+			lockRoot: tempDir("om-lock-"),
+		});
+		assert.equal(emptyOutcome.status, "cleaned");
+		const emptyJourney = readFileSync(join(empty.root, "JOURNEY.md"), "utf8");
+		assert.ok(emptyJourney.startsWith("Maintenance 2026-12-01T12:00:00.000Z: compressed the memory map from 10001 to "));
+	});
+
 	test("the archive directory is created under a fresh name each pass and never deleted", async () => {
 		const { root } = makeProject();
 		fixtureWithMapLength(root, 40_001);
@@ -823,7 +850,7 @@ describe("race safety and the lock", () => {
 		assert.equal(quiet.status, "cleaned");
 	});
 
-	test("the quiet window edge is exact: age 0 and inside defer, future mtimes and exactly 120s proceed", async () => {
+	test("the quiet window edge is exact: age 0, inside and future mtimes defer, exactly 120s proceeds", async () => {
 		const runsFixture = () => {
 			const { root } = makeProject();
 			fixtureWithMapLength(root, 40_001);
@@ -841,6 +868,7 @@ describe("race safety and the lock", () => {
 		const zero = runsFixture();
 		const atZero = await runCleanup(zero.root, { callModel: async () => cleanJson(), now: zero.mtimeMs, lockRoot: locked });
 		assert.equal(atZero.status, "skipped");
+		assert.match((atZero as { reason: string }).reason, /is 0s old/);
 		const some = runsFixture();
 		const atFiveSeconds = await runCleanup(some.root, {
 			callModel: async () => cleanJson(),
@@ -862,7 +890,29 @@ describe("race safety and the lock", () => {
 			now: future.mtimeMs - 1_000,
 			lockRoot: locked,
 		});
-		assert.equal(beforeNow.status, "cleaned");
+		assert.equal(beforeNow.status, "skipped");
+		assert.match((beforeNow as { reason: string }).reason, /future mtime/);
+	});
+
+	test("real-filesystem future mtime regression: a .runs file ahead of the clock defers cleanup", async () => {
+		const { root } = makeProject();
+		fixtureWithMapLength(root, 40_001);
+		mkdirSync(join(root, ".runs"));
+		for (const name of ["obs-1.request.json", "obs-1.result.json", "obs-1.activity.json"]) {
+			writeFileSync(join(root, ".runs", name), "{}");
+		}
+		const future = new Date(Date.now() + 60_000);
+		utimesSync(join(root, ".runs", "obs-1.activity.json"), future, future);
+		const before = snapshot(root);
+		const outcome = await runCleanup(root, {
+			callModel: async () => {
+				throw new Error("must not be called");
+			},
+			lockRoot: tempDir("om-lock-"),
+		});
+		assert.equal(outcome.status, "skipped");
+		assert.match((outcome as { reason: string }).reason, /future mtime/);
+		assert.deepEqual(snapshot(root), before);
 	});
 
 	test("a busy session defers cleanup", async () => {

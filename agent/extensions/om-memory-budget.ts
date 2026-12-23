@@ -276,8 +276,9 @@ export function activityReason(root: string, now = Date.now(), quietWindowMs = Q
 		const full = join(dir, name);
 		if (!existsSync(full)) continue;
 		const age = now - statSync(full).mtimeMs;
-		if (age >= 0 && age < quietWindowMs) {
-			return `OM activity ${name} is ${Math.round(age / 1000)}s old (inside the ${Math.round(quietWindowMs / 1000)}s quiet window)`;
+		if (age < quietWindowMs) {
+			const ageText = age < 0 ? "has a future mtime (clock unsettled)" : `is ${Math.round(age / 1000)}s old`;
+			return `OM activity ${name} ${ageText} (inside the ${Math.round(quietWindowMs / 1000)}s quiet window)`;
 		}
 	}
 	return undefined;
@@ -583,7 +584,7 @@ function staleReason(
 	if (!isIdleNow(deps)) return "session is busy";
 	const racing = activityReason(root, now, quietWindowMs);
 	if (racing) return racing;
-	const liveKept = listTopics(root).filter((t) => !selectedNames.has(t.filename));
+	const liveKept = listTopics(root);
 	for (const { topic } of replacements) {
 		if (!selectedNames.has(topic.filename) && liveKept.some((k) => k.filename === topic.filename)) {
 			return `${topic.filename} collides with a topic that was not compressed`;
