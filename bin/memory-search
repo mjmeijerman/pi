@@ -1,0 +1,1024 @@
+#!/usr/bin/env python3
+# memory-search — opt-in local search over explicitly chosen OM topic files and archived
+# markdown originals, with a private per-scope SQLite FTS5 index outside the repository.
+#
+# Radar blip 29 (harness quality evaluation): requirements 11, 12, 14 and 15 of
+# specs/areas/context-budget.md. The problem it fixes: an OM memory tree and its archived
+# originals are only readable by a model that already holds the whole file in context; there
+# was no measured, repeatable way to ask "which memory says X, and on which line?". This CLI
+# answers that offline with citations, and its own tests measure determinism, coverage,
+# incremental deltas and scope isolation — the before/after the requirements ask for.
+#
+# Opt-in by construction: every root is named on the command line (`--memory`, `--archive`),
+# nothing scans a home directory, a project or `~/.pi`, and no hook or installer calls it.
+# Stdlib only: Python 3.9+, sqlite3 with FTS5. No network, no model call, no subprocess.
+#
+# Rules it enforces (requirements 12, 15):
+#   - allowlist: OM topic files (`.memory/<session-id>/<kebab>.md` with matching front-matter
+#     `id`) and `*.md` originals under an explicit archive root; everything else is reported
+#     as skipped with a reason, never silently dropped and never indexed.
+#   - no hidden paths (`.runs/`, dotfiles), no symlinks (file, dir or root), no traversal
+#     (resolved path must stay under its named root), no binary/non-UTF-8, no file over 512 KiB.
+#   - no secrets: secret-looking file names and credential patterns are skipped whole, so a
+#     key can never reach the index, the report or a hit.
+#   - no raw bodies by default: hits carry path, line range, title and score; `--snippet`
+#     adds a bounded one-line excerpt (<= 120 chars).
+#   - isolated private cache: `$PI_MEMORY_SEARCH_CACHE` or `$XDG_CACHE_HOME/pi-memory-search`
+#     or `~/.cache/pi-memory-search`, one directory per scope (mode 0700, index 0600), refused
+#     when it resolves inside a named source root or inside a git checkout. A cache file
+#     whose recorded scope differs from the requested one is refused, and `--session` narrows
+#     a query to one session.
+#
+# Exit codes: 0 ok, 2 bad usage/input, 3 SQLite FTS5 unavailable, 4 no index for this scope.
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import stat
+import sys
+
+SCHEMA_VERSION = "1"
+MAX_FILE_BYTES = 512 * 1024
+DEFAULT_LIMIT = 10
+MAX_LIMIT = 50
+SNIPPET_CHARS = 120
+BLOCK_MAX_LINES = 8
+BLOCK_MAX_CHARS = 1200
+NO_FTS5_ENV = "PI_MEMORY_SEARCH_FORCE_NO_FTS5"
+
+SCOPE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+TOPIC_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*\.md$")
+TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
+SECRET_NAME_RE = re.compile(
+    r"^(?:\.env.*|credentials.*|secrets?.*|auth\.json|\.npmrc|\.netrc|id_rsa.*|id_ed25519.*"
+    r"|.*\.(?:pem|key|p12|pfx|keystore))$",
+    re.IGNORECASE,
+)
+SECRET_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"(?i)\b(?:api[_-]?key|secret|token|password|passwd|credential)\b\s*[:=]\s*['\"]?[A-Za-z0-9/_+=-]{16,}"),
+)
+
+USAGE_EPILOG = """\
+examples:
+  memory-search index --scope harness --memory /work/.memory --archive /work/archive/om
+  memory-search query --scope harness --query "retry budget" --limit 5
+  memory-search query --scope harness --query "retry budget" --snippet --json
+
+nothing is indexed or searched unless a root is named explicitly; there is no default project,
+session, memory or archive directory.
+"""
+
+SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    """CREATE TABLE IF NOT EXISTS docs (
+        id INTEGER PRIMARY KEY,
+        source TEXT NOT NULL,
+        session TEXT NOT NULL,
+        relpath TEXT NOT NULL,
+        citation TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        lines INTEGER NOT NULL
+    )""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS docs_citation ON docs(citation)",
+    """CREATE VIRTUAL TABLE IF NOT EXISTS blocks USING fts5(
+        text,
+        doc_id UNINDEXED,
+        line_start UNINDEXED,
+        line_end UNINDEXED,
+        tokenize = 'unicode61'
+    )""",
+)
+
+
+class Fail(Exception):
+    """A named failure: message on stderr, exit code, no traceback."""
+
+    def __init__(self, message, code=2):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+# --- small helpers ------------------------------------------------------------------------------
+
+
+def die(message, code=2):
+    raise Fail(message, code)
+
+
+def fts5_available():
+    """True when this Python's sqlite3 can create an FTS5 table. The env var is the test seam
+    for a machine whose sqlite lacks FTS5 without recompiling Python."""
+    if os.environ.get(NO_FTS5_ENV) == "1":
+        return False
+    try:
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE VIRTUAL TABLE probe USING fts5(x)")
+            return True
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def check_scope(scope):
+    if not scope or not SCOPE_RE.match(scope):
+        die(
+            "scope must match [a-z0-9][a-z0-9._-]{0,63} (no '/', no '..'); got %r" % (scope,)
+        )
+    return scope
+
+
+def real(path):
+    return os.path.realpath(os.path.abspath(path))
+
+
+def dedupe(items):
+    seen = set()
+    out = []
+    for item in items:
+        if item in seen:
+            continue
+        seen.add(item)
+        out.append(item)
+    return out
+
+
+def inside(path, root):
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def check_source_root(flag, path):
+    if not path:
+        die("%s needs a directory" % flag)
+    if os.path.islink(path):
+        die("%s %s is a symlink; refuse to index a linked root" % (flag, path))
+    if not os.path.isdir(path):
+        die("%s %s is not a directory" % (flag, path))
+    return real(path)
+
+
+def check_cache_root(cache_root, roots):
+    root = real(cache_root)
+    for r in roots:
+        if inside(root, r) or inside(r, root):
+            die(
+                "cache %s must live outside the indexed roots (conflicts with %s)"
+                % (cache_root, r)
+            )
+    probe = root
+    while True:
+        if os.path.exists(os.path.join(probe, ".git")):
+            die(
+                "cache %s resolves inside a git checkout (%s); a private cache belongs outside the repo"
+                % (cache_root, probe)
+            )
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    return root
+
+
+def default_cache_root():
+    explicit = os.environ.get("PI_MEMORY_SEARCH_CACHE")
+    if explicit:
+        return explicit
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        return os.path.join(xdg, "pi-memory-search")
+    return os.path.join(os.path.expanduser("~"), ".cache", "pi-memory-search")
+
+
+def scope_db(cache_root, scope):
+    return os.path.join(real(cache_root), scope, "index.sqlite")
+
+
+# Owner-only modes written as stat bits: the cache is private by design, and a bare octal
+# literal here reads to the semgrep permissions rule as a permissive mode it is not.
+PRIVATE_DIR_MODE = stat.S_IRWXU
+PRIVATE_FILE_MODE = stat.S_IRUSR | stat.S_IWUSR
+
+
+def ensure_private_dir(path):
+    os.makedirs(path, mode=PRIVATE_DIR_MODE, exist_ok=True)
+    try:
+        os.chmod(path, PRIVATE_DIR_MODE)
+    except OSError as exc:
+        die("cannot set mode 0700 on cache directory %s: %s" % (path, exc))
+
+
+def connect_index(db_path, scope, create):
+    if create:
+        ensure_private_dir(os.path.dirname(db_path))
+        fd = os.open(db_path, os.O_RDWR | os.O_CREAT, PRIVATE_FILE_MODE)
+        os.close(fd)
+        try:
+            os.chmod(db_path, PRIVATE_FILE_MODE)
+        except OSError as exc:
+            die("cannot set mode 0600 on cache file %s: %s" % (db_path, exc))
+    elif not os.path.isfile(db_path):
+        die(
+            "no index for scope '%s' at %s — build it with: memory-search index --scope %s "
+            "--memory <dir> [--archive <dir>]" % (scope, db_path, scope),
+            4,
+        )
+    try:
+        conn = sqlite3.connect(db_path)
+    except sqlite3.Error as exc:
+        die("cannot open index %s: %s" % (db_path, exc))
+    conn.row_factory = sqlite3.Row
+    if create:
+        with conn:
+            for stmt in SCHEMA:
+                conn.execute(stmt)
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema', ?)",
+                (SCHEMA_VERSION,),
+            )
+    stored = None
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = 'scope'").fetchone()
+        stored = row["value"] if row else None
+    except sqlite3.Error:
+        stored = None
+    if stored is None:
+        if not create:
+            die("index %s carries no scope record — rebuild it" % db_path, 2)
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('scope', ?)", (scope,)
+            )
+    elif stored != scope:
+        conn.close()
+        die(
+            "cache %s belongs to scope '%s', not '%s'; refusing to read another scope's index"
+            % (db_path, stored, scope)
+        )
+    return conn
+
+
+def tokens_of(text):
+    return TOKEN_RE.findall(text.lower())
+
+
+def fts_query(tokens):
+    """Quoted AND of the query tokens: no FTS operator from user input can change the query."""
+    return " AND ".join('"%s"' % t.replace('"', '""') for t in tokens)
+
+
+def json_dumps(obj):
+    return json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False)
+
+
+def fmt_citation(citation, line_start, line_end):
+    if line_start == line_end:
+        return "%s:%d" % (citation, line_start)
+    return "%s:%d-%d" % (citation, line_start, line_end)
+
+
+# --- file classification and parsing ------------------------------------------------------------
+
+
+def parse_front_matter(text):
+    """Return (fields, body_start_line, body_text) for a markdown file with `---` front matter.
+    Fields is a dict of `key: value` strings; body_start_line is the 1-based line number of the
+    first body line."""
+    lines = text.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return None, 1, text
+    fields = {}
+    end = None
+    for i in range(1, len(lines)):
+        line = lines[i]
+        if line.strip() == "---":
+            end = i
+            break
+        m = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", line)
+        if m:
+            fields[m.group(1)] = m.group(2).strip().strip('"').strip("'")
+    if end is None:
+        return None, 1, text
+    body = "\n".join(lines[end + 1 :])
+    return fields, end + 2, body
+
+
+def first_heading(text):
+    for line in text.split("\n"):
+        m = re.match(r"^#{1,6}\s+(.*\S)\s*$", line)
+        if m:
+            return m.group(1)
+    return None
+
+
+def build_blocks(text, body_start_line):
+    """Split a document into FTS blocks with absolute 1-based line ranges. Front-matter title
+    and summary lines are indexed as value-only blocks so a title match cites the real line
+    without making the words 'title' and 'summary' match every document."""
+    blocks = []
+    lines = text.split("\n")
+    for idx, raw in enumerate(lines[: body_start_line - 1], start=1):
+        m = re.match(r"^(title|summary):\s*(.+)$", raw)
+        if m and m.group(2).strip():
+            blocks.append((idx, idx, m.group(2).strip()))
+    cur_start = None
+    cur_lines = []
+    cur_len = 0
+
+    def flush():
+        nonlocal cur_start, cur_lines, cur_len
+        if cur_lines:
+            blocks.append((cur_start, cur_start + len(cur_lines) - 1, "\n".join(cur_lines)))
+        cur_start = None
+        cur_lines = []
+        cur_len = 0
+
+    for offset, raw in enumerate(lines[body_start_line - 1 :]):
+        lineno = body_start_line + offset
+        if not raw.strip():
+            flush()
+            continue
+        if cur_lines and (len(cur_lines) >= BLOCK_MAX_LINES or cur_len + len(raw) > BLOCK_MAX_CHARS):
+            flush()
+        if cur_start is None:
+            cur_start = lineno
+        cur_lines.append(raw)
+        cur_len += len(raw) + 1
+    flush()
+    return blocks
+
+
+def looks_secret(text):
+    return any(p.search(text) for p in SECRET_PATTERNS)
+
+
+class Candidate(object):
+    def __init__(self, citation, source, session, relpath, abspath, root):
+        self.citation = citation
+        self.source = source
+        self.session = session
+        self.relpath = relpath
+        self.abspath = abspath
+        self.root = root
+
+
+def scan_memory_root(root, skipped):
+    """Candidates under one `.memory`-shaped root: only `<session>/<kebab>.md` topic files."""
+    out = []
+    try:
+        entries = sorted(os.scandir(root), key=lambda e: e.name)
+    except OSError as exc:
+        die("cannot read memory root %s: %s" % (root, exc))
+    for entry in entries:
+        name = entry.name
+        if name.startswith("."):
+            skipped.append({"path": "memory:" + name, "reason": "hidden"})
+            continue
+        if entry.is_symlink():
+            skipped.append({"path": "memory:" + name, "reason": "symlink"})
+            continue
+        if not entry.is_dir(follow_symlinks=False):
+            skipped.append({"path": "memory:" + name, "reason": "not-a-session"})
+            continue
+        session = name
+        try:
+            files = sorted(os.scandir(entry.path), key=lambda e: e.name)
+        except OSError as exc:
+            skipped.append({"path": "memory:%s" % session, "reason": "unreadable: %s" % exc})
+            continue
+        for f in files:
+            relpath = "%s/%s" % (session, f.name)
+            shown = "memory:" + relpath
+            if f.name.startswith("."):
+                skipped.append({"path": shown, "reason": "hidden"})
+                continue
+            if f.is_symlink():
+                skipped.append({"path": shown, "reason": "symlink"})
+                continue
+            if not f.is_file(follow_symlinks=False):
+                skipped.append({"path": shown, "reason": "not-a-file"})
+                continue
+            if not f.name.endswith(".md"):
+                skipped.append({"path": shown, "reason": "not-markdown"})
+                continue
+            if f.name in ("INDEX.md", "JOURNEY.md") or not TOPIC_NAME_RE.match(f.name):
+                skipped.append({"path": shown, "reason": "not-a-topic"})
+                continue
+            out.append(
+                Candidate("memory:" + relpath, "memory", session, relpath, f.path, root)
+            )
+    return out
+
+
+def scan_archive_root(root, skipped):
+    """Candidates under one archive root: `.md` originals, no hidden paths, no symlinks."""
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        kept_dirs = []
+        for d in dirnames:
+            full = os.path.join(dirpath, d)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            if d.startswith("."):
+                skipped.append({"path": "archive:" + rel, "reason": "hidden"})
+                continue
+            if os.path.islink(full):
+                skipped.append({"path": "archive:" + rel, "reason": "symlink"})
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            shown = "archive:" + rel
+            if name.startswith(".") or any(
+                part.startswith(".") for part in rel.split("/")[:-1]
+            ):
+                skipped.append({"path": shown, "reason": "hidden"})
+                continue
+            if os.path.islink(full):
+                skipped.append({"path": shown, "reason": "symlink"})
+                continue
+            if not os.path.isfile(full):
+                skipped.append({"path": shown, "reason": "not-a-file"})
+                continue
+            if not name.endswith(".md"):
+                skipped.append({"path": shown, "reason": "not-markdown"})
+                continue
+            out.append(Candidate(shown, "archive", "archive", rel, full, root))
+    return out
+
+
+def load_candidate(cand):
+    """Read and classify one candidate. Returns (doc, None) or (None, reason). The secret check
+    runs before any body parsing: a skipped secret never reaches the index or a report body."""
+    base = os.path.basename(cand.abspath)
+    if SECRET_NAME_RE.match(base):
+        return None, "secret"
+    try:
+        st = os.lstat(cand.abspath)
+    except OSError as exc:
+        return None, "unreadable: %s" % exc
+    if not os.path.isfile(cand.abspath) or os.path.islink(cand.abspath):
+        return None, "symlink" if os.path.islink(cand.abspath) else "not-a-file"
+    if st.st_size > MAX_FILE_BYTES:
+        return None, "too-large"
+    resolved = real(cand.abspath)
+    if not inside(resolved, cand.root):
+        return None, "outside-root"
+    try:
+        with open(cand.abspath, "rb") as fh:
+            raw = fh.read(MAX_FILE_BYTES + 1)
+    except OSError as exc:
+        return None, "unreadable: %s" % exc
+    if len(raw) > MAX_FILE_BYTES:
+        return None, "too-large"
+    if b"\x00" in raw:
+        return None, "binary"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "not-utf8"
+    if looks_secret(text):
+        return None, "secret"
+    fields, body_start, body = parse_front_matter(text)
+    if cand.source == "memory":
+        stem = base[:-3]
+        if fields is None or fields.get("id") != stem:
+            return None, "not-a-topic"
+        title = fields.get("title") or ""
+        if not title.strip() or not body.strip():
+            return None, "not-a-topic"
+        summary = fields.get("summary") or ""
+    else:
+        fields = fields or {}
+        title = (
+            fields.get("title")
+            or first_heading(body)
+            or os.path.splitext(base)[0]
+        )
+        summary = fields.get("summary") or ""
+    blocks = build_blocks(text, body_start)
+    if not blocks:
+        return None, "empty"
+    return {
+        "citation": cand.citation,
+        "source": cand.source,
+        "session": cand.session,
+        "relpath": cand.relpath,
+        "title": title.strip(),
+        "summary": summary.strip(),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "size": st.st_size,
+        "lines": len(text.split("\n")),
+        "blocks": blocks,
+        "text": text,
+    }, None
+
+
+# --- index --------------------------------------------------------------------------------------
+
+
+def cmd_index(args):
+    scope = check_scope(args.scope)
+    if not args.memory and not args.archive:
+        die(
+            "index needs an explicit --memory <dir> and/or --archive <dir>; nothing is indexed by default"
+        )
+    memory_roots = dedupe([check_source_root("--memory", p) for p in (args.memory or [])])
+    archive_roots = dedupe([check_source_root("--archive", p) for p in (args.archive or [])])
+    roots = memory_roots + archive_roots
+    cache_base = args.cache_root or default_cache_root()
+    cache_root = check_cache_root(cache_base, roots)
+    if not fts5_available():
+        die(
+            "SQLite FTS5 is not available in this Python (%s); cannot build a full-text index — "
+            "no index was written. Run query with --memory/--archive for the literal-scan fallback."
+            % sqlite3.sqlite_version,
+            3,
+        )
+    db_path = scope_db(cache_root, scope)
+
+    skipped = []
+    candidates = []
+    seen = {}
+    for root in memory_roots:
+        for cand in scan_memory_root(root, skipped):
+            if cand.citation in seen and seen[cand.citation] != cand.abspath:
+                die("duplicate citation %s from two files" % cand.citation)
+            seen[cand.citation] = cand.abspath
+            candidates.append(cand)
+    for root in archive_roots:
+        for cand in scan_archive_root(root, skipped):
+            if cand.citation in seen and seen[cand.citation] != cand.abspath:
+                die("duplicate citation %s from two files" % cand.citation)
+            seen[cand.citation] = cand.abspath
+            candidates.append(cand)
+    candidates.sort(key=lambda c: c.citation)
+
+    docs = []
+    for cand in candidates:
+        doc, reason = load_candidate(cand)
+        if doc is None:
+            skipped.append({"path": cand.citation, "reason": reason})
+            continue
+        docs.append(doc)
+    skipped.sort(key=lambda s: (s["path"], s["reason"]))
+
+    conn = connect_index(db_path, scope, create=True)
+    try:
+        existing = {
+            row["citation"]: row
+            for row in conn.execute("SELECT id, citation, sha256 FROM docs")
+        }
+        current = set(d["citation"] for d in docs)
+        removed = sorted(c for c in existing if c not in current)
+        added, updated, unchanged = [], [], []
+        with conn:
+            for citation in removed:
+                doc_id = existing[citation]["id"]
+                conn.execute("DELETE FROM blocks WHERE doc_id = ?", (doc_id,))
+                conn.execute("DELETE FROM docs WHERE id = ?", (doc_id,))
+            for doc in docs:
+                old = existing.get(doc["citation"])
+                if old is not None and old["sha256"] == doc["sha256"]:
+                    unchanged.append(doc["citation"])
+                    continue
+                if old is None:
+                    cur = conn.execute(
+                        "INSERT INTO docs(source, session, relpath, citation, title, summary, "
+                        "sha256, size, lines) VALUES (?,?,?,?,?,?,?,?,?)",
+                        (
+                            doc["source"],
+                            doc["session"],
+                            doc["relpath"],
+                            doc["citation"],
+                            doc["title"],
+                            doc["summary"],
+                            doc["sha256"],
+                            doc["size"],
+                            doc["lines"],
+                        ),
+                    )
+                    doc_id = cur.lastrowid
+                    added.append(doc["citation"])
+                else:
+                    doc_id = old["id"]
+                    conn.execute("DELETE FROM blocks WHERE doc_id = ?", (doc_id,))
+                    conn.execute(
+                        "UPDATE docs SET source=?, session=?, relpath=?, title=?, summary=?, "
+                        "sha256=?, size=?, lines=? WHERE id=?",
+                        (
+                            doc["source"],
+                            doc["session"],
+                            doc["relpath"],
+                            doc["title"],
+                            doc["summary"],
+                            doc["sha256"],
+                            doc["size"],
+                            doc["lines"],
+                            doc_id,
+                        ),
+                    )
+                    updated.append(doc["citation"])
+                for line_start, line_end, block_text in doc["blocks"]:
+                    conn.execute(
+                        "INSERT INTO blocks(text, doc_id, line_start, line_end) VALUES (?,?,?,?)",
+                        (block_text, doc_id, line_start, line_end),
+                    )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('roots', ?)",
+                (
+                    json.dumps(
+                        {"memory": memory_roots, "archive": archive_roots}, sort_keys=True
+                    ),
+                ),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('fts5', 'yes')"
+            )
+    finally:
+        conn.close()
+
+    counts = {
+        "indexed": len(docs),
+        "added": len(added),
+        "updated": len(updated),
+        "unchanged": len(unchanged),
+        "removed": len(removed),
+        "skipped": len(skipped),
+    }
+    report = {
+        "scope": scope,
+        "index": db_path,
+        "roots": {"memory": memory_roots, "archive": archive_roots},
+        "counts": counts,
+        "indexed": [
+            {"citation": c, "status": "added"} for c in sorted(added)
+        ]
+        + [{"citation": c, "status": "updated"} for c in sorted(updated)]
+        + [{"citation": c, "status": "unchanged"} for c in sorted(unchanged)],
+        "removed": removed,
+        "skipped": skipped,
+    }
+    report["indexed"].sort(key=lambda e: e["citation"])
+    if args.json:
+        print(json_dumps(report))
+        return 0
+    print("scope: %s" % scope)
+    print("index: %s" % db_path)
+    for label, values in (("memory", memory_roots), ("archive", archive_roots)):
+        for v in values:
+            print("%s: %s" % (label, v))
+    print(
+        "coverage: indexed %d (added %d, updated %d, unchanged %d, removed %d), skipped %d"
+        % (
+            counts["indexed"],
+            counts["added"],
+            counts["updated"],
+            counts["unchanged"],
+            counts["removed"],
+            counts["skipped"],
+        )
+    )
+    for entry in report["indexed"]:
+        print("  indexed   %-10s %s" % (entry["status"], entry["citation"]))
+    for citation in report["removed"]:
+        print("  removed            %s" % citation)
+    for entry in skipped:
+        print("  skipped   %-10s %s" % (entry["reason"], entry["path"]))
+    return 0
+
+
+# --- query --------------------------------------------------------------------------------------
+
+
+def recorded_roots(db_path):
+    if not os.path.isfile(db_path):
+        return None
+    try:
+        conn = sqlite3.connect(db_path)
+        try:
+            row = conn.execute("SELECT value FROM meta WHERE key = 'roots'").fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    if not row:
+        return None
+    try:
+        return json.loads(row[0])
+    except ValueError:
+        return None
+
+
+def bounded_snippet(line):
+    text = " ".join(line.split())
+    if len(text) > SNIPPET_CHARS:
+        text = text[: SNIPPET_CHARS - 1].rstrip() + "\u2026"
+    return text
+
+
+def snippet_for(relpath, root, line_start, line_end, tokens):
+    """One bounded line from the real file for --snippet: the first line in the matched range
+    that contains a query term, else the range's first line. "" when unreadable."""
+    if not root:
+        return ""
+    full = os.path.join(root, relpath)
+    try:
+        with open(full, "rb") as fh:
+            raw = fh.read(MAX_FILE_BYTES)
+        lines = raw.decode("utf-8").split("\n")
+    except (OSError, UnicodeDecodeError):
+        return ""
+    if not (1 <= line_start <= len(lines)):
+        return ""
+    for lineno in range(line_start, min(line_end, len(lines)) + 1):
+        low = lines[lineno - 1].lower()
+        if any(t in low for t in tokens):
+            return bounded_snippet(lines[lineno - 1])
+    return bounded_snippet(lines[line_start - 1])
+
+
+def root_for(source, roots, relpath):
+    candidates = roots.get(source) or []
+    for root in candidates:
+        if os.path.isfile(os.path.join(root, relpath)):
+            return root
+    return candidates[0] if candidates else ""
+
+
+def scan_query(docs, tokens, session, limit):
+    """Literal-scan fallback with the same citation shape, for a Python without FTS5."""
+    hits = []
+    for doc in docs:
+        if session and doc["session"] != session:
+            continue
+        for line_start, line_end, block_text in doc["blocks"]:
+            low = block_text.lower()
+            if all(t in low for t in tokens):
+                hits.append(
+                    {
+                        "citation": doc["citation"],
+                        "source": doc["source"],
+                        "session": doc["session"],
+                        "relpath": doc["relpath"],
+                        "line_start": line_start,
+                        "line_end": line_end,
+                        "title": doc["title"],
+                        "summary": doc["summary"],
+                        "score": None,
+                        "text": block_text,
+                        "_root": doc["root"],
+                    }
+                )
+    hits.sort(
+        key=lambda h: (
+            h["citation"],
+            h["line_start"],
+            h["line_end"],
+        )
+    )
+    return hits[:limit]
+
+
+def cmd_query(args):
+    scope = check_scope(args.scope)
+    tokens = tokens_of(args.query or "")
+    if not tokens:
+        die("--query needs at least one searchable term (letters or digits); got %r" % (args.query,))
+    if args.limit < 1 or args.limit > MAX_LIMIT:
+        die("--limit must be between 1 and %d; got %d" % (MAX_LIMIT, args.limit))
+    cache_base = args.cache_root or default_cache_root()
+    db_path = scope_db(cache_base, scope)
+    use_fts = fts5_available()
+
+    hits = []
+    engine = "fts5"
+    root_map = {"memory": [], "archive": []}
+    if use_fts:
+        conn = connect_index(db_path, scope, create=False)
+        try:
+            sql = (
+                "SELECT d.citation, d.source, d.session, d.relpath, d.title, d.summary, "
+                "b.line_start, b.line_end, bm25(blocks) AS score "
+                "FROM blocks b JOIN docs d ON d.id = b.doc_id "
+                "WHERE blocks MATCH ?"
+            )
+            params = [fts_query(tokens)]
+            if args.session:
+                sql += " AND d.session = ?"
+                params.append(args.session)
+            sql += " ORDER BY score ASC, d.citation ASC, b.line_start ASC LIMIT ?"
+            params.append(args.limit)
+            for row in conn.execute(sql, params):
+                hits.append(
+                    {
+                        "citation": row["citation"],
+                        "source": row["source"],
+                        "session": row["session"],
+                        "relpath": row["relpath"],
+                        "line_start": row["line_start"],
+                        "line_end": row["line_end"],
+                        "title": row["title"],
+                        "summary": row["summary"],
+                        "score": round(float(row["score"]), 4),
+                        "text": "",
+                    }
+                )
+            row = conn.execute("SELECT value FROM meta WHERE key = 'roots'").fetchone()
+            if row:
+                try:
+                    root_map = json.loads(row["value"])
+                except ValueError:
+                    pass
+        except sqlite3.OperationalError as exc:
+            if "no such" in str(exc).lower() or "malformed" in str(exc).lower():
+                die(
+                    "index %s is unusable (%s); rebuild it with: memory-search index --scope %s"
+                    % (db_path, exc, scope),
+                    4,
+                )
+            die("index query failed: %s" % exc)
+        finally:
+            conn.close()
+    else:
+        engine = "scan"
+        memory_roots = dedupe([check_source_root("--memory", p) for p in (args.memory or [])])
+        archive_roots = dedupe([check_source_root("--archive", p) for p in (args.archive or [])])
+        if not memory_roots and not archive_roots:
+            stored = recorded_roots(db_path)
+            if stored:
+                memory_roots = list(stored.get("memory") or [])
+                archive_roots = list(stored.get("archive") or [])
+        if not memory_roots and not archive_roots:
+            die(
+                "SQLite FTS5 is not available in this Python (%s) and no --memory/--archive "
+                "root was given to scan; no index for scope '%s' at %s"
+                % (sqlite3.sqlite_version, scope, db_path),
+                3,
+            )
+        sys.stderr.write(
+            "memory-search: SQLite FTS5 unavailable — using the literal-scan fallback (no index written)\n"
+        )
+        root_map = {"memory": memory_roots, "archive": archive_roots}
+        skipped = []
+        docs = []
+        for root in memory_roots:
+            for cand in scan_memory_root(root, skipped):
+                doc, _ = load_candidate(cand)
+                if doc is not None:
+                    doc["root"] = root
+                    docs.append(doc)
+        for root in archive_roots:
+            for cand in scan_archive_root(root, skipped):
+                doc, _ = load_candidate(cand)
+                if doc is not None:
+                    doc["root"] = root
+                    docs.append(doc)
+        docs.sort(key=lambda d: d["citation"])
+        hits = scan_query(docs, tokens, args.session, args.limit)
+
+    out_hits = []
+    for rank, hit in enumerate(hits, start=1):
+        citation = fmt_citation(hit["citation"], hit["line_start"], hit["line_end"])
+        entry = {
+            "rank": rank,
+            "citation": citation,
+            "path": hit["citation"].split(":", 1)[1],
+            "source": hit["source"],
+            "session": hit["session"],
+            "line_start": hit["line_start"],
+            "line_end": hit["line_end"],
+            "title": hit["title"],
+            "score": hit["score"],
+        }
+        if args.snippet:
+            entry["snippet"] = snippet_for(
+                hit["relpath"],
+                root_for(hit["source"], root_map, hit["relpath"]),
+                hit["line_start"],
+                hit["line_end"],
+                tokens,
+            )
+        out_hits.append(entry)
+
+    if args.json:
+        print(
+            json_dumps(
+                {
+                    "scope": scope,
+                    "query": args.query,
+                    "engine": engine,
+                    "limit": args.limit,
+                    "hits": out_hits,
+                }
+            )
+        )
+        return 0
+    print(
+        'scope=%s query="%s" hits=%d engine=%s limit=%d'
+        % (scope, args.query, len(out_hits), engine, args.limit)
+    )
+    for entry in out_hits:
+        score = "-" if entry["score"] is None else ("%.4f" % entry["score"])
+        print(
+            "%d. %s  score=%s  title=%s"
+            % (entry["rank"], entry["citation"], score, entry["title"])
+        )
+        if args.snippet and entry.get("snippet"):
+            print("    > %s" % entry["snippet"])
+    return 0
+
+
+# --- CLI ----------------------------------------------------------------------------------------
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="memory-search",
+        description=(
+            "Opt-in local search over explicitly chosen OM topic files and archived markdown "
+            "originals, with a private per-scope SQLite FTS5 index outside the repository. "
+            "No automatic indexing; nothing is read unless a root is named on the command line."
+        ),
+        epilog=USAGE_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    def add_common(p):
+        p.add_argument("--scope", required=True, help="scope name ([a-z0-9][a-z0-9._-]{0,63})")
+        p.add_argument(
+            "--cache-root",
+            default=None,
+            help="cache directory (default: $PI_MEMORY_SEARCH_CACHE, $XDG_CACHE_HOME/pi-memory-search, ~/.cache/pi-memory-search)",
+        )
+        p.add_argument("--json", action="store_true", help="machine-readable JSON on stdout")
+
+    p_index = sub.add_parser(
+        "index",
+        help="build or incrementally refresh the scope's index from explicitly named roots",
+    )
+    add_common(p_index)
+    p_index.add_argument(
+        "--memory", action="append", metavar="DIR", help="an OM `.memory` directory (may repeat)"
+    )
+    p_index.add_argument(
+        "--archive", action="append", metavar="DIR", help="an archive root of .md originals (may repeat)"
+    )
+
+    p_query = sub.add_parser("query", help="search the scope's index; path and line citations")
+    add_common(p_query)
+    p_query.add_argument("--query", required=True, help="search terms (all must match)")
+    p_query.add_argument(
+        "--limit", type=int, default=DEFAULT_LIMIT, help="max hits, 1..%d (default %d)" % (MAX_LIMIT, DEFAULT_LIMIT)
+    )
+    p_query.add_argument("--session", default=None, help="only hits from this OM session id")
+    p_query.add_argument(
+        "--snippet", action="store_true", help="add one bounded excerpt line (<= %d chars)" % SNIPPET_CHARS
+    )
+    p_query.add_argument(
+        "--memory", action="append", metavar="DIR", help="only for the FTS5-less scan fallback; may repeat"
+    )
+    p_query.add_argument(
+        "--archive", action="append", metavar="DIR", help="only for the FTS5-less scan fallback; may repeat"
+    )
+    return parser
+
+
+def main(argv):
+    parser = build_parser()
+    if not argv:
+        parser.print_usage(sys.stderr)
+        sys.stderr.write("memory-search: a command is required: index or query\n")
+        return 2
+    args = parser.parse_args(argv)
+    if args.command == "index":
+        return cmd_index(args)
+    if args.command == "query":
+        return cmd_query(args)
+    parser.print_usage(sys.stderr)
+    sys.stderr.write("memory-search: a command is required: index or query\n")
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Fail as exc:
+        sys.stderr.write("memory-search: %s\n" % exc.message)
+        sys.exit(exc.code)
