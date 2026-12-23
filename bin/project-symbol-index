@@ -1,0 +1,1185 @@
+#!/usr/bin/env python3
+# project-symbol-index — opt-in local index of a project's files, Markdown headings and
+# code symbols, with a private per-scope SQLite FTS5 index outside the repository.
+#
+# Radar blip 29 (harness quality evaluation): requirements 13, 14 and 15 of
+# specs/areas/context-budget.md. The problem it fixes: finding where a symbol or a section
+# lives in a project meant reading whole files into context, and there was no measured,
+# repeatable way to ask "which file defines X, on which line?". This CLI answers that offline
+# with bounded path:line citations, and its own tests measure determinism, the incremental
+# delta and scope isolation — the before/after the requirements ask for.
+#
+# Separate from bin/memory-search on purpose: that one indexes OM `.memory` topic files and
+# archived markdown originals by session id; this one indexes a project tree by language
+# symbol and heading. No shared cache, no shared schema, no shared scope.
+#
+# Opt-in by construction: the project root is named on the command line (`--project DIR`);
+# nothing scans a home directory or `~/.pi` by default, no hook or installer calls it.
+# Stdlib only: Python 3.9+, sqlite3 with FTS5. No network, no model call. Subprocess use is
+# one offline `git -C <project> ls-files -z` to learn the tracked set, so untracked and
+# ignored files stay out by default; when the directory is not a git checkout the tree is
+# walked instead with the same exclusions.
+#
+# Rules it enforces (requirements 13, 14, 15):
+#   - allowlist of languages by extension: Python, TS/JS, shell and Markdown (.py .ts .tsx
+#     .js .jsx .mjs .cjs .sh .bash .md .markdown); every other file is reported skipped.
+#   - no hidden paths, no symlinks (file, dir or root), no traversal (a resolved path must
+#     stay under the named project), no binary/non-UTF-8, no file over 512 KiB, no generated
+#     inputs (node_modules, vendor, dist, build, out, target, venv, __pycache__, coverage,
+#     site-packages, `*.min.js`, lock files, or a file whose first lines say it is generated).
+#   - no untracked inputs by default in a git checkout (`--include-untracked` opts in and
+#     walks the tree instead, ignored files included).
+#   - no secrets: secret-looking file and directory names and credential patterns skip the
+#     whole file, so a key can never reach the index, the report or a hit.
+#   - no source bodies: hits carry path, line, kind, name, language and score; `--snippet`
+#     adds one bounded excerpt line (<= 120 chars), never a block and never a whole file.
+#   - stale entries are removed: an unchanged file (same sha256) is not re-parsed, a deleted
+#     or newly excluded file loses its docs and entries, and the report names each one.
+#   - isolated private cache: $PI_PROJECT_SYMBOL_INDEX_CACHE or
+#     $XDG_CACHE_HOME/pi-project-symbol-index or ~/.cache/pi-project-symbol-index, one
+#     directory per scope (mode 0700, index 0600), refused when it resolves inside the named
+#     project or inside any git checkout. A cache file whose recorded scope or project
+#     differs is refused, and `index` refuses to mix two projects in one scope.
+#
+# Parser limitations (by design — a regex scanner, not a compiler):
+#   - Python: `def`/`async def`/`class` by leading indentation; decorators, type comments,
+#     overloads and multi-line signatures are not followed (the symbol cites its `def` line);
+#     a name shadowed or re-bound later is not tracked, and `match`/lambda/walrus produce
+#     nothing.
+#   - TS/JS: `class|interface|type|enum|function` declarations (optionally `export`,
+#     `default`, `declare`, `abstract`), `const|let|var name = (...) =>` arrow functions and
+#     class methods by indentation. Destructured arrows (`const {a} = f`), object literal
+#     members, decorators, JSX tags, async multi-line generics and overload signatures
+#     produce nothing or cite the opening line only.
+#   - Shell: `function name {` and `name() {`; aliases, sourced helpers and heredoc bodies
+#     produce nothing.
+#   - Markdown: ATX headings `#`..`######` outside fenced code blocks (``` or ~~~); setext
+#     underlined headings and HTML anchors produce nothing. Front matter is not a heading.
+#   - No cross-file resolution: this indexes definitions by name and file, not references,
+#     imports or call graphs.
+#
+# Exit codes: 0 ok, 2 bad usage/input, 3 SQLite FTS5 unavailable, 4 no index for this scope.
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+
+SCHEMA_VERSION = "2"
+PARSER_VERSION = "1"
+MAX_FILE_BYTES = 512 * 1024
+DEFAULT_LIMIT = 10
+MAX_LIMIT = 50
+SNIPPET_CHARS = 120
+NO_FTS5_ENV = "PI_PROJECT_SYMBOL_INDEX_FORCE_NO_FTS5"
+CACHE_ENV = "PI_PROJECT_SYMBOL_INDEX_CACHE"
+
+SCOPE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
+LANGUAGES = {
+    ".py": "python",
+    ".ts": "ts",
+    ".tsx": "ts",
+    ".js": "js",
+    ".jsx": "js",
+    ".mjs": "js",
+    ".cjs": "js",
+    ".sh": "shell",
+    ".bash": "shell",
+    ".md": "markdown",
+    ".markdown": "markdown",
+}
+
+GENERATED_DIRS = {
+    "node_modules",
+    "vendor",
+    "dist",
+    "build",
+    "out",
+    "target",
+    "venv",
+    "env",
+    "__pycache__",
+    "coverage",
+    "site-packages",
+}
+SECRET_DIRS = {"secrets", "secret", "credentials", "private"}
+GENERATED_SUFFIXES = (".min.js", ".min.css", ".map", ".lock", "-lock.json", "-lock.yaml", ".snap")
+
+SECRET_NAME_RE = re.compile(
+    r"^(?:\.env.*|credentials.*|secrets?.*|auth\.json|\.npmrc|\.netrc|id_rsa.*|id_ed25519.*"
+    r"|.*\.(?:pem|key|p12|pfx|keystore))$",
+    re.IGNORECASE,
+)
+SECRET_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"(?i)\b(?:api[_-]?key|secret|token|password|passwd|credential)\b\s*[:=]\s*['\"]?[A-Za-z0-9/_+=-]{16,}"),
+)
+GENERATED_MARK_RE = re.compile(r"(?i)@generated|do not edit|auto-?generated|code generated by")
+
+USAGE_EPILOG = """\
+examples:
+  project-symbol-index index --scope harness --project /work/pi
+  project-symbol-index query --scope harness --query "parse chunk" --limit 5
+  project-symbol-index query --scope harness --query "delegate paths" --json
+
+nothing is indexed or searched unless a project is named explicitly; there is no default
+project directory. Parser limitations are listed in the module docstring (`--help` notes).
+
+parser limitations, in short: Python `def`/`async def`/`class` by indentation (decorators
+and multi-line signatures cite the `def` line); TS/JS `class|interface|type|enum|function`,
+`const name = (...) =>` arrows and class methods by indentation (destructured arrows and
+object literal members produce nothing); shell `function name {` and `name() {`; Markdown
+ATX `#` headings outside ``` or ~~~ fences (setext headings produce nothing). Definitions
+only — no imports, references or call graph. Secrets, hidden paths, symlinks, generated and
+(by default in a git checkout) untracked files are never indexed.
+"""
+
+SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    """CREATE TABLE IF NOT EXISTS docs (
+        id INTEGER PRIMARY KEY,
+        path TEXT NOT NULL,
+        lang TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        mtime_ns INTEGER NOT NULL DEFAULT 0,
+        lines INTEGER NOT NULL,
+        entries INTEGER NOT NULL
+    )""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS docs_path ON docs(path)",
+    """CREATE VIRTUAL TABLE IF NOT EXISTS entries USING fts5(
+        text,
+        doc_id UNINDEXED,
+        path UNINDEXED,
+        line UNINDEXED,
+        kind UNINDEXED,
+        name UNINDEXED,
+        lang UNINDEXED,
+        parent UNINDEXED,
+        tokenize = 'unicode61'
+    )""",
+)
+
+# Owner-only modes written as stat bits: the cache is private by design, and a bare octal
+# literal here reads to the semgrep permissions rule as a permissive mode it is not.
+PRIVATE_DIR_MODE = stat.S_IRWXU
+PRIVATE_FILE_MODE = stat.S_IRUSR | stat.S_IWUSR
+
+
+class Fail(Exception):
+    """A named failure: message on stderr, exit code, no traceback."""
+
+    def __init__(self, message, code=2):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+# --- small helpers ------------------------------------------------------------------------------
+
+
+def die(message, code=2):
+    raise Fail(message, code)
+
+
+def fts5_available():
+    """True when this Python's sqlite3 can create an FTS5 table. The env var is the test seam
+    for a machine whose sqlite lacks FTS5 without recompiling Python."""
+    if os.environ.get(NO_FTS5_ENV) == "1":
+        return False
+    try:
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE VIRTUAL TABLE probe USING fts5(x)")
+            return True
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def require_fts5(what):
+    if not fts5_available():
+        die(
+            "SQLite FTS5 is not available in this Python (%s); cannot %s a full-text index — "
+            "no index was written. Fallback: grep/rg over the project (requirement 11)."
+            % (sqlite3.sqlite_version, what),
+            3,
+        )
+
+
+def check_scope(scope):
+    if not scope or not SCOPE_RE.match(scope):
+        die(
+            "scope must match [a-z0-9][a-z0-9._-]{0,63} (no '/', no '..'); got %r" % (scope,)
+        )
+    return scope
+
+
+def real(path):
+    return os.path.realpath(os.path.abspath(path))
+
+
+def inside(path, root):
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def check_project_root(flag, path):
+    if not path:
+        die("%s needs a directory" % flag)
+    if os.path.islink(path):
+        die("%s %s is a symlink; refuse to index a linked root" % (flag, path))
+    if not os.path.isdir(path):
+        die("%s %s is not a directory" % (flag, path))
+    return real(path)
+
+
+def check_cache_root(cache_root, project_root=None):
+    root = real(cache_root)
+    if project_root and (inside(root, project_root) or inside(project_root, root)):
+        die(
+            "cache %s must live outside the indexed project (conflicts with %s)"
+            % (cache_root, project_root)
+        )
+    probe = root
+    while True:
+        if os.path.exists(os.path.join(probe, ".git")):
+            die(
+                "cache %s resolves inside a git checkout (%s); a private cache belongs outside the repo"
+                % (cache_root, probe)
+            )
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    return root
+
+
+def default_cache_root():
+    explicit = os.environ.get(CACHE_ENV)
+    if explicit:
+        return explicit
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        return os.path.join(xdg, "pi-project-symbol-index")
+    return os.path.join(os.path.expanduser("~"), ".cache", "pi-project-symbol-index")
+
+
+def scope_db(cache_root, scope):
+    return os.path.join(real(cache_root), scope, "index.sqlite")
+
+
+def ensure_private_dir(path):
+    os.makedirs(path, mode=PRIVATE_DIR_MODE, exist_ok=True)
+    try:
+        os.chmod(path, PRIVATE_DIR_MODE)
+    except OSError as exc:
+        die("cannot set mode 0700 on cache directory %s: %s" % (path, exc))
+
+
+def connect_index(db_path, scope, project, create):
+    """Open the scope's index. `create` builds/creates it and records scope+project; a read
+    whose recorded scope or project differs is refused, so one scope never reads another's rows."""
+    if create:
+        ensure_private_dir(os.path.dirname(db_path))
+        fd = os.open(db_path, os.O_RDWR | os.O_CREAT, PRIVATE_FILE_MODE)
+        os.close(fd)
+        try:
+            os.chmod(db_path, PRIVATE_FILE_MODE)
+        except OSError as exc:
+            die("cannot set mode 0600 on cache file %s: %s" % (db_path, exc))
+    elif not os.path.isfile(db_path):
+        die(
+            "no index for scope '%s' at %s — build it with: project-symbol-index index "
+            "--scope %s --project <dir>" % (scope, db_path, scope),
+            4,
+        )
+    try:
+        conn = sqlite3.connect(db_path)
+    except sqlite3.Error as exc:
+        die("cannot open index %s: %s" % (db_path, exc))
+    conn.row_factory = sqlite3.Row
+    meta = {}
+    try:
+        for row in conn.execute("SELECT key, value FROM meta"):
+            meta[row["key"]] = row["value"]
+    except sqlite3.Error:
+        meta = {}
+    rebuilt = False
+    if create:
+        stale = bool(meta) and (
+            meta.get("schema") != SCHEMA_VERSION or meta.get("parser") != PARSER_VERSION
+        )
+        with conn:
+            if stale:
+                # A different schema or parser version: the stored rows may mean something
+                # else, so the rebuild is a full one and the report says so. Scope and project
+                # are checked after this point but kept: a version bump never licenses mixing.
+                conn.execute("DROP TABLE IF EXISTS entries")
+                conn.execute("DROP TABLE IF EXISTS docs")
+            for stmt in SCHEMA:
+                conn.execute(stmt)
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema', ?)",
+                (SCHEMA_VERSION,),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('parser', ?)",
+                (PARSER_VERSION,),
+            )
+        rebuilt = stale
+    stored_scope = meta.get("scope")
+    stored_project = meta.get("project")
+    if stored_scope is None:
+        if not create:
+            die("index %s carries no scope record — rebuild it" % db_path, 2)
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('scope', ?)", (scope,)
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('project', ?)", (project,)
+            )
+    elif stored_scope != scope:
+        conn.close()
+        die(
+            "cache %s belongs to scope '%s', not '%s'; refusing to read another scope's index"
+            % (db_path, stored_scope, scope)
+        )
+    elif project is not None and stored_project and stored_project != project:
+        conn.close()
+        die(
+            "scope '%s' is indexed for project %s, not %s; refusing to mix two projects in one "
+            "scope — use another --scope" % (scope, stored_project, project)
+        )
+    if stored_scope is None:
+        stored_scope, stored_project = scope, project
+    return conn, (stored_scope, stored_project or ""), rebuilt
+
+
+def tokens_of(text):
+    return TOKEN_RE.findall(text.lower())
+
+
+def fts_query(tokens):
+    """Quoted AND of the query tokens: no FTS operator from user input can change the query."""
+    return " AND ".join('"%s"' % t.replace('"', '""') for t in tokens)
+
+
+def json_dumps(obj):
+    return json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False)
+
+
+def boolean_text(flag):
+    return "yes" if flag else "no"
+
+
+def fmt_citation(path, line):
+    return "%s:%d" % (path, line)
+
+
+# --- discovery: what is a candidate and what is skipped ------------------------------------------
+
+
+def rel_of(root, full):
+    return os.path.relpath(full, root).replace(os.sep, "/")
+
+
+def git_tracked(root):
+    """Sorted tracked paths (relative to root) when root is in a git checkout, else None.
+    One offline subprocess; untracked and ignored files are simply not in this list."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", root, "ls-files", "-z"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout.decode("utf-8", "surrogateescape")
+    return sorted(p for p in raw.split("\0") if p)
+
+
+def excluded_dir(name):
+    if name.startswith("."):
+        return "hidden"
+    if name in GENERATED_DIRS:
+        return "generated"
+    if name.lower() in SECRET_DIRS:
+        return "secret"
+    return None
+
+
+def classify_path(relpath):
+    """Reason a relative path is excluded by name/shape alone, or None. Pure string logic so
+    the git-tracked pass and the filesystem walk agree on the same rules."""
+    parts = relpath.split("/")
+    for part in parts[:-1]:
+        reason = excluded_dir(part)
+        if reason:
+            return reason
+    name = parts[-1]
+    if name.startswith("."):
+        return "hidden"
+    if name.lower() in SECRET_DIRS or SECRET_NAME_RE.match(name):
+        return "secret"
+    low = name.lower()
+    if any(low.endswith(sfx) for sfx in GENERATED_SUFFIXES):
+        return "generated"
+    ext = os.path.splitext(name)[1].lower()
+    if ext not in LANGUAGES:
+        return "not-a-language"
+    return None
+
+
+def scan_project(root, include_untracked, skipped):
+    """Candidates as sorted (relpath, abspath, lang). Skipped entries carry a reason; nothing is
+    silently dropped. Symlinked files and dirs never enter the candidate set."""
+    out = []
+    tracked = None if include_untracked else git_tracked(root)
+    if tracked is not None:
+        for rel in tracked:
+            full = os.path.join(root, rel.replace("/", os.sep))
+            reason = classify_path(rel)
+            if reason:
+                skipped.append({"path": rel, "reason": reason})
+                continue
+            if os.path.islink(full):
+                skipped.append({"path": rel, "reason": "symlink"})
+                continue
+            if not os.path.isfile(full):
+                skipped.append({"path": rel, "reason": "not-a-file"})
+                continue
+            if not inside(real(full), root):
+                skipped.append({"path": rel, "reason": "outside-root"})
+                continue
+            out.append((rel, full, LANGUAGES[os.path.splitext(rel)[1].lower()]))
+        return out, "git-tracked"
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        kept = []
+        for d in dirnames:
+            full = os.path.join(dirpath, d)
+            rel = rel_of(root, full)
+            reason = excluded_dir(d)
+            if reason:
+                skipped.append({"path": rel + "/", "reason": reason})
+                continue
+            if os.path.islink(full):
+                skipped.append({"path": rel + "/", "reason": "symlink"})
+                continue
+            kept.append(d)
+        dirnames[:] = kept
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            rel = rel_of(root, full)
+            reason = classify_path(rel)
+            if reason:
+                skipped.append({"path": rel, "reason": reason})
+                continue
+            if os.path.islink(full):
+                skipped.append({"path": rel, "reason": "symlink"})
+                continue
+            if not os.path.isfile(full):
+                skipped.append({"path": rel, "reason": "not-a-file"})
+                continue
+            if not inside(real(full), root):
+                skipped.append({"path": rel, "reason": "outside-root"})
+                continue
+            out.append((rel, full, LANGUAGES[os.path.splitext(rel)[1].lower()]))
+    return out, "walk"
+
+
+# --- parsers: headings and symbols, regex scanner, documented limits ----------------------------
+
+
+def parse_python(text):
+    out = []
+    stack = []  # (indent, name)
+    for lineno, line in enumerate(text.split("\n"), start=1):
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        m = re.match(r"^(\s*)(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(", line)
+        kind = "function"
+        if not m:
+            m = re.match(r"^(\s*)class\s+([A-Za-z_]\w*)", line)
+            kind = "class"
+        if not m:
+            continue
+        indent = len(m.group(1).expandtabs(4))
+        name = m.group(2)
+        while stack and indent <= stack[-1][0]:
+            stack.pop()
+        parent = stack[-1][1] if stack else ""
+        out.append({"kind": kind, "name": name, "line": lineno, "parent": parent})
+        stack.append((indent, name))
+    return out
+
+
+_JS_DECL = re.compile(
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?"
+    r"(class|interface|type|enum|function)\s+([A-Za-z_$][\w$]*)"
+)
+_JS_ARROW = re.compile(
+    r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*"
+    r"(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::\s*[^=]+)?=>"
+)
+_JS_METHOD = re.compile(
+    r"^\s+(?:(?:public|private|protected|static|readonly|async|get|set|override)\s+)*"
+    r"([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*(?::\s*[^{=]+)?\{\s*$"
+)
+_JS_KINDS = {
+    "class": "class",
+    "interface": "interface",
+    "type": "type",
+    "enum": "enum",
+    "function": "function",
+}
+
+
+def parse_js(text):
+    out = []
+    stack = []  # (indent, name)
+    for lineno, line in enumerate(text.split("\n"), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("//", "/*", "*")):
+            continue
+        indent = len(line) - len(line.lstrip())
+        m = _JS_DECL.match(line)
+        if m:
+            kw, name = m.group(1), m.group(2)
+            while stack and indent <= stack[-1][0]:
+                stack.pop()
+            parent = stack[-1][1] if stack else ""
+            out.append(
+                {"kind": _JS_KINDS[kw], "name": name, "line": lineno, "parent": parent}
+            )
+            if kw in ("class", "interface", "enum"):
+                stack.append((indent, name))
+            continue
+        m = _JS_ARROW.match(line)
+        if m:
+            while stack and indent <= stack[-1][0]:
+                stack.pop()
+            parent = stack[-1][1] if stack else ""
+            out.append(
+                {"kind": "function", "name": m.group(1), "line": lineno, "parent": parent}
+            )
+            continue
+        if stack and indent > stack[-1][0]:
+            m = _JS_METHOD.match(line)
+            if m:
+                out.append(
+                    {"kind": "method", "name": m.group(1), "line": lineno, "parent": stack[-1][1]}
+                )
+    return out
+
+
+_SH_FUNC = re.compile(
+    r"^(?:function\s+([A-Za-z_][\w-]*)(?:\s*\(\s*\))?|([A-Za-z_][\w-]*)\s*\(\s*\))\s*\{?\s*$"
+)
+
+
+def parse_shell(text):
+    out = []
+    for lineno, line in enumerate(text.split("\n"), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = _SH_FUNC.match(stripped)
+        if m:
+            name = m.group(1) or m.group(2)
+            out.append({"kind": "function", "name": name, "line": lineno, "parent": ""})
+    return out
+
+
+def parse_markdown(text):
+    out = []
+    stack = []  # (level, name)
+    fence = None
+    for lineno, line in enumerate(text.split("\n"), start=1):
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            marker = stripped[:3]
+            if fence is None:
+                fence = marker
+            elif fence == marker:
+                fence = None
+            continue
+        if fence is not None:
+            continue
+        m = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line)
+        if not m:
+            continue
+        level = len(m.group(1))
+        name = m.group(2).strip()
+        while stack and level <= stack[-1][0]:
+            stack.pop()
+        parent = stack[-1][1] if stack else ""
+        out.append({"kind": "heading", "name": name, "line": lineno, "parent": parent})
+        stack.append((level, name))
+    return out
+
+
+PARSERS = {
+    "python": parse_python,
+    "ts": parse_js,
+    "js": parse_js,
+    "shell": parse_shell,
+    "markdown": parse_markdown,
+}
+
+
+def looks_secret(text):
+    return any(p.search(text) for p in SECRET_PATTERNS)
+
+
+def looks_generated(text):
+    head = "\n".join(text.split("\n")[:5])
+    return bool(GENERATED_MARK_RE.search(head))
+
+
+def load_source(abspath, relpath, root, lang, prev=None, rehash=False):
+    """Read and scan one candidate. Returns (doc, None) or (None, reason). The secret check runs
+    before any body parsing, so a skipped secret never reaches the index or a report body.
+
+    The increment (requirement 14) is (size, mtime_ns) equality against the stored row: an
+    unchanged file is neither opened nor parsed, so the delta reads one file where the full run
+    read every file. `--rehash` (and any schema/parser bump) ignores the stat record and
+    re-reads everything — the full-reindex net the requirement asks for. The returned doc has
+    "empty": True when the file was stat-unchanged, so the caller only counts it."""
+    try:
+        st = os.lstat(abspath)
+    except OSError as exc:
+        return None, "unreadable: %s" % exc
+    if os.path.islink(abspath) or not os.path.isfile(abspath):
+        return None, "symlink" if os.path.islink(abspath) else "not-a-file"
+    if prev is not None and not rehash:
+        if prev["size"] == st.st_size and prev["mtime_ns"] == st.st_mtime_ns:
+            return {"path": relpath, "empty": True, "mtime_ns": st.st_mtime_ns}, None
+    if st.st_size > MAX_FILE_BYTES:
+        return None, "too-large"
+    if not inside(real(abspath), root):
+        return None, "outside-root"
+    try:
+        with open(abspath, "rb") as fh:
+            raw = fh.read(MAX_FILE_BYTES + 1)
+    except OSError as exc:
+        return None, "unreadable: %s" % exc
+    if len(raw) > MAX_FILE_BYTES:
+        return None, "too-large"
+    if b"\x00" in raw:
+        return None, "binary"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "not-utf8"
+    if looks_secret(text):
+        return None, "secret"
+    if looks_generated(text):
+        return None, "generated"
+    symbols = PARSERS[lang](text)
+    entries = [
+        {
+            "text": relpath.replace("/", " ").replace(".", " ").replace("_", " ").replace("-", " "),
+            "line": 1,
+            "kind": "file",
+            "name": relpath,
+            "parent": "",
+        }
+    ]
+    for sym in symbols:
+        entries.append(
+            {
+                "text": sym["name"],
+                "line": sym["line"],
+                "kind": sym["kind"],
+                "name": sym["name"],
+                "parent": sym["parent"],
+            }
+        )
+    entries.sort(key=lambda e: (e["line"], e["kind"], e["name"], e["parent"]))
+    return {
+        "path": relpath,
+        "lang": lang,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "lines": len(text.split("\n")),
+        "entries": entries,
+    }, None
+
+
+# --- index --------------------------------------------------------------------------------------
+
+
+def index_digest(conn):
+    """Stable digest of every indexed row: same inputs give the same digest whatever the
+    SQLite page layout does. Determinism is measured against this, not against file bytes."""
+    h = hashlib.sha256()
+    rows = conn.execute(
+        "SELECT path, line, kind, name, lang, parent, text FROM entries "
+        "ORDER BY path, line, kind, name, parent, text"
+    )
+    for row in rows:
+        h.update(
+            "\t".join(
+                [
+                    row["path"],
+                    str(row["line"]),
+                    row["kind"],
+                    row["name"],
+                    row["lang"],
+                    row["parent"],
+                    row["text"],
+                ]
+            ).encode("utf-8")
+        )
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def cmd_index(args):
+    scope = check_scope(args.scope)
+    project = check_project_root("--project", args.project)
+    cache_base = args.cache_root or default_cache_root()
+    cache_root = check_cache_root(cache_base, project)
+    require_fts5("build")
+    db_path = scope_db(cache_root, scope)
+
+    skipped = []
+    candidates, source_mode = scan_project(project, args.include_untracked, skipped)
+    candidates.sort(key=lambda c: c[0])
+
+    conn, (stored_scope, stored_project), rebuilt = connect_index(
+        db_path, scope, project, create=True
+    )
+    existing = {}
+    try:
+        for row in conn.execute("SELECT id, path, sha256, size, mtime_ns, entries FROM docs"):
+            existing[row["path"]] = row
+    except sqlite3.Error:
+        existing = {}
+
+    docs = []
+    unchanged, read = [], 0
+    for relpath, abspath, lang in candidates:
+        doc, reason = load_source(
+            abspath,
+            relpath,
+            project,
+            lang,
+            prev=existing.get(relpath),
+            rehash=args.rehash,
+        )
+        if doc is None:
+            skipped.append({"path": relpath, "reason": reason})
+            continue
+        if doc.get("empty"):
+            unchanged.append(relpath)
+            continue
+        read += 1
+        docs.append(doc)
+    skipped.sort(key=lambda s: (s["path"], s["reason"]))
+
+    added, updated, removed = [], [], []
+    try:
+        current = set(d["path"] for d in docs) | set(unchanged)
+        removed = sorted(p for p in existing if p not in current)
+        with conn:
+            for path in removed:
+                doc_id = existing[path]["id"]
+                conn.execute("DELETE FROM entries WHERE doc_id = ?", (doc_id,))
+                conn.execute("DELETE FROM docs WHERE id = ?", (doc_id,))
+            for doc in docs:
+                old = existing.get(doc["path"])
+                if old is not None and old["sha256"] == doc["sha256"]:
+                    # Same bytes, new stat (a touch or a rewrite with identical content):
+                    # remember the new mtime so the next run skips the read again.
+                    conn.execute(
+                        "UPDATE docs SET size=?, mtime_ns=? WHERE id=?",
+                        (doc["size"], doc["mtime_ns"], old["id"]),
+                    )
+                    unchanged.append(doc["path"])
+                    continue
+                if old is None:
+                    cur = conn.execute(
+                        "INSERT INTO docs(path, lang, sha256, size, mtime_ns, lines, entries) "
+                        "VALUES (?,?,?,?,?,?,?)",
+                        (
+                            doc["path"],
+                            doc["lang"],
+                            doc["sha256"],
+                            doc["size"],
+                            doc["mtime_ns"],
+                            doc["lines"],
+                            len(doc["entries"]),
+                        ),
+                    )
+                    doc_id = cur.lastrowid
+                    added.append(doc["path"])
+                else:
+                    doc_id = old["id"]
+                    conn.execute("DELETE FROM entries WHERE doc_id = ?", (doc_id,))
+                    conn.execute(
+                        "UPDATE docs SET lang=?, sha256=?, size=?, mtime_ns=?, lines=?, "
+                        "entries=? WHERE id=?",
+                        (
+                            doc["lang"],
+                            doc["sha256"],
+                            doc["size"],
+                            doc["mtime_ns"],
+                            doc["lines"],
+                            len(doc["entries"]),
+                            doc_id,
+                        ),
+                    )
+                    updated.append(doc["path"])
+                for entry in doc["entries"]:
+                    conn.execute(
+                        "INSERT INTO entries(text, doc_id, path, line, kind, name, lang, parent) "
+                        "VALUES (?,?,?,?,?,?,?,?)",
+                        (
+                            entry["text"],
+                            doc_id,
+                            doc["path"],
+                            entry["line"],
+                            entry["kind"],
+                            entry["name"],
+                            doc["lang"],
+                            entry["parent"],
+                        ),
+                    )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('project', ?)", (project,)
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('source_mode', ?)",
+                (source_mode,),
+            )
+        digest = index_digest(conn)
+        entry_total = conn.execute("SELECT COUNT(*) AS n FROM entries").fetchone()["n"]
+    finally:
+        conn.close()
+
+    unchanged.sort()
+    counts = {
+        "indexed": len(added) + len(updated) + len(unchanged),
+        "parsed": len(added) + len(updated),
+        "read": read,
+        "added": len(added),
+        "updated": len(updated),
+        "unchanged": len(unchanged),
+        "removed": len(removed),
+        "skipped": len(skipped),
+        "entries": entry_total,
+        "rebuilt": boolean_text(rebuilt),
+    }
+    report = {
+        "scope": scope,
+        "project": project,
+        "index": db_path,
+        "source": source_mode,
+        "digest": digest,
+        "counts": counts,
+        "indexed": [
+            {"path": p, "status": "added"} for p in sorted(added)
+        ]
+        + [{"path": p, "status": "updated"} for p in sorted(updated)]
+        + [{"path": p, "status": "unchanged"} for p in sorted(unchanged)],
+        "removed": removed,
+        "skipped": skipped,
+    }
+    report["indexed"].sort(key=lambda e: e["path"])
+    if args.json:
+        print(json_dumps(report))
+        return 0
+    print("scope: %s" % scope)
+    print("project: %s" % project)
+    print("index: %s" % db_path)
+    print("source: %s" % source_mode)
+    print("digest: %s" % digest)
+    print("entries: %d" % entry_total)
+    print(
+        "coverage: indexed %d files (added %d, updated %d, unchanged %d, removed %d), "
+        "read %d files, parsed %d files this run, skipped %d paths"
+        % (
+            counts["indexed"],
+            counts["added"],
+            counts["updated"],
+            counts["unchanged"],
+            counts["removed"],
+            counts["read"],
+            counts["parsed"],
+            counts["skipped"],
+        )
+    )
+    for entry in report["indexed"]:
+        print("  indexed   %-10s %s" % (entry["status"], entry["path"]))
+    for path in report["removed"]:
+        print("  removed            %s" % path)
+    for entry in skipped:
+        print("  skipped   %-10s %s" % (entry["reason"], entry["path"]))
+    return 0
+
+
+# --- query --------------------------------------------------------------------------------------
+
+
+def bounded_snippet(line):
+    text = " ".join(line.split())
+    if len(text) > SNIPPET_CHARS:
+        text = text[: SNIPPET_CHARS - 1].rstrip() + "\u2026"
+    return text
+
+
+def snippet_at(project, relpath, lineno):
+    """One bounded line from the real file for --snippet; "" when unreadable or out of range."""
+    if not project or lineno < 1:
+        return ""
+    full = os.path.join(project, relpath.replace("/", os.sep))
+    if not inside(real(full), project) or os.path.islink(full):
+        return ""
+    try:
+        with open(full, "rb") as fh:
+            raw = fh.read(MAX_FILE_BYTES)
+        lines = raw.decode("utf-8").split("\n")
+    except (OSError, UnicodeDecodeError):
+        return ""
+    if lineno > len(lines):
+        return ""
+    return bounded_snippet(lines[lineno - 1])
+
+
+def cmd_query(args):
+    scope = check_scope(args.scope)
+    tokens = tokens_of(args.query or "")
+    if not tokens:
+        die("--query needs at least one searchable term (letters or digits); got %r" % (args.query,))
+    if args.limit < 1 or args.limit > MAX_LIMIT:
+        die("--limit must be between 1 and %d; got %d" % (MAX_LIMIT, args.limit))
+    if args.kind and args.kind not in (
+        "file",
+        "heading",
+        "function",
+        "class",
+        "method",
+        "interface",
+        "type",
+        "enum",
+    ):
+        die(
+            "--kind must be one of file, heading, function, class, method, interface, type, enum; "
+            "got %r" % (args.kind,)
+        )
+    require_fts5("query")
+    cache_base = args.cache_root or default_cache_root()
+    requested_project = real(args.project) if args.project else None
+    cache_root = check_cache_root(cache_base, requested_project)
+    db_path = scope_db(cache_root, scope)
+    conn, (_scope, project), _rebuilt = connect_index(
+        db_path, scope, requested_project, create=False
+    )
+    hits = []
+    try:
+        sql = (
+            "SELECT e.path, e.line, e.kind, e.name, e.lang, e.parent, bm25(entries) AS score "
+            "FROM entries e WHERE entries MATCH ?"
+        )
+        params = [fts_query(tokens)]
+        if args.kind:
+            sql += " AND e.kind = ?"
+            params.append(args.kind)
+        if args.lang:
+            sql += " AND e.lang = ?"
+            params.append(args.lang)
+        sql += " ORDER BY score ASC, e.path ASC, e.line ASC, e.kind ASC, e.name ASC LIMIT ?"
+        params.append(args.limit)
+        try:
+            for row in conn.execute(sql, params):
+                hits.append(
+                    {
+                        "path": row["path"],
+                        "line": row["line"],
+                        "kind": row["kind"],
+                        "name": row["name"],
+                        "lang": row["lang"],
+                        "parent": row["parent"],
+                        "score": round(float(row["score"]), 4),
+                    }
+                )
+        except sqlite3.OperationalError as exc:
+            if "no such" in str(exc).lower() or "malformed" in str(exc).lower():
+                die(
+                    "index %s is unusable (%s); rebuild it with: project-symbol-index index "
+                    "--scope %s --project <dir>" % (db_path, exc, scope),
+                    4,
+                )
+            die("index query failed: %s" % exc)
+    finally:
+        conn.close()
+
+    out_hits = []
+    for rank, hit in enumerate(hits, start=1):
+        entry = {
+            "rank": rank,
+            "citation": fmt_citation(hit["path"], hit["line"]),
+            "path": hit["path"],
+            "line": hit["line"],
+            "kind": hit["kind"],
+            "name": hit["name"],
+            "lang": hit["lang"],
+            "parent": hit["parent"],
+            "score": hit["score"],
+        }
+        if args.snippet:
+            entry["snippet"] = snippet_at(project, hit["path"], hit["line"])
+        out_hits.append(entry)
+
+    if args.json:
+        print(
+            json_dumps(
+                {
+                    "scope": scope,
+                    "project": project,
+                    "query": args.query,
+                    "engine": "fts5",
+                    "limit": args.limit,
+                    "hits": out_hits,
+                }
+            )
+        )
+        return 0
+    print(
+        'scope=%s query="%s" hits=%d engine=fts5 limit=%d'
+        % (scope, args.query, len(out_hits), args.limit)
+    )
+    for entry in out_hits:
+        parent = " parent=%s" % entry["parent"] if entry["parent"] else ""
+        print(
+            "%d. %s  kind=%s  lang=%s  name=%s%s  score=%.4f"
+            % (
+                entry["rank"],
+                entry["citation"],
+                entry["kind"],
+                entry["lang"],
+                entry["name"],
+                parent,
+                entry["score"],
+            )
+        )
+        if args.snippet and entry.get("snippet"):
+            print("    > %s" % entry["snippet"])
+    return 0
+
+
+# --- CLI ----------------------------------------------------------------------------------------
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="project-symbol-index",
+        description=(
+            "Opt-in local index of an explicitly named project's files, Markdown headings and "
+            "code symbols (Python, TS/JS, shell, Markdown), with a private per-scope SQLite "
+            "FTS5 index outside the repository. No automatic indexing; nothing is read unless "
+            "a project is named on the command line. Returns bounded path:line citations."
+        ),
+        epilog=USAGE_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    def add_common(p):
+        p.add_argument("--scope", required=True, help="scope name ([a-z0-9][a-z0-9._-]{0,63})")
+        p.add_argument(
+            "--cache-root",
+            default=None,
+            help=(
+                "cache directory (default: $PI_PROJECT_SYMBOL_INDEX_CACHE, "
+                "$XDG_CACHE_HOME/pi-project-symbol-index, ~/.cache/pi-project-symbol-index)"
+            ),
+        )
+        p.add_argument("--json", action="store_true", help="machine-readable JSON on stdout")
+
+    p_index = sub.add_parser(
+        "index",
+        help="build or incrementally refresh the scope's index from one explicitly named project",
+    )
+    add_common(p_index)
+    p_index.add_argument("--project", required=True, metavar="DIR", help="the project directory to index")
+    p_index.add_argument(
+        "--include-untracked",
+        action="store_true",
+        help="walk the tree instead of git ls-files, so untracked (and ignored) files are indexed too",
+    )
+    p_index.add_argument(
+        "--rehash",
+        action="store_true",
+        help="ignore the (size, mtime) record and re-read every file (the full-reindex net)",
+    )
+
+    p_query = sub.add_parser(
+        "query", help="search the scope's index; bounded path:line citations, no source bodies"
+    )
+    add_common(p_query)
+    p_query.add_argument("--query", required=True, help="search terms (all must match)")
+    p_query.add_argument(
+        "--limit",
+        type=int,
+        default=DEFAULT_LIMIT,
+        help="max hits, 1..%d (default %d)" % (MAX_LIMIT, DEFAULT_LIMIT),
+    )
+    p_query.add_argument("--kind", default=None, help="only hits of this kind (file, heading, function, class, method, ...)")
+    p_query.add_argument("--lang", default=None, help="only hits of this language (python, ts, js, shell, markdown)")
+    p_query.add_argument(
+        "--project",
+        default=None,
+        metavar="DIR",
+        help="the project the scope was indexed for; refused when it differs from the index's record",
+    )
+    p_query.add_argument(
+        "--snippet",
+        action="store_true",
+        help="add one bounded excerpt line (<= %d chars)" % SNIPPET_CHARS,
+    )
+    return parser
+
+
+def main(argv):
+    parser = build_parser()
+    if not argv:
+        parser.print_usage(sys.stderr)
+        sys.stderr.write("project-symbol-index: a command is required: index or query\n")
+        return 2
+    args = parser.parse_args(argv)
+    if args.command == "index":
+        return cmd_index(args)
+    if args.command == "query":
+        return cmd_query(args)
+    parser.print_usage(sys.stderr)
+    sys.stderr.write("project-symbol-index: a command is required: index or query\n")
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Fail as exc:
+        sys.stderr.write("project-symbol-index: %s\n" % exc.message)
+        sys.exit(exc.code)
