@@ -107,7 +107,7 @@ export interface BossAuthFacts {
 	model?: { provider?: unknown; id?: unknown } | undefined;
 	/** What was asked for, so a mis-resolved provider or a fallen-back model is caught. */
 	asked?: AskedModel | undefined;
-	/** `ctx.modelRegistry.isUsingOAuth("openai")`. */
+	/** `ctx.modelRegistry.isUsingOAuth(ctx.model)` — the public wrapper takes the model, not a provider id. */
 	openaiOAuth: boolean;
 	/** `ctx.modelRegistry.getProviderAuthStatus("openai")`. */
 	openaiAuth?: OpenaiAuthStatus;
@@ -136,12 +136,15 @@ export function bossAstraBlocked(facts: BossAuthFacts): string | undefined {
 	}
 	if (asked.inlineApiKey) return blockMessage("an inline --api-key would bill the OpenAI API key, not the plan");
 	if (!facts.openaiOAuth) {
-		const status = facts.openaiAuth ?? {};
-		if (status.configured === false && status.source === "stored") {
+		const status = facts.openaiAuth;
+		if (status?.configured === false && status.source === "stored") {
 			return blockMessage("the stored OpenAI credential does not resolve");
 		}
-		if (status.configured === false) return blockMessage("no OpenAI ChatGPT sign-in is configured");
-		return blockMessage("OpenAI is authenticated with an API key, not a ChatGPT sign-in");
+		if (status?.configured === false) return blockMessage("no OpenAI ChatGPT sign-in is configured");
+		if (status?.configured === true) {
+			return blockMessage("OpenAI is authenticated with an API key, not a ChatGPT sign-in");
+		}
+		return blockMessage("OpenAI is not authenticated with a ChatGPT sign-in");
 	}
 	return undefined;
 }
@@ -149,7 +152,8 @@ export function bossAstraBlocked(facts: BossAuthFacts): string | undefined {
 /** Read the facts from a live extension context. Unreadable answers fail closed for the Boss. */
 export function factsFromContext(ctx: any): BossAuthFacts {
 	const registry = ctx?.modelRegistry;
-	const facts: BossAuthFacts = { model: ctx?.model, openaiOAuth: false };
+	const model = ctx?.model;
+	const facts: BossAuthFacts = { model, openaiOAuth: false };
 	const note = (error: unknown, what: string) => {
 		if (facts.registryError !== undefined) return;
 		facts.registryError = `${what}: ${error instanceof Error ? error.message : String(error)}`;
@@ -163,7 +167,11 @@ export function factsFromContext(ctx: any): BossAuthFacts {
 		note(error, "getError failed");
 	}
 	try {
-		if (typeof registry?.isUsingOAuth === "function") facts.openaiOAuth = registry.isUsingOAuth(BOSS_PROVIDER) === true;
+		// ModelRegistry.isUsingOAuth(model) is the supported facade: it reads model.provider and
+		// delegates to the runtime, so a provider id string evaluates to undefined and false.
+		if (typeof registry?.isUsingOAuth === "function" && model && typeof model === "object") {
+			facts.openaiOAuth = registry.isUsingOAuth(model) === true;
+		}
 	} catch (error) {
 		note(error, "isUsingOAuth failed");
 	}
