@@ -1932,7 +1932,8 @@ report_has_preflight_evidence() {
 # report_placeholders <report> -- the fill-in placeholders still left in the report, as
 # "LINE:TEXT" lines, empty when the report is written out in full. Narrow on purpose: a report
 # may quote a literal <slug> in a code fence, so only the words that mean "I did not fill this
-# in" are matched, and TODO/TBD/FIXME only as whole words.
+# in" are matched, and TODO/TBD/FIXME only as standalone uppercase words, so ordinary prose
+# like the Dutch compound "todo-teksten" is not mistaken for an unfinished sentence.
 #
 # Fenced code blocks are pasted output, not prose: a test runner that prints "# todo 0" is
 # evidence the run happened, so the scan skips every line inside a fence (three or more
@@ -1969,7 +1970,7 @@ report_placeholders() {
 			code = $0
 			while (match(code, /``[^`]*``/)) code = substr(code, 1, RSTART - 1) " " substr(code, RSTART + RLENGTH)
 			while (match(code, /`[^`]*`/)) code = substr(code, 1, RSTART - 1) " " substr(code, RSTART + RLENGTH)
-			if (tolower(code) ~ /<[[:space:]]*(fill|insert|your|add|paste|todo|tbd)|(^|[^[:alpha:]])(todo|tbd|fixme)([^[:alpha:]]|$)/) {
+			if (tolower(code) ~ /<[[:space:]]*(fill|insert|your|add|paste|todo|tbd)/ || code ~ /(^|[^[:alpha:]])(TODO|TBD|FIXME)([^[:alpha:]]|$)/) {
 				printf "%d:%s\n", NR, $0
 			}
 		}
