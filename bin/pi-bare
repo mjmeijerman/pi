@@ -12,5 +12,47 @@ here=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
 # shellcheck source=bin/pi-resolve.sh
 . "$here/pi-resolve.sh"
 pi_resolve || exit 127
+
+# Boss Astra is ChatGPT-subscription only. Before pi is started on that model, ask pi itself which
+# credential OpenAI resolves to (`pi auth check --provider openai --json`, metadata only: status,
+# provider, authType — never a token) and refuse when it is not an OAuth sign-in. OpenRouter-only,
+# an API key, an invalid stored credential or a failed check all fail closed here; the tab shows
+# the one command that fixes it instead of a paid request leaving. No other model is touched.
+boss_astra_requested() {
+	local prev="" a m
+	for a in "$@"; do
+		if [ "$prev" = "--model" ]; then
+			m=${a%%:*}
+			case $m in gpt-6.3-astra | */gpt-6.3-astra) return 0 ;; esac
+		fi
+		case $a in
+		--model=*)
+			m=${a#--model=}
+			m=${m%%:*}
+			case $m in gpt-6.3-astra | */gpt-6.3-astra) return 0 ;; esac
+			;;
+		esac
+		prev=$a
+	done
+	return 1
+}
+
+boss_oauth_gate() {
+	boss_astra_requested "$@" || return 0
+	local out why
+	out=$("$PI_RESOLVED" auth check --provider openai --json --no-refresh 2>/dev/null) || true
+	case $out in
+	*'"status":"ready"'*'"authType":"oauth"'* | *'"authType":"oauth"'*'"status":"ready"'*) return 0 ;;
+	*'"authType":"api_key"'*) why="an OpenAI API key is configured, not a ChatGPT sign-in" ;;
+	*'"status":"invalid"'*) why="the stored OpenAI credential is invalid" ;;
+	*'"status":"not_ready"'*) why="no OpenAI ChatGPT sign-in is configured" ;;
+	*) why="the OpenAI sign-in could not be confirmed" ;;
+	esac
+	printf '%s: Boss Astra (openai/gpt-6.3-astra) is ChatGPT-subscription only — %s. No request was sent.\n' "${0##*/}" "$why" >&2
+	printf '%s: run /login openai inside pi (choose "Sign in with ChatGPT"), then start the Boss again.\n' "${0##*/}" >&2
+	return 1
+}
+
+boss_oauth_gate "$@" || exit 1
 export PI_BARE=1 PI_WORKER=1
 pi_exec "$@"

@@ -43,7 +43,8 @@ done
 # The tree the tools live in: that is where a bare Boss is, and the guard reads its own `..`.
 PI_HOME=$(cd -- "$BINDIR/.." && pwd)
 BARE="$PI_HOME/bin/pi-bare"
-BOSS_MODEL="openai/gpt-6.3-astra"
+BOSS_PROVIDER="openai"
+BOSS_MODEL="gpt-6.3-astra"
 BOSS_THINKING="medium"
 
 WORK="$(mktemp -d)"
@@ -159,7 +160,7 @@ opened_argv() {
 }
 expect_bare() { # <case label> <expected session>
 	local want argv
-	want=$(node -e 'process.stdout.write(JSON.stringify([process.argv[1], "--model", process.argv[3], "--thinking", process.argv[4], "--session", process.argv[2]]))' "$BARE" "$2" "$BOSS_MODEL" "$BOSS_THINKING")
+	want=$(node -e 'process.stdout.write(JSON.stringify([process.argv[1], "--provider", process.argv[5], "--model", process.argv[3], "--thinking", process.argv[4], "--session", process.argv[2]]))' "$BARE" "$2" "$BOSS_MODEL" "$BOSS_THINKING" "$BOSS_PROVIDER")
 	argv=$(opened_argv "$1")
 	if [ "$argv" = "$want" ]; then
 		pass "the Boss tab is opened as $want"

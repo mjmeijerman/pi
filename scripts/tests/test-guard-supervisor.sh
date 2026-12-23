@@ -19,9 +19,10 @@ GUARD="$ROOT/bin/guard"
 SPACE="$ROOT/bin/space"
 # The Boss is bare: the argv a resumed Boss tab is opened with starts with this tree's `bin/pi-bare`
 # and never with an interpreter a resume entry remembers. Since the OpenAI default it is followed
-# by the Boss's model and thinking flags whenever the record carries neither.
+# by the Boss's provider, model and thinking flags whenever the record carries none.
 BARE="$ROOT/bin/pi-bare"
-BOSS_MODEL="openai/gpt-6.3-astra"
+BOSS_PROVIDER="openai"
+BOSS_MODEL="gpt-6.3-astra"
 BOSS_THINKING="medium"
 [ -x "$GUARD" ] || {
 	printf 'FATAL: %s is not executable\n' "$GUARD" >&2
@@ -252,7 +253,7 @@ clear_log
 run "$GUARD" --once
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
 case $(herdr) in
-*"do tab.new --name Boss --space s-boss --folder $PROJ --argv [\"$BARE\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\",\"--session\",\"$SESSION\"] --focus false"*)
+*"do tab.new --name Boss --space s-boss --folder $PROJ --argv [\"$BARE\",\"--provider\",\"$BOSS_PROVIDER\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\",\"--session\",\"$SESSION\"] --focus false"*)
 	pass 'the tab is started from this tree'"'"'s pi-bare plus the entry'"'"'s session, in the recorded space id'
 	;;
 *) fail 'the Boss tab was not respawned bare from its resume entry'"'"'s session' "$(herdr)" ;;
@@ -328,12 +329,12 @@ fi
 SEND_N=$(grep -cE '^send t-filled ' "$HC_LOG" 2>/dev/null || true)
 if [ "${SEND_N:-0}" -eq 1 ]; then pass 'exactly one line was typed into the empty shell'; else fail "$SEND_N lines were typed into one shell" "$(cat "$HC_LOG")"; fi
 SEND_LINE=$(grep -E '^send t-filled ' "$HC_LOG" 2>/dev/null | head -n 1)
-if printf '%s' "$SEND_LINE" | grep -qF "exec $BARE --model $BOSS_MODEL --thinking $BOSS_THINKING --session $FILLED_SESSION"; then
-	pass "the line is this tree's pi-bare with the default model/thinking on the session the record remembers, run with exec"
+if printf '%s' "$SEND_LINE" | grep -qF "exec $BARE --provider $BOSS_PROVIDER --model $BOSS_MODEL --thinking $BOSS_THINKING --session $FILLED_SESSION"; then
+	pass "the line is this tree's pi-bare with the default provider/model/thinking on the session the record remembers, run with exec"
 else
 	fail 'the typed line is not the bare Boss with the new defaults on its session' "$SEND_LINE"
 fi
-if [ "$(rec_field filled 'JSON.stringify((j.tabs[0]||{}).argv||[])')" = "[\"$BARE\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\",\"--session\",\"$FILLED_SESSION\"]" ]; then
+if [ "$(rec_field filled 'JSON.stringify((j.tabs[0]||{}).argv||[])')" = "[\"$BARE\",\"--provider\",\"$BOSS_PROVIDER\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\",\"--session\",\"$FILLED_SESSION\"]" ]; then
 	pass 'the tab the fill kept is recorded with the argv that started it'
 else
 	fail 'the record does not know how the filled tab starts' "$(cat "$(record filled)")"

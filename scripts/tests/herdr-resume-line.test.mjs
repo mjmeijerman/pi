@@ -12,7 +12,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { resumeLine, shellFamily } from "../herdr-resume.mjs";
+import { resumeArgv, resumeLine, shellFamily } from "../herdr-resume.mjs";
 
 const cliJs = "C:\\Users\\markm\\AppData\\Roaming\\npm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js";
 const sessionFile = "C:\\Users\\markm\\.pi\\agent\\sessions\\--C--Users-markm--\\2026-11-23T17-59-08-737Z_01a2098f.jsonl";
@@ -57,6 +57,72 @@ test("a path with a quote in it survives the quoting", () => {
 	const entry = { argv: ["C:\\Program Files\\it's\\cli.js"], session_path: "C:\\a\\b.jsonl" };
 	const line = resumeLine(entry, shellThatIs("C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"));
 	assert.ok(line.includes("'C:\\Program Files\\it''s\\cli.js'"), `PowerShell escapes a quote by doubling it: ${line}`);
+});
+
+test("a resumed Boss gets the explicit provider pair, not the legacy combined model", () => {
+	const legacy = ["/home/m/.local/bin/pi-bare", "--model", "openai/gpt-6.3-astra"];
+	assert.deepEqual(resumeArgv(legacy), [
+		"/home/m/.local/bin/pi-bare",
+		"--provider",
+		"openai",
+		"--model",
+		"gpt-6.3-astra",
+		"--thinking",
+		"medium",
+	]);
+	assert.deepEqual(legacy, ["/home/m/.local/bin/pi-bare", "--model", "openai/gpt-6.3-astra"], "the entry array is not mutated");
+});
+
+test("a bare astra id and the --model= spelling are pinned the same way", () => {
+	assert.deepEqual(resumeArgv(["pi-bare", "--model", "gpt-6.3-astra"]), [
+		"pi-bare",
+		"--provider",
+		"openai",
+		"--model",
+		"gpt-6.3-astra",
+		"--thinking",
+		"medium",
+	]);
+	assert.deepEqual(resumeArgv(["pi-bare", "--model=openai/gpt-6.3-astra:high"]), [
+		"pi-bare",
+		"--provider",
+		"openai",
+		"--model=gpt-6.3-astra",
+		"--thinking",
+		"high",
+	]);
+});
+
+test("an entry that already names the provider and thinking level keeps its own level", () => {
+	assert.deepEqual(
+		resumeArgv(["pi-bare", "--provider", "openai", "--model", "gpt-6.3-astra", "--thinking", "low"]),
+		["pi-bare", "--provider", "openai", "--model", "gpt-6.3-astra", "--thinking", "low"],
+	);
+	assert.deepEqual(
+		resumeArgv(["pi-bare", "--model", "openai/gpt-6.3-astra", "--thinking=high"]),
+		["pi-bare", "--provider", "openai", "--model", "gpt-6.3-astra", "--thinking=high"],
+	);
+});
+
+test("every other argv comes back exactly as it was", () => {
+	for (const argv of [
+		["pi-bare", "--model", "deepseek-flash", "--thinking", "medium"],
+		["pi-bare", "--model", "gpt-6.2-astra"],
+		["pi-bare", "--model", "gpt-6.3-astra-healthcare"],
+		["pi-bare", "--model"],
+		["pi-sandboxed", "--", "pi", "--model", "deepseek-flash"],
+		[],
+		["pi-bare"],
+	]) {
+		assert.equal(resumeArgv(argv), argv, `${JSON.stringify(argv)} must pass through untouched`);
+	}
+	assert.equal(resumeArgv(undefined), undefined);
+	assert.equal(resumeArgv(null), null);
+});
+
+test("a --model whose value is not a string is left alone", () => {
+	const argv = ["pi-bare", "--model", 7];
+	assert.equal(resumeArgv(argv), argv);
 });
 
 test("a recovered cmd.exe gets cmd quoting", () => {

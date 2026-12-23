@@ -46,12 +46,46 @@
 //   PI_HERDR_RESUME_ENTRY_MS   per-terminal wait for the recovered shell (20000)
 //   PI_HERDR_RESUME_START_MS   after a send, how long to wait for it to start (15000)
 import { execFileSync } from "node:child_process";
-import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 // The argv judgement and the line it implies are one reading, shared with `bin/guard`: a second
 // copy is how two programs start disagreeing about whether a terminal is a shell. See
 // `scripts/herdr-terminal.mjs`.
 import { isQuietShell, isShellArgv, piWitness, resumeLine, runningProgram, shellFamily, startedWitness } from "./herdr-terminal.mjs";
+/**
+ * The Boss's model, pinned to its provider before a restored session is started.
+ *
+ * Radar basis: #29 harness quality evaluation — measured, not felt. An entry written before the
+ * provider flag carries `--model openai/gpt-6.3-astra`; with only OpenRouter credentials pi resolved
+ * that to `openrouter/openai/gpt-6.3-astra` and billed $26.16. So a restored Boss gets the explicit
+ * `--provider openai --model gpt-6.3-astra --thinking medium`, the same flags `bin/space` and
+ * `bin/guard` write; every other argv (workers, learners, manual sessions) is returned unchanged, by
+ * value, not rewritten in place.
+ */
+const BOSS_PROVIDER = "openai";
+const BOSS_MODEL = "gpt-6.3-astra";
+const BOSS_THINKING = "medium";
+const THINKING_SUFFIX = /:(off|minimal|low|medium|high|xhigh|max)$/i;
+
+export function resumeArgv(argv) {
+	if (!Array.isArray(argv) || argv.length === 0) return argv;
+	const words = argv.slice();
+	const at = words.findIndex((w) => w === "--model" || (typeof w === "string" && w.startsWith("--model=")));
+	if (at < 0) return argv;
+	const pair = words[at] === "--model";
+	const raw = pair ? (typeof words[at + 1] === "string" ? words[at + 1] : "") : String(words[at]).slice("--model=".length);
+	const suffix = /:(off|minimal|low|medium|high|xhigh|max)$/i.exec(raw.trim());
+	const id = raw.trim().replace(THINKING_SUFFIX, "").toLowerCase();
+	if (id !== BOSS_MODEL && !id.endsWith(`/${BOSS_MODEL}`)) return argv;
+	const has = (flag) => words.some((w) => w === flag || (typeof w === "string" && w.startsWith(`${flag}=`)));
+	if (pair) words[at + 1] = BOSS_MODEL;
+	else words[at] = `--model=${BOSS_MODEL}`;
+	if (!has("--provider")) words.splice(at, 0, "--provider", BOSS_PROVIDER);
+	if (!has("--thinking")) words.push("--thinking", suffix ? suffix[1].toLowerCase() : BOSS_THINKING);
+	return words;
+}
+
 export { resumeLine, shellFamily, startedWitness };
 
 const env = process.env;
@@ -354,7 +388,7 @@ function main() {
 			log(`skip ${where}: hc still holds the launch argv (${(facts.argv ?? []).join(" ")}), not a recovered shell`);
 			continue;
 		}
-		const line = resumeLine(entry, facts);
+		const line = resumeLine({ ...entry, argv: resumeArgv(entry.argv) }, facts);
 		if (dryRun) {
 			log(`would send ${where}: ${line}`);
 			continue;
@@ -395,4 +429,15 @@ function main() {
 	return 0;
 }
 
-process.exitCode = main();
+/** Is this module the program that was started? Importing it (tests, a reader) restores nothing. */
+function isEntryPoint() {
+	const arg = process.argv[1];
+	if (!arg) return false;
+	try {
+		return realpathSync(arg) === realpathSync(fileURLToPath(import.meta.url));
+	} catch {
+		return false;
+	}
+}
+
+if (isEntryPoint()) process.exitCode = main();

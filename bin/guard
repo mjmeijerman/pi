@@ -125,11 +125,15 @@ RESUME_SCRIPT=${PI_GUARD_RESUME_SCRIPT:-${HOME:-}/.pi/scripts/herdr-resume.mjs}
 # the retired checkout below. A record that names either is rewritten on the pass that reads it.
 PI_HOME=${PI_HOME:-$(cd -- "$here/.." && pwd)}
 PI_BARE=${PI_GUARD_PI_BARE:-$PI_HOME/bin/pi-bare}
-# The Boss's default model and thinking level, added to a Boss argv that carries neither (a record
-# with no argv, an old record from before these flags, a rewritten sandboxed/legacy argv). An
-# explicit --model or --thinking in the record is kept, and so are its own words and --session; the
-# workers keep deepseek-flash (`bin/delegate`), never this.
-BOSS_MODEL=${PI_GUARD_BOSS_MODEL:-openai/gpt-6.3-astra}
+# The Boss's default provider, model and thinking level, added to a Boss argv that carries no model
+# (a record with no argv, an old record from before these flags, a rewritten sandboxed/legacy argv).
+# `--provider openai` is pinned so pi's resolver cannot pick OpenRouter's paid
+# `openai/gpt-6.3-astra` when OpenAI has no login (the $26.16 incident); the legacy record form
+# `--model openai/gpt-6.3-astra` is rewritten to the pair. An explicit --model or --thinking in the
+# record is kept, and so are its own words and --session; the workers keep deepseek-flash
+# (`bin/delegate`), never this.
+BOSS_PROVIDER=${PI_GUARD_BOSS_PROVIDER:-openai}
+BOSS_MODEL=${PI_GUARD_BOSS_MODEL:-gpt-6.3-astra}
 BOSS_THINKING=${PI_GUARD_BOSS_THINKING:-medium}
 # The fill: `scripts/herdr-fill.mjs` reads a terminal, judges it with `scripts/herdr-terminal.mjs`
 # and types the record's argv into it when it is a quiet shell. One script for both halves — the
@@ -378,51 +382,82 @@ adopt_space() {
 }
 
 # normalise_boss_argv <slug> — a record that would bring the Boss back sandboxed is rewritten to
-# `bin/pi-bare`, and what was rewritten is printed once (one line for the whole record). Two shapes
-# count: a sandboxing wrapper first (`pi`, `pisandbox`, `pi-sandboxed` — `pi` on PATH is install.sh's
-# sandboxing entry point), and any argument pointing into the retired checkout, whose
-# `bin/pi-bare` no longer exists.
+# `bin/pi-bare`, a record that still carries the legacy combined `--model openai/gpt-6.3-astra` is
+# rewritten to the explicit `--provider openai --model gpt-6.3-astra` pair, and what was rewritten is
+# printed once (one line for the whole record). Two sandbox shapes count: a sandboxing wrapper first
+# (`pi`, `pisandbox`, `pi-sandboxed` — `pi` on PATH is install.sh's sandboxing entry point), and any
+# argument pointing into the retired checkout, whose `bin/pi-bare` no longer exists.
 normalise_boss_argv() {
-	RECORD=$(space_record "${1:-}") BARE=$PI_BARE LEGACY=$LEGACY_ROOT MODEL=$BOSS_MODEL THINKING=$BOSS_THINKING node -e '
+	RECORD=$(space_record "${1:-}") BARE=$PI_BARE LEGACY=$LEGACY_ROOT PROVIDER=$BOSS_PROVIDER MODEL=$BOSS_MODEL THINKING=$BOSS_THINKING node -e '
 		const fs = require("fs");
 		let r = {};
 		try { r = JSON.parse(fs.readFileSync(process.env.RECORD, "utf8")); } catch { process.exit(0); }
 		const bare = process.env.BARE || "";
 		const legacy = (process.env.LEGACY || "").replace(/\/+$/, "");
 		if (!bare) process.exit(0);
+		const P = process.env.PROVIDER || "", M = process.env.MODEL || "", T = process.env.THINKING || "";
 		const sandboxed = (a) => {
 			if (!Array.isArray(a) || !a.length) return false;
 			const first = String(a[0] || "");
 			if (["pi", "pisandbox", "pi-sandboxed"].includes(first.split("/").pop())) return true;
 			return Boolean(legacy) && a.some((x) => typeof x === "string" && (x === legacy || x.startsWith(legacy + "/")));
 		};
-		const model = process.env.MODEL || "";
-		const thinking = process.env.THINKING || "";
-		// Keeps an explicit --model/--thinking the record already carries (as a pair or `--flag=value`),
-		// adds the default for whichever is missing, and leaves every other word alone.
+		// Keeps an explicit --model/--provider/--thinking the argv already carries (as a pair or as
+		// `--flag=value`), in either spelling.
 		const flag = (a, f) => {
 			const i = a.indexOf(f);
 			if (i >= 0 && i + 1 < a.length) return [a[i], a[i + 1]];
 			const eq = a.find((x) => typeof x === "string" && x.startsWith(f + "="));
 			return eq ? [eq] : null;
 		};
-		const rewrite = (a) => {
-			const out = [bare];
-			for (const [f, d] of [["--model", model], ["--thinking", thinking]]) {
-				if (!d) continue;
-				const kept = flag(Array.isArray(a) ? a : [], f);
-				if (kept) out.push(...kept);
-				else out.push(f, d);
+		const val = (kept) => {
+			if (!kept) return "";
+			if (kept.length === 2) return String(kept[1] == null ? "" : kept[1]);
+			const s = String(kept[0]);
+			return s.slice(s.indexOf("=") + 1);
+		};
+		const base = (v) => String(v == null ? "" : v).trim().replace(/:(off|minimal|low|medium|high|xhigh|max)$/i, "");
+		const isBoss = (v) => { const b = base(v).toLowerCase(); return Boolean(M) && (b === M.toLowerCase() || b === (P + "/" + M).toLowerCase()); };
+		// canonical: a Boss model in any shape becomes `--provider P --model M`, the other words stay.
+		const canonical = (a) => {
+			const out = Array.isArray(a) ? a.slice() : [];
+			const mi = out.findIndex((x) => x === "--model" || (typeof x === "string" && x.startsWith("--model=")));
+			const mv = mi < 0 ? "" : (out[mi] === "--model" ? String(out[mi + 1] ?? "") : String(out[mi]).slice(8));
+			const has = (f) => out.some((x) => x === f || (typeof x === "string" && x.startsWith(f + "=")));
+			if (P && M && isBoss(mv)) {
+				if (out[mi] === "--model") out[mi + 1] = M; else out[mi] = "--model=" + M;
+				if (!has("--provider")) out.splice(mi, 0, "--provider", P);
 			}
 			return out;
 		};
+		// rewrite: a sandboxed Boss command becomes bare plus the flags it asked for, and the Boss
+		// defaults for the ones it did not.
+		const rewrite = (a) => {
+			const out = [bare];
+			const m = flag(a, "--model"), p = flag(a, "--provider"), t = flag(a, "--thinking");
+			if (m) out.push(...m);
+			if (P && (m ? isBoss(val(m)) : true)) { if (p) out.push(...p); else out.push("--provider", P); }
+			if (M && !m) out.push("--model", M);
+			if (T) { if (t) out.push(...t); else out.push("--thinking", T); }
+			return canonical(out);
+		};
+		// legacyBoss: the pre-provider record shape, `--model openai/gpt-6.3-astra` (or the bare id) with
+		// no `--provider`, or the Boss model in a non-canonical spelling.
+		const legacyBoss = (a) => {
+			if (!Array.isArray(a) || !a.length) return false;
+			const m = flag(a, "--model");
+			if (!m) return false;
+			return isBoss(val(m)) && (val(m) !== M || !flag(a, "--provider"));
+		};
 		const said = [];
-		if (sandboxed(r.boss_argv)) { said.push("boss_argv"); r.boss_argv = rewrite(r.boss_argv); }
+		const apply = (name, holder, key) => {
+			const before = holder[key];
+			if (sandboxed(before)) { said.push(name); holder[key] = rewrite(before); return; }
+			if (legacyBoss(before)) { said.push(name); holder[key] = canonical(before); }
+		};
+		apply("boss_argv", r, "boss_argv");
 		for (const t of Array.isArray(r.tabs) ? r.tabs : []) {
-			if (t && typeof t === "object" && sandboxed(t.argv)) {
-				said.push("tab " + String(t.name || "(unnamed)"));
-				t.argv = rewrite(t.argv);
-			}
+			if (t && typeof t === "object") apply("tab " + String(t.name || "(unnamed)"), t, "argv");
 		}
 		if (!said.length) process.exit(0);
 		fs.writeFileSync(process.env.RECORD, JSON.stringify(r, null, 2) + "\n");
@@ -507,37 +542,52 @@ boss_session() {
 	printf '%s' "$session"
 }
 
-# boss_argv_defaults <argv-json> — add the Boss's default --model/--thinking to an argv that lacks
-# either, keeping every word the record already carries (its own flags, an explicit --model or
-# --thinking, a --session) and leaving an argv that has both untouched. An empty argv stays empty:
-# the caller decides when there is no record argv to default from.
-boss_argv_defaults() {
-	ARGV=${1:-[]} MODEL=$BOSS_MODEL THINKING=$BOSS_THINKING node -e '
+# boss_argv_norm <argv-json> — the Boss's canonical model flags in an argv, every other word left
+# alone: the legacy combined `--model openai/gpt-6.3-astra` becomes `--provider openai --model
+# gpt-6.3-astra`, an argv with no model gets the Boss default pair and medium thinking, a missing
+# thinking level is added, and an explicit unrelated model or level is kept as given. An empty argv
+# stays empty: the caller decides when there is no record argv to default from.
+boss_argv_norm() {
+	ARGV=${1:-[]} PROVIDER=$BOSS_PROVIDER MODEL=$BOSS_MODEL THINKING=$BOSS_THINKING node -e '
 		let a = [];
 		try { a = JSON.parse(process.env.ARGV || "[]"); } catch {}
 		if (!Array.isArray(a)) a = [];
-		const has = (f) => a.some((x) => x === f || String(x).startsWith(f + "="));
-		if (a.length && !has("--model") && process.env.MODEL) a.push("--model", process.env.MODEL);
-		if (a.length && !has("--thinking") && process.env.THINKING) a.push("--thinking", process.env.THINKING);
+		if (!a.length) { process.stdout.write("[]"); process.exit(0); }
+		const P = process.env.PROVIDER || "", M = process.env.MODEL || "", T = process.env.THINKING || "";
+		const base = (v) => String(v == null ? "" : v).trim().replace(/:(off|minimal|low|medium|high|xhigh|max)$/i, "");
+		const isBoss = (v) => { const b = base(v).toLowerCase(); return Boolean(M) && (b === M.toLowerCase() || b === (P + "/" + M).toLowerCase()); };
+		const has = (f) => a.some((x) => x === f || (typeof x === "string" && x.startsWith(f + "=")));
+		const mi = a.findIndex((x) => x === "--model" || (typeof x === "string" && x.startsWith("--model=")));
+		const mv = mi < 0 ? "" : (a[mi] === "--model" ? String(a[mi + 1] == null ? "" : a[mi + 1]) : String(a[mi]).slice(8));
+		if (P && M && isBoss(mv)) {
+			if (a[mi] === "--model") a[mi + 1] = M; else a[mi] = "--model=" + M;
+			if (!has("--provider")) a.splice(mi, 0, "--provider", P);
+		} else if (P && M && mi < 0) {
+			a.push("--provider", P, "--model", M);
+		}
+		if (T && !has("--thinking")) a.push("--thinking", T);
 		process.stdout.write(JSON.stringify(a));'
 }
 
+# boss_argv_defaults <argv-json> — the Boss's default provider, model and thinking flags for
+# whichever the argv lacks, through the one normaliser so every path agrees.
+boss_argv_defaults() {
+	boss_argv_norm "${1:-[]}"
+}
+
 # boss_argv_with_session <slug> <boss> <session> — the argv both resume paths open the Boss tab
-# with: the record's own command (never a resume entry's, and never a wrapper), the default model
-# and thinking flags for whichever the record lacks, exactly one `--session`, and the newest session
-# when there is one. One helper for both paths because the two drifting apart is the bug:
+# with: the record's own command (never a resume entry's, and never a wrapper), the default provider,
+# model and thinking flags for whichever the record lacks, exactly one `--session`, and the newest
+# session when there is one. One helper for both paths because the two drifting apart is the bug:
 # `restore_boss` resumed the conversation and `rebuild_space` did not, so a closed space came back
 # as a brand-new idle Boss.
 boss_argv_with_session() {
 	local base
 	base=$(boss_argv_json "${1:-}" "${2:-Boss}")
-	BASE=$base BARE=$PI_BARE MODEL=$BOSS_MODEL THINKING=$BOSS_THINKING SESSION=${3:-} node -e '
+	BASE=$base BARE=$PI_BARE SESSION=${3:-} node -e '
 		let a = [];
 		try { a = JSON.parse(process.env.BASE || "[]"); } catch {}
 		if (!Array.isArray(a) || !a.length) a = process.env.BARE ? [process.env.BARE] : [];
-		const has = (f) => a.some((x) => x === f || String(x).startsWith(f + "="));
-		if (a.length && !has("--model") && process.env.MODEL) a.push("--model", process.env.MODEL);
-		if (a.length && !has("--thinking") && process.env.THINKING) a.push("--thinking", process.env.THINKING);
 		const out = [];
 		for (let i = 0; i < a.length; i++) {
 			if (a[i] === "--session") { i++; continue; }
@@ -549,7 +599,7 @@ boss_argv_with_session() {
 }
 
 # boss_argv_json <slug> <boss> — the argv the Boss tab is opened with, as JSON: the record's own
-# (with the default model/thinking flags added when it carries neither), or `bin/pi-bare` plus
+# (with the default provider/model/thinking flags added when it carries none), or `bin/pi-bare` plus
 # those flags when the record keeps none, because a Boss that comes back as a bare shell (or as a
 # sandboxed `pi`) is the thing this record exists to prevent.
 boss_argv_json() {
@@ -560,7 +610,7 @@ boss_argv_json() {
 		return 0
 	fi
 	base=$(BARE=$PI_BARE node -e 'process.stdout.write(JSON.stringify(process.env.BARE ? [process.env.BARE] : []))')
-	boss_argv_defaults "$base"
+	boss_argv_norm "$base"
 }
 
 # boss_tab <slug> — the record's Boss tab as this pass sees it, as one JSON object:
