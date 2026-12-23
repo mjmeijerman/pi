@@ -10,7 +10,9 @@
 #   1. a `reported` worker is one message to the Boss tab's terminal (never the worker's), naming
 #      the slug, the word and `delegate finish <slug>`;
 #   2. a second `--all` in the same second says nothing and reports the worker as `quiet`;
-#   3. a newer report, or a `delegate tell` after the notice, makes the same word news again;
+#   3. at most one `reported` notice per worker assignment: touching or editing the report after
+#      the notice is not news again, and an intervening `gone` or `unknown` notice does not reset
+#      it. A `delegate tell` (even in the noticed second) or a fresh assignment reports once again;
 #   4. `working` is not news and a `closed` worker is not a record at all;
 #   5. a `gone` worker is offered the wipe step and its skip reason, never `finish` -- a dead worker
 #      must not be presented as something to publish;
@@ -20,7 +22,9 @@
 #   9. every notification leaves one `state/decisions.jsonl` line naming the slug, the word and the
 #      terminal;
 #  10. a self-learn learner is announced to the space its `spawned` row names, and two sweeps over one
-#      runs.jsonl send once -- the learner's own log is never rewritten.
+#      runs.jsonl send once -- the learner's own log is never rewritten;
+#  11. two concurrent `--all` sweeps send exactly one message for one worker;
+#  12. a failed `hc send` is retried by the next sweep and recorded once, not twice.
 #
 # No network, no desktop app, no pi: `hc` is a stub that records its argv, and everything is written
 # under $WORK. Set PI_NOTIFY_DELEGATE to another `bin/delegate` to run the same cases against other
@@ -74,6 +78,7 @@ ls)
 	;;
 send)
 	printf '%s|%s\n' "${2:-}" "${3:-}" >>"${HC_SENT:-/dev/null}"
+	[ -n "${HC_SLEEP:-}" ] && sleep "$HC_SLEEP"
 	[ "${HC_FAIL_SEND:-0}" = 1 ] && exit 1
 	exit 0
 	;;
@@ -189,13 +194,23 @@ case $OUT in
 *) fail 'the summary does not count the worker as quiet' "$OUT" ;;
 esac
 
-# ------------------------------------------ 3a. a newer report makes the same word news --
-new_case 'a report newer than the notice'
+# --------------------- 3a. touching or editing the report is not news for the same assignment --
+new_case 'a report touched after the notice'
+sleep 1
+touch -- "$(sd)/reports/r1.md"
+: >"$HC_SENT"
+run "$DELEGATE" notify-boss --all
+if [ "$RC" -eq 0 ]; then pass 'the touch sweep exits 0'; else fail 'the touch sweep failed' "$OUT"; fi
+if [ "$(sent_n)" = 0 ]; then pass 'touching the report sends nothing'; else fail "a touched report was sent again ($(sent_n))" "$(cat "$HC_SENT")"; fi
+
+new_case 'a report edited after the notice'
 sleep 1
 report r1
+printf '\nStill open: edited after the notice.\n' >>"$(sd)/reports/r1.md"
 : >"$HC_SENT"
-run "$DELEGATE" notify-boss r1
-if [ "$(sent_n)" = 1 ]; then pass 'the newer report is sent again'; else fail 'a newer report was not sent' "$(cat "$HC_SENT")"; fi
+run "$DELEGATE" notify-boss --all
+if [ "$RC" -eq 0 ]; then pass 'the edit sweep exits 0'; else fail 'the edit sweep failed' "$OUT"; fi
+if [ "$(sent_n)" = 0 ]; then pass 'editing the report sends nothing'; else fail "an edited report was sent again ($(sent_n))" "$(cat "$HC_SENT")"; fi
 
 # ------------------------------------- 3b. a tell after the notice makes the same word news --
 new_case 'a tell after the notice'
@@ -221,6 +236,85 @@ case $(sent_text) in
 *"g1 is gone"*) pass 'it says the worker is gone' ;;
 *) fail 'it does not say gone' "$(sent_text)" ;;
 esac
+
+# ------------------------------------- 3c. a same-second tell is news, not a rounding loss --
+new_case 'a tell in the noticed second'
+report s2
+live t-s2 tb-s2 s2
+rec s2 t-s2 "$(sd)/reports/s2.md"
+: >"$HC_SENT"
+run "$DELEGATE" notify-boss s2
+if [ "$(sent_n)" = 1 ]; then pass 'the first notice is sent'; else fail 'the first notice was not sent' "$OUT"; fi
+rm -f "$(sd)/reports/s2.md"
+grep -v '^t-s2|' "$HC_LIVE" >"$HC_LIVE.new" && mv "$HC_LIVE.new" "$HC_LIVE"
+: >"$HC_SENT"
+run "$DELEGATE" notify-boss s2
+if [ "$(sent_n)" = 1 ]; then pass 'the gone notice is sent'; else fail 'the gone notice was not sent' "$OUT"; fi
+epoch=$(node -e '
+		const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));
+		process.stdout.write(String(Math.floor(Date.parse(j.s2.noticedAt)/1000)));' "$DELEGS")
+told s2 "$epoch"
+: >"$HC_SENT"
+run "$DELEGATE" notify-boss s2
+if [ "$RC" -eq 0 ]; then pass 'the same-second tell sweep exits 0'; else fail 'the same-second tell sweep failed' "$OUT"; fi
+if [ "$(sent_n)" = 1 ]; then pass 'a tell in the noticed second is news again'; else fail 'a same-second tell was lost' "$OUT"; fi
+case $(sent_text) in
+*"s2 is gone"*) pass 'it still says gone' ;;
+*) fail 'it does not say gone' "$(sent_text)" ;;
+esac
+: >"$HC_SENT"
+run "$DELEGATE" notify-boss s2
+if [ "$(sent_n)" = 0 ]; then pass 'the sweep after that is quiet once more'; else fail 'the same word was repeated' "$(cat "$HC_SENT")"; fi
+
+# ----------------------------- 3d. an intervening status word does not reset reported --
+new_case 'an intervening gone notice'
+report s3
+live t-s3 tb-s3 s3
+rec s3 t-s3 "$(sd)/reports/s3.md"
+: >"$HC_SENT"
+run "$DELEGATE" notify-boss s3
+if [ "$(sent_n)" = 1 ]; then pass 'reported is sent once'; else fail 'reported was not sent' "$OUT"; fi
+rm -f "$(sd)/reports/s3.md"
+grep -v '^t-s3|' "$HC_LIVE" >"$HC_LIVE.new" && mv "$HC_LIVE.new" "$HC_LIVE"
+: >"$HC_SENT"
+run "$DELEGATE" notify-boss s3
+if [ "$(sent_n)" = 1 ]; then pass 'gone is sent once'; else fail 'gone was not sent' "$OUT"; fi
+report s3
+live t-s3 tb-s3 s3
+: >"$HC_SENT"
+run "$DELEGATE" notify-boss s3
+if [ "$(sent_n)" = 0 ]; then pass 'reported after gone is not sent again'; else fail 'an intervening gone reset the reported notice' "$(cat "$HC_SENT")"; fi
+
+# ----------------------------------- 3e. explicit reassignment reports once again --
+new_case 'a tell and a fresh report'
+report s4
+live t-s4 tb-s4 s4
+rec s4 t-s4 "$(sd)/reports/s4.md"
+: >"$HC_SENT"
+run "$DELEGATE" notify-boss s4
+if [ "$(sent_n)" = 1 ]; then pass 'the first notice is sent'; else fail 'the first notice was not sent' "$OUT"; fi
+: >"$HC_SENT"
+run "$DELEGATE" notify-boss s4
+if [ "$(sent_n)" = 0 ]; then pass 'the repeat is quiet'; else fail 'the repeat sent again' "$(cat "$HC_SENT")"; fi
+sleep 1
+told s4 "$(date +%s)"
+sleep 1
+report s4
+: >"$HC_SENT"
+run "$DELEGATE" notify-boss s4
+if [ "$(sent_n)" = 1 ]; then pass 'an explicit tell then report sends once more'; else fail 'the reassignment did not send' "$OUT"; fi
+: >"$HC_SENT"
+run "$DELEGATE" notify-boss s4
+if [ "$(sent_n)" = 0 ]; then pass 'repeating the reassigned report is quiet'; else fail 'the reassigned report sent twice' "$(cat "$HC_SENT")"; fi
+
+new_case 'a fresh assignment'
+rec s4 t-s4 "$(sd)/reports/s4.md"
+: >"$HC_SENT"
+run "$DELEGATE" notify-boss s4
+if [ "$(sent_n)" = 1 ]; then pass 'a new assignment reports once'; else fail 'a new assignment was not reported' "$OUT"; fi
+: >"$HC_SENT"
+run "$DELEGATE" notify-boss s4
+if [ "$(sent_n)" = 0 ]; then pass 'the new assignment is quiet the second time'; else fail 'the new assignment was sent twice' "$(cat "$HC_SENT")"; fi
 
 # ------------------------------------------------- 4. working is not news; closed is no record --
 new_case 'a working worker'
@@ -306,6 +400,29 @@ case $OUT in
 esac
 if [ -z "$(record_field f1 noticedAt)" ]; then pass 'nothing is written on the record'; else fail 'noticedAt was written over a failed send' "$(cat "$DELEGS")"; fi
 if [ -z "$(record_field f1 noticedWord)" ]; then pass 'the word is not recorded either'; else fail 'noticedWord was written over a failed send' "$(cat "$DELEGS")"; fi
+: >"$HC_SENT"
+run "$DELEGATE" notify-boss f1
+if [ "$(sent_n)" = 1 ]; then pass 'the next sweep retries the failed send'; else fail 'the failed send was never retried' "$OUT"; fi
+if [ -n "$(record_field f1 noticedAt)" ]; then pass 'the retry records noticedAt'; else fail 'the retry did not record noticedAt' "$(cat "$DELEGS")"; fi
+: >"$HC_SENT"
+run "$DELEGATE" notify-boss f1
+if [ "$(sent_n)" = 0 ]; then pass 'the sweep after the retry is quiet'; else fail 'the retry was sent twice' "$(cat "$HC_SENT")"; fi
+
+# -------------------------------------------- 11. two sweeps at once send exactly one message --
+new_case 'two concurrent sweeps'
+report c2
+live t-c2 tb-c2 c2
+rec c2 t-c2 "$(sd)/reports/c2.md"
+: >"$HC_SENT"
+HC_SLEEP=1 "$DELEGATE" notify-boss c2 >"$WORK/conc1.out" 2>&1 &
+conc1=$!
+HC_SLEEP=1 "$DELEGATE" notify-boss c2 >"$WORK/conc2.out" 2>&1 &
+conc2=$!
+wait "$conc1"; rc1=$?
+wait "$conc2"; rc2=$?
+if [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ]; then pass 'both sweeps exit 0'; else fail "a concurrent sweep exited $rc1/$rc2" "$(cat "$WORK/conc1.out" "$WORK/conc2.out")"; fi
+if [ "$(sent_n)" = 1 ]; then pass 'the worker is sent once, not twice'; else fail "concurrent sweeps sent $(sent_n) times" "$(cat "$HC_SENT")"; fi
+if [ "$(record_field c2 noticingWord)" = "" ]; then pass 'no in-progress claim is left behind'; else fail 'the claim was left on the record' "$(cat "$DELEGS")"; fi
 
 # -------------------------------------------------------- 9. one decision line per notification --
 new_case 'the decision log'
