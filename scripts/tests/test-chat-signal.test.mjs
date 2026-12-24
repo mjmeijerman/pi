@@ -129,6 +129,30 @@ test("session meta reads cwd, model and thinking from the change entries", () =>
 	assert.deepEqual(settingsDefaults({}), { model: "", thinking: "" });
 });
 
+test("session meta takes the newer assistant message model over a stale model_change", () => {
+	const lines = [
+		JSON.stringify({ type: "session", cwd: "/home/someone/project" }),
+		JSON.stringify({ type: "model_change", provider: "deepseek", modelId: "deepseek-flash" }),
+		JSON.stringify({ type: "thinking_level_change", thinkingLevel: "low" }),
+		JSON.stringify({
+			type: "message",
+			timestamp: "2026-12-24T13:00:00Z",
+			message: { role: "assistant", content: [{ type: "text", text: "hoi" }] },
+			provider: "openai",
+			model: "gpt-6",
+			thinkingLevel: "high",
+		}),
+	].join("\n");
+	assert.deepEqual(parseSessionMeta(lines), { cwd: "/home/someone/project", model: "openai/gpt-6", thinking: "high" });
+	// Nested message fields work too, and a later model_change still wins over the message.
+	const later = [
+		lines,
+		JSON.stringify({ type: "message", message: { role: "assistant", provider: "anthropic", model: "claude-x", thinkingLevel: "medium" } }),
+		JSON.stringify({ type: "model_change", provider: "deepseek", modelId: "deepseek-flash" }),
+	].join("\n");
+	assert.deepEqual(parseSessionMeta(later), { cwd: "/home/someone/project", model: "deepseek/deepseek-flash", thinking: "medium" });
+});
+
 test("speaker labels: own Jij, boss, delegate via its space, hc via resume or live space, raw fallback", () => {
 	const ctx = {
 		boss: "harness / harness-boss",
