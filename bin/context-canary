@@ -10,10 +10,10 @@
 # What it does, and nothing else:
 #   - starts this tree's bin/pi-bare with your arguments untouched, so the Boss OAuth gate, the
 #     worker/bare markers and pi resolution are exactly what a normal bare session already gets;
-#   - sets the six merged opt-in flags in the child environment only:
+#   - sets the seven merged opt-in flags in the child environment only:
 #     PI_TOOL_CONTEXT_BUDGET, PI_CONTEXT_USAGE_METER, PI_CONTEXT_READ_WINDOW,
-#     PI_CONTEXT_MEMORY_WINDOW, PI_CONTEXT_RETRIEVAL and PI_CONTEXT_LOOP_GUARD. The skill routing
-#     opt-in is not merged yet, so there is deliberately no flag for it here;
+#     PI_CONTEXT_MEMORY_WINDOW, PI_CONTEXT_RETRIEVAL, PI_CONTEXT_LOOP_GUARD and
+#     PI_CONTEXT_SKILL_ROUTING;
 #   - writes nothing: no settings, no session state, no log, and no record of the arguments you
 #     typed. One invocation, one session; close it and nothing stays behind.
 #
@@ -52,13 +52,14 @@ BARE="$here/pi-bare"
 # The flags the merged extensions read. Spelled here as literals so a reader of this file can see
 # what gets turned on; scripts/tests/test-context-canary.sh checks these names against each
 # extension's own ENABLE_ENV/ENV_FLAG, so a rename on either side is a red test and not a silently
-# disabled canary. PI_CONTEXT_SKILL_ROUTING is intentionally absent until that extension merges.
+# disabled canary.
 TOOL_BUDGET_FLAG=PI_TOOL_CONTEXT_BUDGET
 METER_FLAG=PI_CONTEXT_USAGE_METER
 READ_WINDOW_FLAG=PI_CONTEXT_READ_WINDOW
 MEMORY_WINDOW_FLAG=PI_CONTEXT_MEMORY_WINDOW
 RETRIEVAL_FLAG=PI_CONTEXT_RETRIEVAL
 LOOP_GUARD_FLAG=PI_CONTEXT_LOOP_GUARD
+SKILL_ROUTING_FLAG=PI_CONTEXT_SKILL_ROUTING
 
 usage() {
 	cat <<EOF
@@ -66,7 +67,8 @@ usage: $PROG [--help] [--] [pi arguments...]
 
 Start one pi session through bin/pi-bare with every merged context opt-in switched on
 for that session only: $TOOL_BUDGET_FLAG=1 $METER_FLAG=1 $READ_WINDOW_FLAG=1
-$MEMORY_WINDOW_FLAG=1 $RETRIEVAL_FLAG=1 $LOOP_GUARD_FLAG=1 in the child environment.
+$MEMORY_WINDOW_FLAG=1 $RETRIEVAL_FLAG=1 $LOOP_GUARD_FLAG=1 $SKILL_ROUTING_FLAG=1
+in the child environment.
 
   --help   print this text and exit 0; starts nothing
   --       end of canary options; the rest goes to pi verbatim
@@ -109,5 +111,6 @@ export "$READ_WINDOW_FLAG=1"
 export "$MEMORY_WINDOW_FLAG=1"
 export "$RETRIEVAL_FLAG=1"
 export "$LOOP_GUARD_FLAG=1"
+export "$SKILL_ROUTING_FLAG=1"
 
 exec "$BARE" "$@"
