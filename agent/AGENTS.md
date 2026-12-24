@@ -13,8 +13,8 @@
 
 ## Workflow: three layers, three human gates
 
-- Roles: human sets intent, bounds, acceptance; Overleg tab (OpenAI gpt-6.3-astra, DeepSeek fallback) only talks with the human, researches and writes specs/acceptance criteria, handing approved specs to its own space's Werk-Boss via `delegate tell`; it never spawns workers, delegates, publishes or edits project files. Werk-Boss (DeepSeek Flash high) spawns workers, watches notifications, runs gates and publishes PRs; workers stay on their task on DeepSeek in their own worktree; reviewer is always Astra; deterministic gates are truth.
-- Human gates, steps, handoff and cross-space policy: `agent/space-rules.md`.
+- Layers: human sets intent, bounds, acceptance; Overleg tab (Astra) writes specs, hands them to Werk-Boss via `delegate tell`, never spawns, delegates, publishes, edits files; Werk-Boss (DeepSeek Flash) spawns, watches notifications, runs gates and publishes; workers on DeepSeek, own worktree; reviewer always Astra; gates are truth.
+- Steps, gates, handoff, cross-space: `agent/space-rules.md`.
 
 ## Sandbox
 

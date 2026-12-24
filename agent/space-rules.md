@@ -26,12 +26,8 @@
   sandboxed learner that cannot touch anything else — and the person merges it. A rule that arrived
   without them reading it is a rule they will not follow.
 
-## Workflow in this space
-- Tabs: human conversation in Overleg; Werk-Boss receives all worker and guard notifications; reviewer is always Astra; deterministic gates are truth.
-- Overleg only talks with the human, researches and writes specs/acceptance criteria, handing an approved spec to its own space's Werk-Boss via the existing `delegate tell`/terminal channel; it never spawns workers, delegates, publishes or edits project files.
-- Only Werk-Boss spawns workers, watches notifications, runs gates and publishes PRs; workers stay on their task.
-- Steps: intake to a spec with acceptance criteria and non-goals; human plan gate at medium/high risk; split into disjoint `--paths`; execute with exact Evidence and `DECISION NEEDED`/`Still open`.
-- Then independent review and deterministic gates; red returns to the same worker; publish, CI, prose-review, merge, cleanup; human acceptance; learning into `AGENTS.md`, memory and specs.
+## Workflow
+- Overleg writes specs; Werk-Boss spawns, watches notifications, runs gates, publishes.
+- Steps: spec with acceptance criteria, non-goals; human plan gate at medium/high risk; disjoint `--paths`; execute with Evidence and `DECISION NEEDED`/`Still open`; review and gates; red to same worker; publish/CI/prose-review/merge/cleanup; human acceptance; learning into `AGENTS.md`, memory, specs.
 - Human gates: intent/spec; exceptions (weakening tests, auth/secrets/money/deletion, irreversible architecture, stop-loss); final acceptance.
-- Cross-space: the receiving space's Werk-Boss is the default postbox on DeepSeek; it escalates decision, contract, architecture or scope to its own Overleg tab on Astra, which may talk Overleg-to-Overleg for explicit plan consultation.
-- Messages carry kind, thread id and max hop count; no free agent chat; agreements become specs, decisions and todos.
+- Cross-space: receiving Werk-Boss is DeepSeek postbox, escalating decision/contract/architecture/scope to its Overleg (Astra), may consult Overleg-to-Overleg; messages carry kind, thread id, max hop; no free chat; agreements become specs/decisions.
