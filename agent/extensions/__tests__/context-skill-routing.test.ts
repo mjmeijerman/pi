@@ -22,6 +22,7 @@ const mod = await import("../context-skill-routing.ts");
 const register = mod.default;
 const {
 	AMBIGUITY_MARGIN,
+	CONCEPTS,
 	DEFAULT_ALWAYS_KEEP,
 	ENABLE_ENV,
 	KEEP_ENV,
@@ -149,8 +150,23 @@ describe("context-skill-routing: opt-in and registration", () => {
 		}
 	});
 
+	test("the opt-in flag is the documented PI_CONTEXT_SKILL_ROUTING variable read from process.env", () => {
+		assert.equal(ENABLE_ENV, "PI_CONTEXT_SKILL_ROUTING");
+		assert.equal(isEnabled({ PI_CONTEXT_SKILL_ROUTING: "1" }), true);
+		const previous = process.env.PI_CONTEXT_SKILL_ROUTING;
+		process.env.PI_CONTEXT_SKILL_ROUTING = "true";
+		try {
+			assert.equal(isEnabled(), true);
+		} finally {
+			if (previous === undefined) delete process.env.PI_CONTEXT_SKILL_ROUTING;
+			else process.env.PI_CONTEXT_SKILL_ROUTING = previous;
+		}
+	});
+
 	test("keepList reads trimmed lowercased names from the env", () => {
+		assert.equal(KEEP_ENV, "PI_CONTEXT_SKILL_ROUTING_KEEP");
 		assert.deepEqual(keepList({ [KEEP_ENV]: " foo , BAR ,, " }), ["foo", "bar"]);
+		assert.deepEqual(keepList({ PI_CONTEXT_SKILL_ROUTING_KEEP: " foo , BAR ,, " }), ["foo", "bar"]);
 		assert.deepEqual(keepList({}), []);
 	});
 });
@@ -242,6 +258,28 @@ describe("context-skill-routing: routing and always-keep", () => {
 		for (const always of DEFAULT_ALWAYS_KEEP) assert.ok(names(decision.kept).includes(always));
 		assert.ok(names(decision.kept).includes("pattern-grader"));
 		assert.ok(!names(decision.kept).includes("quiz-maker"));
+	});
+
+	test("ALWAYS_KEEP_RE keeps whole delimiter-bounded guard names and nothing else", () => {
+		const catalog = [
+			...CATALOG,
+			skill("guard", "unrelated words for a fixture"),
+			skill("myguard-tool", "unrelated words for a fixture"),
+			skill("guardrail-tool", "unrelated words for a fixture"),
+		];
+		const decision = decideSkills({
+			skills: catalog,
+			messageType: "user",
+			prompt: "scan this repository for security vulnerabilities and dependency CVEs",
+			enabled: true,
+			keep: [],
+			env: {},
+		});
+		assert.equal(decision.mode, "routed");
+		const kept = names(decision.kept);
+		assert.ok(kept.includes("guard"), "a name that is exactly a guard keyword stays");
+		assert.ok(!kept.includes("myguard-tool"), "a keyword inside a longer word is not a guard name");
+		assert.ok(!kept.includes("guardrail-tool"), "a keyword with a letter suffix is not a guard name");
 	});
 
 	test("an env keep list and a prompt-named skill are never withheld", () => {
@@ -447,6 +485,17 @@ describe("context-skill-routing: supported prompt shape", () => {
 			}
 		},
 	);
+
+	test("every CONCEPTS term scores a prompt against a skill carrying that concept", () => {
+		for (const [concept, terms] of Object.entries(CONCEPTS)) {
+			const anchor = terms[0];
+			const catalog = [{ name: `${anchor}-tool`, description: "unrelated words", filePath: `/x/${concept}/SKILL.md` }];
+			for (const term of terms) {
+				const scores = scoreSkills(catalog as any, term);
+				assert.ok(scores[0].score > 0, `term ${JSON.stringify(term)} should route to the ${concept} concept`);
+			}
+		}
+	});
 
 	test("scoreSkills weights name matches over description matches", () => {
 		const catalog = [
