@@ -59,14 +59,14 @@ expect_rc() { # <why> <0|nonzero>
 	esac
 }
 out_has() {
-	if printf '%s\n' "$OUT" | grep -Fq -- "$1"; then
+	if grep -Fq -- "$1" <<<"$OUT"; then
 		pass "$2"
 	else
 		fail "$2" "missing: $1" "$OUT"
 	fi
 }
 out_lacks() {
-	if printf '%s\n' "$OUT" | grep -Fq -- "$1"; then
+	if grep -Fq -- "$1" <<<"$OUT"; then
 		fail "$2" "unexpected: $1" "$OUT"
 	else
 		pass "$2"
@@ -181,7 +181,7 @@ skip_out=$(env -i PATH="$WORK/stub:/usr/bin:/bin" HOME="$WORK/home" bash -c '
 	. "$1" >/dev/null 2>&1 || true
 	PF_CWD=$2 PF_CHANGED=(a.md)
 	pf_skip_reason harness' _ "$PREFLIGHT" "$WORK/repo" 2>&1)
-if printf '%s\n' "$skip_out" | grep -Fq "a project checkout has no harness to check"; then
+if grep -Fq "a project checkout has no harness to check" <<<"$skip_out"; then
 	pass "the skip line says a project checkout has nothing to check"
 else
 	fail "the skip line says a project checkout has nothing to check" "$skip_out"

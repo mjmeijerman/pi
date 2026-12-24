@@ -93,7 +93,7 @@ esac
 
 new_case 'policy --json says so too'
 run "$SPACE" policy demo --json
-if printf '%s' "$OUT" | grep -q '"max_open_prs":3' && printf '%s' "$OUT" | grep -q '"default":true'; then
+if grep -q '"max_open_prs":3' <<<"$OUT" && grep -q '"default":true' <<<"$OUT"; then
 	pass '--json prints the effective value and that it defaulted'
 else
 	fail '--json does not print the effective value' "$OUT"
@@ -118,7 +118,7 @@ case $OUT in
 *"max_open_prs: 3"*) pass 'reading it back says 3, not (default)' ;;
 *) fail 'reading it back does not say 3' "$OUT" ;;
 esac
-if printf '%s' "$OUT" | grep -q 'default'; then fail 'a set value still reads as default'; else pass 'a set value is not called a default'; fi
+if grep -q 'default' <<<"$OUT"; then fail 'a set value still reads as default'; else pass 'a set value is not called a default'; fi
 
 new_case 'unbounded round-trips'
 run "$SPACE" policy demo --max-open-prs unbounded
@@ -129,7 +129,7 @@ case $OUT in
 *) fail 'it does not read back as unbounded' "$OUT" ;;
 esac
 run "$SPACE" policy demo --json
-if printf '%s' "$OUT" | grep -q '"max_open_prs":"unbounded"'; then pass '--json carries unbounded as a string'; else fail '--json does not carry unbounded' "$OUT"; fi
+if grep -q '"max_open_prs":"unbounded"' <<<"$OUT"; then pass '--json carries unbounded as a string'; else fail '--json does not carry unbounded' "$OUT"; fi
 if grep -q '"max_open_prs": "unbounded"' "$(record demo)"; then pass 'the record holds the word'; else fail 'the record does not hold unbounded' "$(cat "$(record demo)")"; fi
 run "$SPACE" policy demo --max-open-prs 2
 if grep -q '"max_open_prs": 2' "$(record demo)"; then pass 'a number can follow unbounded'; else fail 'the number did not replace unbounded'; fi
@@ -195,10 +195,10 @@ esac
 if [ "$(cat "$(record other)")" = "$SEVEN_BEFORE" ]; then pass 'the 7 is byte-identical'; else fail 'the 7 was rewritten' "$SEVEN_BEFORE" "$(cat "$(record other)")"; fi
 if [ "$(cat "$(record third)")" = "$UNBOUNDED_BEFORE" ]; then pass 'the unbounded is byte-identical'; else fail 'the unbounded was rewritten' "$UNBOUNDED_BEFORE" "$(cat "$(record third)")"; fi
 run bash "$MIGRATE"
-if printf '%s' "$OUT" | grep -q '0 record(s)'; then pass 'a second run changes nothing'; else fail 'the migration is not idempotent' "$OUT"; fi
+if grep -q '0 record(s)' <<<"$OUT"; then pass 'a second run changes nothing'; else fail 'the migration is not idempotent' "$OUT"; fi
 if [ "$(cat "$(record demo)")" != "" ] && grep -q '"max_open_prs": 3' "$(record demo)"; then pass 'the raised record is still a record'; else fail 'the raised record is not a record'; fi
 run bash "$MIGRATE" --dry-run
-if printf '%s' "$OUT" | grep -q '0 record(s) would change'; then pass '--dry-run writes nothing and says so'; else fail '--dry-run says something else' "$OUT"; fi
+if grep -q '0 record(s) would change' <<<"$OUT"; then pass '--dry-run writes nothing and says so'; else fail '--dry-run says something else' "$OUT"; fi
 
 printf '\n%d passed, %d failed\n' "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]

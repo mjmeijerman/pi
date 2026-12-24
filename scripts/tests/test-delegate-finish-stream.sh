@@ -257,7 +257,7 @@ if [ "$finish_rc" -eq 0 ]; then
 else
 	fail "finish returned $finish_rc" "$finish_out"
 fi
-if printf '%s\n' "$finish_out" | grep -qxF "finish: w1 — 1/4 preflight: skipped, reason recorded in state/decisions.jsonl: $reason"; then
+if grep -qxF "finish: w1 — 1/4 preflight: skipped, reason recorded in state/decisions.jsonl: $reason" <<<"$finish_out"; then
 	pass 'the skip prints exactly the line it always printed'
 else
 	fail 'the skip line changed' "$(printf '%s\n' "$finish_out" | head -5)"
@@ -275,7 +275,7 @@ if [ -f "$SD/state/decisions.jsonl" ] &&
 else
 	fail 'the skip was not recorded once, with its reason' "$(cat "$SD/state/decisions.jsonl" 2>/dev/null)"
 fi
-if printf '%s\n' "$finish_out" | grep -q 'preflight has run'; then
+if grep -q 'preflight has run' <<<"$finish_out"; then
 	fail 'the skip path printed a tick: no gate was run, so nothing may say it was'
 else
 	pass 'nothing claims a gate ran: no tick, no preflight output'

@@ -222,7 +222,7 @@ case $(herdr) in
 	;;
 *) fail 'the recorded extra tab was not opened' "$(herdr)" ;;
 esac
-if printf '%s\n' "$OUT" | grep -qF 'guard: harness: space gone, recreating with 3 tabs'; then
+if grep -qF 'guard: harness: space gone, recreating with 3 tabs' <<<"$OUT"; then
 	pass 'one line says how many tabs it rebuilt'
 else
 	fail 'the rebuild line is missing or miscounts' "$OUT"
@@ -260,12 +260,12 @@ case $(herdr) in
 esac
 # The entry in this case carries `["/bin/sh","-lc","pi"]`: an interpreter that would sandbox the
 # Boss. It decides the session above and nothing else.
-if printf '%s\n' "$(herdr)" | grep -qF -- '-lc'; then
+if grep -qF -- '-lc' <<<"$(herdr)"; then
 	fail 'the entry argv reached the app: the entry decides the session, not the command' "$(herdr)"
 else
 	pass 'the entry argv never reaches the app'
 fi
-if printf '%s\n' "$OUT" | grep -qF "guard: harness: Boss tab resumed from session $SESSION"; then
+if grep -qF "guard: harness: Boss tab resumed from session $SESSION" <<<"$OUT"; then
 	pass 'the log names the session it resumed'
 else
 	fail 'the resume line is missing' "$OUT"
@@ -329,7 +329,7 @@ fi
 SEND_N=$(grep -cE '^send t-filled ' "$HC_LOG" 2>/dev/null || true)
 if [ "${SEND_N:-0}" -eq 1 ]; then pass 'exactly one line was typed into the empty shell'; else fail "$SEND_N lines were typed into one shell" "$(cat "$HC_LOG")"; fi
 SEND_LINE=$(grep -E '^send t-filled ' "$HC_LOG" 2>/dev/null | head -n 1)
-if printf '%s' "$SEND_LINE" | grep -qF "exec $BARE --provider $BOSS_PROVIDER --model $BOSS_MODEL --thinking $BOSS_THINKING --session $FILLED_SESSION"; then
+if grep -qF "exec $BARE --provider $BOSS_PROVIDER --model $BOSS_MODEL --thinking $BOSS_THINKING --session $FILLED_SESSION" <<<"$SEND_LINE"; then
 	pass "the line is this tree's pi-bare with the default provider/model/thinking on the session the record remembers, run with exec"
 else
 	fail 'the typed line is not the bare Boss with the new defaults on its session' "$SEND_LINE"
@@ -339,7 +339,7 @@ if [ "$(rec_field filled 'JSON.stringify((j.tabs[0]||{}).argv||[])')" = "[\"$BAR
 else
 	fail 'the record does not know how the filled tab starts' "$(cat "$(record filled)")"
 fi
-if printf '%s\n' "$OUT" | grep -qF "filled it with the record's session"; then
+if grep -qF "filled it with the record's session" <<<"$OUT"; then
 	pass 'one line says the tab was filled, not opened'
 else
 	fail 'the fill line is missing or does not say what happened' "$OUT"
@@ -353,7 +353,7 @@ run "$GUARD" --once --space filled
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
 if [ -s "$HERDR_LOG" ]; then fail 'the pass after a fill opened something' "$(herdr)"; else pass 'nothing was opened'; fi
 if grep -qE '^send ' "$HC_LOG"; then fail 'the pass after a fill typed the line again: two pi in one tab' "$(cat "$HC_LOG")"; else pass 'nothing was typed a second time'; fi
-if printf '%s\n' "$OUT" | grep -qE "Boss tab 'Boss' is an empty shell|Boss tab 'Boss' is there and nothing says pi"; then
+if grep -qE "Boss tab 'Boss' is an empty shell|Boss tab 'Boss' is there and nothing says pi" <<<"$OUT"; then
 	fail 'the pass after a fill still calls the Boss tab an empty shell' "$OUT"
 else
 	pass 'the filled tab is a Boss the pass agrees with'
@@ -388,7 +388,7 @@ if [ "${NOFILL_N:-0}" -eq 2 ]; then
 else
 	fail "expected two attempts, got ${NOFILL_N:-0}" "$(cat "$HC_LOG")"
 fi
-if printf '%s\n' "$OUT" | grep -qF 'the line started nothing in it'; then
+if grep -qF 'the line started nothing in it' <<<"$OUT"; then
 	pass 'the line says the fill failed and where the way out is'
 else
 	fail 'a failed fill is silent: a pass with nothing to do reads the same' "$OUT"
@@ -441,7 +441,7 @@ if grep -qE 'do (space\.new|tab\.new --name Boss )' "$HERDR_LOG"; then
 else
 	pass 'no Boss tab was opened for a Boss that runs'
 fi
-if printf '%s\n' "$OUT" | grep -qE "Boss tab 'Boss' is an empty shell|Boss tab 'Boss' is there and nothing says pi"; then
+if grep -qE "Boss tab 'Boss' is an empty shell|Boss tab 'Boss' is there and nothing says pi" <<<"$OUT"; then
 	fail 'a running Boss was reported as empty or unreadable' "$OUT"
 else
 	pass 'a Boss that runs is reported as nothing at all'
@@ -456,7 +456,7 @@ if grep -qE 'do (space\.new|tab\.new --name Boss )' "$HERDR_LOG"; then
 else
 	pass 'no Boss tab was opened on a terminal that did not answer'
 fi
-if printf '%s\n' "$OUT" | grep -qF 'nothing says pi is in it'; then
+if grep -qF 'nothing says pi is in it' <<<"$OUT"; then
 	pass 'the line says the tab was left alone and why'
 else
 	fail 'the refusal is missing: silence and a pass with nothing to do read the same' "$OUT"
@@ -621,12 +621,12 @@ make_record vanished vanished "$WORK/vamoosed" s-vanished
 clear_log
 run "$GUARD" --once --space vanished
 if [ -s "$HERDR_LOG" ]; then fail 'herdr-app was asked to build a space on a folder that is gone' "$(herdr)"; else pass 'no space was created'; fi
-if printf '%s\n' "$OUT" | grep -qF 'guard: vanished: project folder is gone, skipped'; then
+if grep -qF 'guard: vanished: project folder is gone, skipped' <<<"$OUT"; then
 	pass 'the refusal names the space'
 else
 	fail 'the refusal does not name the space' "$OUT"
 fi
-if printf '%s\n' "$OUT" | grep -qF 'bin/space forget vanished'; then
+if grep -qF 'bin/space forget vanished' <<<"$OUT"; then
 	pass 'the refusal carries the command that forgets it'
 else
 	fail 'the refusal names no way out' "$OUT"
@@ -651,12 +651,12 @@ export WATCH_STUB_LOG=$WATCH_LOG
 OUT=$(PI_UNLOCK_WATCH_SCRIPT=$WATCH_STUB PI_UNLOCK_WATCH_STATE=$WORK/unlockstate \
 	PI_UNLOCK_LOG=$WORK/unlockstate/unlock-watch.log "$GUARD" --once --space watchy 2>&1)
 RC=$?
-if printf '%s\n' "$OUT" | grep -qF 'guard: watchy: project folder X:/ is not readable yet'; then
+if grep -qF 'guard: watchy: project folder X:/ is not readable yet' <<<"$OUT"; then
 	pass 'the pass says the drive is not readable, instead of calling the folder gone'
 else
 	fail 'a locked drive is still reported as a gone folder' "$OUT"
 fi
-if printf '%s\n' "$OUT" | grep -qF 'started the unlock watcher'; then pass 'the pass says it started one'; else fail 'the start is not announced' "$OUT"; fi
+if grep -qF 'started the unlock watcher' <<<"$OUT"; then pass 'the pass says it started one'; else fail 'the start is not announced' "$OUT"; fi
 # The watcher is a detached node process: the pass exits as soon as it is started, so its first
 # line is not in the log yet when this line runs — a `-s` check on the file raced node's own
 # start and failed in about a millisecond on a loaded machine. Bounded, so a watcher that never
@@ -674,7 +674,7 @@ if [ -n "$WATCH_PID" ] && kill -0 "$WATCH_PID" 2>/dev/null; then pass 'its pid i
 OUT=$(PI_UNLOCK_WATCH_SCRIPT=$WATCH_STUB PI_UNLOCK_WATCH_STATE=$WORK/unlockstate \
 	PI_UNLOCK_LOG=$WORK/unlockstate/unlock-watch.log "$GUARD" --once --space watchy 2>&1)
 if [ "$(wc -l <"$WATCH_LOG" | tr -d ' ')" = 1 ]; then pass 'a second pass starts no second watcher'; else fail 'a watcher was started twice' "$(cat "$WATCH_LOG")"; fi
-if printf '%s\n' "$OUT" | grep -qiF 'already waiting'; then pass 'the second pass says the watcher is already there'; else fail 'the second pass does not say why nothing started' "$OUT"; fi
+if grep -qiF 'already waiting' <<<"$OUT"; then pass 'the second pass says the watcher is already there'; else fail 'the second pass does not say why nothing started' "$OUT"; fi
 if [ -s "$HERDR_LOG" ]; then fail 'herdr-app was asked about a space whose drive is locked' "$(herdr)"; else pass 'nothing was opened for a space that cannot be read'; fi
 kill "$WATCH_PID" 2>/dev/null
 rm -f "$WATCH_PID_FILE"
@@ -683,7 +683,7 @@ new_case 'the watcher can be turned off, and says so'
 OUT=$(PI_GUARD_UNLOCK_WATCH=0 PI_UNLOCK_WATCH_SCRIPT=$WATCH_STUB PI_UNLOCK_WATCH_STATE=$WORK/unlockstate2 \
 	PI_UNLOCK_LOG=$WORK/unlockstate2/unlock-watch.log "$GUARD" --once --space watchy 2>&1)
 if [ -s "$WATCH_LOG" ]; then fail 'a watcher was started although PI_GUARD_UNLOCK_WATCH=0' "$(cat "$WATCH_LOG")"; else pass 'PI_GUARD_UNLOCK_WATCH=0 starts nothing'; fi
-if printf '%s\n' "$OUT" | grep -qF 'PI_GUARD_UNLOCK_WATCH=0'; then pass 'the skipped watcher is explained by name'; else fail 'nothing says why no watcher was started' "$OUT"; fi
+if grep -qF 'PI_GUARD_UNLOCK_WATCH=0' <<<"$OUT"; then pass 'the skipped watcher is explained by name'; else fail 'nothing says why no watcher was started' "$OUT"; fi
 unset WATCH_STUB_LOG
 
 # ------------------------------------------------------------- a forgotten space stays gone --
@@ -693,7 +693,7 @@ clear_log
 run "$GUARD" --once --space ghost
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
 if [ -s "$HERDR_LOG" ]; then fail 'a space nobody recorded was created' "$(herdr)"; else pass 'nothing was created from a missing record'; fi
-if printf '%s\n' "$OUT" | grep -qF 'ghost: no record'; then pass 'the screen says why it was left alone'; else fail 'no line about the forgotten space' "$OUT"; fi
+if grep -qF 'ghost: no record' <<<"$OUT"; then pass 'the screen says why it was left alone'; else fail 'no line about the forgotten space' "$OUT"; fi
 run "$GUARD" --once
 if grep -qF '"scratch"' "$HERDR_LOG"; then fail "herdr's own scratch space was touched" "$(herdr)"; else pass 'a space in herdr with no record is not supervised'; fi
 
@@ -703,7 +703,7 @@ clear_log
 run "$GUARD" --once --dry-run
 if [ "$RC" -eq 0 ]; then pass 'the dry pass exits 0'; else fail 'the dry pass failed' "$OUT"; fi
 if asked_nothing; then pass 'herdr-app was never called'; else fail 'herdr-app was called in a dry run' "$(herdr)" "$(cat "$HERDR_LS_LOG")"; fi
-if printf '%s\n' "$OUT" | grep -qF 'dry-run'; then pass 'the plan is printed'; else fail 'a dry run says nothing' "$OUT"; fi
+if grep -qF 'dry-run' <<<"$OUT"; then pass 'the plan is printed'; else fail 'a dry run says nothing' "$OUT"; fi
 
 # ----------------------------------------------------------------- env -i, with only PATH and HOME --
 new_case 'it runs under env -i with only PATH and HOME'
@@ -721,8 +721,8 @@ OUT=$(timeout 60 env -i PATH="$WORK/min:$WORK/stub:/usr/bin:/bin" HOME="$HOME" P
 	PI_GUARD_RESUME_SCRIPT="$PI_GUARD_RESUME_SCRIPT" "$GUARD" --once 2>&1)
 RC=$?
 if [ "$RC" -eq 0 ]; then pass 'a pass with no inherited environment exits 0'; else fail 'the pass needs more than PATH and HOME' "$OUT"; fi
-if printf '%s\n' "$OUT" | grep -qF 'space gone, recreating'; then pass 'it rebuilt the space with nothing but PATH and HOME'; else fail 'nothing was rebuilt' "$OUT"; fi
-if printf '%s\n' "$OUT" | grep -qF 'herdr-resume restored 1 session(s)'; then
+if grep -qF 'space gone, recreating' <<<"$OUT"; then pass 'it rebuilt the space with nothing but PATH and HOME'; else fail 'nothing was rebuilt' "$OUT"; fi
+if grep -qF 'herdr-resume restored 1 session(s)' <<<"$OUT"; then
 	pass 'the resume script is called after a rebuild, and its restore is reported'
 else
 	fail 'the resume script was not called after a rebuild' "$OUT"
@@ -751,12 +751,12 @@ OUT=$(timeout 60 env -i PATH="$WORK/min-nohrdr:/usr/bin:/bin" HOME="$WORK/home" 
 	PI_HERDR_RESUME_DIR="$PI_HERDR_RESUME_DIR" PI_GUARD_RESUME_SCRIPT="$PI_GUARD_RESUME_SCRIPT" "$GUARD" --once 2>&1)
 RC=$?
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'a pass with no app is not an error' "$OUT"; fi
-if printf '%s\n' "$OUT" | grep -qF 'herdr-app was not found'; then
+if grep -qF 'herdr-app was not found' <<<"$OUT"; then
 	pass 'it says the app was not found, not that a found app did not answer'
 else
 	fail 'the refusal is missing' "$OUT"
 fi
-if printf '%s\n' "$OUT" | grep -qF 'PI_GUARD_HERDR_APP'; then
+if grep -qF 'PI_GUARD_HERDR_APP' <<<"$OUT"; then
 	pass 'the refusal names the variable that fixes it'
 else
 	fail 'the refusal names no fix' "$OUT"

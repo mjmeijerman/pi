@@ -64,7 +64,7 @@ expect_rc() { # <what> <code>
 	if [ "$RC" -eq "$2" ]; then pass "$1"; else fail "$1" "exit $RC, expected $2" "$OUT"; fi
 }
 out_has() { # <text> <what>
-	if printf '%s\n' "$OUT" | grep -Fq -- "$1"; then pass "$2"; else fail "$2" "missing: $1" "$OUT"; fi
+	if grep -Fq -- "$1" <<<"$OUT"; then pass "$2"; else fail "$2" "missing: $1" "$OUT"; fi
 }
 one_stdout_line() { # <what>
 	local n

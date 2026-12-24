@@ -37,10 +37,10 @@ fail() {
 case_start() { CASE_N=$((CASE_N + 1)); CASE=$1; }
 
 out_has() { # <text> <why>
-	if printf '%s\n' "$OUT" | grep -Fq -- "$1"; then pass "$2"; else fail "$2" "missing: $1" "$OUT"; fi
+	if grep -Fq -- "$1" <<<"$OUT"; then pass "$2"; else fail "$2" "missing: $1" "$OUT"; fi
 }
 out_lacks() { # <text> <why>
-	if printf '%s\n' "$OUT" | grep -Fq -- "$1"; then fail "$2" "unexpectedly present: $1" "$OUT"; else pass "$2"; fi
+	if grep -Fq -- "$1" <<<"$OUT"; then fail "$2" "unexpectedly present: $1" "$OUT"; else pass "$2"; fi
 }
 expect_rc() { # <0|nonzero|N> <why>
 	case $1 in

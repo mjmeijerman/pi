@@ -89,7 +89,7 @@ run_syntax() {
 }
 
 out_has() {
-	if printf '%s\n' "$OUT" | grep -Fq -- "$1"; then
+	if grep -Fq -- "$1" <<<"$OUT"; then
 		pass "$2"
 	else
 		fail "$2" "missing: $1" "$OUT"
@@ -97,7 +97,7 @@ out_has() {
 }
 
 out_lacks() {
-	if printf '%s\n' "$OUT" | grep -Fq -- "$1"; then
+	if grep -Fq -- "$1" <<<"$OUT"; then
 		fail "$2" "unwanted: $1" "$OUT"
 	else
 		pass "$2"

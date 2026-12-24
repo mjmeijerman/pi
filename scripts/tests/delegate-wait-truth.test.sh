@@ -128,8 +128,8 @@ if [ "$RC" -eq 0 ]; then pass 'the tell is accepted'; else fail "the tell was re
 run "$DELEGATE" status w1
 if [ "$OUT" = working ]; then pass 'the same report now reads working'; else fail "it still reads '$OUT'" "$OUT"; fi
 run "$DELEGATE" status w1 --json
-if printf '%s' "$OUT" | grep -qF '"decided":"tell"'; then pass 'it names the tell as the fact that decided it'; else fail 'the fact is not named' "$OUT"; fi
-if printf '%s' "$OUT" | grep -qF '"status":"working"'; then pass 'the JSON word agrees with the plain one'; else fail 'the JSON word disagrees' "$OUT"; fi
+if grep -qF '"decided":"tell"' <<<"$OUT"; then pass 'it names the tell as the fact that decided it'; else fail 'the fact is not named' "$OUT"; fi
+if grep -qF '"status":"working"' <<<"$OUT"; then pass 'the JSON word agrees with the plain one'; else fail 'the JSON word disagrees' "$OUT"; fi
 if grep -qF 'first answer' "$REPORT"; then pass 'the tell wrote nothing to the report'; else fail 'the tell rewrote the report' "$(cat "$REPORT" 2>/dev/null)"; fi
 
 # ------------- 2. wait blocks on the tell and returns on the next report --
@@ -156,7 +156,7 @@ case $OUT in
 *) fail 'it does not name the next command' "$OUT" ;;
 esac
 run "$DELEGATE" status w1 --json
-if printf '%s' "$OUT" | grep -qF '"decided":"report"'; then pass 'the new report is the fact that decided it'; else fail 'the report is not the deciding fact' "$OUT"; fi
+if grep -qF '"decided":"report"' <<<"$OUT"; then pass 'the new report is the fact that decided it'; else fail 'the report is not the deciding fact' "$OUT"; fi
 
 # ------------------------- 3. a commit after the tell reopens it again --
 new_case 'a commit made after the tell'
@@ -173,7 +173,7 @@ Agent-Slug: w1"
 run "$DELEGATE" status w1
 if [ "$OUT" = working ]; then pass 'the report the commit overtook reads working'; else fail "it reads '$OUT'" "$OUT"; fi
 run "$DELEGATE" status w1 --json
-if printf '%s' "$OUT" | grep -qF '"decided":"commit"'; then pass 'it names the commit as the fact that decided it'; else fail 'the commit is not named as the fact' "$OUT"; fi
+if grep -qF '"decided":"commit"' <<<"$OUT"; then pass 'it names the commit as the fact that decided it'; else fail 'the commit is not named as the fact' "$OUT"; fi
 write_report 'fourth answer'
 run "$DELEGATE" status w1
 if [ "$OUT" = reported ]; then pass 'a report written after the commit is reported again'; else fail "it reads '$OUT'" "$OUT"; fi
@@ -185,7 +185,7 @@ write_report 'ordinary answer'
 run "$DELEGATE" status w1
 if [ "$OUT" = reported ]; then pass 'it reads reported'; else fail "it reads '$OUT'" "$OUT"; fi
 run "$DELEGATE" status w1 --json
-if printf '%s' "$OUT" | grep -qF '"decided":"report"'; then pass 'the report is the fact'; else fail 'the fact is not the report' "$OUT"; fi
+if grep -qF '"decided":"report"' <<<"$OUT"; then pass 'the report is the fact'; else fail 'the fact is not the report' "$OUT"; fi
 run timeout 30 "$DELEGATE" wait w1 --timeout 5
 if [ "$RC" -eq 0 ]; then pass 'wait returns at once'; else fail "wait did not return (exit $RC)" "$OUT"; fi
 case $OUT in

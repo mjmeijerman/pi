@@ -248,7 +248,7 @@ if [ "$IS_WIN" = 1 ]; then
 	mkdir -p "$SD/specs"
 	printf '# Worker w-r\n\nA spec left behind by a spawn that predates the host check.\n' >"$SD/specs/w-r.md"
 	run timeout 120 "$DELEGATE" wait w-r --forever
-	if printf '%s\n' "$OUT" | grep -q 'note: mode sandboxed cannot run on this host'; then
+	if grep -q 'note: mode sandboxed cannot run on this host' <<<"$OUT"; then
 		pass 'the restart prints the same line the spawn prints'
 	else
 		fail 'the restart said nothing about the mode' "$OUT"

@@ -285,7 +285,7 @@ new_case 'killing the middle worker frees its port block'
 # q2's terminal is gone from herdr, so the worker is gone and its block is free again.
 grep -v '^q2$' "$HC_TERMS" >"$HC_TERMS.new" && mv "$HC_TERMS.new" "$HC_TERMS"
 run "$DELEGATE" status q2
-if printf '%s' "$OUT" | grep -q 'gone'; then pass 'q2 reads gone'; else fail 'q2 still reads working' "$OUT"; fi
+if grep -q 'gone' <<<"$OUT"; then pass 'q2 reads gone'; else fail 'q2 still reads working' "$OUT"; fi
 run "$DELEGATE" spawn q5 --cwd "$PORTSPROJ" --paths f5.txt "write f5.txt"
 if [ "$RC" -eq 0 ]; then pass 'the spawn goes ahead'; else fail 'a free slot was refused' "$OUT"; fi
 if grep -q '"port": 3410' <(node -e 'const j=require(process.argv[1]);process.stdout.write(JSON.stringify(j[process.argv[2]]||{},null,2))' "$(sd ports)/delegations.json" "q5"); then

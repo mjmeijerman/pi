@@ -281,12 +281,12 @@ if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$
 N=$(canary_sends)
 if [ "${N:-0}" -eq 1 ]; then pass 'exactly one canary line was typed'; else fail "expected one canary send, got ${N:-0}" "$(cat "$HC_LOG")"; fi
 SEND_LINE=$(grep -E '^send t-c1 ' "$HC_LOG" 2>/dev/null | head -n 1)
-if printf '%s' "$SEND_LINE" | grep -qF "exec $CANARY --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $SESSION"; then
+if grep -qF "exec $CANARY --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $SESSION" <<<"$SEND_LINE"; then
 	pass 'the typed line is the canary launcher, DeepSeek Flash high, on the exact session'
 else
 	fail 'the typed line is not the fixed canary command' "$SEND_LINE"
 fi
-if printf '%s' "$SEND_LINE" | grep -qE '120k|PI_|--compaction|40k|32k'; then
+if grep -qE '120k|PI_|--compaction|40k|32k' <<<"$SEND_LINE"; then
 	fail 'the canary line changed a threshold or budget flag' "$SEND_LINE"
 else
 	pass 'the canary line changes no threshold or budget flag (120k unchanged)'
@@ -309,7 +309,7 @@ case $OUT in
 *) fail 'status does not report the outcome' "$OUT" ;;
 esac
 # The pass line is on stdout and in the guard log, where a hidden run can be read.
-if printf '%s\n' "$(cat "$PI_SPACE_ROOT/state/guard.log" 2>/dev/null)" | grep -qF 'canary handoff filled Boss terminal t-c1 once'; then
+if grep -qF 'canary handoff filled Boss terminal t-c1 once' <<<"$(cat "$PI_SPACE_ROOT/state/guard.log" 2>/dev/null)"; then
 	pass 'the guard log names the one canary launch'
 else
 	fail 'the canary handoff never reached guard.log' "$(tail -n 10 "$PI_SPACE_ROOT/state/guard.log" 2>/dev/null)"
@@ -327,7 +327,7 @@ export HC_SEND_STARTS=1
 run "$GUARD" --once --space canary1
 if [ "$(canary_sends)" -eq 0 ]; then pass 'the consumed arm never launches the canary a second time'; else fail 'the canary ran twice' "$(cat "$HC_LOG")"; fi
 ORD=$(grep -E '^send t-c1 ' "$HC_LOG" 2>/dev/null | head -n 1)
-if printf '%s' "$ORD" | grep -qF "exec $BARE --provider $BOSS_PROVIDER --model $BOSS_MODEL --thinking $BOSS_THINKING"; then
+if grep -qF "exec $BARE --provider $BOSS_PROVIDER --model $BOSS_MODEL --thinking $BOSS_THINKING" <<<"$ORD"; then
 	pass 'the next ordinary fill uses the ordinary Boss defaults again'
 else
 	fail 'ordinary future fill did not resume the Boss defaults' "$ORD"
@@ -385,12 +385,12 @@ N=$(canary_sends)
 if [ "${N:-0}" -eq 1 ]; then pass 'the armed space got exactly one canary launch'; else fail "expected 1 canary launch, got ${N:-0}" "$(cat "$HC_LOG")"; fi
 MIXA=$(grep -E '^send t-mixa ' "$HC_LOG" 2>/dev/null | head -n 1)
 MIXB=$(grep -E '^send t-mixb ' "$HC_LOG" 2>/dev/null | head -n 1)
-if printf '%s' "$MIXA" | grep -qF "context-canary --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $SESSION_A"; then
+if grep -qF "context-canary --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $SESSION_A" <<<"$MIXA"; then
 	pass 'the armed terminal got the canary command on its session'
 else
 	fail 'the armed terminal did not get the canary command' "$MIXA"
 fi
-if printf '%s' "$MIXB" | grep -qF "exec $BARE --provider $BOSS_PROVIDER --model $BOSS_MODEL --thinking $BOSS_THINKING --session $SESSION_B"; then
+if grep -qF "exec $BARE --provider $BOSS_PROVIDER --model $BOSS_MODEL --thinking $BOSS_THINKING --session $SESSION_B" <<<"$MIXB"; then
 	pass 'the other space kept the ordinary Boss fill'
 else
 	fail 'the other space did not keep ordinary behavior' "$MIXB"
@@ -413,7 +413,7 @@ run "$GUARD" --once --space expc
 N=$(canary_sends)
 if [ "${N:-0}" -eq 0 ]; then pass 'no canary launch after expiry'; else fail 'an expired arm launched the canary' "$(cat "$HC_LOG")"; fi
 EXP=$(grep -E '^send t-exp ' "$HC_LOG" 2>/dev/null | head -n 1)
-if printf '%s' "$EXP" | grep -qF "exec $BARE --provider $BOSS_PROVIDER"; then pass 'ordinary Boss fill resumed after expiry'; else fail 'ordinary fill did not resume after expiry' "$EXP"; fi
+if grep -qF "exec $BARE --provider $BOSS_PROVIDER" <<<"$EXP"; then pass 'ordinary Boss fill resumed after expiry'; else fail 'ordinary fill did not resume after expiry' "$EXP"; fi
 run "$GUARD" status --space expc
 case $OUT in
 *'EXPIRED'*) pass 'status says EXPIRED' ;;
@@ -445,7 +445,7 @@ export HC_SEND_STARTS=1
 run "$GUARD" --once --space cancl
 if [ "$(canary_sends)" -eq 0 ]; then pass 'cancelled arm never launches the canary'; else fail 'cancelled arm launched canary' "$(cat "$HC_LOG")"; fi
 CAN=$(grep -E '^send t-cancl ' "$HC_LOG" 2>/dev/null | head -n 1)
-if printf '%s' "$CAN" | grep -qF "exec $BARE --provider $BOSS_PROVIDER"; then pass 'ordinary fill resumes after cancel'; else fail 'ordinary fill did not resume after cancel' "$CAN"; fi
+if grep -qF "exec $BARE --provider $BOSS_PROVIDER" <<<"$CAN"; then pass 'ordinary fill resumes after cancel'; else fail 'ordinary fill did not resume after cancel' "$CAN"; fi
 rm -rf -- "$(sd cancl)"
 
 # ------------------------------------------- identity checks before consumption (safe refusals) --
@@ -548,12 +548,12 @@ node -e '
 clear_log
 run "$GUARD" --once --space hostrec
 LINE=$(grep -E '^send t-hr ' "$HC_LOG" 2>/dev/null | head -n 1)
-if printf '%s' "$LINE" | grep -qF "exec $CANARY --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $SESSION"; then
+if grep -qF "exec $CANARY --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $SESSION" <<<"$LINE"; then
 	pass 'the fixed canary command ignores hostile record argv'
 else
 	fail 'hostile record argv reached the launch line' "$LINE"
 fi
-if printf '%s' "$LINE" | grep -qF 'pwned'; then fail 'hostile argv words reached the line' "$LINE"; else pass 'no record argv word reached the line'; fi
+if grep -qF 'pwned' <<<"$LINE"; then fail 'hostile argv words reached the line' "$LINE"; else pass 'no record argv word reached the line'; fi
 rm -rf -- "$(sd hostrec)"
 
 new_case 'an ambiguous Boss tab with two terminals is refused'
@@ -618,7 +618,7 @@ set_rec failc '{"boss_claim":{"tab":"tb-fail","terminal":"t-fail","at":"2020-01-
 clear_log
 run "$GUARD" --once --space failc
 LINE=$(grep -E '^send t-fail ' "$HC_LOG" 2>/dev/null | head -n 1)
-if printf '%s' "$LINE" | grep -qF "exec $BARE --provider $BOSS_PROVIDER"; then
+if grep -qF "exec $BARE --provider $BOSS_PROVIDER" <<<"$LINE"; then
 	pass 'after cancel the ordinary Boss fill resumes'
 else
 	fail 'cancel did not restore ordinary fill' "$LINE"

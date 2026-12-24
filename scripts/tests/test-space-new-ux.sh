@@ -155,7 +155,7 @@ case $OUT in
 *"here-demo"*"not in herdr-app"*) pass 'a space the app does not report says so' ;;
 *) fail 'no "not in herdr-app" for here-demo' "$OUT" ;;
 esac
-if printf '%s\n' "$OUT" | grep -q '^here-demo '; then pass 'it still lists the space it cannot see'; else fail 'the closed space fell out of the list' "$OUT"; fi
+if grep -q '^here-demo ' <<<"$OUT"; then pass 'it still lists the space it cannot see'; else fail 'the closed space fell out of the list' "$OUT"; fi
 
 new_case 'list --json keeps the record shape and adds live'
 run "$SPACE" list --json
@@ -174,8 +174,8 @@ case $OUT in
 esac
 # Both rows are read on their own lines, statuses kept: chained as one `&&` pipeline
 # this case went red under `bin/ci` while its own failure detail printed both rows.
-printf '%s\n' "$OUT" | grep -q '^demo '; listed_demo=$?
-printf '%s\n' "$OUT" | grep -q '^here-demo '; listed_here=$?
+grep -q '^demo ' <<<"$OUT"; listed_demo=$?
+grep -q '^here-demo ' <<<"$OUT"; listed_here=$?
 if [ "$listed_demo" = 0 ] && [ "$listed_here" = 0 ]; then
 	pass 'every record is still listed'
 else
@@ -221,7 +221,7 @@ case $OUT in
 esac
 if grep -q 'space.close' "$HERDR_LOG"; then fail 'forget closed the app space'; else pass 'the app space is left open'; fi
 run "$SPACE" list
-if printf '%s\n' "$OUT" | grep -q '^demo '; then fail 'forget left it in the list' "$OUT"; else pass 'it is gone from the list'; fi
+if grep -q '^demo ' <<<"$OUT"; then fail 'forget left it in the list' "$OUT"; else pass 'it is gone from the list'; fi
 
 # ----------------------------------------------------------------- the refusals stay --
 new_case 'a name another record holds is still refused'

@@ -359,7 +359,7 @@ run "$SPACE" forget demo --yes
 if [ "$RC" -eq 0 ]; then pass 'forget succeeds'; else fail 'forget failed' "$OUT"; fi
 if [ -e "$(record demo)" ]; then fail 'the record survived forget'; else pass 'the record is gone'; fi
 run "$SPACE" list
-if printf '%s\n' "$OUT" | grep -q '^demo '; then
+if grep -q '^demo ' <<<"$OUT"; then
 	fail 'forget left the space in the list' "$OUT"
 else
 	pass 'forget drops it from the list'

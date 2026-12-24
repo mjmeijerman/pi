@@ -68,14 +68,14 @@ case_start() {
 	rm -f -- "$DECOY" "$OWNED" "$ARGV"
 }
 out_has() {
-	if printf '%s\n' "$OUT" | grep -Fq -- "$1"; then
+	if grep -Fq -- "$1" <<<"$OUT"; then
 		pass "$2"
 	else
 		fail "$2" "missing: $1" "$OUT"
 	fi
 }
 out_has_not() {
-	if printf '%s\n' "$OUT" | grep -Fq -- "$1"; then
+	if grep -Fq -- "$1" <<<"$OUT"; then
 		fail "$2" "unexpected: $1" "$OUT"
 	else
 		pass "$2"

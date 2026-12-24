@@ -52,10 +52,10 @@ fail() {
 case_start() { CASE_N=$((CASE_N + 1)); CASE=$1; }
 
 out_has() { # <text> <why>
-	if printf '%s\n' "$OUT" | grep -Fq -- "$1"; then pass "$2"; else fail "$2" "missing: $1" "$OUT"; fi
+	if grep -Fq -- "$1" <<<"$OUT"; then pass "$2"; else fail "$2" "missing: $1" "$OUT"; fi
 }
 out_lacks() { # <text> <why>
-	if printf '%s\n' "$OUT" | grep -Fq -- "$1"; then fail "$2" "unexpectedly present: $1" "$OUT"; else pass "$2"; fi
+	if grep -Fq -- "$1" <<<"$OUT"; then fail "$2" "unexpectedly present: $1" "$OUT"; else pass "$2"; fi
 }
 expect_rc() { # <0|red> <why>
 	case $1 in
@@ -167,8 +167,8 @@ OUT=$("$CI_BIN" --flakes 2>&1)
 RC=$?
 expect_rc 0 "--flakes is a listing, not a run"
 out_has "$FLAKES" "--flakes names the file it read"
-if printf '%s\n' "$OUT" | grep -Fq '2×'; then pass "--flakes prints the count 2"; else fail "--flakes prints the count 2" "$OUT"; fi
-if printf '%s\n' "$OUT" | grep -Fq 'twice'; then pass "--flakes names the job"; else fail "--flakes names the job" "$OUT"; fi
+if grep -Fq '2×' <<<"$OUT"; then pass "--flakes prints the count 2"; else fail "--flakes prints the count 2" "$OUT"; fi
+if grep -Fq 'twice' <<<"$OUT"; then pass "--flakes names the job"; else fail "--flakes names the job" "$OUT"; fi
 newest=$(printf '%s\n' "$OUT" | sed -nE 's/^ *2×  ([0-9]{4}-[0-9]{2}-[0-9]{2}).*/\1/p' | head -n 1)
 [ -n "$newest" ] && pass "--flakes shows the newest date ($newest)" || fail "--flakes shows the newest date" "$OUT"
 [ "$reset_runs" = 0 ] || fail "both runs recorded a flake" "the first run exited $reset_runs"

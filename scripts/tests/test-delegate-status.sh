@@ -317,13 +317,13 @@ write_record
 cp "$WORK/backticked.md" "$REPORT"
 run "$DELEGATE" status w1 --json
 if [ "$RC" -eq 0 ]; then pass 'it exits 0'; else fail "it exited $RC" "$OUT"; fi
-if printf '%s' "$OUT" | grep -qF "\"status\":\"reported\""; then pass 'it carries the word'; else fail 'it does not carry the word' "$OUT"; fi
-if printf '%s' "$OUT" | grep -qF "\"slug\":\"w1\""; then pass 'it carries the slug'; else fail 'it does not carry the slug' "$OUT"; fi
-if printf '%s' "$OUT" | grep -qF "\"report\":\"$REPORT\""; then pass 'it carries the report path'; else fail 'it does not carry the report path' "$OUT"; fi
+if grep -qF "\"status\":\"reported\"" <<<"$OUT"; then pass 'it carries the word'; else fail 'it does not carry the word' "$OUT"; fi
+if grep -qF "\"slug\":\"w1\"" <<<"$OUT"; then pass 'it carries the slug'; else fail 'it does not carry the slug' "$OUT"; fi
+if grep -qF "\"report\":\"$REPORT\"" <<<"$OUT"; then pass 'it carries the report path'; else fail 'it does not carry the report path' "$OUT"; fi
 run "$DELEGATE" status no-such-worker --json
 if [ "$RC" -eq 1 ]; then pass 'it exits 1 for an unknown slug'; else fail "it exited $RC"; fi
-if printf '%s' "$OUT" | grep -qF '"status":"unknown"'; then pass 'it says unknown'; else fail "it did not say unknown" "$OUT"; fi
-if printf '%s' "$OUT" | grep -qF '"report":""'; then pass 'the report path is empty for a slug with no report'; else fail 'it names a report that does not exist' "$OUT"; fi
+if grep -qF '"status":"unknown"' <<<"$OUT"; then pass 'it says unknown'; else fail "it did not say unknown" "$OUT"; fi
+if grep -qF '"report":""' <<<"$OUT"; then pass 'the report path is empty for a slug with no report'; else fail 'it names a report that does not exist' "$OUT"; fi
 
 printf '\n%d passed, %d failed\n' "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]

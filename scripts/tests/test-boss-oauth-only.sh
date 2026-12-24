@@ -244,7 +244,7 @@ case $(herdr) in
 	;;
 *) fail 'the reopened Boss tab argv is wrong' "$(herdr)" ;;
 esac
-if printf '%s\n' "$OUT" | grep -qF "boss_argv"; then
+if grep -qF "boss_argv" <<<"$OUT"; then
 	pass 'the pass says what it rewrote'
 else
 	fail 'the rewrite was silent' "$OUT"
@@ -258,7 +258,7 @@ spaces '{"spaces":[{"id":"sp-legacy","name":"legacy","folder":"'"$PROJ"'","tabs"
 run "$GUARD" --once --space legacy
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
 if [ "$(field "$(record legacy)" boss_argv)" = "$before" ]; then pass 'the boss_argv was not rewritten'; else fail 'an already-canonical argv changed' "$(cat "$(record legacy)")"; fi
-if printf '%s\n' "$OUT" | grep -qF "boss_argv"; then fail 'the pass claimed a rewrite of a canonical record' "$OUT"; else pass 'no rewrite reported'; fi
+if grep -qF "boss_argv" <<<"$OUT"; then fail 'the pass claimed a rewrite of a canonical record' "$OUT"; else pass 'no rewrite reported'; fi
 
 new_case 'an explicit other model keeps its own flags and only gets the thinking default'
 mkdir -p "$(sd custom)/reports"

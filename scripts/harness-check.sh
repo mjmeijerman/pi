@@ -56,6 +56,8 @@
 #                                         # tests; exit status is the answer
 #   scripts/harness-check.sh --verify-test-regex
 #                                         # only the literal-regex rule, for tests
+#   scripts/harness-check.sh --verify-printf-grep-q
+#                                         # only the pipe-SIGPIPE rule, for tests
 #   scripts/harness-check.sh --help
 #
 # Exit 0 when nothing FAILs (a baselined violation reports WARN), 1 on any FAIL.
@@ -79,6 +81,7 @@ WRITE_PACKAGES_LOCK=0
 VERIFY_PACKAGES_LOCK=0
 VERIFY_MISE_PINS=0
 VERIFY_TEST_REGEX=0
+VERIFY_PRINTF_GREP_Q=0
 VERIFY_SETTINGS_PACKAGES=0
 
 PASS_N=0
@@ -2046,6 +2049,47 @@ check_test_regex_literals() {
 		"$checked test file(s): every RegExp( takes a quoted string, or there is none"
 }
 
+
+# `printf ... | grep -q` is a false FAIL waiting for the right timing: `grep -q`
+# stops at the first match, the writer dies of SIGPIPE, and `set -o pipefail`
+# turns that into a failed match. scripts/tests/test-ci-flake.sh was red on CI
+# with its own FAIL line plainly in the output because of it, and test-suggest.sh
+# and test-no-big-boss-pi.sh already carry the here-string fix by hand while the
+# shape was still in 48 other suites. A `grep -q` reads a here-string
+# (`grep -Fq -- pat <<<"$OUT"`) or a file, never a pipe from printf/echo.
+check_printf_grep_q() {
+	local check=printf-grep-q
+	local files=() file rel hits hit text line bad=0 checked=0
+	shopt -s nullglob
+	files=("$ROOT"/scripts/tests/*.sh)
+	shopt -u nullglob
+	if [ "${#files[@]}" -eq 0 ]; then
+		verdict "$check" - 1 "no shell test files to read (not a harness checkout)"
+		return 0
+	fi
+	for file in "${files[@]}"; do
+		rel="${file#"$ROOT"/}"
+		checked=$((checked + 1))
+		hits=$(grep -nE '(printf|echo)[^|]*\| *grep +(-[A-Za-z]*q[A-Za-z]*|--quiet)([[:space:]]|[;&|)]|$)' "$file" || true)
+		[ -n "$hits" ] || continue
+		while IFS= read -r hit; do
+			line=${hit%%:*}
+			text=${hit#*:}
+			text=${text#"${text%%[![:space:]]*}"}
+			# Prose about the shape is not the shape.
+			case "$text" in
+			'#'*) continue ;;
+			esac
+			bad=$((bad + 1))
+			verdict "$check" "$rel:$line" 0 \
+				'printf piped into grep -q — grep quits at the first hit and printf dies of SIGPIPE, which pipefail reports as a failed match; read a here-string: grep ... <<<"$OUT"'
+		done <<<"$hits"
+	done
+	[ "$bad" -gt 0 ] && return 0
+	verdict "$check" scripts/tests 1 \
+		"$checked shell test file(s): every grep -q reads a here-string or a file, none a printf pipe"
+}
+
 # --------------------------------------------------------------------- run ---
 
 while [ $# -gt 0 ]; do
@@ -2063,6 +2107,7 @@ while [ $# -gt 0 ]; do
 	--verify-packages-lock) VERIFY_PACKAGES_LOCK=1 ;;
 	--verify-mise-pins) VERIFY_MISE_PINS=1 ;;
 	--verify-test-regex) VERIFY_TEST_REGEX=1 ;;
+	--verify-printf-grep-q) VERIFY_PRINTF_GREP_Q=1 ;;
 	--verify-settings-packages) VERIFY_SETTINGS_PACKAGES=1 ;;
 	--root)
 		[ $# -ge 2 ] || die "--root needs a directory"
@@ -2125,6 +2170,22 @@ fi
 if [ "$VERIFY_TEST_REGEX" = 1 ]; then
 	section "tests — assertions a scanner can prove"
 	check_test_regex_literals
+	check_printf_grep_q
+	if [ "$JSON" = 1 ]; then
+		printf '{"pass":%d,"warn":%d,"fail":%d,"results":[%s]}\n' \
+			"$PASS_N" "$WARN_N" "$FAIL_N" "${JSON_ITEMS[*]}"
+	else
+		printf '\n%d passed, %d warn, %d failed\n' "$PASS_N" "$WARN_N" "$FAIL_N"
+	fi
+	[ "$FAIL_N" -eq 0 ]
+	exit $?
+fi
+
+# The pipe-SIGPIPE rule on its own, the way its test drives it: a fixture root
+# with one shell test file, and the exit status is the answer.
+if [ "$VERIFY_PRINTF_GREP_Q" = 1 ]; then
+	section "tests — assertions a scanner can prove"
+	check_printf_grep_q
 	if [ "$JSON" = 1 ]; then
 		printf '{"pass":%d,"warn":%d,"fail":%d,"results":[%s]}\n' \
 			"$PASS_N" "$WARN_N" "$FAIL_N" "${JSON_ITEMS[*]}"

@@ -93,7 +93,7 @@ out="$(stats_json)"
 n="$(printf '%s' "$out" | j futures.finished_reports)"
 [ "$n" = 4 ] && pass 'a slug in two spaces is two finished reports' ||
 	fail 'a slug in two spaces is two finished reports' "futures.finished_reports=$n, want 4"
-printf '%s' "$out" | grep -q 's2/w1\|s1/w1' && pass 'a shared slug is labelled by its space' ||
+grep -q 's2/w1\|s1/w1' <<<"$out" && pass 'a shared slug is labelled by its space' ||
 	fail 'a shared slug is labelled by its space' "no space-qualified slug in the output"
 rm -f "$WORK/root/state/spaces/s2/reports/w1.md"
 
@@ -107,7 +107,7 @@ out="$(stats_json)"
 n="$(printf '%s' "$out" | j review_queue.unread_reports)"
 [ "$n" = 2 ] && pass 'the legacy state/delegations.json is read as a fallback' ||
 	fail 'the legacy state/delegations.json is read as a fallback' "review_queue.unread_reports=$n, want 2"
-printf '%s' "$out" | grep -q 'legacy-worker' && pass 'the legacy slug reaches the queue line' ||
+grep -q 'legacy-worker' <<<"$out" && pass 'the legacy slug reaches the queue line' ||
 	fail 'the legacy slug reaches the queue line' "no legacy-worker in the queue"
 
 # Case 7: the learner's publish queue is counted where it lives, and the requests the broker gave
