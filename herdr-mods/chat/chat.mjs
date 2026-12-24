@@ -179,7 +179,14 @@ for line in lines:
             text = ""
         if not text.strip():
             continue
-        out.append(json.dumps({"type": "message", "timestamp": e.get("timestamp", ""), "message": {"role": role, "content": [{"type": "text", "text": text}]}}, ensure_ascii=False))
+        record = {"type": "message", "timestamp": e.get("timestamp", ""), "message": {"role": role, "content": [{"type": "text", "text": text}]}}
+        if role == "assistant":
+            for k in ("provider", "model", "thinkingLevel"):
+                if isinstance(e.get(k), str) and e.get(k):
+                    record[k] = e[k]
+                elif isinstance(m.get(k), str) and m.get(k):
+                    record[k] = m[k]
+        out.append(json.dumps(record, ensure_ascii=False))
     elif typ in ("session", "model_change", "thinking_level_change"):
         out.append(line)
 sys.stdout.write("\\n".join(out))
@@ -211,9 +218,13 @@ export function paneVisible(panes, spaces, paneId) {
 	return false;
 }
 
-/** Session-level facts the footer needs, read from the JSONL's own change entries. */
+/** Session-level facts the footer needs: the newest model/thinking record wins. */
 export function parseSessionMeta(jsonl) {
 	const meta = { cwd: "", model: "", thinking: "" };
+	const setModel = (provider, id) => {
+		if (!id) return;
+		meta.model = provider ? `${provider}/${id}` : id;
+	};
 	for (const line of String(jsonl ?? "").split(/\r?\n/)) {
 		if (!line.trim()) continue;
 		let entry;
@@ -226,9 +237,19 @@ export function parseSessionMeta(jsonl) {
 		else if (entry?.type === "model_change") {
 			const provider = typeof entry.provider === "string" ? entry.provider : "";
 			const id = typeof entry.modelId === "string" ? entry.modelId : "";
-			if (id) meta.model = provider ? `${provider}/${id}` : id;
+			setModel(provider, id);
 		} else if (entry?.type === "thinking_level_change" && typeof entry.thinkingLevel === "string") {
 			meta.thinking = entry.thinkingLevel;
+		} else if (entry?.type === "message") {
+			const message = entry.message;
+			if (message?.role !== "assistant") continue;
+			const source = (key) =>
+				typeof entry[key] === "string" && entry[key] ? entry[key] : typeof message[key] === "string" && message[key] ? message[key] : "";
+			const provider = source("provider");
+			const id = source("model");
+			if (id) setModel(provider, id);
+			const thinking = source("thinkingLevel");
+			if (thinking) meta.thinking = thinking;
 		}
 	}
 	return meta;
