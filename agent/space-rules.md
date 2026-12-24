@@ -25,3 +25,9 @@
 - Learning here writes **this space's own rules file**, `state/spaces/{{SPACE}}/space-rules.md` — from a
   sandboxed learner that cannot touch anything else — and the person merges it. A rule that arrived
   without them reading it is a rule they will not follow.
+
+## Workflow
+- Overleg writes specs; Werk-Boss spawns, watches notifications, runs gates, publishes.
+- Steps: spec with acceptance criteria, non-goals; human plan gate at medium/high risk; disjoint `--paths`; execute with Evidence and `DECISION NEEDED`/`Still open`; review and gates; red to same worker; publish/CI/prose-review/merge/cleanup; human acceptance; learning into `AGENTS.md`, memory, specs.
+- Human gates: intent/spec; exceptions (weakening tests, auth/secrets/money/deletion, irreversible architecture, stop-loss); final acceptance.
+- Cross-space: receiving Werk-Boss is DeepSeek postbox, escalating decision/contract/architecture/scope to its Overleg (Astra), may consult Overleg-to-Overleg; messages carry kind, thread id, max hop; no free chat; agreements become specs/decisions.
