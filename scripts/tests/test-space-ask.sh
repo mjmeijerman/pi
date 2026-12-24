@@ -15,7 +15,9 @@
 #   2. `ask nosuch "…"` → exit 1 `no such space`, no file, no send;
 #   3. a space whose Boss tab is gone → exit 1 `no live Boss tab` and NO ask file left behind;
 #   4. `answer <id> "…"` from the asked space finds the ask by id, flips it to `answered` with the
-#      reply, and sends one line to the ASKING space's Boss terminal;
+#      reply, and sends one line to the ASKING space's Boss terminal (the fallback for old offers);
+#   4b. an ask from an Overleg terminal records source_terminal/source_tab, the answer goes exactly
+#      to that terminal, and a gone source falls back to the Boss tab printing the fallback;
 #   5. `answer nosuch-id "…"` → exit 1 naming the space it searched;
 #   6. `ask --list` prints only open asks, newest first, and `--json` parses;
 #   7. `rules --render` rewrites a stale file to exactly the template rendered, printing
@@ -27,7 +29,7 @@
 # under $WORK. Set PI_SPACE_ASK_SPACE to another `bin/space` to run the same cases against other
 # code, which is how a report shows a case failing before the fix.
 set -uo pipefail
-unset AGENT_SLUG
+unset AGENT_SLUG HC_TERMINAL_ID
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SPACE=${PI_SPACE_ASK_SPACE:-$ROOT/bin/space}
@@ -211,6 +213,49 @@ if [ "$(ask_field "$AFILE" replies.0.reply)" = 'it does' ]; then pass 'the reply
 if [ "$(sent_n)" = 1 ]; then pass 'exactly one send'; else fail "expected one send, got $(sent_n)" "$(cat "$HC_SENT")"; fi
 if [ "$(sent_term)" = t-harness ]; then pass 'it goes to the ASKING space Boss terminal'; else fail "it went to '$(sent_term)'"; fi
 if [ "$(sent_text)" = "answer $ID: it does" ]; then pass 'the text names the id and the reply'; else fail 'the text is not `answer <id>: <reply>`' "$(sent_text)"; fi
+case $OUT in
+*fallback*) pass 'old record with no source prints the Boss fallback' ;;
+*) fail 'old record did not print the fallback' "$OUT" ;;
+esac
+
+# ------------------------------------------ 4b. the ask's own terminal is the answer's address --
+new_case 'an ask from an Overleg terminal records its source terminal and tab'
+: >"$HC_SENT"
+live t-overleg tb-overleg harness-overleg
+HC_TERMINAL_ID=t-overleg run "$WORK/proj-harness" harness ask other 'from overleg?'
+if [ "$RC" -eq 0 ]; then pass 'ask exits 0'; else fail 'ask failed' "$OUT"; fi
+ID2=$(printf '%s' "$OUT" | sed -n 's/^ask \([^ ]*\) → other$/\1/p')
+AFILE2="$SD/harness/asks/$ID2.json"
+if [ "$(ask_field "$AFILE2" source_terminal)" = t-overleg ]; then pass 'it records source_terminal'; else fail "source_terminal is '$(ask_field "$AFILE2" source_terminal)'" "$(cat "$AFILE2" 2>/dev/null)"; fi
+if [ "$(ask_field "$AFILE2" source_tab)" = tb-overleg ]; then pass 'it records source_tab'; else fail "source_tab is '$(ask_field "$AFILE2" source_tab)'"; fi
+
+new_case 'the answer goes exactly to the recorded source terminal, not the Boss'
+: >"$HC_SENT"
+run "$WORK/proj-other" other answer "$ID2" 'source answer'
+if [ "$RC" -eq 0 ]; then pass 'answer exits 0'; else fail 'answer failed' "$OUT"; fi
+if [ "$(sent_n)" = 1 ]; then pass 'exactly one send'; else fail "expected one send, got $(sent_n)" "$(cat "$HC_SENT")"; fi
+if [ "$(sent_term)" = t-overleg ]; then pass 'it goes to the source terminal'; else fail "it went to '$(sent_term)'"; fi
+if [ "$(sent_text)" = "answer $ID2: source answer" ]; then pass 'the source gets the answer'; else fail 'the answer text is wrong' "$(sent_text)"; fi
+case $OUT in
+*t-harness*) fail 'the message names the Boss fallback' "$OUT" ;;
+*) pass 'no Boss delivery when the source is live' ;;
+esac
+
+new_case 'a gone source falls back to the asking Boss tab and says so'
+: >"$HC_SENT"
+live t-vanish tb-vanish harness-vanish
+HC_TERMINAL_ID=t-vanish run "$WORK/proj-harness" harness ask other 'will vanish?'
+ID3=$(printf '%s' "$OUT" | sed -n 's/^ask \([^ ]*\) → other$/\1/p')
+grep -v '^t-vanish|' "$HC_LIVE" >"$WORK/hc-live.tmp" && mv "$WORK/hc-live.tmp" "$HC_LIVE"
+: >"$HC_SENT"
+run "$WORK/proj-other" other answer "$ID3" 'fallback answer'
+if [ "$RC" -eq 0 ]; then pass 'answer exits 0'; else fail 'answer failed' "$OUT"; fi
+if [ "$(sent_n)" = 1 ]; then pass 'exactly one send'; else fail "expected one send, got $(sent_n)" "$(cat "$HC_SENT")"; fi
+if [ "$(sent_term)" = t-harness ]; then pass 'it falls back to the asking Boss terminal'; else fail "it went to '$(sent_term)'"; fi
+case $OUT in
+*fallback*) pass 'the message prints the fallback' ;;
+*) fail 'the message does not print the fallback' "$OUT" ;;
+esac
 
 # -------------------------------------------------------------- 5. an unknown id names the search --
 new_case 'an answer to an id nobody asked'
