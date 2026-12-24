@@ -1,0 +1,311 @@
+#!/usr/bin/env bash
+# context-settings — the one place the context savings and max-context thresholds are configured.
+#
+# Radar Vol. 35 blip 29 (harness quality evaluation, Assess): a threshold or a saving that is
+# only a line in a spec is not measured; this command makes both configurable globally and per
+# space without a code change, and one `env` call is what the launch paths (bin/pi-bare and
+# bin/delegate) use to turn the effective values into environment variables.
+#
+# Values live in plain JSON, keyed as either:
+#   $SPACE_STATE/context-settings.json                 global
+#   $SPACES_DIR/<slug>/context-settings.json           per space (wins over global)
+#
+# Keys:
+#   savings                     1 or 0  — the seven context savings default on (1)
+#   max_context_tokens          integer — Werk-Boss and workers (default 120000)
+#   overleg_max_context_tokens  integer — the Overleg tab (default 40000)
+#
+# Commands:
+#   show [--space <slug>] [--json]              effective values and where each came from
+#   get <key> [--space <slug>]                  one effective value
+#   set <key> <value> [--space <slug>]          write globally, or into <slug> with --space
+#   unset <key> [--space <slug>]                remove the override
+#   env [--space <slug>|--cwd <dir>] [--role boss|overleg|worker]
+#                                               print `export K=V` lines for the launch paths
+#   --help                                      this text
+#
+# PI_CONTEXT_SAVINGS=0 is the explicit opt-out: `env` prints nothing, so tests and canary
+# comparisons run without any default. An explicit PI_CONTEXT_MAX_TOKENS in the caller's
+# environment is kept, so bin/context-compare and one-off runs override per run without a write.
+set -uo pipefail
+shell_dir=$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")")
+if [ -f "$shell_dir/shell-resolve.sh" ]; then
+	# shellcheck source=bin/shell-resolve.sh
+	. "$shell_dir/shell-resolve.sh"
+elif [ -z "${BASH_VERSION:-}" ]; then
+	printf '%s: no shell-resolve.sh next to %s — it is what finds bash\n' "${0##*/}" "$0" >&2
+	exit 127
+fi
+here=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
+# shellcheck source=bin/space-lib.sh
+. "$here/space-lib.sh"
+
+PROG=${0##*/}
+GLOBAL_FILE=$SPACE_STATE/context-settings.json
+DEFAULT_MAX_CONTEXT=120000
+DEFAULT_OVERLEG_MAX_CONTEXT=40000
+
+usage() {
+	cat <<EOF
+usage: $PROG <command> [options]
+
+  show [--space <slug>] [--json]        effective settings and their source
+  get <key> [--space <slug>]            one effective value
+  set <key> <value> [--space <slug>]    write global (default) or per space
+  unset <key> [--space <slug>]          remove a global or per-space override
+  env [--space <slug>|--cwd <dir>] [--role boss|overleg|worker]
+                                        print export lines for the launch paths
+  --help                                this text
+
+keys: savings (0|1), max_context_tokens, overleg_max_context_tokens
+defaults: savings=1 max_context_tokens=$DEFAULT_MAX_CONTEXT overleg_max_context_tokens=$DEFAULT_OVERLEG_MAX_CONTEXT
+PI_CONTEXT_SAVINGS=0 turns every default off; an existing PI_CONTEXT_MAX_TOKENS wins per run.
+EOF
+}
+
+die() {
+	printf '%s: %s\n' "$PROG" "$*" >&2
+	exit 2
+}
+
+# norm_key <key> — one spelling per setting.
+norm_key() {
+	case ${1:-} in
+	max_context_tokens | max-context-tokens | max-context) printf 'max_context_tokens' ;;
+	overleg_max_context_tokens | overleg-max-context-tokens | overleg-max-context) printf 'overleg_max_context_tokens' ;;
+	savings) printf 'savings' ;;
+	*) return 1 ;;
+	esac
+}
+
+# check_space <slug> — a space must be a valid slug and exist, so a typo never writes a stray file.
+check_space() {
+	[ -n "${1:-}" ] || die "--space needs a slug"
+	space_valid_slug "$1" || die "invalid space slug: $1"
+	space_exists "$1" || die "unknown space: $1 (bin/space list)"
+}
+
+# space_file <slug> — the per-space settings file.
+space_file() { printf '%s/%s/context-settings.json' "$SPACES_DIR" "$1"; }
+
+# file_for <space> — the file a write goes to: global when no space.
+file_for() {
+	if [ -n "${1:-}" ]; then space_file "$1"; else printf '%s' "$GLOBAL_FILE"; fi
+}
+
+validate_value() {
+	local key=$1 value=$2
+	case $key in
+	savings)
+		case $value in 0 | 1) ;; *) die "savings must be 0 or 1 (got '$value')" ;; esac
+		;;
+	*)
+		case $value in '' | *[!0-9]*) die "$key must be a positive integer (got '$value')" ;; esac
+		[ "$value" -gt 0 ] || die "$key must be a positive integer (got '$value')"
+		;;
+	esac
+}
+
+# cmd_read — node implementation shared by show/get/env; prints the JSON document the action needs.
+cmd_show() {
+	local space=${1:-} json=${2:-0}
+	SPACE_FILE=$([ -n "$space" ] && space_file "$space" || printf '')
+	JSON=$json \
+	GLOBAL=$( [ -f "$GLOBAL_FILE" ] && cat "$GLOBAL_FILE" || printf '{}') \
+	SPACE=$( [ -n "${SPACE_FILE:-}" ] && [ -f "$SPACE_FILE" ] && cat "$SPACE_FILE" || printf '{}') \
+	MAX_DEF=$DEFAULT_MAX_CONTEXT OVER_DEF=$DEFAULT_OVERLEG_MAX_CONTEXT node -e '
+		const parse = (s) => { try { const v = JSON.parse(s); return v && typeof v === "object" && !Array.isArray(v) ? v : {}; } catch { return {}; } };
+		const g = parse(process.env.GLOBAL), s = parse(process.env.SPACE);
+		const num = (v) => (Number.isInteger(v) && v > 0 ? v : undefined);
+		const pick = (key, def) => {
+			if (num(s[key]) !== undefined) return { value: num(s[key]), source: "space" };
+			if (s[key] === 0 || s[key] === 1) return { value: s[key], source: "space" };
+			if (num(g[key]) !== undefined) return { value: num(g[key]), source: "global" };
+			if (g[key] === 0 || g[key] === 1) return { value: g[key], source: "global" };
+			return { value: def, source: "default" };
+		};
+		const out = {
+			savings: pick("savings", 1),
+			max_context_tokens: pick("max_context_tokens", Number(process.env.MAX_DEF)),
+			overleg_max_context_tokens: pick("overleg_max_context_tokens", Number(process.env.OVER_DEF)),
+		};
+		if (process.env.JSON === "1") {
+			process.stdout.write(JSON.stringify({ savings: out.savings.value, max_context_tokens: out.max_context_tokens.value, overleg_max_context_tokens: out.overleg_max_context_tokens.value, sources: { savings: out.savings.source, max_context_tokens: out.max_context_tokens.source, overleg_max_context_tokens: out.overleg_max_context_tokens.source } }, null, 2) + "\n");
+		} else {
+			for (const k of ["savings", "max_context_tokens", "overleg_max_context_tokens"]) {
+				process.stdout.write(`${k}=${out[k].value} (${out[k].source})\n`);
+			}
+		}
+	'
+}
+
+cmd_get() {
+	local space=${1:-} key=$2
+	local raw
+	raw=$(cmd_show "$space" 1)
+	NODE_KEY=$key node -e '
+		const j = JSON.parse(process.argv[1]);
+		const v = j[process.env.NODE_KEY];
+		if (v === undefined) process.exit(1);
+		process.stdout.write(String(v) + "\n");
+	' "$raw"
+}
+
+# write_file <file> <node-transform> — lock, apply, temp+rename so a reader never sees half a file.
+write_setting() {
+	local file=$1 key=$2 value=$3 unset=${4:-0}
+	mkdir -p "$(dirname -- "$file")" || die "cannot create $(dirname -- "$file")"
+	FILE=$file KEY=$key VALUE=$value UNSET=$unset node -e '
+		const fs = require("fs"), path = require("path");
+		let j = {};
+		try { j = JSON.parse(fs.readFileSync(process.env.FILE, "utf8")); } catch {}
+		if (!j || typeof j !== "object" || Array.isArray(j)) j = {};
+		if (process.env.UNSET === "1") delete j[process.env.KEY];
+		else {
+			const raw = process.env.VALUE;
+			j[process.env.KEY] = Number(raw);
+		}
+		const tmp = path.join(path.dirname(process.env.FILE), ".context-settings.tmp." + process.pid);
+		fs.writeFileSync(tmp, JSON.stringify(j, null, 2) + "\n");
+		fs.renameSync(tmp, process.env.FILE);
+	' || die "could not write $file"
+}
+
+# space_for_cwd <dir> — the recorded space whose project is <dir>, or nothing.
+space_for_cwd() {
+	local dir=$1 slug project
+	dir=$(readlink -f -- "$dir" 2>/dev/null || printf '%s' "$dir")
+	for slug in $(space_slugs); do
+		project=$(space_field "$slug" project)
+		[ -n "$project" ] || continue
+		project=$(readlink -f -- "$project" 2>/dev/null || printf '%s' "$project")
+		if [ "$project" = "$dir" ]; then
+			printf '%s' "$slug"
+			return 0
+		fi
+	done
+	return 0
+}
+
+cmd_env() {
+	local space="" cwd="" role="boss"
+	while [ "$#" -gt 0 ]; do
+		case $1 in
+		--space) [ "$#" -ge 2 ] || die "--space needs a slug"; space=$2; shift 2 ;;
+		--cwd) [ "$#" -ge 2 ] || die "--cwd needs a directory"; cwd=$2; shift 2 ;;
+		--role) [ "$#" -ge 2 ] || die "--role needs a role"; role=$2; shift 2 ;;
+		*) die "unknown env option: $1" ;;
+		esac
+	done
+	case $role in boss | worker | overleg) ;; *) die "role must be boss, worker or overleg (got '$role')" ;; esac
+	# Explicit opt-out: nothing at all, so plain runs, tests and canary comparisons stay opt-in.
+	[ "${PI_CONTEXT_SAVINGS:-}" = "0" ] && return 0
+	if [ -z "$space" ]; then
+		if [ -n "${PI_SPACE_SLUG:-}" ]; then space=$PI_SPACE_SLUG
+		else
+			[ -n "$cwd" ] || cwd=$PWD
+			space=$(space_for_cwd "$cwd")
+		fi
+	fi
+	if [ -n "$space" ]; then
+		space_valid_slug "$space" && space_exists "$space" || space=""
+	fi
+	local raw savings maxc over
+	raw=$(cmd_show "$space" 1)
+	read -r savings maxc over < <(node -e '
+		const j = JSON.parse(process.argv[1]);
+		process.stdout.write([j.savings === 1 ? 1 : 0, j.max_context_tokens, j.overleg_max_context_tokens].join(" ") + "\n");
+	' "$raw")
+	local var
+	if [ "${savings:-1}" = "1" ]; then
+		for var in PI_TOOL_CONTEXT_BUDGET PI_CONTEXT_USAGE_METER PI_CONTEXT_READ_WINDOW PI_CONTEXT_MEMORY_WINDOW PI_CONTEXT_RETRIEVAL PI_CONTEXT_LOOP_GUARD PI_CONTEXT_SKILL_ROUTING; do
+			[ -z "${!var:-}" ] || continue
+			printf 'export %s=1\n' "$var"
+		done
+	fi
+	local tokens=$maxc
+	[ "$role" = "overleg" ] && tokens=$over
+	if [ -z "${PI_CONTEXT_MAX_TOKENS:-}" ] && [ -n "${tokens:-}" ]; then
+		printf 'export PI_CONTEXT_MAX_TOKENS=%s\n' "$tokens"
+	fi
+	return 0
+}
+
+if [ "$#" -lt 1 ]; then usage >&2; exit 2; fi
+cmd=$1
+shift
+case $cmd in
+-h | --help | help)
+	usage
+	;;
+show)
+	space=""
+	json=0
+	while [ "$#" -gt 0 ]; do
+		case $1 in
+		--space) [ "$#" -ge 2 ] || die "--space needs a slug"; space=$2; shift 2 ;;
+		--json) json=1; shift ;;
+		*) die "unknown show option: $1" ;;
+		esac
+	done
+	[ -z "$space" ] || check_space "$space"
+	cmd_show "$space" "$json"
+	;;
+get)
+	[ "$#" -ge 1 ] || die "get needs a key"
+	key=$(norm_key "$1") || die "unknown key: $1"
+	shift
+	space=""
+	while [ "$#" -gt 0 ]; do
+		case $1 in
+		--space) [ "$#" -ge 2 ] || die "--space needs a slug"; space=$2; shift 2 ;;
+		*) die "unknown get option: $1" ;;
+		esac
+	done
+	[ -z "$space" ] || check_space "$space"
+	cmd_get "$space" "$key"
+	;;
+set)
+	[ "$#" -ge 2 ] || die "set needs a key and a value"
+	key=$(norm_key "$1") || die "unknown key: $1"
+	value=$2
+	shift 2
+	validate_value "$key" "$value"
+	space=""
+	while [ "$#" -gt 0 ]; do
+		case $1 in
+		--space) [ "$#" -ge 2 ] || die "--space needs a slug"; space=$2; shift 2 ;;
+		*) die "unknown set option: $1" ;;
+		esac
+	done
+	[ -z "$space" ] || check_space "$space"
+	write_setting "$(file_for "$space")" "$key" "$value" 0
+	printf '%s=%s %s\n' "$key" "$value" "${space:+in space $space}"
+	;;
+unset)
+	[ "$#" -ge 1 ] || die "unset needs a key"
+	key=$(norm_key "$1") || die "unknown key: $1"
+	shift
+	space=""
+	while [ "$#" -gt 0 ]; do
+		case $1 in
+		--space) [ "$#" -ge 2 ] || die "--space needs a slug"; space=$2; shift 2 ;;
+		*) die "unknown unset option: $1" ;;
+		esac
+	done
+	[ -z "$space" ] || check_space "$space"
+	file=$(file_for "$space")
+	[ -f "$file" ] || {
+		printf '%s: no setting file for %s\n' "$PROG" "${space:-global}" >&2
+		exit 1
+	}
+	write_setting "$file" "$key" "" 1
+	printf '%s unset %s\n' "$key" "${space:+in space $space}"
+	;;
+env)
+	cmd_env "$@"
+	;;
+*)
+	die "unknown command: $cmd (try $PROG --help)"
+	;;
+esac

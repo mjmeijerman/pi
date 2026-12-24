@@ -41,6 +41,7 @@ import contextLoopGuard, {
 	futility,
 	getSessionState,
 	guardEnabled,
+	policyFromEnv,
 	recordDecision,
 	storeStateBytes,
 	summaryHash,
@@ -172,6 +173,72 @@ function beforeCompact(h: Harness, overrides: Record<string, any> = {}) {
 }
 
 describe("context-loop-guard: opt-in and gating", () => {
+	test("turn_end requests compaction at the max-context threshold, once per cooldown", async () => {
+		const h = mount({ env: { [ENV_FLAG]: "1", PI_CONTEXT_MAX_TOKENS: "40000" } });
+		let calls = 0;
+		h.ctx.compact = () => { calls += 1; };
+		h.setTokens(43895);
+		const empty = { entries: [], continue: false, outcome: "completed" };
+		await h.fake.emit("turn_end", empty, h.ctx);
+		assert.equal(calls, 1);
+		h.setNow(1000);
+		await h.fake.emit("turn_end", empty, h.ctx);
+		assert.equal(calls, 1);
+		h.setNow(59999);
+		await h.fake.emit("turn_end", empty, h.ctx);
+		assert.equal(calls, 1);
+		h.setNow(60000);
+		await h.fake.emit("turn_end", empty, h.ctx);
+		assert.equal(calls, 2);
+		// Exactly at the threshold triggers; an errored turn and a missing outcome are handled.
+		const hb = mount({ env: { [ENV_FLAG]: "1", PI_CONTEXT_MAX_TOKENS: "40000" } });
+		let callsB = 0;
+		hb.ctx.compact = () => { callsB += 1; };
+		hb.setTokens(40000);
+		await hb.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, hb.ctx);
+		assert.equal(callsB, 1);
+		const hc = mount({ env: { [ENV_FLAG]: "1", PI_CONTEXT_MAX_TOKENS: "40000" } });
+		let callsC = 0;
+		hc.ctx.compact = () => { callsC += 1; };
+		hc.setTokens(43895);
+		await hc.fake.emit("turn_end", { entries: [], continue: false, outcome: "error" }, hc.ctx);
+		assert.equal(callsC, 0);
+		await hc.fake.emit("turn_end", { entries: [], continue: false }, hc.ctx);
+		assert.equal(callsC, 1);
+		const hd = mount({ env: { [ENV_FLAG]: "1", PI_CONTEXT_MAX_TOKENS: "40000" } });
+		hd.setTokens(43895);
+		delete hd.ctx.compact;
+		await hd.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, hd.ctx);
+		// Below the configured threshold (43895 < 120000 default) nothing is requested.
+		const h2 = mount();
+		let calls2 = 0;
+		h2.ctx.compact = () => { calls2 += 1; };
+		h2.setTokens(43895);
+		await h2.fake.emit("turn_end", empty, h2.ctx);
+		assert.equal(calls2, 0);
+		// A turn with a compaction draft already proposed is not asked to compact again.
+		const h3 = mount({ env: { [ENV_FLAG]: "1", PI_CONTEXT_MAX_TOKENS: "40000" } });
+		let calls3 = 0;
+		h3.ctx.compact = () => { calls3 += 1; };
+		await turnEnd(h3, OTHER_SUMMARY, 43895);
+		assert.equal(calls3, 0);
+	});
+
+	test("policyFromEnv reads PI_CONTEXT_MAX_TOKENS, invalid or absent keeps 120k", () => {
+		assert.equal(policyFromEnv({}), POLICY);
+		assert.equal(policyFromEnv({ PI_CONTEXT_MAX_TOKENS: "40000" }).thresholdTokens, 40000);
+		assert.equal(policyFromEnv({ PI_CONTEXT_MAX_TOKENS: "120000" }).thresholdTokens, 120000);
+		assert.equal(policyFromEnv({ PI_CONTEXT_MAX_TOKENS: "abc" }), POLICY);
+		assert.equal(policyFromEnv({ PI_CONTEXT_MAX_TOKENS: "" }), POLICY);
+		assert.equal(policyFromEnv({ PI_CONTEXT_MAX_TOKENS: "0" }), POLICY);
+		assert.equal(policyFromEnv({ PI_CONTEXT_MAX_TOKENS: "999" }), POLICY);
+		assert.equal(policyFromEnv({ PI_CONTEXT_MAX_TOKENS: "40000.5" }), POLICY);
+		assert.equal(policyFromEnv({ PI_CONTEXT_MAX_TOKENS: "-40000" }), POLICY);
+		assert.equal(policyFromEnv({ PI_CONTEXT_MAX_TOKENS: "1000" }).thresholdTokens, 1000);
+		assert.equal(policyFromEnv({}, { ...POLICY, thresholdTokens: 5000 }).thresholdTokens, 5000);
+		assert.equal(POLICY.thresholdTokens, 120000);
+	});
+
 	test("off by default: nothing cancels and nothing is announced without the env flag", async () => {
 		const h = mount({ env: {} });
 		h.commit(INCIDENT_SUMMARY, 43895, 0);

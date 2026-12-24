@@ -51,6 +51,8 @@ import { createHash } from "node:crypto";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export const ENV_FLAG = "PI_CONTEXT_LOOP_GUARD";
+/** Max-context threshold written by bin/context-settings (via bin/pi-bare / bin/delegate). */
+export const MAX_CONTEXT_ENV = "PI_CONTEXT_MAX_TOKENS";
 export const COMMAND_NAME = "context-loop-guard";
 export const CUSTOM_TYPE = "context-loop-guard";
 export const STATUS_KEY = "context-loop-guard";
@@ -67,6 +69,14 @@ export const POLICY = Object.freeze({
 	maxSessions: 64,
 	maxStateBytes: 131072,
 });
+
+/** The policy with the max-context threshold from the environment, when it is a usable integer. */
+export function policyFromEnv(env: NodeJS.ProcessEnv = process.env, base: Policy = POLICY): Policy {
+	const raw = env[MAX_CONTEXT_ENV];
+	const n = raw === undefined || raw === "" ? NaN : Number(raw);
+	if (!Number.isInteger(n) || n < 1000) return base;
+	return { ...base, thresholdTokens: n };
+}
 
 export interface Policy {
 	thresholdTokens: number;
@@ -248,6 +258,8 @@ export interface SessionState {
 	deferred: number;
 	history: HistoryRow[];
 	lastDeferredUntilMs: number | null;
+	/** When this extension last requested ctx.compact() at the max-context threshold. */
+	lastCompactRequestMs: number | null;
 }
 
 export interface SessionStore {
@@ -276,6 +288,7 @@ export function getSessionState(store: SessionStore, id: string): SessionState {
 		deferred: 0,
 		history: [],
 		lastDeferredUntilMs: null,
+		lastCompactRequestMs: null,
 	};
 	store.sessions.set(key, state);
 	while (store.sessions.size > store.policy.maxSessions) {
@@ -315,8 +328,8 @@ function safeCall<T>(fn: () => T, fallback: T): T {
 }
 
 export default function contextLoopGuard(pi: ExtensionAPI, options: ContextLoopGuardOptions = {}) {
-	const policy = options.policy ?? POLICY;
 	const env = () => options.env ?? process.env;
+	const policy = options.policy ?? policyFromEnv(env());
 	const now = () => (options.now ? options.now() : Date.now());
 	const store = createSessionStore(policy);
 
@@ -408,16 +421,31 @@ export default function contextLoopGuard(pi: ExtensionAPI, options: ContextLoopG
 	pi.on("turn_end", async (event: any, ctx: any) => {
 		const entries: any[] = Array.isArray(event?.entries) ? event.entries : [];
 		const drafts = entries.filter((entry) => entry && entry.type === "compaction");
-		if (drafts.length === 0) return undefined;
-
 		const state = getSessionState(store, sessionId(ctx));
 		const active = activity(state);
 		if (!active.enabled) return undefined;
 
-		const committed = committedCompactions(branchEntries(ctx));
 		const tokens = contextTokens(ctx);
-		const window = contextWindow(ctx);
 		const atMs = now();
+		// The configured max-context threshold (PI_CONTEXT_MAX_TOKENS) is the compaction trigger:
+		// once a completed turn leaves the context at or above it, ask Pi to compact. Pi runs the
+		// registered compaction hook (OM supplies its summary) and normal compaction rules apply.
+		// One request per backoff window, so a refused compaction cannot turn into a request storm.
+		const completed = event?.outcome === undefined || event.outcome === "completed";
+		if (drafts.length === 0 && completed && tokens !== null && tokens >= policy.thresholdTokens) {
+			const last = state.lastCompactRequestMs;
+			if (last === null || atMs - last >= policy.backoffSeconds[0] * 1000) {
+				state.lastCompactRequestMs = atMs;
+				safeCall(() => {
+					if (typeof ctx?.compact === "function") ctx.compact({});
+				}, undefined);
+			}
+			return undefined;
+		}
+		if (drafts.length === 0) return undefined;
+
+		const committed = committedCompactions(branchEntries(ctx));
+		const window = contextWindow(ctx);
 		const remaining = entries.slice();
 		const deferredHashes: string[] = [];
 		const deferredDecisions: GuardDecision[] = [];
@@ -502,7 +530,7 @@ export default function contextLoopGuard(pi: ExtensionAPI, options: ContextLoopG
 				() =>
 					ctx?.ui?.notify?.(
 						`context-loop-guard: ${active.enabled ? "active" : "inactive"} (mode ${state.mode}, ` +
-							`${ENV_FLAG}=${guardEnabled(env()) ? "1" : "0"}); committed compactions ${fut.same}x identical ` +
+							`${ENV_FLAG}=${guardEnabled(env()) ? "1" : "0"}); max-context ${policy.thresholdTokens}; committed compactions ${fut.same}x identical ` +
 							`summary ${fut.lastSummaryHash ?? "none"}, cooldown level ${fut.backoffLevel}` +
 							`${fut.cooldownUntilMs === null ? "" : ` until ${new Date(fut.cooldownUntilMs).toISOString()}`}; ` +
 							`allowed ${state.allowed}, deferred ${state.deferred}`,

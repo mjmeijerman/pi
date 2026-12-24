@@ -8,8 +8,8 @@
 #   2. arguments reach pi verbatim, unchanged and unrecorded — no file in HOME or the cwd is
 #      created or changed, and the two enabling flags are set only in the child;
 #   3. the flags are exactly the ones the seven merged extensions read (ENABLE_ENV/ENV_FLAG),
-#      including the real skill-routing extension constant, and plain pi-bare leaves all seven
-#      unset — no default activation;
+#      including the real skill-routing extension constant; plain pi-bare turns all seven on by
+#      default through bin/context-settings and PI_CONTEXT_SAVINGS=0 leaves them unset;
 #   4. no provider, model, thinking, budget or threshold flag is added or changed, and an
 #      existing threshold in the caller's environment passes through untouched;
 #   5. the Boss OAuth gate in bin/pi-bare still refuses an OpenAI API-key credential before pi
@@ -216,8 +216,33 @@ else
 	fail 'context-skill-routing ENABLE_ENV is not PI_CONTEXT_SKILL_ROUTING' "$(grep -n ENABLE_ENV "$SKILL_EXT" | head -2)"
 fi
 
-new_case 'plain pi-bare leaves all seven extensions off — no default activation'
-OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD -u PI_CONTEXT_SKILL_ROUTING "$BARE" --thinking low 2>"$WORK/err")
+new_case 'PI_CONTEXT_SAVINGS=0 makes the launcher a baseline run with none of the seven flags'
+OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD -u PI_CONTEXT_SKILL_ROUTING PI_CONTEXT_SAVINGS=0 "$CANARY" --thinking low 2>"$WORK/err")
+RC=$?
+ERR=$(cat "$WORK/err")
+expect_rc 0
+expect_out 'ENV PI_TOOL_CONTEXT_BUDGET=<unset>'
+expect_out 'ENV PI_CONTEXT_USAGE_METER=<unset>'
+expect_out 'ENV PI_CONTEXT_READ_WINDOW=<unset>'
+expect_out 'ENV PI_CONTEXT_MEMORY_WINDOW=<unset>'
+expect_out 'ENV PI_CONTEXT_RETRIEVAL=<unset>'
+expect_out 'ENV PI_CONTEXT_LOOP_GUARD=<unset>'
+expect_out 'ENV PI_CONTEXT_SKILL_ROUTING=<unset>'
+
+new_case 'plain pi-bare turns all seven extensions on by default, PI_CONTEXT_SAVINGS=0 opts out'
+OUT=$(cd "$WORK/cwd" && env -u PI_CONTEXT_SAVINGS -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD -u PI_CONTEXT_SKILL_ROUTING "$BARE" --thinking low 2>"$WORK/err")
+RC=$?
+ERR=$(cat "$WORK/err")
+expect_rc 0
+expect_out 'ENV PI_TOOL_CONTEXT_BUDGET=1'
+expect_out 'ENV PI_CONTEXT_USAGE_METER=1'
+expect_out 'ENV PI_CONTEXT_READ_WINDOW=1'
+expect_out 'ENV PI_CONTEXT_MEMORY_WINDOW=1'
+expect_out 'ENV PI_CONTEXT_RETRIEVAL=1'
+expect_out 'ENV PI_CONTEXT_LOOP_GUARD=1'
+expect_out 'ENV PI_CONTEXT_SKILL_ROUTING=1'
+expect_out 'ENV PI_BARE=1'
+OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD -u PI_CONTEXT_SKILL_ROUTING PI_CONTEXT_SAVINGS=0 "$BARE" --thinking low 2>"$WORK/err")
 RC=$?
 ERR=$(cat "$WORK/err")
 expect_rc 0

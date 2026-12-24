@@ -61,6 +61,9 @@ export const ENABLE_ENV = "PI_CONTEXT_MEMORY_WINDOW";
 /** Budget env value, in OM's estimated tokens (ceil(chars / 4)). */
 export const BUDGET_TOKENS_ENV = "PI_CONTEXT_MEMORY_WINDOW_TOKENS";
 
+/** Max-context threshold from bin/context-settings; bounds the default budget with it. */
+export const MAX_CONTEXT_ENV = "PI_CONTEXT_MAX_TOKENS";
+
 /** Default budget for the whole injected OM summary, matching the plan's 8,000-token target. */
 export const DEFAULT_BUDGET_TOKENS = 8000;
 
@@ -144,8 +147,23 @@ export function parseBudgetTokens(raw: string | undefined): number {
 	return Math.min(n, MAX_BUDGET_TOKENS);
 }
 
+/**
+ * The default budget when no explicit budget is set: the plan's 8,000 tokens, bounded to a tenth
+ * of the session's max-context threshold when that is lower (40k -> 4,000; absent or a larger
+ * threshold keeps the default). An explicit budget, or an absent/invalid max, keeps the old default.
+ */
+export function defaultBudgetTokens(env: NodeJS.ProcessEnv = process.env): number {
+	const raw = env[MAX_CONTEXT_ENV];
+	const maxContext = raw === undefined || raw === "" ? NaN : Number(raw);
+	if (!Number.isInteger(maxContext) || maxContext <= 0) return DEFAULT_BUDGET_TOKENS;
+	const tenth = Math.floor(maxContext / 10);
+	return Math.max(MIN_BUDGET_TOKENS, Math.min(DEFAULT_BUDGET_TOKENS, tenth));
+}
+
 export function readBudget(env: NodeJS.ProcessEnv = process.env): WindowBudget {
-	const maxTokens = parseBudgetTokens(env[BUDGET_TOKENS_ENV]);
+	const explicit = env[BUDGET_TOKENS_ENV];
+	const fallback = defaultBudgetTokens(env);
+	const maxTokens = explicit !== undefined && explicit !== "" ? parseBudgetTokens(explicit) : fallback;
 	return { enabled: isEnabled(env), maxTokens, maxChars: maxTokens * 4 };
 }
 

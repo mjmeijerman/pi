@@ -56,6 +56,15 @@ export const GROWTH_MIN_TOKENS_ENV = "PI_CONTEXT_USAGE_METER_GROWTH_MIN_TOKENS";
  */
 export const DEFAULT_COMPONENT_LIMIT = 120_000;
 
+/** Max-context threshold from bin/context-settings; the unset component-limit fallback. */
+export const MAX_CONTEXT_ENV = "PI_CONTEXT_MAX_TOKENS";
+
+export function defaultComponentLimit(env: NodeJS.ProcessEnv = process.env): number {
+	const raw = env[MAX_CONTEXT_ENV];
+	const n = raw === undefined || raw === "" ? NaN : Number(raw);
+	return Number.isInteger(n) && n > 0 ? n : DEFAULT_COMPONENT_LIMIT;
+}
+
 /**
  * Sudden-growth default: more than 2x the previous request AND at least 8,000
  * more tokens. The measured 12,748 -> 32,107 jump (2.52x, +19,359) triggers.
@@ -218,7 +227,8 @@ export function parseQuota(raw: string | undefined): number | null {
 }
 
 export function readConfig(env: NodeJS.ProcessEnv = process.env): MeterConfig {
-	const limitEnv = (name: string) => parseLimit(env[`${LIMIT_ENV_PREFIX}${name}`]);
+	const fallback = defaultComponentLimit(env);
+	const limitEnv = (name: string) => parseLimit(env[`${LIMIT_ENV_PREFIX}${name}`], fallback);
 	return {
 		enabled: isEnabled(env),
 		alerts: env[ALERTS_ENV] !== "0",
