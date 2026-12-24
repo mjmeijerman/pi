@@ -1,0 +1,317 @@
+#!/usr/bin/env bash
+# overleg-inbox — trusted local inbox and signed envelope for internal status messages to the
+# Overleg tab.
+#
+#   bin/overleg-inbox send <space> <kind> <sender> <text> [--ref KEY] [--state active|done|resolved]
+#                                                   [--json] [--no-deliver]
+#   bin/overleg-inbox list <space> [--kind KIND] [--status pending|handled|all] [--json]
+#   bin/overleg-inbox show <space> <id> [--json]
+#
+# Kinds: receipt, progress, pr, error, decision_question.
+# Senders: werk-boss, boss, guard, delegate, todo, space, harness, overleg-router, or worker:<slug>
+# where <slug> is registered in state/spaces/<space>/delegations.json.
+#
+# Each `send` writes one record to state/spaces/<space>/overleg-inbox.jsonl (the local store) and
+# delivers one signed `overleg-inbox:v1:<payload>.<hmac>` line to the space's Overleg tab through
+# `hc send`; `--no-deliver` stores the record without touching the tab. The HMAC key is the
+# per-space secret state/spaces/<space>/overleg-inbox.key (mode 0600), so a typed status message
+# or a forged envelope can never pass as internal. The record is never injected into a prompt,
+# context or memory: the Overleg extension verifies it before any model call and returns handled.
+#
+# Radar basis: #20 stateful guardrails and #17 risk-tiered human oversight — the 2026-12-24
+# 21:20:22 incident where an internal receipt triggered Astra with 31,654 cache tokens.
+set -euo pipefail
+
+_root=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd)
+# shellcheck source=bin/space-lib.sh disable=SC1091
+. "$_root/bin/space-lib.sh"
+# shellcheck source=bin/records-lib.sh disable=SC1091
+. "$_root/bin/records-lib.sh"
+
+prog=overleg-inbox
+
+usage() {
+	cat <<'EOF'
+usage:
+  overleg-inbox send <space> <kind> <sender> <text> [--ref KEY] [--state active|done|resolved] [--json] [--no-deliver]
+  overleg-inbox list <space> [--kind KIND] [--status pending|handled|all] [--json]
+  overleg-inbox show <space> <id> [--json]
+
+kinds: receipt, progress, pr, error, decision_question
+senders: werk-boss, boss, guard, delegate, todo, space, harness, overleg-router, worker:<slug>
+EOF
+}
+
+die() {
+	printf '%s: %s\n' "$prog" "$*" >&2
+	exit 2
+}
+
+fail() {
+	printf '%s: %s\n' "$prog" "$*" >&2
+	exit 1
+}
+
+valid_kind() {
+	case ${1:-} in receipt | progress | pr | error | decision_question) return 0 ;; esac
+	return 1
+}
+
+require_space() {
+	local slug=${1:-}
+	space_valid_slug "$slug" || die "invalid space name: ${slug:-<empty>}"
+	space_exists "$slug" || fail "no such space: $slug"
+}
+
+require_kind() {
+	local kind=${1:-}
+	valid_kind "$kind" || die "unknown kind: ${kind:-<empty>} (use receipt, progress, pr, error or decision_question)"
+}
+
+require_sender() {
+	local space=${1:-} sender=${2:-} slug delegations
+	case $sender in
+	werk-boss | boss | guard | delegate | todo | space | harness | overleg-router) return 0 ;;
+	worker:*)
+		slug=${sender#worker:}
+		if ! space_valid_slug "$slug"; then die "invalid sender: $sender"; fi
+		delegations=$(space_dir "$space")/delegations.json
+		DELEGATIONS_FILE=$delegations WORKER_SLUG=$slug node -e '
+			const fs = require("fs");
+			let j = {};
+			try { j = JSON.parse(fs.readFileSync(process.env.DELEGATIONS_FILE, "utf8")); } catch { process.exit(1); }
+			if (!j || typeof j !== "object" || Array.isArray(j)) process.exit(1);
+			if (Object.prototype.hasOwnProperty.call(j, process.env.WORKER_SLUG)) process.exit(0);
+			for (const e of Object.values(j))
+				if (e && typeof e === "object" && e.slug === process.env.WORKER_SLUG) process.exit(0);
+			process.exit(1);
+		' || die "sender is not a registered internal identity: $sender"
+		;;
+	*) die "sender is not a registered internal identity: ${sender:-<empty>}" ;;
+	esac
+}
+
+cmd_send() {
+	local slug="" kind="" sender="" text="" ref="" state="" json=0 no_deliver=0
+	local dir file key out rc id envelope record delivered=0 terminal="" terms
+	local arg
+	while [ "$#" -gt 0 ]; do
+		arg=$1
+		case $arg in
+		--ref) [ "$#" -ge 2 ] || die "--ref needs a value"; ref=$2; shift 2 ;;
+		--state) [ "$#" -ge 2 ] || die "--state needs a value"; state=$2; shift 2 ;;
+		--json) json=1; shift ;;
+		--no-deliver) no_deliver=1; shift ;;
+		-*) die "unknown option: $arg" ;;
+		*)
+			if [ -z "$slug" ]; then slug=$arg
+			elif [ -z "$kind" ]; then kind=$arg
+			elif [ -z "$sender" ]; then sender=$arg
+			elif [ -z "$text" ]; then text=$arg
+			else die "unexpected argument: $arg"
+			fi
+			shift
+			;;
+		esac
+	done
+	[ -n "$slug" ] && [ -n "$kind" ] && [ -n "$sender" ] && [ -n "$text" ] ||
+		die "send needs <space> <kind> <sender> <text>"
+	require_space "$slug"
+	require_kind "$kind"
+	require_sender "$slug" "$sender"
+	[ -n "$(printf '%s' "$text" | tr -d '[:space:]')" ] || die "text must not be empty"
+	if [ -n "$state" ]; then
+		case $state in active | done | resolved) ;; *) die "state must be active, done or resolved, not '$state'" ;; esac
+	fi
+	if [ "$kind" != progress ] && [ -n "$state" ]; then die "--state applies only to progress"; fi
+	if [ -n "$ref" ] && [ -z "$(printf '%s' "$ref" | tr -d '[:space:]')" ]; then die "--ref must not be empty"; fi
+	dir=$(space_dir "$slug")
+	file=$dir/overleg-inbox.jsonl
+	key=$dir/overleg-inbox.key
+	mkdir -p -- "$dir"
+	records_lock "$file" || fail "could not lock the inbox for $slug"
+	out=$(node -e '
+		const fs = require("fs"), path = require("path"), crypto = require("crypto");
+		const [file, keyFile, space, kind, sender, text, ref, state] = process.argv.slice(1);
+		let key = "";
+		try { key = String(fs.readFileSync(keyFile, "utf8")).trim(); } catch {}
+		if (!/^[0-9a-f]{64}$/.test(key)) {
+			key = crypto.randomBytes(32).toString("hex");
+			fs.mkdirSync(path.dirname(keyFile), { recursive: true });
+			fs.writeFileSync(keyFile, key + "\n", { mode: 0o600 });
+			try { fs.chmodSync(keyFile, 0o600); } catch {}
+		}
+		const ts = new Date().toISOString();
+		const id = "oi-" + Date.now().toString(36) + "-" + crypto.randomBytes(4).toString("hex");
+		const record = {
+			id, space, kind, sender, text, ts,
+			handled: false, handled_at: null, handled_action: null,
+		};
+		if (ref) record.ref = ref;
+		if (kind === "progress") record.state = state || "active";
+		const payload = { v: 1, id, space, kind, sender, text, ts };
+		if (ref) payload.ref = ref;
+		if (record.state) payload.state = record.state;
+		const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+		const signature = crypto.createHmac("sha256", key).update("v1:" + encoded).digest("hex");
+		const envelope = "overleg-inbox:v1:" + encoded + "." + signature;
+		fs.appendFileSync(file, JSON.stringify(record) + "\n");
+		process.stdout.write(id + "\n" + envelope + "\n" + JSON.stringify(record) + "\n");
+	' "$file" "$key" "$slug" "$kind" "$sender" "$text" "$ref" "$state") && rc=0 || rc=$?
+	records_unlock "$file"
+	[ "$rc" -eq 0 ] || fail "could not write inbox record for $slug"
+	id=$(printf '%s\n' "$out" | sed -n '1p')
+	envelope=$(printf '%s\n' "$out" | sed -n '2p')
+	record=$(printf '%s\n' "$out" | sed -n '3p')
+	[ -n "$id" ] && [ -n "$envelope" ] && [ -n "$record" ] || fail "could not build the envelope for $slug"
+	if [ "$no_deliver" = 0 ]; then
+		command -v hc >/dev/null 2>&1 ||
+			fail "hc is not on PATH; record $id is stored, not delivered (use --no-deliver to skip delivery)"
+		terms=$(space_herdr_terminals 2>/dev/null) || terms=""
+		terminal=$(printf '%s' "$terms" | space_overleg_terminal "$slug")
+		[ -n "$terminal" ] ||
+			fail "no live Overleg terminal for $slug; record $id is stored, not delivered (use --no-deliver to skip delivery)"
+		if ! hc send "$terminal" "$envelope" >/dev/null 2>&1; then
+			fail "hc did not accept the envelope for $terminal; record $id is stored, not delivered"
+		fi
+		delivered=1
+	fi
+	if [ "$json" = 1 ]; then
+		node -e '
+			const [recordRaw, envelope, delivered, terminal] = process.argv.slice(1);
+			const record = JSON.parse(recordRaw);
+			process.stdout.write(JSON.stringify({ ...record, envelope, delivered: delivered === "1", terminal }) + "\n");
+		' "$record" "$envelope" "$delivered" "$terminal"
+	else
+		if [ "$delivered" = 1 ]; then
+			printf 'sent %s to %s (delivered %s)\n' "$id" "$slug" "$terminal"
+		else
+			printf 'sent %s to %s (stored, not delivered)\n' "$id" "$slug"
+		fi
+	fi
+}
+
+cmd_list() {
+	local slug="" kind="" status="all" json=0 arg
+	while [ "$#" -gt 0 ]; do
+		arg=$1
+		case $arg in
+		--kind) [ "$#" -ge 2 ] || die "--kind needs a value"; kind=$2; shift 2 ;;
+		--status) [ "$#" -ge 2 ] || die "--status needs a value"; status=$2; shift 2 ;;
+		--json) json=1; shift ;;
+		-*) die "unknown option: $arg" ;;
+		*)
+			[ -z "$slug" ] || die "unexpected argument: $arg"
+			slug=$arg
+			shift
+			;;
+		esac
+	done
+	[ -n "$slug" ] || die "list needs <space>"
+	require_space "$slug"
+	if [ -n "$kind" ]; then require_kind "$kind"; fi
+	case $status in pending | handled | all) ;; *) die "status must be pending, handled or all, not '$status'" ;; esac
+	INBOX_FILE=$(space_dir "$slug")/overleg-inbox.jsonl \
+		FILTER_KIND=$kind FILTER_STATUS=$status JSON=$json node -e '
+		const fs = require("fs");
+		const file = process.env.INBOX_FILE;
+		const kind = process.env.FILTER_KIND || "";
+		const status = process.env.FILTER_STATUS || "all";
+		const json = process.env.JSON === "1";
+		const rows = [];
+		let raw = "";
+		try { raw = fs.readFileSync(file, "utf8"); } catch {}
+		for (const line of raw.split("\n")) {
+			const t = line.trim();
+			if (!t) continue;
+			try {
+				const r = JSON.parse(t);
+				if (!r || typeof r !== "object" || typeof r.id !== "string") continue;
+				if (kind && r.kind !== kind) continue;
+				const handled = r.handled === true;
+				if (status === "pending" && handled) continue;
+				if (status === "handled" && !handled) continue;
+				rows.push(r);
+			} catch {}
+		}
+		if (json) {
+			process.stdout.write(JSON.stringify(rows) + "\n");
+		} else {
+			for (const r of rows) {
+				process.stdout.write(
+					[r.id, r.kind, r.handled === true ? "handled" : "pending", r.sender, r.text].join("  ") + "\n",
+				);
+			}
+		}
+	'
+}
+
+cmd_show() {
+	local slug="" id="" json=0 arg
+	while [ "$#" -gt 0 ]; do
+		arg=$1
+		case $arg in
+		--json) json=1; shift ;;
+		-*) die "unknown option: $arg" ;;
+		*)
+			if [ -z "$slug" ]; then slug=$arg
+			elif [ -z "$id" ]; then id=$arg
+			else die "unexpected argument: $arg"
+			fi
+			shift
+			;;
+		esac
+	done
+	[ -n "$slug" ] && [ -n "$id" ] || die "show needs <space> <id>"
+	require_space "$slug"
+	INBOX_FILE=$(space_dir "$slug")/overleg-inbox.jsonl RECORD_ID=$id JSON=$json SPACE_HINT=$slug node -e '
+		const fs = require("fs");
+		const file = process.env.INBOX_FILE;
+		const want = process.env.RECORD_ID;
+		const json = process.env.JSON === "1";
+		let raw = "";
+		try { raw = fs.readFileSync(file, "utf8"); } catch {}
+		let hit = null;
+		for (const line of raw.split("\n")) {
+			const t = line.trim();
+			if (!t) continue;
+			try {
+				const r = JSON.parse(t);
+				if (r && typeof r === "object" && r.id === want) { hit = r; break; }
+			} catch {}
+		}
+		if (!hit) {
+			process.stderr.write("overleg-inbox: no such record " + want + " in space " + process.env.SPACE_HINT + "\n");
+			process.exit(1);
+		}
+		if (json) {
+			process.stdout.write(JSON.stringify(hit) + "\n");
+		} else {
+			const lines = [
+				"id: " + hit.id,
+				"kind: " + hit.kind,
+				"sender: " + hit.sender,
+				"space: " + hit.space,
+				"ts: " + hit.ts,
+				"status: " + (hit.handled === true ? "handled" : "pending"),
+			];
+			if (hit.ref) lines.push("ref: " + hit.ref);
+			if (hit.state) lines.push("state: " + hit.state);
+			if (hit.handled_at) lines.push("handled_at: " + hit.handled_at);
+			if (hit.handled_action) lines.push("handled_action: " + hit.handled_action);
+			lines.push("text: " + hit.text);
+			process.stdout.write(lines.join("\n") + "\n");
+		}
+	'
+}
+
+cmd=${1:-}
+[ "$#" -gt 0 ] && shift
+case $cmd in
+send) cmd_send "$@" ;;
+list) cmd_list "$@" ;;
+show) cmd_show "$@" ;;
+help | -h | --help) usage ;;
+"") usage >&2; exit 2 ;;
+*) die "unknown command: $cmd" ;;
+esac
