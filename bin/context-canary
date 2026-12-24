@@ -2,16 +2,18 @@
 # context-canary — one-session, opt-in canary launcher for the context budget workstream.
 #
 # Radar basis: blip 29 harness quality evaluation (a change that is not measured on real work is a
-# guess) and blip 5 progressive context disclosure. Requirements 3 (cap tool output) and 21-25
-# (component tokens, cache, cost, status, drift alerts) of specs/areas/context-budget.md each land
-# gated behind an env flag that nothing turns on by default. This launcher is how one session runs
-# with both flags on, so the same tasks can be measured before any default is changed.
+# guess) and blip 5 progressive context disclosure. Requirements 3, 4, 16-25 of
+# specs/areas/context-budget.md each land gated behind an env flag that nothing turns on by
+# default. This launcher is how one session runs with all merged opt-in flags on, so the same
+# tasks can be measured before any default is changed.
 #
 # What it does, and nothing else:
 #   - starts this tree's bin/pi-bare with your arguments untouched, so the Boss OAuth gate, the
 #     worker/bare markers and pi resolution are exactly what a normal bare session already gets;
-#   - sets PI_TOOL_CONTEXT_BUDGET=1 and PI_CONTEXT_USAGE_METER=1 in the child environment only —
-#     the two opt-in flags agent/extensions/tool-context-budget.ts and context-usage-meter.ts read;
+#   - sets the six merged opt-in flags in the child environment only:
+#     PI_TOOL_CONTEXT_BUDGET, PI_CONTEXT_USAGE_METER, PI_CONTEXT_READ_WINDOW,
+#     PI_CONTEXT_MEMORY_WINDOW, PI_CONTEXT_RETRIEVAL and PI_CONTEXT_LOOP_GUARD. The skill routing
+#     opt-in is not merged yet, so there is deliberately no flag for it here;
 #   - writes nothing: no settings, no session state, no log, and no record of the arguments you
 #     typed. One invocation, one session; close it and nothing stays behind.
 #
@@ -47,18 +49,24 @@ here=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
 PROG=${0##*/}
 BARE="$here/pi-bare"
 
-# The flags the two extensions read. Spelled here as literals so a reader of this file can see what
-# gets turned on; scripts/tests/test-context-canary.sh checks these names against each extension's
-# own ENABLE_ENV, so a rename on either side is a red test and not a silently disabled canary.
+# The flags the merged extensions read. Spelled here as literals so a reader of this file can see
+# what gets turned on; scripts/tests/test-context-canary.sh checks these names against each
+# extension's own ENABLE_ENV/ENV_FLAG, so a rename on either side is a red test and not a silently
+# disabled canary. PI_CONTEXT_SKILL_ROUTING is intentionally absent until that extension merges.
 TOOL_BUDGET_FLAG=PI_TOOL_CONTEXT_BUDGET
 METER_FLAG=PI_CONTEXT_USAGE_METER
+READ_WINDOW_FLAG=PI_CONTEXT_READ_WINDOW
+MEMORY_WINDOW_FLAG=PI_CONTEXT_MEMORY_WINDOW
+RETRIEVAL_FLAG=PI_CONTEXT_RETRIEVAL
+LOOP_GUARD_FLAG=PI_CONTEXT_LOOP_GUARD
 
 usage() {
 	cat <<EOF
 usage: $PROG [--help] [--] [pi arguments...]
 
-Start one pi session through bin/pi-bare with the context canary extensions switched on
-for that session only: $TOOL_BUDGET_FLAG=1 and $METER_FLAG=1 in the child environment.
+Start one pi session through bin/pi-bare with every merged context opt-in switched on
+for that session only: $TOOL_BUDGET_FLAG=1 $METER_FLAG=1 $READ_WINDOW_FLAG=1
+$MEMORY_WINDOW_FLAG=1 $RETRIEVAL_FLAG=1 $LOOP_GUARD_FLAG=1 in the child environment.
 
   --help   print this text and exit 0; starts nothing
   --       end of canary options; the rest goes to pi verbatim
@@ -97,5 +105,9 @@ fi
 # nothing is written anywhere. No provider/model/thinking flag is added and no threshold flag is set.
 export "$TOOL_BUDGET_FLAG=1"
 export "$METER_FLAG=1"
+export "$READ_WINDOW_FLAG=1"
+export "$MEMORY_WINDOW_FLAG=1"
+export "$RETRIEVAL_FLAG=1"
+export "$LOOP_GUARD_FLAG=1"
 
 exec "$BARE" "$@"

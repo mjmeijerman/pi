@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Tests for bin/context-canary — the one-session, opt-in canary launcher for requirements 3 and
-# 21-25 of specs/areas/context-budget.md (specs/areas/context-budget.md).
+# Tests for bin/context-canary — the one-session, opt-in canary launcher for the merged
+# context-budget requirements (specs/areas/context-budget.md).
 #
 # What is pinned here:
 #   1. explicit opt-in: only running the launcher turns anything on; `--help` starts nothing,
-#      prints the two flags and exports nothing into the caller's shell;
+#      prints all six flags and exports nothing into the caller's shell;
 #   2. arguments reach pi verbatim, unchanged and unrecorded — no file in HOME or the cwd is
 #      created or changed, and the two enabling flags are set only in the child;
-#   3. the flags are exactly the ones the two extensions read (ENABLE_ENV in
-#      agent/extensions/tool-context-budget.ts and agent/extensions/context-usage-meter.ts), and
-#      plain pi-bare leaves both unset — no default activation;
+#   3. the flags are exactly the ones the six merged extensions read (ENABLE_ENV/ENV_FLAG), and
+#      plain pi-bare leaves all six unset — no default activation; the unmerged skill routing
+#      opt-in is not named or depended on;
 #   4. no provider, model, thinking, budget or threshold flag is added or changed, and an
 #      existing threshold in the caller's environment passes through untouched;
 #   5. the Boss OAuth gate in bin/pi-bare still refuses an OpenAI API-key credential before pi
@@ -26,7 +26,11 @@ CANARY="$ROOT/bin/context-canary"
 BARE="$ROOT/bin/pi-bare"
 TOOL_EXT="$ROOT/agent/extensions/tool-context-budget.ts"
 METER_EXT="$ROOT/agent/extensions/context-usage-meter.ts"
-for prog in "$CANARY" "$BARE" "$TOOL_EXT" "$METER_EXT"; do
+READ_EXT="$ROOT/agent/extensions/context-read-window.ts"
+MEMORY_EXT="$ROOT/agent/extensions/context-memory-window.ts"
+RETRIEVAL_EXT="$ROOT/agent/extensions/context-retrieval.ts"
+LOOP_EXT="$ROOT/agent/extensions/context-loop-guard.ts"
+for prog in "$CANARY" "$BARE" "$TOOL_EXT" "$METER_EXT" "$READ_EXT" "$MEMORY_EXT" "$RETRIEVAL_EXT" "$LOOP_EXT"; do
 	[ -e "$prog" ] || {
 		printf 'FATAL: %s is missing\n' "$prog" >&2
 		exit 1
@@ -57,7 +61,14 @@ printf 'ENV PI_BARE=%s\n' "${PI_BARE-<unset>}"
 printf 'ENV PI_WORKER=%s\n' "${PI_WORKER-<unset>}"
 printf 'ENV PI_TOOL_CONTEXT_BUDGET=%s\n' "${PI_TOOL_CONTEXT_BUDGET-<unset>}"
 printf 'ENV PI_CONTEXT_USAGE_METER=%s\n' "${PI_CONTEXT_USAGE_METER-<unset>}"
+printf 'ENV PI_CONTEXT_READ_WINDOW=%s\n' "${PI_CONTEXT_READ_WINDOW-<unset>}"
+printf 'ENV PI_CONTEXT_MEMORY_WINDOW=%s\n' "${PI_CONTEXT_MEMORY_WINDOW-<unset>}"
+printf 'ENV PI_CONTEXT_RETRIEVAL=%s\n' "${PI_CONTEXT_RETRIEVAL-<unset>}"
+printf 'ENV PI_CONTEXT_LOOP_GUARD=%s\n' "${PI_CONTEXT_LOOP_GUARD-<unset>}"
 printf 'ENV PI_TOOL_CONTEXT_BUDGET_CHARS=%s\n' "${PI_TOOL_CONTEXT_BUDGET_CHARS-<unset>}"
+printf 'ENV PI_CONTEXT_READ_WINDOW_LINES=%s\n' "${PI_CONTEXT_READ_WINDOW_LINES-<unset>}"
+printf 'ENV PI_CONTEXT_READ_WINDOW_CHARS=%s\n' "${PI_CONTEXT_READ_WINDOW_CHARS-<unset>}"
+printf 'ENV PI_CONTEXT_MEMORY_WINDOW_TOKENS=%s\n' "${PI_CONTEXT_MEMORY_WINDOW_TOKENS-<unset>}"
 printf 'ENV PI_CONTEXT_USAGE_METER_LIMIT_INPUT=%s\n' "${PI_CONTEXT_USAGE_METER_LIMIT_INPUT-<unset>}"
 printf 'ENV PI_CONTEXT_USAGE_METER_ALERTS=%s\n' "${PI_CONTEXT_USAGE_METER_ALERTS-<unset>}"
 printf 'ENV PI_CONTEXT_USAGE_METER_SUBSCRIPTION_QUOTA=%s\n' "${PI_CONTEXT_USAGE_METER_SUBSCRIPTION_QUOTA-<unset>}"
@@ -113,26 +124,30 @@ expect_clean() {
 # run_canary [VAR=VALUE...] -- [args...] — invoke the launcher from the scratch cwd, with the
 # enabling flags removed from the caller's environment so only the launcher can add them.
 run_canary() {
-	OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER "$@" 2>"$WORK/err")
+	OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD "$@" 2>"$WORK/err")
 	RC=$?
 	ERR=$(cat "$WORK/err")
 }
 
 # ------------------------------------------------------------------ 1. explicit opt-in --
-new_case '--help starts nothing and names both opt-in flags'
+new_case '--help starts nothing and names all six opt-in flags'
 : >"$AUTH_LOG"
 run_canary "$CANARY" --help
 expect_rc 0
 expect_out 'usage: context-canary'
 expect_out 'PI_TOOL_CONTEXT_BUDGET=1'
 expect_out 'PI_CONTEXT_USAGE_METER=1'
+expect_out 'PI_CONTEXT_READ_WINDOW=1'
+expect_out 'PI_CONTEXT_MEMORY_WINDOW=1'
+expect_out 'PI_CONTEXT_RETRIEVAL=1'
+expect_out 'PI_CONTEXT_LOOP_GUARD=1'
 expect_out 'pi-bare'
 expect_no_out 'ARGV_COUNT='
 if [ ! -s "$AUTH_LOG" ]; then pass 'pi was never called'; else fail 'help reached pi' "$(cat "$AUTH_LOG")"; fi
 expect_clean
 
 new_case 'the launcher exports nothing into the caller shell'
-LEAK=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER bash -c '
+LEAK=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD bash -c '
 	"$1" --help >/dev/null
 	printf "%s|%s\n" "${PI_TOOL_CONTEXT_BUDGET-unset}" "${PI_CONTEXT_USAGE_METER-unset}"
 ' _ "$CANARY" 2>/dev/null)
@@ -194,7 +209,7 @@ else
 fi
 
 new_case 'plain pi-bare leaves both extensions off — no default activation'
-OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER "$BARE" --thinking low 2>"$WORK/err")
+OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD "$BARE" --thinking low 2>"$WORK/err")
 RC=$?
 ERR=$(cat "$WORK/err")
 expect_rc 0
@@ -203,23 +218,27 @@ expect_out 'ENV PI_CONTEXT_USAGE_METER=<unset>'
 expect_out 'ENV PI_BARE=1'
 
 # ------------------------------------------------- 4. no model or threshold change --
-new_case 'the launcher exports only the two flags and sets no threshold'
+new_case 'the launcher exports only the six flags and sets no threshold'
 exports=$(grep -E '^[[:space:]]*export ' "$CANARY" | sed -e 's/^[[:space:]]*//')
 want_exports='export "$TOOL_BUDGET_FLAG=1"
-export "$METER_FLAG=1"'
+export "$METER_FLAG=1"
+export "$READ_WINDOW_FLAG=1"
+export "$MEMORY_WINDOW_FLAG=1"
+export "$RETRIEVAL_FLAG=1"
+export "$LOOP_GUARD_FLAG=1"'
 if [ "$exports" = "$want_exports" ]; then
-	pass 'only the two opt-in flags are exported'
+	pass 'only the six opt-in flags are exported'
 else
-	fail 'the launcher exports more or less than the two flags' "$exports"
+	fail 'the launcher exports more or less than the six flags' "$exports"
 fi
 n=0
-for name in PI_TOOL_CONTEXT_BUDGET_CHARS PI_CONTEXT_USAGE_METER_LIMIT_ PI_CONTEXT_USAGE_METER_GROWTH PI_CONTEXT_USAGE_METER_SUBSCRIPTION_QUOTA PI_CONTEXT_USAGE_METER_ALERTS; do
+for name in PI_TOOL_CONTEXT_BUDGET_CHARS PI_CONTEXT_USAGE_METER_LIMIT_ PI_CONTEXT_USAGE_METER_GROWTH PI_CONTEXT_USAGE_METER_SUBSCRIPTION_QUOTA PI_CONTEXT_USAGE_METER_ALERTS PI_CONTEXT_READ_WINDOW_LINES PI_CONTEXT_READ_WINDOW_CHARS PI_CONTEXT_MEMORY_WINDOW_TOKENS; do
 	grep -qF "$name" "$CANARY" || n=$((n + 1))
 done
-if [ "$n" -eq 5 ]; then
+if [ "$n" -eq 8 ]; then
 	pass 'no threshold, quota or alert flag is named in the launcher'
 else
-	fail "only $n of 5 threshold names are absent from the launcher"
+	fail "only $n of 8 threshold names are absent from the launcher"
 fi
 if grep -qF 'DEFAULT_COMPONENT_LIMIT = 120_000' "$METER_EXT"; then
 	pass 'the 120k component budget in the meter is untouched'
@@ -228,7 +247,7 @@ else
 fi
 
 new_case 'an existing threshold env passes through unchanged'
-OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER \
+OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD \
 	PI_TOOL_CONTEXT_BUDGET_CHARS=1234 PI_CONTEXT_USAGE_METER_LIMIT_INPUT=50000 PI_CONTEXT_USAGE_METER_ALERTS=0 \
 	"$CANARY" --thinking low 2>"$WORK/err")
 RC=$?
@@ -236,6 +255,10 @@ ERR=$(cat "$WORK/err")
 expect_rc 0
 expect_out 'ENV PI_TOOL_CONTEXT_BUDGET=1'
 expect_out 'ENV PI_CONTEXT_USAGE_METER=1'
+expect_out 'ENV PI_CONTEXT_READ_WINDOW=1'
+expect_out 'ENV PI_CONTEXT_MEMORY_WINDOW=1'
+expect_out 'ENV PI_CONTEXT_RETRIEVAL=1'
+expect_out 'ENV PI_CONTEXT_LOOP_GUARD=1'
 expect_out 'ENV PI_TOOL_CONTEXT_BUDGET_CHARS=1234'
 expect_out 'ENV PI_CONTEXT_USAGE_METER_LIMIT_INPUT=50000'
 expect_out 'ENV PI_CONTEXT_USAGE_METER_ALERTS=0'
@@ -244,7 +267,7 @@ expect_out 'ENV PI_CONTEXT_USAGE_METER_SUBSCRIPTION_QUOTA=<unset>'
 # ------------------------------------------------------------- 5. Boss OAuth gate --
 new_case 'the Boss auth gate refuses an API-key credential before pi starts'
 : >"$AUTH_LOG"
-OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER \
+OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD \
 	STUB_AUTH_OUT='{"status":"ready","authType":"api_key"}' \
 	"$CANARY" --model openai/gpt-6.3-astra --thinking medium 2>"$WORK/err")
 RC=$?
@@ -262,7 +285,7 @@ expect_clean
 
 new_case 'the Boss auth gate lets an OAuth credential through, canary flags intact'
 : >"$AUTH_LOG"
-OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER \
+OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD \
 	STUB_AUTH_OUT='{"status":"ready","authType":"oauth"}' \
 	"$CANARY" --model openai/gpt-6.3-astra --thinking medium 2>"$WORK/err")
 RC=$?
@@ -275,14 +298,19 @@ expect_out 'ARG=--thinking'
 expect_out 'ARG=medium'
 expect_out 'ENV PI_TOOL_CONTEXT_BUDGET=1'
 expect_out 'ENV PI_CONTEXT_USAGE_METER=1'
+expect_out 'ENV PI_CONTEXT_READ_WINDOW=1'
+expect_out 'ENV PI_CONTEXT_MEMORY_WINDOW=1'
+expect_out 'ENV PI_CONTEXT_RETRIEVAL=1'
+expect_out 'ENV PI_CONTEXT_LOOP_GUARD=1'
 
 # --------------------------------------------------------- 6. failure behaviour --
 new_case 'a non-zero child status passes through and leaves no state'
-OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER STUB_EXIT=7 \
+OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD STUB_EXIT=7 \
 	"$CANARY" --thinking low 2>"$WORK/err")
 RC=$?
 ERR=$(cat "$WORK/err")
 expect_rc 7
+expect_out 'ENV PI_CONTEXT_LOOP_GUARD=1'
 expect_clean
 
 new_case 'a missing pi-bare is a named exit 127'
@@ -290,7 +318,7 @@ mkdir -p "$WORK/lonely"
 cp "$CANARY" "$WORK/lonely/context-canary"
 chmod +x "$WORK/lonely/context-canary"
 : >"$AUTH_LOG"
-OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER "$WORK/lonely/context-canary" --thinking low 2>"$WORK/err")
+OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD "$WORK/lonely/context-canary" --thinking low 2>"$WORK/err")
 RC=$?
 ERR=$(cat "$WORK/err")
 expect_rc 127
@@ -305,7 +333,7 @@ mkdir -p "$WORK/minbin" "$WORK/minhome"
 for tool in bash env dirname readlink basename; do
 	p="$(command -v "$tool")" && ln -sf "$p" "$WORK/minbin/$tool"
 done
-OUT=$(cd "$WORK/cwd" && env -u PI_BIN -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER \
+OUT=$(cd "$WORK/cwd" && env -u PI_BIN -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD \
 	PATH="$WORK/minbin" HOME="$WORK/minhome" "$BASH_BIN" "$CANARY" --thinking low 2>"$WORK/err")
 RC=$?
 ERR=$(cat "$WORK/err")
