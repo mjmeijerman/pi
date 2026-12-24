@@ -80,6 +80,11 @@ import {
 	spaceWorkingCount,
 	spinnerFrame,
 	syncSeen,
+	todoGroups,
+	todoOpenCount,
+	todoOwnerRow,
+	todoRowsFromJson,
+	todoSourceTarget,
 	unreadCount,
 	unreadRows,
 	utf8Length,
@@ -111,6 +116,23 @@ const SCAN_FILE = `${home()}/.pi/state/chats-scan.json`;
 // The sidebar's own seen count per Boss terminal. Kept apart from chat-read.json because the
 // chat mod advances lastReadCount on every poll of any open chat, even a hidden tab.
 const SEEN_FILE = `${home()}/.pi/state/chats-seen.json`;
+// The todo UI only reads `bin/todo list --all --json` and closes one through `bin/todo done`.
+// It never writes todos.jsonl itself, so the state layer stays the one writer.
+const TODO_BIN = `${home()}/.pi/bin/todo`;
+
+async function todoExec(args) {
+	let said = await exec(TODO_BIN, args, { timeout: 5000 }).catch(() => null);
+	const missing =
+		!said ||
+		said.code === 126 ||
+		said.code === 127 ||
+		/ENOENT|no such file|not found|cannot start|os error 193/i.test(String(said?.stderr ?? ""));
+	if (missing) {
+		const viaBash = await exec("bash", [TODO_BIN, ...args], { timeout: 5000 }).catch(() => null);
+		if (viaBash && viaBash.code === 0) return viaBash;
+	}
+	return said;
+}
 
 async function readJson(file) {
 	try {
@@ -177,6 +199,10 @@ export default class Chats extends View {
 		this._cx = null;
 		this._later = null;
 		this.error = "";
+		this.view = "chats";
+		this.todos = [];
+		this.todoLoaded = false;
+		this.todoError = "";
 
 		cx.spawn(async (cx) => {
 			for (;;) {
@@ -341,6 +367,95 @@ export default class Chats extends View {
 			}
 			this.activeSeen = viewed;
 		}
+		if (this.view === "todos") await this.loadTodos();
+	}
+
+	/** Read the global todo list from bin/todo's JSON; a failed call keeps the last list. */
+	async loadTodos() {
+		const said = await todoExec(["list", "--all", "--json"]);
+		if (!said || said.code !== 0) return false;
+		this.todos = todoRowsFromJson(said.stdout);
+		this.todoLoaded = true;
+		this.todoError = "";
+		return true;
+	}
+
+	/** Switch between the Chats list and the global Mijn taken view. */
+	showView(view, cx) {
+		this.view = view === "todos" ? "todos" : "chats";
+		if (this.view === "todos") {
+			const load = async (acx) => {
+				await this.loadTodos();
+				acx?.notify?.();
+			};
+			if (cx && typeof cx.spawn === "function") cx.spawn(async (acx) => load(acx));
+			else void load(cx);
+		}
+		cx?.notify?.();
+	}
+
+	/** Mark one todo done through bin/todo, then refresh the list from its JSON. */
+	doneTodo(todo, cx) {
+		const run = async (cx) => {
+			this._cx = cx;
+			const said = await todoExec(["done", String(todo?.space ?? ""), String(todo?.id ?? ""), "--json"]);
+			if (!said || said.code !== 0) {
+				const reason = String(said?.stderr || said?.stdout || "bin/todo niet bereikbaar").trim().split("\n")[0];
+				this.todoError = `afvinken mislukt: ${reason}`;
+				this.error = this.todoError;
+				cx?.notify?.();
+				return;
+			}
+			const marked = todoRowsFromJson(said.stdout)[0];
+			if (marked) {
+				this.todos = this.todos.map((row) =>
+					row.id === marked.id && row.space === marked.space ? { ...row, status: "done" } : row,
+				);
+			}
+			await this.loadTodos();
+			cx?.notify?.();
+		};
+		if (cx && typeof cx.spawn === "function") cx.spawn(async (acx) => run(acx));
+		else void run(cx);
+	}
+
+	/** Jump to the space that owns a todo: select it and its Overleg chat tab. */
+	jumpTodo(todo, cx) {
+		const row = todoOwnerRow(chatRows(this.spaces, this.records), todo?.space);
+		if (!row) {
+			this.error = `geen live space voor ${todo?.space || "?"}`;
+			cx?.notify?.();
+			return;
+		}
+		try {
+			for (const command of clickPlan({ space: row.space, record: row.record, panes: this.panes })) {
+				run(command.name, command.args);
+			}
+			this.error = "";
+		} catch (e) {
+			this.error = String(e?.message ?? e).trim().split("\n")[0];
+		}
+		cx?.notify?.();
+	}
+
+	/** Open a todo's source target (URL/path); a key only names its space, already selected. */
+	openTodoSource(todo, cx) {
+		const source = String(todo?.source ?? "").trim();
+		const target = todoSourceTarget(source, home());
+		if (!target) return;
+		const open = async (cx) => {
+			this._cx = cx;
+			if (target.kind !== "key") {
+				const said = await exec("xdg-open", [target.target], { timeout: 5000 }).catch(() => null);
+				if (!said || (typeof said.code === "number" && said.code !== 0)) {
+					this.todoError = `bron openen mislukt: ${source}`;
+				}
+			}
+			this.jumpTodo(todo, cx);
+			cx?.notify?.();
+		};
+		if (cx && typeof cx.spawn === "function") cx.spawn(async (acx) => open(acx));
+		else void open(cx);
 	}
 
 	/** Refresh soon after a watched session folder changes, coalescing bursts. */
@@ -772,6 +887,116 @@ export default class Chats extends View {
 			);
 	}
 
+	/** The global Mijn taken view: every space's open todos, with counts and a jump to its space. */
+	todoRowView(todo, index, t, cx) {
+		const priorityColor = todo.priority === "high" ? t.blocked : todo.priority === "low" ? t.dim : t.muted;
+		return v_flex()
+			.id(`chats-todo-${index}`)
+			.w_full()
+			.gap(2)
+			.px(8)
+			.py(4)
+			.rounded(6)
+			.hover((s) => s.bg(t.hover))
+			.child(
+				h_flex()
+					.w_full()
+					.items_center()
+					.gap(6)
+					.cursor_pointer()
+					.on_click((_e, cx) => this.jumpTodo(todo, cx))
+					.child(div().flex_1().min_w(0).truncate().text_size(12).child(todo.text))
+					.child(
+						div()
+							.id(`chats-todo-priority-${index}`)
+							.px(5)
+							.py(1)
+							.rounded(8)
+							.bg(t.raised)
+							.text_size(9.5)
+							.text_color(priorityColor)
+							.child(todo.priority),
+					)
+					.child(
+						div()
+							.id(`chats-todo-done-${index}`)
+							.px(5)
+							.py(1)
+							.rounded(5)
+							.text_size(10)
+							.text_color(t.muted)
+							.cursor_pointer()
+							.hover((s) => s.bg(t.selected).text_color(t.foreground))
+							.on_click((_e, cx) => this.doneTodo(todo, cx))
+							.child("Klaar"),
+					),
+			)
+			.when(Boolean(todo.why), (el) => el.child(div().px(2).text_size(10.5).text_color(t.muted).child(todo.why)))
+			.when(Boolean(todo.source), (el) =>
+				el.child(
+					div()
+						.id(`chats-todo-source-${index}`)
+						.px(2)
+						.text_size(10)
+						.text_color(t.accent)
+						.cursor_pointer()
+						.hover((s) => s.text_color(t.foreground))
+						.on_click((_e, cx) => this.openTodoSource(todo, cx))
+						.child(`bron: ${todo.source}`),
+				),
+			);
+	}
+
+	/** The global Mijn taken view: every space's open todos, with counts and a jump to its space. */
+	todosView(t, cx) {
+		const groups = todoGroups(this.todos);
+		const total = todoOpenCount(this.todos);
+		let at = 0;
+		const groupViews = groups.map((group) => {
+			const rows = group.todos.map((todo) => this.todoRowView(todo, at++, t, cx));
+			return v_flex()
+				.id(`chats-todo-group-${group.space}`)
+				.w_full()
+				.gap(2)
+				.pb(4)
+				.child(
+					h_flex()
+						.id(`chats-todo-space-${group.space}`)
+						.w_full()
+						.px(4)
+						.py(3)
+						.items_center()
+						.gap(6)
+						.cursor_pointer()
+						.hover((s) => s.bg(t.hover))
+						.on_click((_e, cx) => this.jumpTodo({ space: group.space }, cx))
+						.child(div().flex_1().min_w(0).truncate().text_size(11.5).font_semibold().child(group.space))
+						.child(div().text_size(10).text_color(t.muted).child(`${group.count}`)),
+				)
+				.children(rows);
+		});
+		return v_flex()
+			.id("chats-todos-view")
+			.flex_1()
+			.min_h(0)
+			.gap(4)
+			.px(6)
+			.pb(6)
+			.overflow_y_scrollbar()
+			.child(
+				h_flex()
+					.w_full()
+					.px(4)
+					.py(4)
+					.items_center()
+					.gap(6)
+					.child(div().id("chats-todos-title").text_size(11).font_semibold().text_color(t.accent).child(`Mijn taken (${total})`)),
+			)
+			.when(Boolean(this.todoError), (el) => el.child(div().px(4).py(2).text_size(10.5).text_color(t.blocked).child(this.todoError)))
+			.when(total === 0, (el) => el.child(div().px(4).py(4).text_size(11.5).text_color(t.dim).child("geen open taken")))
+			.children(groupViews);
+	}
+
 	render(cx) {
 		const t = theme();
 		const rows = chatRows(this.spaces, this.records);
@@ -790,9 +1015,24 @@ export default class Chats extends View {
 					.py(6)
 					.items_center()
 					.gap(8)
-					.child(div().text_size(11).font_semibold().text_color(t.muted).child("Chats")),
+					.child(div().text_size(11).font_semibold().text_color(t.muted).child("Chats"))
+					.child(div().flex_1())
+					.child(
+						div()
+							.id("chats-view-toggle")
+							.px(6)
+							.py(2)
+							.rounded(6)
+							.text_size(10.5)
+							.text_color(this.view === "todos" ? t.accent : t.muted)
+							.cursor_pointer()
+							.hover((s) => s.bg(t.hover).text_color(t.foreground))
+							.on_click((_e, cx) => this.showView(this.view === "todos" ? "chats" : "todos", cx))
+							.child(this.view === "todos" ? "Terug" : "Mijn taken"),
+					),
 			)
-			.when(fresh.length > 0, (el) =>
+			.when(this.view === "todos", (el) => el.child(this.todosView(t, cx)))
+			.when(fresh.length > 0 && this.view !== "todos", (el) =>
 				el.child(
 					v_flex()
 						.id("chats-new-section")
@@ -810,17 +1050,19 @@ export default class Chats extends View {
 						.children(fresh.map((row, at) => this.rowView(row, t, cx, at, "new"))),
 				),
 			)
-			.child(
-				v_flex()
-					.id("chats-list")
-					.flex_1()
-					.min_h(0)
-					.gap(2)
-					.px(4)
-					.pb(6)
-					.overflow_y_scrollbar()
-					.when(rows.length === 0, (el) => el.child(div().px(6).py(6).text_size(11.5).text_color(t.dim).child("geen spaces")))
-					.children(rows.map((row, at) => this.rowView(row, t, cx, at))),
+			.when(this.view !== "todos", (el) =>
+				el.child(
+					v_flex()
+						.id("chats-list")
+						.flex_1()
+						.min_h(0)
+						.gap(2)
+						.px(4)
+						.pb(6)
+						.overflow_y_scrollbar()
+						.when(rows.length === 0, (el) => el.child(div().px(6).py(6).text_size(11.5).text_color(t.dim).child("geen spaces")))
+						.children(rows.map((row, at) => this.rowView(row, t, cx, at))),
+				),
 			)
 			.when(Boolean(this.error), (el) => el.child(div().px(10).py(4).text_size(11).text_color(t.blocked).child(this.error)));
 	}

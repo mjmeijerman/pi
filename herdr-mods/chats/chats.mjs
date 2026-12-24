@@ -857,3 +857,124 @@ export function newestSessionName(names) {
 	}
 	return best;
 }
+
+// --- todo overview (section 5 of the workflow plan) --------------------------------------------
+//
+// The global "Mijn taken" view reads the JSON `bin/todo list --all --json` prints and marks
+// one done through `bin/todo done <space> <id> --json`. It never writes todos.jsonl itself.
+
+/** The todo rows of `bin/todo ... --json`: an array (or one record), junk dropped, fields tidy. */
+export function todoRowsFromJson(raw) {
+	let value = raw;
+	if (typeof raw === "string") {
+		const text = raw.trim();
+		if (!text) return [];
+		try {
+			value = JSON.parse(text);
+		} catch {
+			return [];
+		}
+	}
+	const list = Array.isArray(value) ? value : value && typeof value === "object" ? [value] : [];
+	const out = [];
+	for (const item of list) {
+		if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+		const id = String(item.id ?? "").trim();
+		const text = String(item.text ?? "").trim();
+		if (!id || !text) continue;
+		const rawPriority = String(item.priority ?? "normal").trim().toLowerCase();
+		const priority = rawPriority === "high" || rawPriority === "low" ? rawPriority : "normal";
+		out.push({
+			id,
+			space: String(item.space ?? "").trim(),
+			text,
+			why: String(item.why ?? "").trim(),
+			source: String(item.source ?? "").trim(),
+			status: item.status === "done" ? "done" : "open",
+			priority,
+			created_at: String(item.created_at ?? "").trim(),
+		});
+	}
+	return out;
+}
+
+const TODO_PRIORITY_RANK = { high: 0, normal: 1, low: 2 };
+
+/** Open todos in a stable order: high priority first, then the order bin/todo gave. */
+export function todoOpenSorted(rows) {
+	return (Array.isArray(rows) ? rows : [])
+		.filter((row) => row && row.status !== "done")
+		.map((row, at) => ({ row, at }))
+		.sort((a, b) => {
+			const ra = TODO_PRIORITY_RANK[a.row.priority] ?? 1;
+			const rb = TODO_PRIORITY_RANK[b.row.priority] ?? 1;
+			return ra - rb || a.at - b.at;
+		})
+		.map((entry) => entry.row);
+}
+
+/** The open todos of one space, high priority first. */
+export function todosForSpace(rows, space) {
+	const slug = String(space ?? "").trim();
+	if (!slug) return [];
+	return todoOpenSorted(rows).filter((row) => row.space === slug);
+}
+
+/** All open todos grouped by space, alphabetical, each group carrying its own count. */
+export function todoGroups(rows) {
+	const by = new Map();
+	for (const row of todoOpenSorted(rows)) {
+		const key = row.space || "?";
+		if (!by.has(key)) by.set(key, []);
+		by.get(key).push(row);
+	}
+	return [...by.keys()].sort((a, b) => a.localeCompare(b)).map((space) => {
+		const todos = by.get(space);
+		return { space, count: todos.length, todos };
+	});
+}
+
+/** The number of open todos across all spaces. */
+export function todoOpenCount(rows) {
+	return todoOpenSorted(rows).length;
+}
+
+/**
+ * Where a todo source points: a URL, a file path, or an opaque key. `homeDir` expands a `~/`
+ * path; a source that is only a key stays `kind: "key"` and the caller jumps to its space.
+ */
+export function todoSourceTarget(source, homeDir = "") {
+	const value = String(source ?? "").trim();
+	if (!value) return null;
+	if (/^https?:\/\//i.test(value)) return { kind: "url", target: value };
+	if (/^file:\/\//i.test(value)) {
+		let path = value.replace(/^file:\/\//i, "");
+		try {
+			path = decodeURIComponent(path);
+		} catch {
+			// Leave a malformed escape as written rather than throwing out of a render.
+		}
+		return { kind: "path", target: path };
+	}
+	if (value.startsWith("~/")) {
+		const root = String(homeDir ?? "").replace(/\/+$/, "");
+		return root ? { kind: "path", target: `${root}/${value.slice(2)}` } : { kind: "key", target: value };
+	}
+	if (value.startsWith("/") || value.startsWith("./") || value.startsWith("../")) return { kind: "path", target: value };
+	return { kind: "key", target: value };
+}
+
+/** The chat row that owns a todo space slug, or null: by record slug/name, live id or label. */
+export function todoOwnerRow(rows, space) {
+	const slug = String(space ?? "").trim();
+	if (!slug) return null;
+	return (
+		(Array.isArray(rows) ? rows : []).find(
+			(row) =>
+				String(row?.record?.slug ?? "").trim() === slug ||
+				String(row?.record?.name ?? "").trim() === slug ||
+				String(row?.id ?? "").trim() === slug ||
+				String(row?.label ?? "").trim() === slug,
+		) ?? null
+	);
+}

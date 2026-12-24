@@ -55,6 +55,11 @@ import {
 	sessionTailText,
 	settingsDefaults,
 	spaceForFolder,
+	todoRowsFromJson,
+	todoSourceTarget,
+	todoSpaceForChat,
+	todoSpaceSlug,
+	todosForSpace,
 	typingIndicator,
 	TYPING_SEND_WINDOW_MS,
 	usableSessionText,
@@ -65,6 +70,31 @@ import {
 const REFRESH_MS = 1500;
 const READ_FILE = `${home()}/.pi/state/chat-read.json`;
 const NEWLINE = String.fromCharCode(10);
+// The todo panel reads `bin/todo list --all --json` and closes one through `bin/todo done`;
+// it never writes todos.jsonl itself, so the state layer stays the one writer.
+const TODO_BIN = `${home()}/.pi/bin/todo`;
+
+async function todoExec(args) {
+	let said = await exec(TODO_BIN, args, { timeout: 5000 }).catch(() => null);
+	const missing =
+		!said ||
+		said.code === 126 ||
+		said.code === 127 ||
+		/ENOENT|no such file|not found|cannot start|os error 193/i.test(String(said?.stderr ?? ""));
+	if (missing) {
+		const viaBash = await exec("bash", [TODO_BIN, ...args], { timeout: 5000 }).catch(() => null);
+		if (viaBash && viaBash.code === 0) return viaBash;
+	}
+	return said;
+}
+
+/** Read the todo JSON into a view's `todos`, keeping the last list on a failed call. */
+async function loadTodosInto(view) {
+	const said = await todoExec(["list", "--all", "--json"]);
+	if (!said || said.code !== 0) return false;
+	view.todos = todoRowsFromJson(said.stdout);
+	return true;
+}
 
 /** Put text on the system clipboard: the app's clipboard API if it has one, otherwise the X11
  * clipboard command. Returns whether one route accepted it. */
@@ -169,7 +199,9 @@ export default class Chat extends View {
 		this.candidates = [];
 		this.meta = { cwd: "", model: "", thinking: "" };
 		this.settings = { model: "", thinking: "" };
-		this.ctx = { resumes: {}, delegations: {}, spaces: [], agents: [], terminals: [], records: [], settings: this.settings };
+		this.ctx = { resumes: {}, delegations: {}, spaces: [], agents: [], terminals: [], panes: [], records: [], settings: this.settings };
+		this.todos = [];
+		this.todoError = "";
 		this.error = "";
 		this.notice = "";
 		this.loading = false;
@@ -279,6 +311,7 @@ export default class Chat extends View {
 		this.ctx.spaces = await callList(spaces);
 		this.ctx.agents = await callList(agents);
 		this.ctx.terminals = await callList(terminals);
+		this.ctx.panes = await callList(panes);
 	}
 
 	async boot(cx) {
@@ -287,6 +320,7 @@ export default class Chat extends View {
 		} catch (e) {
 			this.error = `context: ${e?.message ?? e}`;
 		}
+		await loadTodosInto(this);
 		this.candidates = collectCandidates({
 			resumes: this.ctx.resumes,
 			agents: this.ctx.agents,
@@ -744,9 +778,12 @@ export default class Chat extends View {
 		if (!this.visible && !force) return;
 		this.ctx.agents = await callList(agents);
 		this.ctx.terminals = await callList(terminals);
+		this.ctx.panes = await callList(panes);
+		this.ctx.spaces = await callList(spaces);
 		// loadSession notifies only when it applied a change; an unchanged tick never
 		// re-renders the whole chat (twenty tabs doing that pegged the app's CPU).
 		await this.loadSession(cx, force);
+		if (typeof this.loadTodos === "function") await this.loadTodos();
 		// Typing follows the live terminal status on every poll: a turn that goes idle without
 		// a new session message clears the bubble and repaints instead of lingering.
 		const lastMessage = this.messages[this.messages.length - 1];
@@ -1068,6 +1105,159 @@ export default class Chat extends View {
 		return v_flex().id(`chat-group-${at}`).w_full().gap(3).py(4).child(labelRow).children(bubbles);
 	}
 
+	/** Read the todo list from bin/todo's JSON; a failed call keeps the last list. */
+	async loadTodos() {
+		return loadTodosInto(this);
+	}
+
+	/** The space record this chat is the Overleg chat of, or null for a Boss chat. */
+	todoRecord() {
+		return todoSpaceForChat({
+			terminal: this.terminal,
+			session: this.session,
+			paneId: this.paneId,
+			panes: this.ctx.panes,
+			spaces: this.ctx.spaces,
+			records: this.ctx.records,
+			resumes: this.ctx.resumes,
+		});
+	}
+
+	/** The open todos of this chat's Overleg space, high priority first. */
+	todosHere() {
+		const slug = todoSpaceSlug(this.todoRecord());
+		return slug ? todosForSpace(this.todos, slug) : [];
+	}
+
+	/** Mark one todo done through bin/todo, then refresh the list from its JSON. */
+	doneTodo(todo, cx) {
+		const run = async (cx) => {
+			this._cx = cx;
+			const said = await todoExec(["done", String(todo?.space ?? ""), String(todo?.id ?? ""), "--json"]);
+			if (!said || said.code !== 0) {
+				const reason = String(said?.stderr || said?.stdout || "bin/todo niet bereikbaar").trim().split("\n")[0];
+				this.todoError = `afvinken mislukt: ${reason}`;
+				this.error = this.todoError;
+				this.notify(cx);
+				return;
+			}
+			const marked = todoRowsFromJson(said.stdout)[0];
+			if (marked) {
+				this.todos = this.todos.map((row) =>
+					row.id === marked.id && row.space === marked.space ? { ...row, status: "done" } : row,
+				);
+			}
+			this.todoError = "";
+			await this.loadTodos();
+			this.notify(cx);
+		};
+		if (cx && typeof cx.spawn === "function") cx.spawn(async (acx) => run(acx));
+		else void run(cx);
+	}
+
+	/** Open a todo source target (URL/path); a key is named in the notice. */
+	openTodoSource(todo, cx) {
+		const source = String(todo?.source ?? "").trim();
+		const target = todoSourceTarget(source, home());
+		if (!target) return;
+		const open = async (cx) => {
+			this._cx = cx;
+			if (target.kind === "key") {
+				this.notice = `bron: ${source}`;
+				this.todoError = "";
+			} else {
+				const said = await exec("xdg-open", [target.target], { timeout: 5000 }).catch(() => null);
+				if (!said || (typeof said.code === "number" && said.code !== 0)) {
+					this.todoError = `bron openen mislukt: ${source}`;
+				} else {
+					this.todoError = "";
+				}
+			}
+			this.notify(cx);
+		};
+		if (cx && typeof cx.spawn === "function") cx.spawn(async (acx) => open(acx));
+		else void open(cx);
+	}
+
+	/** The compact Jouw taken (N) panel: title, why, priority, source link and Klaar per item. */
+	todoPanel(t, cx, rows) {
+		const items = rows.map((todo, index) => {
+			const priorityColor = todo.priority === "high" ? t.blocked : todo.priority === "low" ? t.dim : t.muted;
+			return v_flex()
+				.id(`chat-todo-${index}`)
+				.w_full()
+				.gap(1)
+				.px(10)
+				.py(4)
+				.rounded(8)
+				.bg(t.raised)
+				.child(
+					h_flex()
+						.w_full()
+						.items_center()
+						.gap(6)
+						.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(todo.text))
+						.child(
+							div()
+								.id(`chat-todo-priority-${index}`)
+								.px(5)
+								.py(1)
+								.rounded(8)
+								.bg(t.selected)
+								.text_size(9.5)
+								.text_color(priorityColor)
+								.child(todo.priority),
+						)
+						.child(
+							div()
+								.id(`chat-todo-done-${index}`)
+								.px(5)
+								.py(1)
+								.rounded(5)
+								.text_size(10)
+								.text_color(t.muted)
+								.cursor_pointer()
+								.hover((s) => s.bg(t.hover).text_color(t.foreground))
+								.on_click((_e, cx) => this.doneTodo(todo, cx))
+								.child("Klaar"),
+						),
+					)
+				.when(Boolean(todo.why), (el) => el.child(div().text_size(10.5).text_color(t.muted).child(todo.why)))
+				.when(Boolean(todo.source), (el) =>
+					el.child(
+						div()
+							.id(`chat-todo-source-${index}`)
+							.text_size(10)
+							.text_color(t.accent)
+							.cursor_pointer()
+							.hover((s) => s.text_color(t.foreground))
+							.on_click((_e, cx) => this.openTodoSource(todo, cx))
+							.child(`bron: ${todo.source}`),
+					),
+				);
+		});
+		return v_flex()
+			.id("chat-todo-panel")
+			.w_full()
+			.gap(3)
+			.px(12)
+			.py(6)
+			.border_t_1()
+			.border_color(t.border)
+			.child(
+				h_flex()
+					.w_full()
+					.items_center()
+					.gap(6)
+					.child(div().id("chat-todo-title").text_size(11).font_semibold().text_color(t.accent).child(`Jouw taken (${rows.length})`))
+					.child(div().flex_1())
+					.when(Boolean(this.todoError), (el) =>
+						el.child(div().id("chat-todo-error").text_size(10).text_color(t.blocked).child(this.todoError)),
+					),
+			)
+			.child(v_flex().id("chat-todo-list").w_full().gap(3).max_h(180).overflow_y_scrollbar().children(items));
+	}
+
 	emptyView(t, cx) {
 		const rows = this.candidates.map((row) =>
 			h_flex()
@@ -1100,6 +1290,7 @@ export default class Chat extends View {
 	render(cx) {
 		const t = theme();
 		const chat = Boolean(this.session);
+		const todoRows = this.todosHere();
 		return v_flex()
 			.id("chat-root")
 			.size_full()
@@ -1164,6 +1355,7 @@ export default class Chat extends View {
 						),
 				),
 			)
+			.when(todoRows.length > 0, (el) => el.child(this.todoPanel(t, cx, todoRows)))
 			.when(Boolean(this.error), (el) => el.child(div().px(12).py(4).text_size(11).text_color(t.blocked).child(this.error)))
 			.when(Boolean(this.notice), (el) => el.child(div().px(12).py(4).text_size(11).text_color(t.done).child(this.notice)))
 			.child(

@@ -1159,3 +1159,210 @@ export function collectCandidates({ resumes, agents, terminals, spaces, records 
 	}
 	return rows;
 }
+
+// --- todo UI reading (section 5 of the workflow plan) ------------------------------------------
+//
+// The chat is bound to one space's Overleg terminal. The todo panel reads the same JSON
+// `bin/todo list --all --json` prints and never writes the todo file itself; marking one done
+// goes through `bin/todo done <space> <id> --json`.
+
+/** The todo rows of `bin/todo ... --json`: an array (or one record), junk dropped, fields tidy. */
+export function todoRowsFromJson(raw) {
+	let value = raw;
+	if (typeof raw === "string") {
+		const text = raw.trim();
+		if (!text) return [];
+		try {
+			value = JSON.parse(text);
+		} catch {
+			return [];
+		}
+	}
+	const list = Array.isArray(value) ? value : value && typeof value === "object" ? [value] : [];
+	const out = [];
+	for (const item of list) {
+		if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+		const id = String(item.id ?? "").trim();
+		const text = String(item.text ?? "").trim();
+		if (!id || !text) continue;
+		const rawPriority = String(item.priority ?? "normal").trim().toLowerCase();
+		const priority = rawPriority === "high" || rawPriority === "low" ? rawPriority : "normal";
+		out.push({
+			id,
+			space: String(item.space ?? "").trim(),
+			text,
+			why: String(item.why ?? "").trim(),
+			source: String(item.source ?? "").trim(),
+			status: item.status === "done" ? "done" : "open",
+			priority,
+			created_at: String(item.created_at ?? "").trim(),
+		});
+	}
+	return out;
+}
+
+const TODO_PRIORITY_RANK = { high: 0, normal: 1, low: 2 };
+
+/** Open todos in a stable order: high priority first, then the order bin/todo gave. */
+export function todoOpenSorted(rows) {
+	return (Array.isArray(rows) ? rows : [])
+		.filter((row) => row && row.status !== "done")
+		.map((row, at) => ({ row, at }))
+		.sort((a, b) => {
+			const ra = TODO_PRIORITY_RANK[a.row.priority] ?? 1;
+			const rb = TODO_PRIORITY_RANK[b.row.priority] ?? 1;
+			return ra - rb || a.at - b.at;
+		})
+		.map((entry) => entry.row);
+}
+
+/** The open todos of one space, high priority first. */
+export function todosForSpace(rows, space) {
+	const slug = String(space ?? "").trim();
+	if (!slug) return [];
+	return todoOpenSorted(rows).filter((row) => row.space === slug);
+}
+
+/** All open todos grouped by space, alphabetical, each group carrying its own count. */
+export function todoGroups(rows) {
+	const by = new Map();
+	for (const row of todoOpenSorted(rows)) {
+		const key = row.space || "?";
+		if (!by.has(key)) by.set(key, []);
+		by.get(key).push(row);
+	}
+	return [...by.keys()].sort((a, b) => a.localeCompare(b)).map((space) => {
+		const todos = by.get(space);
+		return { space, count: todos.length, todos };
+	});
+}
+
+/** The number of open todos across all spaces. */
+export function todoOpenCount(rows) {
+	return todoOpenSorted(rows).length;
+}
+
+/**
+ * Where a todo source points: a URL, a file path, or an opaque key. `homeDir` expands a `~/`
+ * path; a source that is only a key stays `kind: "key"` and the caller jumps to its space.
+ */
+export function todoSourceTarget(source, homeDir = "") {
+	const value = String(source ?? "").trim();
+	if (!value) return null;
+	if (/^https?:\/\//i.test(value)) return { kind: "url", target: value };
+	if (/^file:\/\//i.test(value)) {
+		let path = value.replace(/^file:\/\//i, "");
+		try {
+			path = decodeURIComponent(path);
+		} catch {
+			// Leave a malformed escape as written rather than throwing out of a render.
+		}
+		return { kind: "path", target: path };
+	}
+	if (value.startsWith("~/")) {
+		const root = String(homeDir ?? "").replace(/\/+$/, "");
+		return root ? { kind: "path", target: `${root}/${value.slice(2)}` } : { kind: "key", target: value };
+	}
+	if (value.startsWith("/") || value.startsWith("./") || value.startsWith("../")) return { kind: "path", target: value };
+	return { kind: "key", target: value };
+}
+
+function _todoClean(value) {
+	return typeof value === "string" ? value.trim() : "";
+}
+
+function _todoSessionArg(argv) {
+	const args = Array.isArray(argv) ? argv.map(String) : [];
+	for (let at = 0; at < args.length; at++) {
+		if (args[at] === "--session" && args[at + 1]) return args[at + 1].trim();
+		if (args[at].startsWith("--session=")) return args[at].slice("--session=".length).trim();
+	}
+	return "";
+}
+
+function _todoOverlegMatch(record, { term, sess, paneTab, space, panes }) {
+	const name = _todoClean(record?.overleg) || "Overleg";
+	const tabs = Array.isArray(space?.tabs) ? space.tabs : [];
+	const tabIds = new Set();
+	const tabNames = new Set([name, "Overleg"]);
+	if (_todoClean(record?.overleg)) tabNames.add(_todoClean(record.overleg));
+	const wantTab = _todoClean(record?.overleg_tab);
+	if (wantTab) tabIds.add(wantTab);
+	for (const tab of tabs) {
+		const tabName = _todoClean(tab?.name);
+		const id = _todoClean(tab?.id);
+		if (id && tabNames.has(tabName)) tabIds.add(id);
+	}
+	const terms = new Set();
+	for (const one of Array.isArray(record?.overleg_terminals) ? record.overleg_terminals : []) {
+		const id = _todoClean(one);
+		if (id) terms.add(id);
+	}
+	const claim = _todoClean(record?.overleg_claim?.terminal);
+	if (claim) terms.add(claim);
+	for (const pane of Array.isArray(panes) ? panes : []) {
+		const id = _todoClean(pane?.terminal);
+		if (id && tabIds.has(_todoClean(pane?.tab))) terms.add(id);
+	}
+	const sessions = new Set();
+	const saved = _todoClean(record?.overleg_session);
+	if (saved) sessions.add(saved);
+	const argvSession = _todoSessionArg(record?.overleg_argv);
+	if (argvSession) sessions.add(argvSession);
+	for (const tab of Array.isArray(record?.tabs) ? record.tabs : []) {
+		if (tabNames.has(_todoClean(tab?.name))) {
+			const fromTab = _todoSessionArg(tab?.argv);
+			if (fromTab) sessions.add(fromTab);
+		}
+	}
+	if (term && terms.has(term)) return "direct";
+	if (paneTab && tabIds.has(paneTab)) return "direct";
+	if (sess && sessions.has(sess)) return "session";
+	return "";
+}
+
+/**
+ * The recorded space whose Overleg chat is this chat, or null. A live terminal in the recorded
+ * Overleg tab/terminals wins, then a live Overleg tab name, then the Overleg session file; a
+ * Boss terminal/chat is never matched.
+ */
+export function todoSpaceForChat({ terminal, session, paneId, panes, spaces, records, resumes } = {}) {
+	const term = _todoClean(terminal);
+	const sess = _todoClean(session);
+	const paneList = Array.isArray(panes) ? panes : [];
+	const spaceList = Array.isArray(spaces) ? spaces : [];
+	const recs = (Array.isArray(records) ? records : []).filter((record) => record && typeof record === "object");
+	const pane = paneList.find(
+		(one) =>
+			(term && _todoClean(one?.terminal) === term) ||
+			(_todoClean(paneId) && _todoClean(one?.pane) === _todoClean(paneId)),
+	);
+	const paneTab = _todoClean(pane?.tab);
+	const liveSpace = (record) => {
+		const id = _todoClean(record?.id);
+		const slug = _todoClean(record?.slug);
+		const name = _todoClean(record?.name);
+		return (
+			spaceList.find((space) => id && _todoClean(space?.id) === id) ??
+			spaceList.find((space) => name && _todoClean(space?.name) === name) ??
+			spaceList.find((space) => slug && _todoClean(space?.slug) === slug) ??
+			null
+		);
+	};
+	for (const record of recs) {
+		const space = liveSpace(record);
+		if (_todoOverlegMatch(record, { term, sess, paneTab, space, panes: paneList }) === "direct") return record;
+	}
+	for (const record of recs) {
+		const space = liveSpace(record);
+		if (_todoOverlegMatch(record, { term, sess, paneTab, space, panes: paneList }) === "session") return record;
+	}
+	// A resume entry that names the Overleg session and belongs to no record yet: no match.
+	void resumes;
+	return null;
+}
+
+/** The slug of a todo space record, empty when none. */
+export function todoSpaceSlug(record) {
+	return _todoClean(record?.slug) || _todoClean(record?.name) || "";
+}
