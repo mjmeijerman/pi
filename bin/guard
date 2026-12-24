@@ -144,6 +144,16 @@ FILL_SCRIPT=${PI_GUARD_FILL_SCRIPT:-$PI_HOME/scripts/herdr-fill.mjs}
 # anything in this long did not take the line. Bounded on purpose, and per attempt.
 FILL_WAIT_MS=${PI_GUARD_FILL_WAIT_MS:-3000}
 export PI_GUARD_FILL_WAIT_MS=$FILL_WAIT_MS
+# The one-session canary handoff (`arm`/`status`/`cancel`): a narrow per-space opt-in that lets the
+# next safe guard fill of the verified existing Boss shell start this tree's `bin/context-canary`
+# with DeepSeek Flash at high thinking on the exact session, once. The canary argv is built here
+# from these constants and never from record argv or CLI arguments; no threshold or budget flag is
+# added, so 120k stays unchanged. An arm expires and is consumed before the line is sent.
+CANARY=${PI_GUARD_CANARY:-${PI_GUARD_CANARY_SCRIPT:-$PI_HOME/bin/context-canary}}
+CANARY_PROVIDER=${PI_GUARD_CANARY_PROVIDER:-deepseek}
+CANARY_MODEL=${PI_GUARD_CANARY_MODEL:-deepseek-flash}
+CANARY_THINKING=${PI_GUARD_CANARY_THINKING:-high}
+CANARY_TTL_SECONDS=${PI_GUARD_CANARY_TTL_SECONDS:-120}
 # Kept for records written before the retired checkout was removed, not for anything live: a
 # record that still carries its path is rewritten to this tree on the pass that reads it.
 LEGACY_ROOT=${SPACE_LEGACY_ROOT:-${PI_LEGACY_BOSS_ROOT:-${HOME:-}/big-boss-pi}}
@@ -163,6 +173,8 @@ BOSS_CLAIM_SECONDS=${PI_GUARD_BOSS_CLAIM_SECONDS:-60}
 ONCE=0
 DRY=0
 ONLY=""
+TTL=""
+MODE=pass
 
 # tool_path <env override> <name> [candidate…] — the absolute path of a program this file needs, or
 # nothing when no answer exists.
@@ -243,25 +255,86 @@ say() {
 usage() {
 	cat >&2 <<'EOF'
 usage: bin/guard [--once] [--space <slug>] [--dry-run]
+       bin/guard arm --space <slug> [--ttl <seconds>]
+       bin/guard status --space <slug>
+       bin/guard cancel --space <slug>
 
   (no argument)   supervise every recorded space, one pass every 20 seconds
   --once          run exactly one pass and exit (what the tests call)
   --space <slug>  limit a pass to one space
   --dry-run       print the plan and call no herdr-app at all
+
+One-session canary handoff (never done by an external send; the guard is the sole launcher):
+  arm --space <slug> [--ttl N]
+                  bind one next safe fill of the existing Boss shell to the exact current space
+                  id, Boss tab, terminal and session; N expires the arm (default 120 s, max 3600)
+  status --space <slug>
+                  print the arm's bound identities, expiry, claim and outcome
+  cancel --space <slug>
+                  drop any arm and resume ordinary Boss fills
+
+Typical use:
+  1. bin/guard arm --space <slug>
+  2. quit the Boss yourself in that tab (Ctrl-C twice or /quit); do not start pi there
+  3. the guard's next pass fills that same tab once with
+     bin/context-canary --provider deepseek --model deepseek-flash --thinking high --session <path>
+  4. bin/guard status --space <slug>   (then bin/guard cancel --space <slug> if recovery is needed)
+
+Guard reload after changing this file:
+  systemctl --user restart pi-guard.service   (Linux)
+  launchctl kickstart -k gui/$(id -u)/dev.herdr.pi-guard   (macOS)
+  schtasks /End /TN pi-guard && schtasks /Run /TN pi-guard   (Windows)
+Or run one pass by hand: bin/guard --once --space <slug>
+Log: ~/.pi/state/guard.log
 EOF
-	exit 1
+	exit "${1:-1}"
 }
 
 while [ "$#" -gt 0 ]; do
 	case $1 in
 	--once) ONCE=1; shift ;;
 	--dry-run) DRY=1; shift ;;
-	--space) ONLY=${2:-}; shift 2 ;;
-	-h | --help | help) usage ;;
-	*) usage ;;
+	--space)
+		[ "$#" -ge 2 ] || usage
+		ONLY=${2:-}
+		shift 2
+		;;
+	--ttl)
+		[ "$#" -ge 2 ] || usage
+		TTL=${2:-}
+		shift 2
+		;;
+	--ttl=*)
+		TTL=${1#--ttl=}
+		shift
+		;;
+	arm | status | cancel)
+		[ "$MODE" = pass ] || usage
+		MODE=$1
+		shift
+		;;
+	-h | --help | help) usage 0 ;;
+	*)
+		if [ "$MODE" != pass ] && [ -z "$ONLY" ] && space_valid_slug "$1"; then
+			ONLY=$1
+			shift
+		else
+			usage
+		fi
+		;;
 	esac
 done
 [ -z "$ONLY" ] || space_valid_slug "$ONLY" || usage
+if [ "$MODE" != pass ]; then
+	[ -n "$ONLY" ] || usage
+	[ "$ONCE" = 0 ] && [ "$DRY" = 0 ] || usage
+else
+	[ -z "$TTL" ] || usage
+fi
+if [ -n "$TTL" ]; then
+	case $TTL in *[!0-9]*) usage ;; esac
+	[ "$TTL" -ge 1 ] && [ "$TTL" -le 3600 ] || usage
+fi
 
 # field_of <key> — read one scalar field from the JSON on stdin.
 field_of() {
@@ -642,7 +715,7 @@ boss_tab() {
 		const fs = require("fs");
 		let d = "";
 		process.stdin.on("data", (c) => (d += c)).on("end", () => {
-			const out = { present: "unknown", terminals: [] };
+			const out = { present: "unknown", terminals: [], tab: "" };
 			let s = {};
 			try { s = JSON.parse(d); } catch { process.stdout.write(JSON.stringify(out)); return; }
 			const tabs = Array.isArray(s.tabs) ? s.tabs : null;
@@ -690,12 +763,14 @@ boss_tab() {
 				// 1. an id the record remembers: that tab is the Boss whatever it is called now.
 				if (mine.some((v) => ids.has(v))) {
 					idHit = true;
+					if (!out.tab) out.tab = String(t.id ?? t.tab ?? "");
 					for (const id of termsOf(t)) if (!idTerms.includes(id)) idTerms.push(id);
 					if (name && name !== boss && !idName) idName = name;
 				}
 				// 3. the name the record keeps, for the app that hands us names and no ids.
 				if (name && name === boss) {
 					byName = true;
+					if (!out.tab) out.tab = String(t.id ?? t.tab ?? "");
 					for (const id of termsOf(t)) if (!nameTerms.includes(id)) nameTerms.push(id);
 				}
 			}
@@ -771,6 +846,390 @@ boss_live() {
 	fi
 	answer=$(PI_GUARD_FILL_HC=$HC "$NODE" "$FILL_SCRIPT" --judge "$@" 2>/dev/null) || answer=""
 	printf '%s' "${answer:-unknown}"
+}
+
+# ---------------------------------------------------------------- the canary handoff --
+# One-session opt-in: `bin/guard arm --space <slug>` binds the next safe fill of the existing Boss
+# shell to the exact live space id, Boss tab id, terminal and session seen at arm time, with an
+# expiry. The arm is a record field (`canary_resume`), written and consumed under the record lock;
+# the claim is written before the line is sent and the lock is never held across the send. The
+# canary launcher is this tree's `bin/context-canary` with fixed provider/model/thinking and exactly
+# one session; no record argv or CLI argument can supply words to it. A missing canary, a changed
+# terminal/tab/space/session, an expired arm, a failed or already claimed handoff all refuse before
+# anything is typed. The guard never quits or types into a live Pi: it only fills a quiet shell.
+
+# canary_session_valid <session> <project> — the exact session file exists, is readable JSONL, and
+# says it belongs to this project (when it carries `cwd`) and is not a worker dispatch transcript.
+canary_session_valid() {
+	SESSION_PATH=${1:-} PROJECT=${2:-} node -e '
+		const fs = require("fs");
+		const p = process.env.SESSION_PATH || "", want = process.env.PROJECT || "";
+		if (!p || !want || /[\r\n]/.test(p)) process.exit(1);
+		if (!(p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p))) process.exit(1);
+		let st;
+		try { st = fs.statSync(p); } catch { process.exit(1); }
+		if (!st.isFile() || st.size <= 0) process.exit(1);
+		let text = "";
+		try {
+			const fd = fs.openSync(p, "r");
+			const cap = Math.min(st.size, 512 * 1024);
+			const buf = Buffer.alloc(cap);
+			const n = fs.readSync(fd, buf, 0, cap, 0);
+			fs.closeSync(fd);
+			text = buf.subarray(0, n).toString("utf8");
+		} catch { process.exit(1); }
+		const lines = text.split("\n");
+		let firstLine;
+		try { firstLine = JSON.parse(lines[0]); } catch { process.exit(1); }
+		if (!firstLine || typeof firstLine !== "object" || Array.isArray(firstLine)) process.exit(1);
+		if (Object.prototype.hasOwnProperty.call(firstLine, "cwd") && String(firstLine.cwd || "") !== want) process.exit(1);
+		let first = "";
+		for (const line of lines) {
+			if (!line.trim()) continue;
+			let o;
+			try { o = JSON.parse(line); } catch { continue; }
+			if (!o || o.type !== "message" || !o.message || o.message.role !== "user") continue;
+			const c = o.message.content;
+			if (typeof c === "string") first = c;
+			else if (Array.isArray(c)) first = c.filter((b) => b && b.type === "text").map((b) => String(b.text || "")).join("");
+			break;
+		}
+		if (/^\s*<hc\s+from=/.test(first)) process.exit(1);
+		process.exit(0);
+	'
+}
+
+# canary_argv_json <session> — the exact command a canary fill types, built from guard constants
+# and the bound session only. No threshold or budget flag is added, so 120k stays unchanged.
+canary_argv_json() {
+	SESSION=${1:-} CANARY=$CANARY PROVIDER=$CANARY_PROVIDER MODEL=$CANARY_MODEL THINKING=$CANARY_THINKING node -e '
+		const a = [
+			String(process.env.CANARY || ""),
+			"--provider", String(process.env.PROVIDER || ""),
+			"--model", String(process.env.MODEL || ""),
+			"--thinking", String(process.env.THINKING || ""),
+		];
+		const s = String(process.env.SESSION || "");
+		if (s) a.push("--session", s);
+		process.stdout.write(JSON.stringify(a));
+	'
+}
+
+# canary_arm_eval <slug> <space-id> <tab-id> <session> <session-ok> [terminal...] — what the record's
+# arm says about this pass, as one JSON object {kind,reason,terminal,session}. Called under the
+# record lock so the arm cannot change between this answer and the claim. Kinds: none (no active
+# arm; ordinary fill may run), armed (safe to consume now), expired (mark expired and resume
+# ordinary), refuse (active arm does not match this pass or the canary is unusable — type nothing).
+canary_arm_eval() {
+	RECORD=$(space_record "${1:-}") "$NODE" -e '
+		const fs = require("fs");
+		const out = (kind, reason, terminal, sess) => {
+			process.stdout.write(JSON.stringify({ kind, reason: reason || "", terminal: terminal || "", session: sess || "" }));
+			process.exit(0);
+		};
+		const [slug, spaceId, tabId, session, sessionOk, ...terms] = process.argv.slice(1);
+		let r = {};
+		try { r = JSON.parse(fs.readFileSync(process.env.RECORD, "utf8")); } catch { out("none"); }
+		const arm = r.canary_resume;
+		if (!arm || typeof arm !== "object" || Array.isArray(arm)) out("none");
+		const status = String(arm.status || "");
+		if (status === "consumed" || status === "expired" || status === "cancelled") out("none");
+		if (status === "failed") {
+			const why = String(arm.outcome || arm.reason || "failed");
+			out("refuse", "previous canary handoff failed (" + why + "); nothing is typed — bin/guard cancel --space " + slug + " to resume ordinary fill");
+		}
+		if (status === "claimed") {
+			out("refuse", "canary handoff was already claimed" + (arm.claimed_at ? " at " + String(arm.claimed_at) : "") + "; nothing is typed — bin/guard cancel --space " + slug + " to resume ordinary fill");
+		}
+		if (status !== "armed") out("refuse", "unrecognised canary arm status " + (status || "(empty)"));
+		const allowed = ["version", "status", "space", "space_id", "tab", "terminal", "session", "armed_at", "expires_at", "claimed_at", "concluded_at", "outcome", "reason"];
+		for (const k of Object.keys(arm)) {
+			if (!allowed.includes(k)) out("refuse", "arm carries an unexpected field " + k + " (untrusted argv is refused)");
+		}
+		if (arm.version !== 1) out("refuse", "unsupported canary arm version " + String(arm.version));
+		if (String(arm.space || "") !== slug) out("refuse", "arm is bound to another space");
+		if (!spaceId || String(arm.space_id || "") !== spaceId) out("refuse", "space identity changed since arming");
+		if (String(arm.tab || "")) {
+			if (!tabId) out("refuse", "Boss tab identity is unreadable");
+			if (String(arm.tab) !== tabId) out("refuse", "Boss tab changed since arming");
+		}
+		if (terms.length !== 1) out("refuse", "ambiguous Boss tab: " + terms.length + " terminal(s), expected exactly 1");
+		if (!String(arm.terminal || "") || String(arm.terminal) !== terms[0]) out("refuse", "Boss terminal changed since arming");
+		if (!session) out("refuse", "no current Boss session to resume");
+		if (!String(arm.session || "") || String(arm.session) !== session) out("refuse", "Boss session changed since arming");
+		if (sessionOk !== "1") out("refuse", "bound session is absent or not a readable Boss session for this space");
+		const armed = Date.parse(String(arm.armed_at || ""));
+		const expires = Date.parse(String(arm.expires_at || ""));
+		if (!Number.isFinite(armed) || !Number.isFinite(expires)) out("refuse", "arm has no valid armed/expires time");
+		if (Date.now() > expires) out("expired", "arm expired at " + String(arm.expires_at));
+		out("armed", "", String(arm.terminal), String(arm.session));
+	' "${1:-}" "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${@:6}"
+}
+
+# record_canary_arm_locked <slug> <space-id> <tab-id> <terminal> <session> <ttl> — write the arm.
+# Called with the record lock held; refuses if an unexpired arm is already armed. Prints expires_at.
+record_canary_arm_locked() {
+	RECORD=$(space_record "${1:-}") SLUG=${1:-} SPACE_ID=${2:-} TAB_ID=${3:-} TERMINAL=${4:-} SESSION=${5:-} TTL=${6:-} node -e '
+		const fs = require("fs"), path = require("path");
+		const file = process.env.RECORD;
+		let r = {};
+		try { r = JSON.parse(fs.readFileSync(file, "utf8")); } catch { process.stderr.write("the record could not be read\n"); process.exit(1); }
+		const now = Date.now();
+		const old = r.canary_resume && typeof r.canary_resume === "object" ? r.canary_resume : null;
+		if (old && String(old.status || "") === "armed") {
+			const exp = Date.parse(String(old.expires_at || ""));
+			if (!Number.isFinite(exp) || now <= exp) {
+				process.stderr.write("an active canary arm already exists for space " + String(process.env.SLUG) + " until " + String(old.expires_at || "?") + " — cancel it first: bin/guard cancel --space " + String(process.env.SLUG) + "\n");
+				process.exit(1);
+			}
+		}
+		const ttl = Number(process.env.TTL || 0);
+		const arm = {
+			version: 1,
+			status: "armed",
+			space: String(process.env.SLUG || ""),
+			space_id: String(process.env.SPACE_ID || ""),
+			tab: String(process.env.TAB_ID || ""),
+			terminal: String(process.env.TERMINAL || ""),
+			session: String(process.env.SESSION || ""),
+			armed_at: new Date(now).toISOString(),
+			expires_at: new Date(now + ttl * 1000).toISOString(),
+		};
+		if (!arm.space || !arm.space_id || !arm.terminal || !arm.session || !Number.isFinite(ttl) || ttl <= 0) {
+			process.stderr.write("refusing to write an arm with missing identity or expiry\n");
+			process.exit(1);
+		}
+		r.canary_resume = arm;
+		const tmp = path.join(path.dirname(file), ".space.json.tmp." + process.pid);
+		fs.writeFileSync(tmp, JSON.stringify(r, null, 2) + "\n");
+		fs.renameSync(tmp, file);
+		process.stdout.write(arm.expires_at);
+	'
+}
+
+# record_canary_claim_locked <slug> <tab-id> <terminal> <session> — mark the arm claimed and write
+# the boss claim in one atomic record write, before the send. Called with the lock held.
+record_canary_claim_locked() {
+	RECORD=$(space_record "${1:-}") TAB_ID=${2:-} TERMINAL=${3:-} SESSION=${4:-} node -e '
+		const fs = require("fs"), path = require("path");
+		const file = process.env.RECORD;
+		let r = {};
+		try { r = JSON.parse(fs.readFileSync(file, "utf8")); } catch { process.exit(1); }
+		const arm = r.canary_resume;
+		if (!arm || typeof arm !== "object" || String(arm.status || "") !== "armed") process.exit(1);
+		const now = new Date().toISOString();
+		const term = String(process.env.TERMINAL || "");
+		arm.status = "claimed";
+		arm.claimed_at = now;
+		if (String(process.env.TAB_ID || "")) arm.tab = String(process.env.TAB_ID);
+		if (String(process.env.SESSION || "")) arm.session = String(process.env.SESSION);
+		r.boss_claim = { tab: String(process.env.TAB_ID || ""), terminal: term, at: now, canary: true };
+		const tmp = path.join(path.dirname(file), ".space.json.tmp." + process.pid);
+		fs.writeFileSync(tmp, JSON.stringify(r, null, 2) + "\n");
+		fs.renameSync(tmp, file);
+	'
+}
+
+# record_canary_conclude_locked <slug> <status> <outcome> <reason> — finish the arm (consumed,
+# failed, expired). Called with the record lock held; leaves every other record field as it was.
+record_canary_conclude_locked() {
+	RECORD=$(space_record "${1:-}") STATUS=${2:-} OUTCOME=${3:-} REASON=${4:-} node -e '
+		const fs = require("fs"), path = require("path");
+		const file = process.env.RECORD;
+		let r = {};
+		try { r = JSON.parse(fs.readFileSync(file, "utf8")); } catch { process.exit(1); }
+		const arm = r.canary_resume;
+		if (!arm || typeof arm !== "object") process.exit(0);
+		arm.status = String(process.env.STATUS || "");
+		if (String(process.env.OUTCOME || "")) arm.outcome = String(process.env.OUTCOME);
+		if (String(process.env.REASON || "")) arm.reason = String(process.env.REASON);
+		arm.concluded_at = new Date().toISOString();
+		const tmp = path.join(path.dirname(file), ".space.json.tmp." + process.pid);
+		fs.writeFileSync(tmp, JSON.stringify(r, null, 2) + "\n");
+		fs.renameSync(tmp, file);
+	'
+}
+
+# record_canary_conclude <slug> <status> <outcome> <reason> — the same update under the record lock.
+record_canary_conclude() {
+	local rec
+	rec=$(space_record "${1:-}")
+	if records_lock "$rec"; then
+		record_canary_conclude_locked "$@"
+		records_unlock "$rec"
+	fi
+}
+
+# guard_arm — `bin/guard arm --space <slug>`: bind one next safe fill to this exact Boss shell.
+guard_arm() {
+	local slug=$ONLY name project rec ttl mid present term_list count terminal live tab_id session match left
+	name=$(space_field "$slug" name)
+	[ -n "$name" ] || name=$slug
+	project=$(space_field "$slug" project)
+	[ -n "$project" ] || {
+		say "canary arm refused for $slug: the record has no project folder"
+		return 1
+	}
+	if ! folder_ready "$project"; then
+		say "canary arm refused for $name: project folder $project is not readable"
+		return 1
+	fi
+	if [ -z "$CANARY" ] || [ ! -x "$CANARY" ]; then
+		say "canary arm refused for $name: no executable canary launcher at ${CANARY:-(empty)} — nothing was armed"
+		return 1
+	fi
+	ttl=${TTL:-$CANARY_TTL_SECONDS}
+	case $ttl in '' | *[!0-9]*) ttl=$CANARY_TTL_SECONDS ;; esac
+	if [ "$ttl" -lt 1 ] || [ "$ttl" -gt 3600 ]; then
+		say "canary arm refused for $name: the expiry must be 1..3600 seconds, got '$ttl'"
+		return 1
+	fi
+	if [ -n "$HERDR_APP" ] && command -v "$HERDR_APP" >/dev/null 2>&1; then
+		SNAP=$("$HERDR_APP" ls 2>/dev/null) || SNAP=""
+	else
+		SNAP=""
+	fi
+	if [ -z "$SNAP" ]; then
+		say "canary arm refused for $name: herdr-app did not answer, so the existing Boss shell cannot be verified"
+		return 1
+	fi
+	match=$(space_match "$slug")
+	mid=$(printf '%s' "$match" | field_of id)
+	if [ -z "$mid" ]; then
+		say "canary arm refused for $name: its space is not live in herdr, so there is no existing Boss shell to bind"
+		return 1
+	fi
+	present=$(printf '%s' "$match" | boss_present "$slug")
+	case $present in
+	yes) ;;
+	adopt:*)
+		say "canary arm refused for $name: the Boss tab is renamed; run bin/guard --once --space $slug to adopt it first"
+		return 1
+		;;
+	*)
+		say "canary arm refused for $name: the Boss tab is not identifiable in the live space ($present)"
+		return 1
+		;;
+	esac
+	tab_id=$(printf '%s' "$match" | boss_tab "$slug" | field_of tab)
+	term_list=$(printf '%s' "$match" | boss_terminals "$slug")
+	count=$(printf '%s\n' "$term_list" | grep -c . || true)
+	if [ "${count:-0}" -ne 1 ]; then
+		say "canary arm refused for $name: ambiguous Boss tab with ${count:-0} terminal(s), expected exactly 1"
+		return 1
+	fi
+	terminal=$(printf '%s\n' "$term_list" | grep -m1 .)
+	live=$(boss_live "$terminal")
+	if [ "$live" = unknown ]; then
+		say "canary arm refused for $name: terminal $terminal cannot be verified (hc did not answer); nothing was armed"
+		return 1
+	fi
+	session=$(boss_session "$slug" "$project")
+	if [ -z "$session" ]; then
+		say "canary arm refused for $name: no Boss session exists for $project; nothing was armed"
+		return 1
+	fi
+	if ! canary_session_valid "$session" "$project"; then
+		say "canary arm refused for $name: session $session is absent or not a readable Boss session for $project; nothing was armed"
+		return 1
+	fi
+	rec=$(space_record "$slug")
+	if ! records_lock "$rec"; then
+		say "canary arm refused for $name: the record stayed locked, so nothing was armed"
+		return 1
+	fi
+	if ! left=$(record_canary_arm_locked "$slug" "$mid" "$tab_id" "$terminal" "$session" "$ttl" 2>&1); then
+		records_unlock "$rec"
+		say "canary arm refused for $name: $left"
+		return 1
+	fi
+	records_unlock "$rec"
+	say "canary arm armed for $name: space_id $mid, tab ${tab_id:-unread}, terminal $terminal, session $session, expires $left (${ttl}s)"
+	say "next: quit the Boss yourself in terminal $terminal now (Ctrl-C twice or /quit); do not start pi there"
+	say "the guard is the only launcher: its next pass fills that same tab once with $CANARY --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $session"
+	say "status: bin/guard status --space $slug   cancel/recovery: bin/guard cancel --space $slug   log: $LOG   reload: systemctl --user restart pi-guard.service (Linux), launchctl kickstart -k gui/\$(id -u)/dev.herdr.pi-guard (macOS), schtasks /End /TN pi-guard && schtasks /Run /TN pi-guard (Windows)"
+	return 0
+}
+
+# guard_status — `bin/guard status --space <slug>`: read-only view of the arm and its outcome.
+guard_status() {
+	local slug=$ONLY rec
+	if ! space_exists "$slug"; then
+		printf 'guard: canary status %s: no record — bin/space list\n' "$slug"
+		return 1
+	fi
+	rec=$(space_record "$slug")
+	RECORD=$rec SLUG=$slug CANARY=$CANARY PROVIDER=$CANARY_PROVIDER MODEL=$CANARY_MODEL THINKING=$CANARY_THINKING "$NODE" -e '
+		const fs = require("fs");
+		const slug = String(process.env.SLUG || "");
+		let r = {};
+		try { r = JSON.parse(fs.readFileSync(process.env.RECORD, "utf8")); } catch {}
+		const a = r.canary_resume;
+		if (!a || typeof a !== "object" || Array.isArray(a)) {
+			console.log("guard: canary status " + slug + ": no arm");
+			process.exit(0);
+		}
+		const now = Date.now();
+		const exp = Date.parse(String(a.expires_at || ""));
+		const expired = Number.isFinite(exp) && now > exp;
+		const status = String(a.status || "unknown");
+		const label = status === "armed" && expired ? "armed (EXPIRED)" : status.toUpperCase();
+		console.log("guard: canary status " + slug + ": " + label);
+		console.log("  space: " + slug + " (id " + String(a.space_id || "?") + ")");
+		console.log("  tab: " + (String(a.tab || "") || "(unrecorded)"));
+		console.log("  terminal: " + String(a.terminal || "?"));
+		let exists = false;
+		try { exists = fs.statSync(String(a.session || "")).isFile(); } catch {}
+		console.log("  session: " + String(a.session || "?") + (exists ? " (exists)" : " (MISSING)"));
+		if (a.armed_at) console.log("  armed: " + String(a.armed_at));
+		if (a.expires_at) {
+			const left = Number.isFinite(exp) ? Math.max(0, Math.ceil((exp - now) / 1000)) : 0;
+			console.log("  expires: " + String(a.expires_at) + (expired ? " (expired)" : " (" + left + "s left)"));
+		}
+		if (a.claimed_at) console.log("  claimed: " + String(a.claimed_at));
+		if (a.concluded_at) console.log("  concluded: " + String(a.concluded_at));
+		if (a.outcome) console.log("  outcome: " + String(a.outcome));
+		if (a.reason) console.log("  reason: " + String(a.reason));
+		console.log("  launcher: " + String(process.env.CANARY || "") + " --provider " + String(process.env.PROVIDER || "") + " --model " + String(process.env.MODEL || "") + " --thinking " + String(process.env.THINKING || "") + " --session " + String(a.session || ""));
+	' || return 1
+	return 0
+}
+
+# guard_cancel — `bin/guard cancel --space <slug>`: drop any arm and resume ordinary fills.
+guard_cancel() {
+	local slug=$ONLY rec out
+	if ! space_exists "$slug"; then
+		printf 'guard: canary cancel %s: no record — bin/space list\n' "$slug"
+		return 1
+	fi
+	rec=$(space_record "$slug")
+	if ! records_lock "$rec"; then
+		say "canary cancel $slug: the record stayed locked, so the arm was left as it is"
+		return 1
+	fi
+	out=$(RECORD=$rec node -e '
+		const fs = require("fs"), path = require("path");
+		const file = process.env.RECORD;
+		let r = {};
+		try { r = JSON.parse(fs.readFileSync(file, "utf8")); } catch { process.stderr.write("the record could not be read\n"); process.exit(1); }
+		if (!r.canary_resume) { process.stdout.write("none"); process.exit(0); }
+		delete r.canary_resume;
+		const tmp = path.join(path.dirname(file), ".space.json.tmp." + process.pid);
+		fs.writeFileSync(tmp, JSON.stringify(r, null, 2) + "\n");
+		fs.renameSync(tmp, file);
+		process.stdout.write("cancelled");
+	' 2>&1)
+	if [ $? -ne 0 ]; then
+		records_unlock "$rec"
+		say "canary cancel $slug: $out"
+		return 1
+	fi
+	records_unlock "$rec"
+	case $out in
+	none) say "canary cancel $slug: no arm to cancel" ;;
+	*) say "canary cancel $slug: arm cancelled — ordinary Boss fill resumes" ;;
+	esac
+	return 0
 }
 
 # adopt_boss_name <slug> <name> — the Boss tab answers to another name now, so the record learns it:
@@ -1136,6 +1595,7 @@ rebuild_space() {
 #     it will take.
 fill_boss() {
 	local slug=$1 name=$2 boss=$3 space=$4 rec project session argv t out outcome
+	local arm_eval armkind armreason armterm armsess spaceid tabid session_ok canary_argv
 	shift 4
 	project=$(space_field "$slug" project)
 	rec=$(space_record "$slug")
@@ -1156,6 +1616,56 @@ fill_boss() {
 		say "$name: another pass filled the Boss tab a moment ago, so not a second one"
 		return 0
 	fi
+	# The canary arm is judged under the same lock as the claim, against the exact live identities
+	# this pass sees, so a stale pass cannot consume an arm another pass already claimed, and an
+	# active arm that does not match (space, tab, terminal, session, expiry) types nothing at all.
+	spaceid=$(printf '%s' "$space" | field_of id)
+	tabid=$(printf '%s' "$space" | boss_tab "$slug" | field_of tab)
+	if [ -n "$session" ] && canary_session_valid "$session" "$project"; then session_ok=1; else session_ok=0; fi
+	arm_eval=$(canary_arm_eval "$slug" "$spaceid" "$tabid" "$session" "$session_ok" "$@")
+	armkind=$(printf '%s' "$arm_eval" | field_of kind)
+	armreason=$(printf '%s' "$arm_eval" | field_of reason)
+	case $armkind in
+	armed)
+		armterm=$(printf '%s' "$arm_eval" | field_of terminal)
+		armsess=$(printf '%s' "$arm_eval" | field_of session)
+		if [ -z "$CANARY" ] || [ ! -x "$CANARY" ]; then
+			records_unlock "$rec"
+			say "$name: canary arm refused — missing executable canary launcher ${CANARY:-(empty)}; nothing was typed and the arm is untouched (install it, or bin/guard cancel --space $slug)"
+			return 0
+		fi
+		if ! record_canary_claim_locked "$slug" "$tabid" "$armterm" "$armsess"; then
+			records_unlock "$rec"
+			say "$name: canary arm could not be claimed, so nothing was typed (bin/guard status --space $slug)"
+			return 0
+		fi
+		canary_argv=$(canary_argv_json "$armsess")
+		records_unlock "$rec"
+		out=$(PI_GUARD_FILL_HC=$HC "$NODE" "$FILL_SCRIPT" --terminal "$armterm" --argv "$canary_argv" 2>/dev/null) || out=""
+		outcome=$(printf '%s' "$out" | field_of outcome)
+		case $outcome in
+		filled)
+			record_canary_conclude "$slug" "consumed" "filled" "guard filled the verified Boss shell with bin/context-canary once"
+			say "$name: canary handoff filled Boss terminal $armterm once with $CANARY --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $armsess — arm consumed, no second tab"
+			;;
+		*)
+			reason=$(printf '%s' "$out" | field_of reason)
+			record_canary_conclude "$slug" "failed" "${outcome:-no-answer}" "canary fill returned ${outcome:-no outcome}: ${reason}"
+			say "$name: canary handoff failed (${outcome:-no outcome}: $reason) — arm consumed, no retry (bin/guard status --space $slug; bin/guard cancel --space $slug to resume ordinary fill)"
+			;;
+		esac
+		return 0
+		;;
+	expired)
+		record_canary_conclude_locked "$slug" "expired" "" "$armreason"
+		say "$name: canary arm expired — ordinary Boss fill resumes (bin/guard status --space $slug)"
+		;;
+	refuse)
+		records_unlock "$rec"
+		say "$name: canary arm refused — $armreason; nothing was typed (bin/guard status --space $slug, or bin/guard cancel --space $slug)"
+		return 0
+		;;
+	esac
 	record_boss_claim "$slug" "{\"terminal\":\"${1:-}\"}"
 	records_unlock "$rec"
 	for t in "$@"; do
@@ -1482,6 +1992,12 @@ if [ -z "$NODE" ]; then
 	say "harness: node was not found on PATH or in its install folder, so no record can be read — set PI_GUARD_NODE to node.exe (PATH: $PATH)"
 	exit 1
 fi
+
+case $MODE in
+arm) guard_arm; exit $? ;;
+status) guard_status; exit $? ;;
+cancel) guard_cancel; exit $? ;;
+esac
 
 while :; do
 	pass
