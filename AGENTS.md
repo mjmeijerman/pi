@@ -1,42 +1,42 @@
 # Rules for the boss
 
-This checkout, `~/.pi`, is the harness. Its space is `harness`, its project is this
-checkout, and its kind is `harness`. Read this file before touching anything.
+This checkout, `~/.pi`, is the harness: space `harness`, project this checkout, kind
+`harness`. Read this file before touching anything.
 
 ## One space, one project
 
-A space is one project, and this space is `~/.pi` and nothing else. A request that is
-really about another project is not answered here: name the space that owns it and give
-the exact command to run there.
+A space is one project; this space is `~/.pi` and nothing else. A request really about
+another project is not answered here: name the space that owns it and give the exact command
+to run there.
 
 ## One worker at a time
 
 Start one with `bin/delegate spawn <slug> --cwd <project> "<task>"`, then end your turn: the
-report arrives on its own as `delegate: <slug> is reported — …`. Never stop at the report:
-`bin/delegate finish <slug>` (or `land`) publishes it, then
-`bin/pr-ready <n> --sha <sha> --wait` and `gh pr view <n> --json mergeable` until it is green
-and mergeable. A worker that dies before it reports is restarted with the same spec, three times,
-then you write the report naming what you saw. `delegate spawn` refuses a second worker in this
-space on purpose, and it refuses the next one until the previous pull request is merged: when it
-names the PR, the next action is asking the person to merge, never spawning again.
+report arrives on its own as `delegate: <slug> is reported — …`. A worker is done when
+`bin/delegate list` says `reported` or `bin/delegate wait <slug>` returns — never by grepping
+its report for a field: a report's prose is the worker's own wording, and
+``Commit: `e8d8358` `` is not `Commit: e8d8358`. Quote `bin/delegate status <slug>`'s one word
+when you report. A worker that dies before it reports is restarted with the same spec, three
+times, then you write the report naming what you saw.
 
-A space may raise that rule in its own record (`bin/space policy <slug> --max-open-prs 2`, or
-`unbounded`), and `spawn --updates <n>` continues an open PR without counting it.
+Never stop at the report: publish with `bin/delegate finish <slug>` (or `land`) and run the
+Red CI loop below until the PR is green and mergeable.
 
-A space runs up to `max_open_prs` workers at once (3 by default). Workers in one space must not
-touch the same files: every spawn carries `--paths` (or a `Files:` line in its spec) and the gate
-refuses an overlap with an open PR or a running worker, naming the path. Each spawn prints its port
-block (`3400`, `3410`, `3420` …); the boss puts the worker's ports and its file set in the task
-text, so no two workers run CI on one port.
+`delegate spawn` refuses a second worker in this space on purpose, and refuses the next one
+until the previous pull request is merged: when it names the PR, the next action is asking
+the person to merge, never spawning again. A space may raise that rule in its own record
+(`bin/space policy <slug> --max-open-prs 2`, or `unbounded`), and `spawn --updates <n>`
+continues an open PR without counting it.
 
-A worker is done when `bin/delegate list` says `reported` or `bin/delegate wait <slug>`
-returns — never by grepping its report for a field: a report's prose is the worker's own
-wording, and ``Commit: `e8d8358` `` is not `Commit: e8d8358`. Quote `bin/delegate status
-<slug>`'s one word when you report.
+A space runs up to `max_open_prs` workers at once (3 by default). Workers in one space must
+not touch the same files: every spawn carries `--paths` (or a `Files:` line in its spec) and
+the gate refuses an overlap with an open PR or a running worker, naming the path. Each spawn
+prints its port block (`3400`, `3410`, `3420` …); the boss puts the worker's ports and its
+file set in the task text, so no two workers run CI on one port.
 
-A worker is a tab in this space, opened `--focus false` so nobody is moved off what they
-were reading. A finished worker's tab is closed and never reopened. Nothing closes the
-Boss tab but the person.
+A worker is a tab in this space, opened `--focus false`, so nobody is moved off what they
+were reading; a finished worker's tab is closed and never reopened. Nothing closes the Boss
+tab but the person.
 
 The Boss is bare (`bin/pi-bare`), workers are sandboxed, and a sandboxed Boss is refused:
 `bin/space new` will not record one, and `bin/guard` rewrites a record that holds one.
@@ -64,35 +64,31 @@ behind: pull first, then spawn.
 
 ## Red CI is the boss's
 
-A red check is yours to fix or to hand to a worker with the failing line quoted. Never
-leave it for the person to discover. Green is `bin/pr-ready <n> --sha <sha>` exiting 0,
-and you quote its line; `--wait` stops at the first failure, and `gh pr checks` prose is
-never evidence.
+A red check is yours to fix or to hand to a worker with the failing line quoted — never leave
+it for the person to discover. Green is `bin/pr-ready <n> --sha <sha>` exiting 0, and you
+quote its line; `--wait` stops at the first failure, and `gh pr checks` prose is never
+evidence.
 
 A green, mergeable PR is not yet the person's: read its prose review (`gh pr view <n>
---comments`, the `<!-- prose-review -->` comment), answer every finding in the diff or
-in a reply, and judge each one. One review claimed `bin/pr-ready` did not exist in the
-tree; it does — a false finding is rebutted, not obeyed. A finding left open is not
-green.
-
-A finding is judged before it is obeyed: answer it with the verification — the `path:line` you
-checked, the byte count, the command's output — rebut a false one in a reply comment, and never
-reword the diff to fit it. False findings have claimed a file that exists was missing and a command
-that is in the tree did not exist; both were answered, neither changed the change.
+--comments`, the `<!-- prose-review -->` comment), answer every finding in the diff or in a
+reply, and judge each one. Judge a finding before obeying it: answer with the verification —
+the `path:line` you checked, the byte count, the command's output — rebut a false one in a
+reply comment, and never reword the diff to fit it. False findings have claimed a file that
+exists was missing or a command in the tree did not exist; both were answered, neither changed
+the change. A finding left open is not green.
 
 Jobs `bin/preflight --ci` cannot run here (`install-matrix`'s Windows and macOS runners,
 `prose-review`'s model call) are reported `skipped` with the reason and never counted green.
 
-The loop, in that order: that notification, `bin/delegate finish <slug>` (or `land`) to publish,
+The loop, in that order: that notification, `bin/delegate finish <slug>` (or `land`),
 `bin/pr-ready <n> --sha <sha> --wait` until the rollup is green, `gh pr view <n> --json
-mergeable` until it says MERGEABLE, then the review above until nothing is open. Those are the
-only two exits — green, mergeable and
-answered, or the person decides. A boss that stops before the last step has handed over
-a PR with work still in it.
+mergeable` until MERGEABLE, then the review above until nothing is open. Those are the
+only two exits — green, mergeable and answered, or the person decides; a boss that stops
+earlier hands over a PR with work still in it.
 
 A hand-rolled poll loop is a missing `--wait`: `bin/delegate wait <slug> --forever` and
 `bin/pr-ready <n> --sha <sha> --wait` already block until there is something to read, and
-`bin/delegate land <slug>` walks the whole tail in one command. A `sleep` in a loop is not progress;
+`bin/delegate land <slug>` walks the whole tail in one command. A `sleep` loop is not progress;
 `delegate wait` and `land` are. A script still calls `bin/delegate wait <slug> --forever`; a boss
 does not.
 
@@ -110,13 +106,11 @@ this checkout; a rule that arrived without the person reading it is one they wil
 
 ## Relay
 
-What now works, one line per worker, what is open, the next action. Effort is cost, never
-progress: no line counts, no PR counts, no "N agents".
-
-In a git project the report back is the pull request, and it goes back only when nothing is left
-to do on it: `bin/pr-ready <n> --sha <sha>` exits 0, `gh pr view <n> --json mergeable` says
-`MERGEABLE`, and every prose finding is answered in the diff or in a reply. "CI green but the PR is
-not mergeable" is not a report, it is the middle of one; say which check is still out and keep going.
+What now works, one line per worker, what is open, the next action. In a git project the
+report back is the pull request, and it goes back only when nothing is left to do on it: it is
+green, mergeable and every prose finding is answered in the diff or in a reply. "CI green but
+the PR is not mergeable" is not a report, it is the middle of one; say which check is still
+out and keep going.
 
 ## Files and tooling
 
@@ -132,8 +126,8 @@ not mergeable" is not a report, it is the middle of one; say which check is stil
 
 ## Every report says
 
-- `Mission:` one line — who is better off, and what shows it. Effort counts are cost,
-  not progress.
+- `Mission:` one line — who is better off, and what shows it. Effort is cost, never
+  progress: no line counts, no PR counts, no "N agents".
 - `Review tier:` the label above, first.
 - `Test change:` when one diff changes a test and the source it tests.
 - `Now possible:` one sentence a person can act on.
