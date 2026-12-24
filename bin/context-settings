@@ -27,6 +27,14 @@
 # PI_CONTEXT_SAVINGS=0 is the explicit opt-out: `env` prints nothing, so tests and canary
 # comparisons run without any default. An explicit PI_CONTEXT_MAX_TOKENS in the caller's
 # environment is kept, so bin/context-compare and one-off runs override per run without a write.
+#
+# Live resolution: the effective value is always read from these files, never from a process's
+# launch snapshot. `context-loop-guard` re-reads the per-space and global files on every turn
+# (per-space override wins, then global, then the role default: 16000 for Overleg, 120000 for
+# Boss and workers) and ignores PI_CONTEXT_MAX_TOKENS for the Overleg role, so a long-lived tab
+# started before a default or setting changed cannot keep an old 40000 threshold. For Boss and
+# worker sessions a usable PI_CONTEXT_MAX_TOKENS remains the last fallback, which is what keeps
+# `PI_CONTEXT_MAX_TOKENS=… bin/pi-bare` one-off runs working.
 set -uo pipefail
 shell_dir=$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")")
 if [ -f "$shell_dir/shell-resolve.sh" ]; then
@@ -59,7 +67,9 @@ usage: $PROG <command> [options]
 
 keys: savings (0|1), max_context_tokens, overleg_max_context_tokens
 defaults: savings=1 max_context_tokens=$DEFAULT_MAX_CONTEXT overleg_max_context_tokens=$DEFAULT_OVERLEG_MAX_CONTEXT
-PI_CONTEXT_SAVINGS=0 turns every default off; an existing PI_CONTEXT_MAX_TOKENS wins per run.
+PI_CONTEXT_SAVINGS=0 turns every default off. An existing PI_CONTEXT_MAX_TOKENS is kept at launch, but
+context-loop-guard resolves the compaction threshold live from these files (per-space, then global,
+then default) and the Overleg role always follows them, so a stale env never holds it at 40000.
 EOF
 }
 

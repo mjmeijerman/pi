@@ -22,27 +22,45 @@
  *     128 KiB), the visible reason line and the status command.
  */
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, test } from "node:test";
 
 import { createFakeCtx, createFakePi } from "./helpers/fake-pi.ts";
 import contextLoopGuard, {
+	BOSS_ROLE,
 	COMMAND_NAME,
 	CUSTOM_TYPE,
+	DEFAULT_OVERLEG_MAX_CONTEXT,
 	ENV_FLAG,
+	MAX_CONTEXT_ENV,
+	MAX_CONTEXT_KEY,
+	OVERLEG_MAX_CONTEXT_KEY,
+	OVERLEG_ROLE,
+	OVERLEG_SESSION,
 	POLICY,
+	ROLE_ENV,
 	STATUS_KEY,
 	committedCompactions,
 	createSessionStore,
 	decideCompactionGuard,
 	describeDefer,
+	effectiveThreshold,
 	futility,
 	getSessionState,
 	guardEnabled,
+	isOverlegRole,
+	parseContextSettings,
+	policyFor,
+	policyForSession,
 	policyFromEnv,
+	readContextSettings,
 	recordDecision,
+	sessionCwd,
+	sessionFileOf,
+	stateDir,
 	storeStateBytes,
 	summaryHash,
 } from "../context-loop-guard.ts";
@@ -66,7 +84,22 @@ interface Harness {
 	setTokens(tokens: number | null): void;
 }
 
-function mount(options: { env?: NodeJS.ProcessEnv; sessionId?: string; now?: number; contextWindow?: number | null } = {}): Harness {
+/** A state folder with no settings files: the tests never read the machine's own state. */
+function emptyStateRoot(): string {
+	return join(mkdtempSync(join(tmpdir(), "context-loop-guard-")), "empty");
+}
+
+function mount(
+	options: {
+		env?: NodeJS.ProcessEnv;
+		sessionId?: string;
+		now?: number;
+		contextWindow?: number | null;
+		sessionFile?: string;
+		cwd?: string;
+		policy?: Policy;
+	} = {},
+): Harness {
 	const appended: any[] = [];
 	const fake = createFakePi({
 		appendEntry: (customType: string, data: any) => {
@@ -106,6 +139,8 @@ function mount(options: { env?: NodeJS.ProcessEnv; sessionId?: string; now?: num
 		getSessionId: () => options.sessionId ?? "session-1",
 		getBranch: () => session.branch,
 		getEntries: () => session.branch,
+		...(options.sessionFile ? { getSessionFile: () => options.sessionFile } : {}),
+		...(options.cwd ? { getCwd: () => options.cwd } : {}),
 	};
 	ctx.model = options.contextWindow === null ? {} : { contextWindow: options.contextWindow ?? WINDOW };
 	ctx.getContextUsage = () => (tokens === null ? undefined : { tokens });
@@ -113,7 +148,8 @@ function mount(options: { env?: NodeJS.ProcessEnv; sessionId?: string; now?: num
 	session.notices = made.notices;
 	session.statuses = made.statuses;
 	contextLoopGuard(fake.pi, {
-		env: options.env ?? { [ENV_FLAG]: "1" },
+		...options,
+		env: { PI_SPACE_ROOT: emptyStateRoot(), ...(options.env ?? { [ENV_FLAG]: "1" }) },
 		now: () => session.tick,
 	});
 	return session;
@@ -695,5 +731,430 @@ describe("context-loop-guard: same policy as bin/context-loop-replay.mjs", () =>
 			if (allowed) commitDraft(h, { summary: INCIDENT_SUMMARY, firstKeptEntryId: "e9" }, 43895, atMs);
 		}
 		assert.deepEqual(ours, decisions);
+	});
+});
+
+describe("context-loop-guard: the live sixteen-thousand Overleg threshold", () => {
+	/** A temp PI_SPACE_ROOT with the settings and space records a case names. */
+	function stateRoot(files: Record<string, string> = {}): string {
+		const root = mkdtempSync(join(tmpdir(), "context-loop-guard-state-"));
+		for (const [rel, text] of Object.entries(files)) {
+			const path = rel.startsWith("state/") ? join(root, rel) : join(root, "state", rel);
+			mkdirSync(dirname(path), { recursive: true });
+			writeFileSync(path, text);
+		}
+		return root;
+	}
+
+	const OVERLEG_ENV = (root: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({
+		PI_SPACE_ROOT: root,
+		[ENV_FLAG]: "1",
+		[ROLE_ENV]: "overleg",
+		...extra,
+	});
+
+	test("parseContextSettings keeps only positive integer values for the two keys", () => {
+		assert.deepEqual(parseContextSettings({ max_context_tokens: 64000, overleg_max_context_tokens: 16000, savings: 0 }), {
+			max_context_tokens: 64000,
+			overleg_max_context_tokens: 16000,
+		});
+		assert.deepEqual(parseContextSettings('{"overleg_max_context_tokens": 12000}'), { overleg_max_context_tokens: 12000 });
+		assert.deepEqual(parseContextSettings("{bad"), {});
+		assert.deepEqual(parseContextSettings(null), {});
+		assert.deepEqual(parseContextSettings("[]"), {});
+		assert.deepEqual(parseContextSettings([1, 2]), {});
+		assert.deepEqual(parseContextSettings({ max_context_tokens: -1, overleg_max_context_tokens: "16000" }), {});
+		assert.deepEqual(parseContextSettings({ max_context_tokens: 4096.5, overleg_max_context_tokens: 0 }), {});
+	});
+
+	test("effectiveThreshold: per-space wins, then global, then the role default", () => {
+		const global = { max_context_tokens: 90000, [OVERLEG_MAX_CONTEXT_KEY]: 20000 };
+		const space = { max_context_tokens: 55000, [OVERLEG_MAX_CONTEXT_KEY]: 12000 };
+		assert.deepEqual(effectiveThreshold("overleg", global, space), { tokens: 12000, source: "space" });
+		assert.deepEqual(effectiveThreshold("boss", global, space), { tokens: 55000, source: "space" });
+		assert.deepEqual(effectiveThreshold("overleg", global, {}), { tokens: 20000, source: "global" });
+		assert.deepEqual(effectiveThreshold("boss", global, {}), { tokens: 90000, source: "global" });
+		assert.deepEqual(effectiveThreshold("overleg", {}, {}), { tokens: 16000, source: "default" });
+		assert.deepEqual(effectiveThreshold("boss", {}, {}), { tokens: 120000, source: "default" });
+		// The Overleg key does not set the Boss threshold and the other way round.
+		assert.deepEqual(effectiveThreshold("boss", { [OVERLEG_MAX_CONTEXT_KEY]: 20000 }, {}), {
+			tokens: 120000,
+			source: "default",
+		});
+		assert.deepEqual(effectiveThreshold("overleg", { [MAX_CONTEXT_KEY]: 90000 }, {}), {
+			tokens: 16000,
+			source: "default",
+		});
+		assert.deepEqual(effectiveThreshold("boss", { [MAX_CONTEXT_KEY]: 64000 }, {}), { tokens: 64000, source: "global" });
+		assert.deepEqual(effectiveThreshold("overleg", { [OVERLEG_MAX_CONTEXT_KEY]: 16000 }, {}), {
+			tokens: 16000,
+			source: "global",
+		});
+	});
+
+	test("isOverlegRole: the role env hook names it, else the session's own overleg.jsonl", () => {
+		assert.equal(isOverlegRole({ [ROLE_ENV]: "overleg" }), true);
+		assert.equal(isOverlegRole({ [ROLE_ENV]: " OVERLEG " }), true);
+		assert.equal(isOverlegRole({ [ROLE_ENV]: "boss" }, "/sessions/overleg.jsonl"), false);
+		assert.equal(isOverlegRole({ [ROLE_ENV]: "worker" }, "/sessions/overleg.jsonl"), false);
+		assert.equal(isOverlegRole({}, "/sessions/overleg.jsonl"), true);
+		assert.equal(isOverlegRole({}, "/sessions/boss.jsonl"), false);
+		assert.equal(isOverlegRole({}), false);
+		assert.equal(isOverlegRole({ [ROLE_ENV]: "" }, "/sessions/overleg.jsonl"), true);
+		assert.equal(isOverlegRole({ [ROLE_ENV]: "" }, "/sessions/other.jsonl"), false);
+	});
+
+	test("policyFor: a stale 40000 env cannot lift an Overleg session above the settings or the 16000 default", () => {
+		const stale = { [MAX_CONTEXT_ENV]: "40000", [ROLE_ENV]: "overleg" };
+		// No settings file: the Overleg default wins over the old launch snapshot.
+		assert.equal(policyFor({ env: stale, role: "overleg" }).thresholdTokens, 16000);
+		assert.equal(policyFor({ env: stale, role: "overleg", global: { [OVERLEG_MAX_CONTEXT_KEY]: 16000 } }).thresholdTokens, 16000);
+		// Settings say 12000 or 20000: those beat the env in either direction.
+		assert.equal(policyFor({ env: stale, role: "overleg", global: { [OVERLEG_MAX_CONTEXT_KEY]: 12000 } }).thresholdTokens, 12000);
+		assert.equal(policyFor({ env: stale, role: "overleg", global: { [OVERLEG_MAX_CONTEXT_KEY]: 20000 } }).thresholdTokens, 20000);
+		// Per-space override wins over the global file.
+		assert.equal(
+			policyFor({
+				env: stale,
+				role: "overleg",
+				global: { [OVERLEG_MAX_CONTEXT_KEY]: 20000 },
+				space: { [OVERLEG_MAX_CONTEXT_KEY]: 9000 },
+			}).thresholdTokens,
+			9000,
+		);
+		// Boss/worker: a settings value wins over the env snapshot; the env is the fallback.
+		assert.equal(policyFor({ env: { [MAX_CONTEXT_ENV]: "40000" }, role: "boss" }).thresholdTokens, 40000);
+		assert.equal(policyFor({ env: { [MAX_CONTEXT_ENV]: "abc" }, role: "boss" }).thresholdTokens, 120000);
+		assert.equal(
+			policyFor({ env: { [MAX_CONTEXT_ENV]: "40000" }, role: "boss", global: { [MAX_CONTEXT_KEY]: 64000 } }).thresholdTokens,
+			64000,
+		);
+		assert.equal(
+			policyFor({
+				env: { [MAX_CONTEXT_ENV]: "40000" },
+				role: "boss",
+				global: { [MAX_CONTEXT_KEY]: 64000 },
+				space: { [MAX_CONTEXT_KEY]: 55000 },
+			}).thresholdTokens,
+			55000,
+		);
+		// The policy's other numbers come from the base unchanged.
+		const tweaked = policyFor({ env: stale, role: "overleg", base: { ...POLICY, maxSessions: 3 } });
+		assert.equal(tweaked.maxSessions, 3);
+		assert.equal(tweaked.reserveTokens, POLICY.reserveTokens);
+		assert.equal(DEFAULT_OVERLEG_MAX_CONTEXT, 16000);
+	});
+
+	test("policyForSession reads the live settings files: existing Overleg session, new Overleg session, space override", () => {
+		const ctxOf = (sessionFile: string, cwd: string): any => ({
+			cwd,
+			sessionManager: { getSessionFile: () => sessionFile, getCwd: () => cwd },
+		});
+		// The existing session with the old 40000 in its environment: no settings file yet.
+		const empty = stateRoot();
+		const existing = policyForSession(
+			ctxOf("/tmp/s/overleg.jsonl", "/tmp/project"),
+			OVERLEG_ENV(empty, { [MAX_CONTEXT_ENV]: "40000" }),
+		);
+		assert.equal(existing.thresholdTokens, 16000);
+		// The new Overleg session resolves the same 16000 by the role env alone.
+		const newSession = policyForSession(ctxOf("/tmp/s/new.jsonl", "/tmp/project"), OVERLEG_ENV(empty));
+		assert.equal(newSession.thresholdTokens, 16000);
+		// A session saved as overleg.jsonl without the role env is still the Overleg role.
+		const byFile = policyForSession(ctxOf("/tmp/s/overleg.jsonl", "/tmp/project"), {
+			PI_SPACE_ROOT: empty,
+			[ENV_FLAG]: "1",
+			[MAX_CONTEXT_ENV]: "40000",
+		});
+		assert.equal(byFile.thresholdTokens, 16000);
+
+		// Global says 16000 explicitly; the space record overrides it to 24000.
+		const root = stateRoot({
+			"context-settings.json": JSON.stringify({ overleg_max_context_tokens: 16000, max_context_tokens: 90000 }),
+			"spaces/demo/context-settings.json": JSON.stringify({ overleg_max_context_tokens: 24000 }),
+			"spaces/demo/space.json": JSON.stringify({ name: "demo", project: "/tmp/project" }),
+		});
+		const globalOnly = policyForSession(ctxOf("/tmp/s/overleg.jsonl", "/tmp/elsewhere"), OVERLEG_ENV(root));
+		assert.equal(globalOnly.thresholdTokens, 16000);
+		// The space is found from the session's cwd when PI_SPACE_SLUG names none.
+		const byCwd = policyForSession(ctxOf("/tmp/s/overleg.jsonl", "/tmp/project/sub"), OVERLEG_ENV(root));
+		assert.equal(byCwd.thresholdTokens, 24000);
+		// PI_SPACE_SLUG names the space directly and wins over the cwd lookup.
+		const bySlug = policyForSession(
+			ctxOf("/tmp/s/overleg.jsonl", "/tmp/elsewhere"),
+			OVERLEG_ENV(root, { PI_SPACE_SLUG: "demo" }),
+		);
+		assert.equal(bySlug.thresholdTokens, 24000);
+		// A Boss session in the same space uses max_context_tokens, not the Overleg key.
+		const boss = policyForSession(ctxOf("/tmp/s/boss.jsonl", "/tmp/project"), {
+			PI_SPACE_ROOT: root,
+			[ENV_FLAG]: "1",
+			[ROLE_ENV]: "boss",
+		});
+		assert.equal(boss.thresholdTokens, 90000);
+		// Broken JSON in either file is no setting: the role default still applies.
+		const broken = stateRoot({
+			"context-settings.json": "{bad",
+			"spaces/demo/context-settings.json": "[]",
+			"spaces/demo/space.json": JSON.stringify({ name: "demo", project: "/tmp/project" }),
+		});
+		const fallback = policyForSession(ctxOf("/tmp/s/overleg.jsonl", "/tmp/project"), OVERLEG_ENV(broken, { [MAX_CONTEXT_ENV]: "40000" }));
+		assert.equal(fallback.thresholdTokens, 16000);
+		// The state root honours PI_BOSS_ROOT and PI_HOME like the shell library.
+		const viaBoss = stateRoot({ "context-settings.json": JSON.stringify({ overleg_max_context_tokens: 13000 }) });
+		assert.equal(
+			policyForSession(ctxOf("/tmp/s/overleg.jsonl", "/tmp/p"), { PI_BOSS_ROOT: viaBoss, [ROLE_ENV]: "overleg" }).thresholdTokens,
+			13000,
+		);
+		const viaHome = stateRoot({ "context-settings.json": JSON.stringify({ overleg_max_context_tokens: 14000 }) });
+		assert.equal(
+			policyForSession(ctxOf("/tmp/s/overleg.jsonl", "/tmp/p"), { PI_HOME: viaHome, [ROLE_ENV]: "overleg" }).thresholdTokens,
+			14000,
+		);
+	});
+
+	test("the existing Overleg session with the old 40000 env compacts at sixteen thousand on a completed turn", async () => {
+		const root = stateRoot({ "context-settings.json": JSON.stringify({ overleg_max_context_tokens: 16000 }) });
+		const h = mount({
+			env: OVERLEG_ENV(root, { [MAX_CONTEXT_ENV]: "40000" }),
+			sessionFile: "/tmp/sessions/overleg.jsonl",
+			cwd: "/tmp/project",
+		});
+		let calls = 0;
+		h.ctx.compact = () => {
+			calls += 1;
+		};
+		// 16400 is above the 16000 settings value and far below the stale 40000 env: it compacts.
+		h.setTokens(16400);
+		await h.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, h.ctx);
+		assert.equal(calls, 1);
+		// Just below the 16000 threshold nothing is requested.
+		const below = mount({
+			env: OVERLEG_ENV(root, { [MAX_CONTEXT_ENV]: "40000" }),
+			sessionFile: "/tmp/sessions/overleg.jsonl",
+			cwd: "/tmp/project",
+		});
+		let belowCalls = 0;
+		below.ctx.compact = () => {
+			belowCalls += 1;
+		};
+		below.setTokens(15999);
+		await below.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, below.ctx);
+		assert.equal(belowCalls, 0);
+		// A per-space override to 24000 wins: 16400 no longer compacts, 24000 does.
+		const spaceRoot = stateRoot({
+			"context-settings.json": JSON.stringify({ overleg_max_context_tokens: 16000 }),
+			"spaces/demo/context-settings.json": JSON.stringify({ overleg_max_context_tokens: 24000 }),
+			"spaces/demo/space.json": JSON.stringify({ name: "demo", project: "/tmp/project" }),
+		});
+		const hSpace = mount({
+			env: OVERLEG_ENV(spaceRoot, { [MAX_CONTEXT_ENV]: "40000" }),
+			sessionFile: "/tmp/sessions/overleg.jsonl",
+			cwd: "/tmp/project",
+		});
+		let spaceCalls = 0;
+		hSpace.ctx.compact = () => {
+			spaceCalls += 1;
+		};
+		hSpace.setTokens(16400);
+		await hSpace.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, hSpace.ctx);
+		assert.equal(spaceCalls, 0);
+		hSpace.setNow(60000);
+		hSpace.setTokens(24000);
+		await hSpace.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, hSpace.ctx);
+		assert.equal(spaceCalls, 1);
+	});
+
+	test("status names the live Overleg threshold, and a settings change reaches a long-lived process", async () => {
+		const root = stateRoot();
+		const h = mount({ env: OVERLEG_ENV(root, { [MAX_CONTEXT_ENV]: "40000" }), sessionFile: "/tmp/s/overleg.jsonl" });
+		await h.fake.commands.get(COMMAND_NAME).handler("status", h.ctx);
+		assert.match(h.notices.at(-1)?.message ?? "", /max-context 16000;/);
+		// The person sets the global Overleg threshold while the tab is open: the next turn uses it.
+		mkdirSync(join(root, "state"), { recursive: true });
+		writeFileSync(join(root, "state", "context-settings.json"), JSON.stringify({ overleg_max_context_tokens: 21000 }));
+		let calls = 0;
+		h.ctx.compact = () => {
+			calls += 1;
+		};
+		h.setNow(1);
+		h.setTokens(17000);
+		await h.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, h.ctx);
+		assert.equal(calls, 0, "17000 is below the new 21000 threshold");
+		h.setNow(120000);
+		h.setTokens(21000);
+		await h.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, h.ctx);
+		assert.equal(calls, 1);
+		await h.fake.commands.get(COMMAND_NAME).handler("status", h.ctx);
+		assert.match(h.notices.at(-1)?.message ?? "", /max-context 21000;/);
+	});
+
+	test("a completed turn measures context before and after compaction and keeps history and open decisions", async () => {
+		const root = stateRoot({ "context-settings.json": JSON.stringify({ overleg_max_context_tokens: 16000 }) });
+		const sessionFile = join(mkdtempSync(join(tmpdir(), "context-loop-guard-session-")), "overleg.jsonl");
+		const history = [
+			{ type: "message", id: "m1", timestamp: "2026-12-24T21:00:00.000Z", message: { role: "user", content: "keep me" } },
+			{ type: "custom", id: "d1", customType: "decision", data: { text: "open decision: keep the Overleg tab" } },
+			{ type: "custom", id: "b1", customType: "chat.backlog", data: { messages: [] } },
+		];
+		writeFileSync(sessionFile, history.map((e) => JSON.stringify(e)).join("\n") + "\n");
+		const h = mount({
+			env: OVERLEG_ENV(root, { [MAX_CONTEXT_ENV]: "40000" }),
+			sessionFile,
+			cwd: "/tmp/project",
+		});
+		for (const entry of history) h.branch.push(entry);
+		let before = 0;
+		let after = 0;
+		h.ctx.compact = () => {
+			before = h.ctx.getContextUsage().tokens;
+			// What Pi does on a completed compaction: one compaction entry recording tokensBefore,
+			// then the context drops and getContextUsage answers null until the next assistant turn.
+			h.branch.push({
+				type: "compaction",
+				id: "c-after",
+				parentId: "b1",
+				timestamp: "2026-12-24T21:09:00.000Z",
+				summary: "synthetic summary of the Overleg conversation",
+				firstKeptEntryId: "d1",
+				tokensBefore: before,
+			});
+			after = 6200;
+			h.setTokens(after);
+		};
+		h.setNow(1000);
+		h.setTokens(16400);
+		await h.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, h.ctx);
+		assert.equal(before, 16400, "measured context before the compaction is the value at the 16000 threshold");
+		assert.equal(after, 6200, "measured context after the compaction is below 16000");
+		assert.ok(before >= 16000 && after < 16000);
+		// Nothing in the session's history or its open decisions was removed or rewritten.
+		assert.deepEqual(h.branch.slice(0, history.length), history);
+		assert.equal(existsSync(sessionFile), true);
+		// The next completed turn below the threshold does not compact again.
+		let calls = 0;
+		h.ctx.compact = () => {
+			calls += 1;
+		};
+		h.setNow(120000);
+		h.setTokens(after);
+		await h.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, h.ctx);
+		assert.equal(calls, 0);
+		// A resumed session (a fresh process over the same saved session, no reset) reads the same
+		// 16000 threshold from the settings and requests compaction again once context grows.
+		const resumed = mount({
+			env: OVERLEG_ENV(root, { [MAX_CONTEXT_ENV]: "40000" }),
+			sessionFile,
+			cwd: "/tmp/project",
+		});
+		for (const entry of h.branch) resumed.branch.push(entry);
+		let resumedCalls = 0;
+		resumed.ctx.compact = () => {
+			resumedCalls += 1;
+		};
+		resumed.setNow(200000);
+		resumed.setTokens(16100);
+		await resumed.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, resumed.ctx);
+		assert.equal(resumedCalls, 1);
+		assert.deepEqual(resumed.branch.slice(0, history.length), history);
+	});
+});
+
+describe("context-loop-guard: the live-threshold helpers read the right files and folders", () => {
+	const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+
+	test("stateDir resolves like bin/space-lib.sh and falls back to this checkout", () => {
+		assert.equal(stateDir({ PI_SPACE_ROOT: "/a/b" }), "/a/b/state");
+		assert.equal(stateDir({ PI_BOSS_ROOT: "/boss" }), "/boss/state");
+		assert.equal(stateDir({ PI_MASTER_ROOT: "/master" }), "/master/state");
+		assert.equal(stateDir({ PI_HOME: "/home-slot" }), "/home-slot/state");
+		// The whole precedence chain: the first one set wins.
+		assert.equal(
+			stateDir({ PI_SPACE_ROOT: "/space", PI_BOSS_ROOT: "/boss", PI_MASTER_ROOT: "/master", PI_HOME: "/home-slot" }),
+			"/space/state",
+		);
+		assert.equal(stateDir({ PI_BOSS_ROOT: "/boss", PI_MASTER_ROOT: "/master", PI_HOME: "/home-slot" }), "/boss/state");
+		assert.equal(stateDir({ PI_MASTER_ROOT: "/master", PI_HOME: "/home-slot" }), "/master/state");
+		// Nothing set: two levels up from agent/extensions is this checkout.
+		assert.equal(stateDir({}), join(REPO_ROOT, "state"));
+	});
+
+	test("readContextSettings answers {} for a missing file and the parsed keys for a good one", () => {
+		assert.deepEqual(readContextSettings(join(tmpdir(), "context-loop-guard-does-not-exist", "context-settings.json")), {});
+		const dir = mkdtempSync(join(tmpdir(), "context-loop-guard-read-"));
+		const file = join(dir, "context-settings.json");
+		writeFileSync(file, JSON.stringify({ max_context_tokens: 64000, overleg_max_context_tokens: 16000, savings: 0 }));
+		assert.deepEqual(readContextSettings(file), { max_context_tokens: 64000, overleg_max_context_tokens: 16000 });
+	});
+
+	test("the public role names are the ones bin/pi-bare and bin/context-settings use", () => {
+		assert.equal(ROLE_ENV, "PI_CONTEXT_ROLE");
+		assert.equal(OVERLEG_ROLE, "overleg");
+		assert.equal(BOSS_ROLE, "boss");
+		assert.equal(OVERLEG_SESSION, "overleg.jsonl");
+		assert.equal(MAX_CONTEXT_KEY, "max_context_tokens");
+		assert.equal(OVERLEG_MAX_CONTEXT_KEY, "overleg_max_context_tokens");
+	});
+
+	test("sessionFileOf reads a saved session path and refuses anything that is not a non-empty string", () => {
+		assert.equal(sessionFileOf(undefined), undefined);
+		assert.equal(sessionFileOf({}), undefined);
+		assert.equal(sessionFileOf({ sessionManager: {} }), undefined);
+		assert.equal(sessionFileOf({ sessionManager: { getSessionFile: () => "" } }), undefined);
+		assert.equal(sessionFileOf({ sessionManager: { getSessionFile: () => 42 } }), undefined);
+		assert.equal(sessionFileOf({ sessionManager: { getSessionFile: () => null } }), undefined);
+		assert.equal(sessionFileOf({ sessionManager: { getSessionFile: () => "/sessions/overleg.jsonl" } }), "/sessions/overleg.jsonl");
+		assert.equal(
+			sessionFileOf({
+				sessionManager: {
+					getSessionFile: () => {
+						throw new Error("no file yet");
+					},
+				},
+			}),
+			undefined,
+		);
+	});
+
+	test("sessionCwd prefers ctx.cwd, then the session manager, then this process's folder", () => {
+		assert.equal(sessionCwd({ cwd: "/from-ctx", sessionManager: { getCwd: () => "/from-manager" } }), "/from-ctx");
+		assert.equal(sessionCwd({ cwd: 42, sessionManager: { getCwd: () => "/from-manager" } }), "/from-manager");
+		assert.equal(sessionCwd({ cwd: "", sessionManager: { getCwd: () => "/from-manager" } }), "/from-manager");
+		assert.equal(sessionCwd({ sessionManager: { getCwd: () => "" } }), process.cwd());
+		assert.equal(sessionCwd({}), process.cwd());
+		assert.equal(
+			sessionCwd({
+				sessionManager: {
+					getCwd: () => {
+						throw new Error("gone");
+					},
+				},
+			}),
+			process.cwd(),
+		);
+	});
+
+	test("a custom policy option bounds the session store it creates", async () => {
+		const h = mount({ policy: { ...POLICY, maxSessions: 1 }, env: { [ENV_FLAG]: "1", PI_SPACE_ROOT: emptyStateRoot() } });
+		// One deferred decision on session-a, then a second session evicts its state.
+		const a = createFakeCtx({ mode: "tui", hasUI: true });
+		a.ctx.sessionManager = {
+			getSessionId: () => "session-a",
+			getBranch: () => h.branch,
+			getEntries: () => h.branch,
+		};
+		a.ctx.model = { contextWindow: WINDOW };
+		a.ctx.getContextUsage = () => ({ tokens: 43895 });
+		h.commit(INCIDENT_SUMMARY, 43895, 0);
+		h.commit(INCIDENT_SUMMARY, 42763, 12000);
+		h.setNow(25000);
+		const deferEvent = { entries: omTurnEnd([], INCIDENT_SUMMARY), continue: false, outcome: "completed" };
+		await h.fake.emit("turn_end", deferEvent, a.ctx);
+		// A second session in the same store evicts session-a (maxSessions 1) when it is touched.
+		const b = createFakeCtx({ mode: "tui", hasUI: true });
+		b.ctx.sessionManager = { getSessionId: () => "session-b", getBranch: () => [], getEntries: () => [] };
+		await h.fake.emit("turn_end", deferEvent, b.ctx);
+		await h.fake.commands.get(COMMAND_NAME).handler("status", a.ctx);
+		assert.match(a.notices.at(-1)?.message ?? "", /allowed 0, deferred 0$/);
 	});
 });

@@ -157,6 +157,25 @@ expect_env 'ENV PI_TOOL_CONTEXT_BUDGET=0'
 expect_env 'ENV PI_CONTEXT_LOOP_GUARD=1'
 expect_env 'ENV PI_CONTEXT_MAX_TOKENS=3333'
 
+# ------------------------------------------------------------ stale snapshot --
+new_case 'a stale PI_CONTEXT_MAX_TOKENS snapshot never changes what the settings files say'
+OUT=$(PI_CONTEXT_MAX_TOKENS=40000 "$SETTINGS" get overleg_max_context_tokens --space demo 2>"$WORK/err")
+RC=$?
+ERR=$(cat "$WORK/err")
+expect_rc 0
+expect_out '16000'
+OUT=$(PI_CONTEXT_MAX_TOKENS=40000 "$SETTINGS" show --space demo 2>"$WORK/err")
+RC=$?
+ERR=$(cat "$WORK/err")
+expect_rc 0
+expect_out 'overleg_max_context_tokens=16000 (default)'
+# The launch path still keeps an explicit env value (documented); the guard reads the files.
+OUT=$(PI_CONTEXT_MAX_TOKENS=40000 "$SETTINGS" env --space demo --role overleg 2>"$WORK/err")
+RC=$?
+ERR=$(cat "$WORK/err")
+expect_rc 0
+expect_no_env 'PI_CONTEXT_MAX_TOKENS'
+
 # ------------------------------------------------------------- global set --
 new_case 'global setting changes boss/workers without touching Overleg'
 run set max_context_tokens 90000
