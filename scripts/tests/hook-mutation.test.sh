@@ -325,6 +325,80 @@ else
 	fail "git worktree add failed; the case could not run"
 fi
 
+# --- the push is sent from the main checkout while the branch is in a worktree
+# bin/publish runs `git -C <project> push ... <branch>` in the main checkout,
+# where HEAD is main, while the worker's branch lives in .worktrees/<slug>.
+# Asked there, mutate-changed.sh diffed origin/main...HEAD — main itself — so
+# --list-only printed nothing and the hook skipped by name on a push that did
+# add extension lines (PRs 433, 434 and 436: CI mutation red afterwards).
+# The run has to happen in the tree that holds the pushed commit.
+case_start "publish push from the main checkout, branch in a worktree"
+export REPO
+cat >"$REPO/scripts/mutate-changed.sh" <<'MUTATE_STUB'
+#!/usr/bin/env bash
+printf 'ran in %s\n' "$PWD" >>"$REPO/ran.txt"
+# Like the real rule: a tree sitting on main adds no line against main, so it
+# prints no range (what the old hook read as "no extension line").
+if [ "$(git rev-parse HEAD)" = "$(git rev-parse main)" ]; then exit 0; fi
+if [ "${1:-}" = "--list-only" ]; then printf 'extensions/wt.ts:1-1\n'; exit 0; fi
+printf '[Survived] Regex /==/\n'
+printf 'Final mutation score 66.67 under breaking threshold 100, setting exit code to 1 (failure).\n'
+exit 1
+MUTATE_STUB
+chmod +x "$REPO/scripts/mutate-changed.sh"
+git -C "$REPO" add -A
+git -C "$REPO" commit -q -m 'chore: publish-case stub'
+WT2="$WORK/case$CASE_N-wt2"
+if git -C "$REPO" worktree add -q "$WT2" -b wt2 2>/dev/null; then
+	(
+		cd "$WT2" && mkdir -p agent/extensions &&
+			printf 'export const m = 12\n' >agent/extensions/wt.ts &&
+			git add -A && git commit -q -m 'feat: extension in a worktree'
+	)
+	WT2_SHA="$(git -C "$WT2" rev-parse HEAD)"
+	rm -f "$REPO/ran.txt"
+	# The hook runs in REPO (HEAD is main); the ref names the worktree branch.
+	OUT="$(cd "$REPO" && bash "$HOOK" <<<"refs/heads/wt2 $WT2_SHA refs/heads/wt2 $BASE_SHA" 2>"$WORK/err")"
+	RC=$?
+	ERR="$(cat "$WORK/err")"
+	[ "$RC" -ne 0 ] && pass "refuses the push (exit $RC)" ||
+		fail "the hook skipped a push whose branch lives in a worktree" "stdout: $OUT" "stderr: $ERR"
+	grep -q "ran in $WT2" "$REPO/ran.txt" 2>/dev/null &&
+		pass "mutate-changed.sh ran in the worktree that holds the commit" ||
+		fail "the run did not happen in the worktree" "ran.txt: $(cat "$REPO/ran.txt" 2>/dev/null)"
+else
+	fail "git worktree add failed; the case could not run"
+fi
+
+# --- the branch is checked out in no tree at all ---------------------------
+# A branch pushed after its worktree was removed has no tree to read. The hook
+# used to answer that from the main checkout too (and skipped); it now makes a
+# detached temp worktree of the pushed commit, judges it there, and leaves no
+# worktree behind.
+case_start "branch checked out in no tree"
+stub 'printf "[Survived] Regex /==/\n"; printf "Final mutation score 66.67\n"; exit 1'
+(
+	cd "$REPO" && mkdir -p agent/extensions &&
+		printf 'export const n = 13\n' >agent/extensions/gone.ts &&
+		git add -A && git commit -q -m 'feat: extension'
+)
+GONE_SHA="$(git -C "$REPO" rev-parse HEAD)"
+# Move main out of the way so no tree sits on the pushed commit, and the branch
+# exists only as a ref.
+git -C "$REPO" branch -f gone "$GONE_SHA"
+git -C "$REPO" checkout -q -b other "$BASE_SHA"
+rm -f "$REPO/ran.txt"
+OUT="$(cd "$REPO" && bash "$HOOK" <<<"refs/heads/gone $GONE_SHA refs/heads/gone $BASE_SHA" 2>"$WORK/err")"
+RC=$?
+ERR="$(cat "$WORK/err")"
+ran && pass "the gate ran in a temp worktree of the pushed commit" ||
+	fail "no run for a push with no tree holding the commit" "stdout: $OUT" "stderr: $ERR"
+[ "$RC" -ne 0 ] && pass "refuses the push (exit $RC)" ||
+	fail "a survivor in a detached checkout was read as a pass" "stdout: $OUT" "stderr: $ERR"
+[ "$(cd "$REPO" && git worktree list --porcelain | grep -c '^worktree ')" -eq 1 ] &&
+	pass "the temp worktree is removed afterwards" ||
+	fail "a temp worktree was left behind" "$(cd "$REPO" && git worktree list)"
+
 # --- a capped run refuses, and never prints a pass ------------------------
 case_start "cap hit"
 (
