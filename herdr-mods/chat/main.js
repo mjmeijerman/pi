@@ -36,6 +36,8 @@ import {
 	dirname,
 	extractSessionMessages,
 	footerLine,
+	limitsLine,
+	parseContextSettings,
 	pollSafely,
 	matchSessionFile,
 	newestSessionName,
@@ -55,6 +57,8 @@ import {
 	sessionTailText,
 	settingsDefaults,
 	spaceForFolder,
+	tokenLimitFor,
+	usageLine,
 	todoRowsFromJson,
 	todoSourceTarget,
 	todoSpaceForChat,
@@ -197,8 +201,10 @@ export default class Chat extends View {
 		this.settleId = 0;
 		this.sentAt = 0;
 		this.candidates = [];
-		this.meta = { cwd: "", model: "", thinking: "" };
+		this.meta = { cwd: "", model: "", thinking: "", usage: 0 };
 		this.settings = { model: "", thinking: "" };
+		this.contextGlobal = {};
+		this.contextSpaces = {};
 		this.ctx = { resumes: {}, delegations: {}, spaces: [], agents: [], terminals: [], panes: [], records: [], settings: this.settings };
 		this.todos = [];
 		this.todoError = "";
@@ -277,6 +283,8 @@ export default class Chat extends View {
 		const settingsRaw = await readJson(`${root}/agent/settings.json`);
 		this.settings = settingsDefaults(settingsRaw);
 		this.ctx.settings = this.settings;
+		this.contextGlobal = (await readJson(`${root}/state/context-settings.json`)) || {};
+		this.contextSpaces = {};
 
 		const resumes = {};
 		for (const name of await listDir(`${root}/agent/herdr-resume`)) {
@@ -298,6 +306,8 @@ export default class Chat extends View {
 			if (!record) continue;
 			record.slug = record.slug || slug;
 			records.push(record);
+			const contextSpace = await readJson(`${root}/state/spaces/${slug}/context-settings.json`);
+			if (contextSpace && typeof contextSpace === "object" && !Array.isArray(contextSpace)) this.contextSpaces[record.slug] = contextSpace;
 			const local = await readJson(`${root}/state/spaces/${slug}/delegations.json`);
 			if (local && typeof local === "object") {
 				for (const [name, rec] of Object.entries(local)) {
@@ -953,7 +963,14 @@ export default class Chat extends View {
 		const delegated = Object.values(this.ctx.delegations).find((rec) => rec?.terminal === this.terminal);
 		const model = this.meta.model || resume?.model || delegated?.model || this.settings.model;
 		const thinking = this.meta.thinking || resume?.thinking || delegated?.thinking || this.settings.thinking;
-		return footerLine({ model, thinking, containment: this.containment() });
+		const overlegRecord = this.todoRecord();
+		const record = overlegRecord ?? spaceForFolder(this.ctx.records, this.meta.cwd || this.folderForSession());
+		const slug = todoSpaceSlug(record);
+		const limits = parseContextSettings(this.contextGlobal, slug && this.contextSpaces ? this.contextSpaces[slug] : null);
+		const role = overlegRecord ? "overleg" : "boss";
+		const usage = Number.isFinite(this.meta?.usage) ? this.meta.usage : 0;
+		const base = footerLine({ model, thinking, containment: this.containment() });
+		return [base, usageLine({ usage, limit: tokenLimitFor(limits, role) }), limitsLine(limits)].filter(Boolean).join(" · ");
 	}
 
 	async copyText(text, cx) {
