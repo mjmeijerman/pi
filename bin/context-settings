@@ -13,7 +13,7 @@
 # Keys:
 #   savings                     1 or 0  — the seven context savings default on (1)
 #   max_context_tokens          integer — Werk-Boss and workers (default 120000)
-#   overleg_max_context_tokens  integer — the Overleg tab (default 40000)
+#   overleg_max_context_tokens  integer — the Overleg tab (default 16000)
 #
 # Commands:
 #   show [--space <slug>] [--json]              effective values and where each came from
@@ -43,7 +43,7 @@ here=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
 PROG=${0##*/}
 GLOBAL_FILE=$SPACE_STATE/context-settings.json
 DEFAULT_MAX_CONTEXT=120000
-DEFAULT_OVERLEG_MAX_CONTEXT=40000
+DEFAULT_OVERLEG_MAX_CONTEXT=16000
 
 usage() {
 	cat <<EOF

@@ -11,7 +11,10 @@
  *      high for that turn with exactly one short notice and a circuit breaker for the window;
  *   4. the circuit breaker resets when the window ends, and a fresh failure may notify again;
  *   5. non-Overleg roles (Werk-Boss, workers, no session) are untouched;
- *   6. `PI_OVERLEG_ROUTER=0` is an explicit opt-out that turns every hook into a no-op.
+ *   6. `PI_OVERLEG_ROUTER=0` is an explicit opt-out that turns every hook into a no-op;
+ *   7. one human-typed turn spends at most two Astra calls (turn_start continuations included);
+ *      the third and later continuation calls run on DeepSeek Flash high with one notice, and
+ *      automated turns are never counted as Astra.
  */
 import "./helpers/hooks.ts";
 import assert from "node:assert/strict";
@@ -27,6 +30,7 @@ const {
 	ASTRA,
 	DEEPSEEK,
 	DEFAULT_WINDOW_MS,
+	MAX_ASTRA_CALLS,
 	OPTOUT_ENV,
 	OVERLEG_SESSION,
 	ROLE_ENV,
@@ -34,6 +38,7 @@ const {
 	astraAvailability,
 	applyModel,
 	breakerOpen,
+	capNoticeText,
 	classifyErrorMessage,
 	classifyStatus,
 	createOverlegRouter,
@@ -151,6 +156,9 @@ function setup(options: HarnessOptions = {}) {
 		},
 		messageEnd(message: any) {
 			return fake.emit("message_end", { message }, ctx);
+		},
+		turnStart(turnIndex = 0) {
+			return fake.emit("turn_start", { turnIndex, timestamp: clock.now }, ctx);
 		},
 	};
 }
@@ -497,6 +505,139 @@ describe("automated routing", () => {
 	});
 });
 
+describe("Astra call cap per human turn", () => {
+	test("the cap is two calls, and the notice names it and DeepSeek Flash high", () => {
+		assert.equal(MAX_ASTRA_CALLS, 2);
+		assert.match(capNoticeText(), /2 Astra calls/);
+		assert.match(capNoticeText(), /DeepSeek Flash high/);
+		assert.match(capNoticeText(3), /3 Astra calls/);
+	});
+
+	test("two Astra calls per human turn are allowed and counted", async () => {
+		const h = setup();
+		await h.input("hoi");
+		assert.equal(h.router.state.astraCalls, 0);
+		await h.turnStart(0);
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.ctx.thinkingLevel, "medium");
+		assert.equal(h.router.state.astraCalls, 1);
+		await h.turnStart(1);
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.ctx.model.id, "gpt-6.3-astra");
+		assert.equal(h.ctx.thinkingLevel, "medium");
+		assert.equal(h.router.state.astraCalls, 2);
+		assert.equal(h.notices.length, 0);
+	});
+
+	test("the third call of a human turn is routed to DeepSeek Flash high with one notice", async () => {
+		const h = setup();
+		await h.input("hoi");
+		await h.turnStart(0);
+		await h.turnStart(1);
+		await h.turnStart(2);
+		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.ctx.model.id, "deepseek-flash");
+		assert.equal(h.ctx.thinkingLevel, "high");
+		assert.equal(h.router.state.astraCalls, 2);
+		assert.equal(h.notices.length, 1);
+		assert.equal(h.notices[0].level, "warning");
+		assert.match(h.notices[0].message, /2 Astra calls/);
+		// Further continuations stay on DeepSeek without a second notice.
+		await h.turnStart(3);
+		await h.turnStart(4);
+		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.router.state.astraCalls, 2);
+		assert.equal(h.notices.length, 1);
+	});
+
+	test("the next human turn resets the count and goes back to Astra", async () => {
+		const h = setup();
+		await h.input("eerste");
+		await h.turnStart(0);
+		await h.turnStart(1);
+		await h.turnStart(2);
+		assert.equal(h.ctx.model.provider, "deepseek");
+		await h.input("tweede");
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.ctx.model.id, "gpt-6.3-astra");
+		assert.equal(h.ctx.thinkingLevel, "medium");
+		assert.equal(h.router.state.astraCalls, 0);
+		await h.turnStart(0);
+		await h.turnStart(1);
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.router.state.astraCalls, 2);
+		assert.equal(h.notices.length, 1);
+	});
+
+	test("automated turns never count as Astra calls and never hit the cap notice", async () => {
+		const h = setup({ initialModel: DEEPSEEK_MODEL, initialThinking: "high" });
+		for (const event of [
+			{ text: "delegate notice", source: "extension" },
+			{ text: "delegate: w1 is reported — go", source: "interactive" },
+			{ text: "guard: restored the Overleg tab", source: "interactive" },
+		]) {
+			await h.input(event.text, { source: event.source });
+			assert.equal(h.ctx.model.provider, "deepseek");
+			await h.turnStart(0);
+			await h.turnStart(1);
+			await h.turnStart(2);
+			assert.equal(h.router.state.astraCalls, 0);
+			assert.equal(h.router.state.humanTurn, false);
+			assert.equal(h.ctx.model.provider, "deepseek");
+			assert.equal(h.notices.length, 0);
+		}
+	});
+
+	test("an automated turn after a capped human turn starts uncounted on DeepSeek", async () => {
+		const h = setup();
+		await h.input("hoi");
+		await h.turnStart(0);
+		await h.turnStart(1);
+		await h.turnStart(2);
+		assert.equal(h.notices.length, 1);
+		await h.input("delegate: w1 is reported — go", { source: "extension" });
+		assert.equal(h.router.state.astraCalls, 0);
+		await h.turnStart(0);
+		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.router.state.astraCalls, 0);
+		assert.equal(h.notices.length, 1);
+	});
+
+	test("a human turn on DeepSeek while the breaker is open spends no counted Astra calls", async () => {
+		const h = setup();
+		await h.input("hoi");
+		await h.turnStart(0);
+		assert.equal(h.router.state.astraCalls, 1);
+		await h.response(429, { "retry-after": "120" });
+		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.notices.length, 1);
+		await h.turnStart(1);
+		await h.turnStart(2);
+		assert.equal(h.router.state.astraCalls, 1);
+		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.notices.length, 1);
+	});
+
+	test("non-Overleg roles and the opt-out never count or route on turn_start", async () => {
+		const boss = setup({ sessionFile: BOSS_FILE, initialModel: ASTRA_MODEL, initialThinking: "medium" });
+		await boss.turnStart(0);
+		await boss.turnStart(1);
+		await boss.turnStart(2);
+		assert.equal(boss.router.state.astraCalls, 0);
+		assert.equal(boss.ctx.model.provider, "openai");
+		assert.equal(boss.notices.length, 0);
+
+		const off = setup({ env: { [OPTOUT_ENV]: "0" }, initialModel: ASTRA_MODEL, initialThinking: "medium" });
+		await off.input("hoi");
+		await off.turnStart(0);
+		await off.turnStart(1);
+		await off.turnStart(2);
+		assert.equal(off.router.state.astraCalls, 0);
+		assert.equal(off.ctx.model.provider, "openai");
+		assert.equal(off.notices.length, 0);
+	});
+});
+
 describe("non-Overleg roles are untouched", () => {
 	test("the Werk-Boss session does nothing on input", async () => {
 		const h = setup({ sessionFile: BOSS_FILE });
@@ -813,10 +954,15 @@ describe("currentModel and default export", () => {
 		});
 	});
 
-	test("the default export registers the input, response and message_end hooks", () => {
+	test("the default export registers the input, turn_start, response and message_end hooks", () => {
 		const fake = createFakePi();
 		mod.default(fake.pi);
-		assert.deepEqual([...fake.handlers.keys()].sort(), ["after_provider_response", "input", "message_end"]);
+		assert.deepEqual([...fake.handlers.keys()].sort(), [
+			"after_provider_response",
+			"input",
+			"message_end",
+			"turn_start",
+		]);
 	});
 });
 
