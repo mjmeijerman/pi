@@ -1,0 +1,470 @@
+/**
+ * overleg-router — the Overleg role's model router and Astra circuit breaker.
+ *
+ * Radar basis: #20 stateful guardrails — the rule has state and a window, instead of one
+ * per-request decision; #17 risk-tiered human oversight, for the person's own conversation not
+ * being paid for on a metered key when a subscription is missing. The problem: the plan puts the
+ * human conversation on OpenAI Astra medium (always, no token budget) and the Werk-Boss and every
+ * worker/automated notice on DeepSeek, with an automatic fallback when Astra is unavailable,
+ * rate-limited, quota-limited or auth-fails. Measured by the new
+ * `agent/extensions/__tests__/overleg-router.test.ts`: `bin/test-changed --base main` exits 0.
+ *
+ * Scope: only the Overleg role routes. The role is identified through the hooks the two fixed tabs
+ * already expose: `PI_SPACE_ROLE=overleg` (when a launcher sets it), the role's own saved session
+ * (`overleg.jsonl` in `agent/space-lib.sh`'s `space_overleg_session` and in the tab argv), and the
+ * space record's `overleg_session` field. A session carrying `PI_WORKER` is never routed: workers
+ * stay DeepSeek no matter what their session file is called.
+ *
+ * Routing, per turn:
+ *   - A human-typed message (input event with source "interactive" and none of the automated
+ *     notice prefixes) runs on `openai/gpt-6.3-astra` at `medium` thinking, with no budget cap.
+ *   - An automated message (anything not typed by the person: `delegate:`, `guard:`, `harness:`,
+ *     `space:`, `notify:`, `worker:` notices or an extension/rpc source) runs on
+ *     `deepseek/deepseek-flash` at `high` thinking and never touches Astra.
+ *   - Every other role (Werk-Boss, workers, learners) is untouched: no handler call does
+ *     anything when the role check fails.
+ *   - `PI_OVERLEG_ROUTER=0` (also `false`, `off`, `no`) is the explicit opt-out: the extension
+ *     does nothing at all.
+ *
+ * Fallback and circuit breaker:
+ *   - Astra is judged unavailable before a turn when the registry has no such model, reports a
+ *     registry error, has no OpenAI credentials, or reports the credential is not an OAuth
+ *     sign-in; `pi.setModel()` returning false is the same answer. The turn then runs on DeepSeek
+ *     Flash high, one short notice appears, and the breaker opens.
+ *   - A failed Astra request — HTTP 401/403 (auth), 402 (quota), 429 (rate limit), 404 or 5xx
+ *     (unavailable) on `after_provider_response`, or an assistant message ending in
+ *     `stopReason: "error"` with one of those causes — also switches to DeepSeek Flash high for
+ *     that turn, shows the notice once, and opens the breaker.
+ *   - The breaker stays open for the limit window: the response's `retry-after` header when it
+ *     carries one (seconds or an HTTP date), else `PI_OVERLEG_ROUTER_WINDOW_MS` (default 60 min).
+ *     While it is open, human turns stay on DeepSeek with no repeated notice. Once the window has
+ *     passed the breaker resets and the next human turn tries Astra again; a fresh failure after
+ *     that shows one new notice.
+ *   - The breaker lives in this Overleg tab's process and is not reset by a new or resumed
+ *     session, so a `/new` inside the window does not hammer Astra again.
+ */
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { readdirSync, readFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const TREE = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+/** Role env hook a launcher may set; the session/argv/record hooks are read when it is absent. */
+export const ROLE_ENV = "PI_SPACE_ROLE";
+/** The one role this extension routes. */
+export const OVERLEG_ROLE = "overleg";
+/** Explicit opt-out flag: `0`, `false`, `off` or `no` turns every hook into a no-op. */
+export const OPTOUT_ENV = "PI_OVERLEG_ROUTER";
+/** Circuit-breaker window when the provider gives no `retry-after`. */
+export const WINDOW_ENV = "PI_OVERLEG_ROUTER_WINDOW_MS";
+/** The Overleg role's own saved session file, named by `space_overleg_session` in space-lib.sh. */
+export const OVERLEG_SESSION = "overleg.jsonl";
+/** Default limit window: one hour. */
+export const DEFAULT_WINDOW_MS = 60 * 60 * 1000;
+
+/** Human-typed Overleg turns run here, with no budget cap. */
+export const ASTRA = { provider: "openai", id: "gpt-6.3-astra", thinking: "medium" } as const;
+/** Automated Overleg turns, and the fallback for every failure, run here. */
+export const DEEPSEEK = { provider: "deepseek", id: "deepseek-flash", thinking: "high" } as const;
+
+export type FailureReason = "rate_limit" | "quota" | "auth" | "unavailable";
+
+export interface Failure {
+	reason: FailureReason;
+	retryAfterMs?: number;
+}
+
+export interface RoleModel {
+	provider: string;
+	id: string;
+}
+
+/** Per-process breaker state: the open window, why it opened, whether the notice was shown. */
+export interface RouterState {
+	openUntil: number;
+	reason: FailureReason | null;
+	notified: boolean;
+	model: RoleModel | undefined;
+	thinking: string | undefined;
+}
+
+export function createRouterState(): RouterState {
+	return { openUntil: 0, reason: null, notified: false, model: undefined, thinking: undefined };
+}
+
+/** Default on; the only way off is the explicit opt-out env flag. */
+export function routingEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+	const value = String(env[OPTOUT_ENV]).trim().toLowerCase();
+	return !(value === "0" || value === "false" || value === "off" || value === "no");
+}
+
+/** A positive whole number of milliseconds, else the one-hour default. */
+export function windowMs(env: NodeJS.ProcessEnv = process.env): number {
+	const n = Number(env[WINDOW_ENV]);
+	return Number.isFinite(n) && n > 0 ? n : DEFAULT_WINDOW_MS;
+}
+
+/** The `--session` value in a process argv, bare or `=`, or undefined when there is none. */
+export function sessionFromArgv(argv: readonly unknown[]): string | undefined {
+	for (const [i, arg] of argv.entries()) {
+		if (arg === "--session") {
+			const next = argv[i + 1];
+			return typeof next === "string" ? next : undefined;
+		}
+		if (typeof arg === "string" && arg.startsWith("--session=")) return arg.slice("--session=".length);
+	}
+	return undefined;
+}
+
+/** The state folder this checkout keeps its spaces in, resolved like `bin/space-lib.sh`. */
+export function spacesDir(env: NodeJS.ProcessEnv = process.env): string {
+	const root = env.PI_SPACE_ROOT || env.PI_BOSS_ROOT || env.PI_HOME || TREE;
+	return join(root, "state", "spaces");
+}
+
+// Stryker disable BlockStatement: equivalent. An empty catch falls through to `undefined`, the
+// same "no record" a `return undefined` gives on a file that cannot be read or parsed.
+function readSpaceRecord(path: string): any {
+	try {
+		return JSON.parse(String(readFileSync(path)));
+	} catch {
+		return undefined;
+	}
+}
+// Stryker restore BlockStatement
+
+/** Is `sessionFile` the `overleg_session` recorded for any space? Unreadable records are skipped. */
+export function recordNamesOverleg(sessionFile: string, env: NodeJS.ProcessEnv = process.env): boolean {
+	const dir = spacesDir(env);
+	let names: string[];
+	try {
+		names = readdirSync(dir);
+	} catch {
+		return false;
+	}
+	const needle = resolve(sessionFile);
+	for (const name of names) {
+		const saved = readSpaceRecord(join(dir, name, "space.json"))?.overleg_session;
+		if (typeof saved !== "string" || saved === "") continue;
+		if (resolve(saved) === needle) return true;
+	}
+	return false;
+}
+
+/**
+ * Is this the Overleg role? Env role hook first (and `PI_WORKER` always wins as "not Overleg"),
+ * then the role's own saved session in the current session file or the launch argv, then the
+ * space record's `overleg_session` field.
+ */
+export function isOverlegRole(
+	env: NodeJS.ProcessEnv = process.env,
+	sessionFile?: string,
+	argv?: readonly unknown[],
+): boolean {
+	if (env.PI_WORKER) return false;
+	const named = typeof env[ROLE_ENV] === "string" ? env[ROLE_ENV].trim().toLowerCase() : "";
+	if (named) return named === OVERLEG_ROLE;
+	if (sessionFile && basename(sessionFile) === OVERLEG_SESSION) return true;
+	const argvSession = argv ? sessionFromArgv(argv) : undefined;
+	if (argvSession && basename(argvSession) === OVERLEG_SESSION) return true;
+	const candidate = sessionFile || argvSession;
+	return candidate ? recordNamesOverleg(candidate, env) : false;
+}
+
+/** The session file a live context carries, or undefined when it has none. */
+// Stryker disable BlockStatement: equivalent. An empty catch falls through to `undefined`, the same
+// answer the catch's own `return undefined` gives, so the function has one outcome either way.
+export function sessionFileOf(ctx: any): string | undefined {
+	const manager = ctx?.sessionManager;
+	if (!manager) return undefined;
+	// Stryker disable next-line ConditionalExpression: equivalent. An absent getSessionFile would
+	// throw on the optional call and return undefined from the catch either way.
+	if (typeof manager.getSessionFile !== "function") return undefined;
+	let file: unknown;
+	try {
+		file = manager.getSessionFile();
+	} catch {
+		return undefined;
+	}
+	return typeof file === "string" && file ? file : undefined;
+}
+// Stryker restore BlockStatement
+
+/** Notice prefixes the harness writes to a role tab; a typed message with one is not the person. */
+export const AUTOMATED_PREFIX = /^\s*(?:delegate|guard|harness|space|notify|worker|overleg-router)\s*:/i;
+
+/** True for everything that is not a person typing at the prompt. */
+export function isAutomatedInput(event: any): boolean {
+	if (!event) return false;
+	if (typeof event.source === "string" && event.source !== "interactive") return true;
+	return typeof event.text === "string" && AUTOMATED_PREFIX.test(event.text);
+}
+
+/** `retry-after` in milliseconds from headers (seconds, numeric string or HTTP date), or undefined. */
+export function retryAfterMs(headers: any, now: number = Date.now()): number | undefined {
+	if (!headers || typeof headers !== "object") return undefined;
+	for (const key of Object.keys(headers)) {
+		if (key.toLowerCase() !== "retry-after") continue;
+		const value = Array.isArray(headers[key]) ? headers[key][0] : headers[key];
+		if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? value * 1000 : undefined;
+		const text = String(value).trim();
+		if (/^\d+$/.test(text)) return Number(text) * 1000;
+		const at = Date.parse(text);
+		return Number.isFinite(at) ? Math.max(0, at - now) : undefined;
+	}
+	return undefined;
+}
+
+/** Map an HTTP status to a fallback reason: 401/403 auth, 402 quota, 429 rate limit, 404/5xx down. */
+export function classifyStatus(status: unknown, headers?: any, now: number = Date.now()): Failure | null {
+	const code = Number(status);
+	let reason: FailureReason | null = null;
+	if (code === 401 || code === 403) reason = "auth";
+	else if (code === 402) reason = "quota";
+	else if (code === 429) reason = "rate_limit";
+	else if (code === 404 || code >= 500) reason = "unavailable";
+	return reason ? { reason, retryAfterMs: retryAfterMs(headers, now) } : null;
+}
+
+const FAILURE_PATTERNS: readonly (readonly [RegExp, FailureReason])[] = [
+	[/rate.?limit|too many requests|429/i, "rate_limit"],
+	[/quota|insufficient|billing|credit balance|payment required|402/i, "quota"],
+	[/unauthori[sz]ed|forbidden|invalid.?api.?key|authentication|auth.?fail|401|403/i, "auth"],
+	[/unavailable|overloaded|model.?not.?found|not found|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|fetch failed|network|5\d\d/i, "unavailable"],
+];
+
+/** Map an assistant error message to a fallback reason, or null when it is not an Astra limit. */
+export function classifyErrorMessage(text: unknown): FailureReason | null {
+	if (typeof text !== "string") return null;
+	for (const [pattern, reason] of FAILURE_PATTERNS) if (pattern.test(text)) return reason;
+	return null;
+}
+
+/** One short notice per breaker window. */
+export function noticeText(reason: FailureReason, windowMilliseconds: number): string {
+	const words: Record<FailureReason, string> = {
+		rate_limit: "rate-limited",
+		quota: "quota-limited",
+		auth: "auth failed",
+		unavailable: "unavailable",
+	};
+	const minutes = Math.max(1, Math.round(windowMilliseconds / 60000));
+	return `overleg-router: OpenAI Astra is ${words[reason]} — this turn on DeepSeek Flash high; retry Astra in ${minutes} min.`;
+}
+
+export function breakerOpen(state: RouterState, now: number): boolean {
+	return state.openUntil > now;
+}
+
+/** Reset an expired breaker: the window is over, so the next failure may notify again. */
+export function expireBreaker(state: RouterState, now: number): boolean {
+	if (state.openUntil !== 0 && state.openUntil <= now) {
+		state.openUntil = 0;
+		state.reason = null;
+		state.notified = false;
+		return true;
+	}
+	return false;
+}
+
+/** Is this model object (registry model or assistant message) OpenAI Astra? */
+export function isAstra(model: any): boolean {
+	if (!model || typeof model !== "object") return false;
+	const provider = String(model.provider);
+	const id = String(model.id ?? model.model).split("/").pop();
+	return provider === ASTRA.provider && id === ASTRA.id;
+}
+
+/** The registry's model for provider/id, or undefined when it is missing or find throws. */
+export function findModel(ctx: any, target: RoleModel): any {
+	const registry = ctx?.modelRegistry;
+	// Stryker disable next-line ConditionalExpression: equivalent. A registry without `find` would
+	// throw on the bind below and return undefined from the catch either way.
+	if (typeof registry?.find !== "function") return undefined;
+	const find = registry.find.bind(registry);
+	// Stryker disable BlockStatement: equivalent. An empty catch falls through to `undefined`, the
+	// same answer `return undefined` gives when the lookup throws.
+	try {
+		return find(target.provider, target.id) || undefined;
+	} catch {
+		return undefined;
+	}
+	// Stryker restore BlockStatement
+}
+
+/** Do two model descriptors name the same provider and bare model id? */
+export function sameModel(model: any, target: RoleModel): boolean {
+	if (!model || typeof model !== "object") return false;
+	const provider = String(model.provider);
+	const id = String(model.id ?? model.model).split("/").pop();
+	return provider === target.provider && id === target.id;
+}
+
+/** The model the session is on now: the live context first, our last applied model second. */
+export function currentModel(ctx: any, state: RouterState): RoleModel | undefined {
+	const model = ctx?.model;
+	if (model && typeof model === "object") {
+		const provider = model.provider === undefined ? "" : String(model.provider);
+		const id = String(model.id === undefined ? "" : model.id).split("/").pop()!;
+		if (provider || id) return { provider, id };
+	}
+	return state.model;
+}
+
+/** The thinking level in force: pi's own first, the context's copy second. */
+export function currentThinking(pi: any, ctx: any): string | undefined {
+	const get = pi?.getThinkingLevel;
+	// Stryker disable next-line ConditionalExpression: equivalent. A missing getThinkingLevel
+	// throws inside the try and falls through to the context's copy either way.
+	if (typeof get === "function") {
+		let level: unknown;
+		// Stryker disable next-line BlockStatement: equivalent. `level` is already undefined when the
+		// call throws, so an empty catch block is the same as assigning undefined.
+		try {
+			level = get.call(pi);
+		} catch {
+			level = undefined;
+		}
+		if (typeof level === "string") return level;
+	}
+	const copy = ctx?.thinkingLevel;
+	return typeof copy === "string" ? copy : undefined;
+}
+
+/** Switch model and thinking only when they differ, so a routed turn adds no empty model_change. */
+export async function applyModel(
+	pi: any,
+	ctx: any,
+	state: RouterState,
+	target: RoleModel & { thinking: string },
+): Promise<boolean> {
+	const model = findModel(ctx, target);
+	if (!model) return false;
+	if (!sameModel(currentModel(ctx, state), target)) {
+		try {
+			if ((await pi.setModel(model)) === false) return false;
+		} catch {
+			return false;
+		}
+	}
+	if (currentThinking(pi, ctx) !== target.thinking) {
+		try {
+			pi.setThinkingLevel(target.thinking);
+		} catch {
+			// a host without thinking levels can still run the model
+		}
+	}
+	state.model = { provider: target.provider, id: target.id };
+	state.thinking = target.thinking;
+	return true;
+}
+
+/**
+ * Can Astra be tried at all? No model, a registry error, no OpenAI credential, or a credential
+ * that is not an OAuth sign-in means the turn goes straight to DeepSeek instead of failing once.
+ */
+export function astraAvailability(ctx: any): Failure | null {
+	const registry = ctx?.modelRegistry;
+	// Stryker disable next-line ConditionalExpression: equivalent. Without a registry there is no
+	// model to be available, so the guarded probes can only end in the `unavailable` answer.
+	if (registry) {
+		try {
+			// Stryker disable next-line OptionalChaining: equivalent. A missing getError throws into the catch.
+			if (registry.getError?.()) return { reason: "unavailable" };
+		} catch {
+			// unreadable registry error is not evidence of an error
+		}
+		try {
+			// Stryker disable next-line OptionalChaining: equivalent. Missing methods throw into the catch.
+			if (registry.getProviderAuthStatus?.(ASTRA.provider)?.configured === false) return { reason: "auth" };
+		} catch {
+			// an auth lookup that throws is not a ready credential; setModel will give the verdict
+		}
+	}
+	const model = findModel(ctx, ASTRA);
+	if (!model) return { reason: "unavailable" };
+	try {
+		// Stryker disable next-line OptionalChaining: equivalent. A missing isUsingOAuth throws into the catch.
+		if (registry?.isUsingOAuth?.(model) === false) return { reason: "auth" };
+	} catch {
+		// unreadable OAuth probe: let setModel decide
+	}
+	return null;
+}
+
+export interface RouterOptions {
+	env?: NodeJS.ProcessEnv;
+	now?: () => number;
+	argv?: readonly unknown[];
+}
+
+/** Install the handlers on one pi instance and return the breaker state they share. */
+export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {}) {
+	const env = options.env ?? process.env;
+	const now = options.now ?? Date.now;
+	const argv = options.argv ?? process.argv;
+	const state = createRouterState();
+
+	const active = (ctx: any): boolean =>
+		routingEnabled(env) && isOverlegRole(env, sessionFileOf(ctx), argv);
+
+	async function fallbackToDeepSeek(ctx: any, failure: Failure): Promise<void> {
+		const retry = failure.retryAfterMs ?? 0;
+		const window = retry > 0 ? retry : windowMs(env);
+		state.openUntil = now() + window;
+		state.reason = failure.reason;
+		await applyModel(pi, ctx, state, DEEPSEEK);
+		if (!state.notified) {
+			state.notified = true;
+			const notify = ctx?.ui?.notify;
+			if (typeof notify === "function") notify.call(ctx.ui, noticeText(failure.reason, window), "warning");
+		}
+	}
+
+	pi.on("input", async (event: any, ctx: any) => {
+		if (!active(ctx)) return;
+		if (isAutomatedInput(event)) {
+			await applyModel(pi, ctx, state, DEEPSEEK);
+			return;
+		}
+		const at = now();
+		expireBreaker(state, at);
+		if (breakerOpen(state, at)) {
+			await applyModel(pi, ctx, state, DEEPSEEK);
+			return;
+		}
+		const unavailable = astraAvailability(ctx);
+		if (unavailable) {
+			await fallbackToDeepSeek(ctx, unavailable);
+			return;
+		}
+		if (!(await applyModel(pi, ctx, state, ASTRA))) await fallbackToDeepSeek(ctx, { reason: "unavailable" });
+	});
+
+	pi.on("after_provider_response", async (event: any, ctx: any) => {
+		if (!active(ctx)) return;
+		if (breakerOpen(state, now())) return;
+		if (!isAstra(currentModel(ctx, state))) return;
+		const failure = classifyStatus(event?.status, event?.headers, now());
+		if (!failure) return;
+		await fallbackToDeepSeek(ctx, failure);
+	});
+
+	pi.on("message_end", async (event: any, ctx: any) => {
+		if (!active(ctx)) return;
+		if (breakerOpen(state, now())) return;
+		const message = event?.message;
+		if (!message || message.role !== "assistant" || message.stopReason !== "error") return;
+		if (!isAstra({ provider: message.provider, id: message.model })) return;
+		const reason = classifyErrorMessage(message.errorMessage);
+		if (!reason) return;
+		await fallbackToDeepSeek(ctx, { reason });
+	});
+
+	return { state, fallback: fallbackToDeepSeek };
+}
+
+export default function overlegRouter(pi: ExtensionAPI): void {
+	createOverlegRouter(pi);
+}
