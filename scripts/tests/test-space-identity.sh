@@ -39,9 +39,9 @@ done
 # The tree the tools live in: that is where a bare Boss is, and the guard reads its own `..`.
 PI_HOME=$(cd -- "$BINDIR/.." && pwd)
 BARE="$PI_HOME/bin/pi-bare"
-BOSS_PROVIDER="openai"
-BOSS_MODEL="gpt-6.3-astra"
-BOSS_THINKING="medium"
+BOSS_PROVIDER="deepseek"
+BOSS_MODEL="deepseek-flash"
+BOSS_THINKING="high"
 BOSS_ARGV_JSON="[\"$BARE\",\"--provider\",\"$BOSS_PROVIDER\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\"]"
 
 WORK="$(mktemp -d)"

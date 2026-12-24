@@ -21,9 +21,9 @@ SPACE="$ROOT/bin/space"
 # and never with an interpreter a resume entry remembers. Since the OpenAI default it is followed
 # by the Boss's provider, model and thinking flags whenever the record carries none.
 BARE="$ROOT/bin/pi-bare"
-BOSS_PROVIDER="openai"
-BOSS_MODEL="gpt-6.3-astra"
-BOSS_THINKING="medium"
+BOSS_PROVIDER="deepseek"
+BOSS_MODEL="deepseek-flash"
+BOSS_THINKING="high"
 [ -x "$GUARD" ] || {
 	printf 'FATAL: %s is not executable\n' "$GUARD" >&2
 	exit 1

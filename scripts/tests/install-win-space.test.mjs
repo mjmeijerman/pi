@@ -117,7 +117,7 @@ test('with Git Bash the space step runs bin/space through it, and the record nam
 	const record = JSON.parse(fs.readFileSync(RECORD(home), 'utf8'));
 	assert.deepEqual(
 		record.boss_argv,
-		[path.join(BIN_DIR(home), 'pi-bare.cmd'), '--provider', 'openai', '--model', 'gpt-6.3-astra', '--thinking', 'medium'],
+		[path.join(BIN_DIR(home), 'pi-bare.cmd'), '--provider', 'deepseek', '--model', 'deepseek-flash', '--thinking', 'high'],
 		`the Boss argv is not the .cmd on PATH with the new defaults: ${JSON.stringify(record.boss_argv)}`,
 	);
 	assert.ok(fs.existsSync(record.boss_argv[0]), `the recorded Boss argv does not exist: ${record.boss_argv[0]}`);
