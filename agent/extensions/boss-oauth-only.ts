@@ -18,6 +18,17 @@
  * models from models.json) passes straight through; the guard is keyed on the Boss's model id, not
  * on the provider or on who is running.
  *
+ * A deliberate switch away from the launch model ends the launch question, and `/reload` re-runs
+ * this factory with the same process argv, so the launch question would come back and block the
+ * session on the model the person chose. Two things end it again after a reload, both positive
+ * proof of a deliberate selection in this process: a `model_select` event naming a non-astra model
+ * (recorded per session id in a `Symbol.for` global, the same shape calm-view uses), and a
+ * non-astra `model_change` entry appended to the session transcript after the last `session_start`
+ * (pi appends one on every `setModel`, even when the model is unchanged and `_emitModelSelect`
+ * suppresses the event, so a same-model `/model` re-selection leaves that trace and no event). A
+ * resolved model that merely looks different is not evidence — a silent fallback is still blocked —
+ * and no record crosses a session or a process.
+ *
  * Blocking is layered over the places a run can start, because a hook that throws is only logged:
  * the prompt is handled without a run (`input`), a run that starts anyway is aborted during
  * `before_agent_start`, prompt-cache warming is refused (`cache_warming_decision`), and the last
@@ -38,6 +49,83 @@ export const LOGIN_COMMAND = "/login openai";
 export const INLINE_API_KEY_FLAG = "--api-key";
 /** Status key the footer carries while the gate is closed. */
 export const STATUS_KEY = "boss-oauth-only";
+/** Process-global record of session ids where a `model_select` event picked a non-astra model. */
+export const DELIBERATE_SELECTIONS_KEY = Symbol.for("pi.boss-oauth-only.deliberate-selections");
+
+/**
+ * Session ids whose launch question was ended by a deliberate `model_select` in this process.
+ * Shared through `globalThis` because `/reload` evaluates this module again in the same process,
+ * and keyed by session id so `/new` or `/resume` cannot inherit another session's choice.
+ */
+export function deliberateSelections(): Set<string> {
+	const record = globalThis as unknown as Record<symbol, Set<string> | undefined>;
+	let set = record[DELIBERATE_SELECTIONS_KEY];
+	if (!set) {
+		set = new Set<string>();
+		record[DELIBERATE_SELECTIONS_KEY] = set;
+	}
+	return set;
+}
+
+/** The session id a live context carries, or undefined when the host has no usable session manager. */
+export function sessionIdOf(ctx: any): string | undefined {
+	if (!ctx) return undefined;
+	const manager = ctx.sessionManager;
+	let id: unknown;
+	try {
+		id = manager.getSessionId();
+	} catch {
+		// Missing or throwing getSessionId: the session cannot name itself, so there is no evidence.
+	}
+	return typeof id === "string" && id ? id : undefined;
+}
+
+/** How many entries the session branch holds right now, or undefined when it cannot be read. */
+export function branchLength(ctx: any): number | undefined {
+	if (!ctx) return undefined;
+	const manager = ctx.sessionManager;
+	let branch: unknown;
+	try {
+		branch = manager.getBranch();
+	} catch {
+		// Missing or throwing getBranch: an unreadable branch is no boundary; the gate stays closed.
+	}
+	return Array.isArray(branch) ? branch.length : undefined;
+}
+
+/**
+ * The last `model_change` entry added to the branch at or after `boundary`. Pi appends one on every
+ * `setModel` / `cycleModel` call — even when the model did not change and `model_select` is skipped —
+ * so it is the transcript's own proof of a selection. Entries that were already there at startup
+ * (a resumed session, a fallback that answered as another model) are never read.
+ */
+export function selectionAfterBoundary(
+	ctx: any,
+	boundary: number | undefined,
+): { provider: string; modelId: string } | undefined {
+	if (typeof boundary !== "number") return undefined;
+	if (!ctx) return undefined;
+	const manager = ctx.sessionManager;
+	let branch: unknown;
+	try {
+		branch = manager.getBranch();
+	} catch {
+		// Missing or throwing getBranch: an unreadable transcript is no proof; the launch question stays.
+	}
+	if (!Array.isArray(branch)) return undefined;
+	let last: { provider: string; modelId: string } | undefined;
+	for (const entry of branch.slice(boundary)) {
+		if (entry?.type !== "model_change") continue;
+		if (typeof entry.modelId !== "string" || !entry.modelId) continue;
+		last = { provider: typeof entry.provider === "string" ? entry.provider : "", modelId: entry.modelId };
+	}
+	return last;
+}
+
+/** Drop a session's record; a context that names no session has nothing to drop. */
+function forgetSession(ctx: any): void {
+	deliberateSelections().delete(sessionIdOf(ctx) as string);
+}
 
 const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
@@ -195,8 +283,26 @@ export default function bossOauthOnly(pi: ExtensionAPI) {
 	const launch = readArgv(process.argv);
 	let requestedModel: string | undefined = launch.model;
 	const keyed = Boolean(launch.inlineApiKey);
-	const verdict = (ctx: any): string | undefined =>
-		bossAstraBlocked({ ...factsFromContext(ctx), asked: { model: requestedModel, inlineApiKey: keyed } });
+	// Entries already on the session branch when this instance starts are not this process's proof.
+	let transcriptBoundary: number | undefined;
+
+	// A `model_change` entry past the boundary is a `setModel`/`cycleModel` in this process: it drops
+	// the launch question and is recorded for the next reload, exactly as a `model_select` event is.
+	const applyTranscriptSelection = (ctx: any): void => {
+		const selection = selectionAfterBoundary(ctx, transcriptBoundary);
+		if (!selection) return;
+		if (!isBossAstraId(selection.modelId)) {
+			requestedModel = undefined;
+			const id = sessionIdOf(ctx);
+			if (id) deliberateSelections().add(id);
+		} else {
+			forgetSession(ctx);
+		}
+	};
+	const verdict = (ctx: any): string | undefined => {
+		applyTranscriptSelection(ctx);
+		return bossAstraBlocked({ ...factsFromContext(ctx), asked: { model: requestedModel, inlineApiKey: keyed } });
+	};
 	const report = (ctx: any, message: string): void => {
 		try {
 			ctx.ui.notify(message, "error");
@@ -217,20 +323,43 @@ export default function bossOauthOnly(pi: ExtensionAPI) {
 		}
 	};
 
-	// Says it at startup, including a resumed session whose recorded model is the Boss's.
-	pi.on("session_start", async (_event: unknown, ctx: any) => {
+	// Says it at startup, including a resumed session whose recorded model is the Boss's. A reload
+	// re-runs this factory with the same argv, so a deliberate switch recorded for this session is
+	// the one proof that re-ends the launch question; nothing else — not the resolved model — does.
+	pi.on("session_start", async (event: any, ctx: any) => {
+		// Everything already in the transcript is the past; only what lands after this point is proof.
+		transcriptBoundary = branchLength(ctx);
+		if (event?.reason === "reload") {
+			const id = sessionIdOf(ctx);
+			if (id && deliberateSelections().has(id)) requestedModel = undefined;
+		}
 		const message = verdict(ctx);
 		if (message) report(ctx, message);
 		else clear(ctx);
 	});
 
 	// `/model`, Ctrl+P or `pi.setModel()` can pick the Boss's model after startup — including a
-	// deliberate switch away from the launch model, which ends the launch question.
+	// deliberate switch away from the launch model, which ends the launch question. Only a
+	// `model_select` event naming a real non-astra model is recorded for the reload that follows.
 	pi.on("model_select", async (event: any, ctx: any) => {
-		if (!isBossAstraId(event?.model?.id)) requestedModel = undefined;
+		const selected = event?.model?.id;
+		const id = sessionIdOf(ctx);
+		if (!isBossAstraId(selected)) {
+			requestedModel = undefined;
+			if (id && typeof selected === "string" && selected) deliberateSelections().add(id);
+		} else {
+			forgetSession(ctx);
+		}
 		const message = verdict(ctx);
 		if (message) report(ctx, message);
 		else clear(ctx);
+	});
+
+	// A session that ends without a reload takes its record with it: `/new` and `/resume` load
+	// another session, and a finished session's choice is not evidence for a later one.
+	pi.on("session_shutdown", async (event: any, ctx: any) => {
+		if (event?.reason === "reload") return;
+		forgetSession(ctx);
 	});
 
 	// No run starts at all: the prompt is handled and the person keeps the session, so `/login

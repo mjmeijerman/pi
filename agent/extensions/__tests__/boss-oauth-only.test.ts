@@ -21,13 +21,18 @@ const {
 	BOSS_MODEL_ID,
 	BOSS_MODEL_REFERENCE,
 	BOSS_PROVIDER,
+	DELIBERATE_SELECTIONS_KEY,
 	INLINE_API_KEY_FLAG,
 	LOGIN_COMMAND,
 	STATUS_KEY,
 	bossAstraBlocked,
+	branchLength,
+	deliberateSelections,
 	factsFromContext,
 	isBossAstraId,
 	readArgv,
+	selectionAfterBoundary,
+	sessionIdOf,
 	stripThinking,
 } = mod;
 
@@ -872,6 +877,468 @@ describe("wiring", () => {
 		} finally {
 			t.restore();
 		}
+	});
+});
+
+describe("reload after a deliberate model switch", () => {
+	const launchArgv = ["node", "pi", "--provider", "openai", "--model", BOSS_MODEL_ID];
+	let reloadSequence = 0;
+
+	/** A fresh module evaluation, the way `/reload` re-runs this factory in the same process. */
+	async function freshFactory() {
+		reloadSequence += 1;
+		const fresh = await import(`../boss-oauth-only.ts?reload=${reloadSequence}`);
+		return fresh.default;
+	}
+
+	type BootOptions = {
+		argv?: string[];
+		model?: unknown;
+		oauth?: boolean;
+		status?: { configured: boolean; source?: string };
+		error?: string;
+		sessionId?: string;
+		reload?: boolean;
+		branch?: any[];
+	};
+
+	/** One extension instance on a fake pi, with a fake context carrying the given session id. */
+	async function boot(options: BootOptions = {}) {
+		const saved = process.argv;
+		process.argv = options.argv ?? launchArgv;
+		try {
+			const factory = options.reload ? await freshFactory() : bossOauthOnly;
+			const fake = createFakePi();
+			factory(fake.pi);
+			const oauth = options.oauth === true;
+			const registry = {
+				getError: () => options.error,
+				isUsingOAuth: (model: any) => oauth && model?.provider === BOSS_PROVIDER,
+				getProviderAuthStatus: (provider: string) =>
+					provider === BOSS_PROVIDER
+						? (options.status ?? (oauth ? { configured: true, source: "stored" } : { configured: false }))
+						: { configured: false },
+			};
+			const made = createFakeCtx({ mode: "tui", hasUI: true, model: options.model ?? ASTRA, modelRegistry: registry });
+			made.ctx.modelRegistry = registry;
+			made.ctx.model = options.model ?? ASTRA;
+			if (options.sessionId !== undefined || options.branch !== undefined) {
+				const branch = options.branch ?? [];
+				made.ctx.sessionManager = { getSessionId: () => options.sessionId, getBranch: () => branch };
+			}
+			const abort = { calls: 0 };
+			made.ctx.abort = () => {
+				abort.calls += 1;
+			};
+			return { ...fake, ...made, abort };
+		} finally {
+			process.argv = saved;
+		}
+	}
+
+	test("a deliberate DeepSeek switch survives /reload with 0 false blocks, for both launch spellings", async () => {
+		const spellings = [
+			["node", "pi", "--provider", "openai", "--model", BOSS_MODEL_ID],
+			["node", "pi", "--model", "openai/gpt-6.3-astra"],
+		];
+		for (const [i, argv] of spellings.entries()) {
+			const id = `reload-deliberate-1-${i}`;
+			try {
+				const first = await boot({ argv, sessionId: id, model: ASTRA, oauth: false });
+				await first.emit("session_start", { type: "session_start", reason: "startup" }, first.ctx);
+				assert.equal(first.notices.length, 1, "the launch guard is live before the switch");
+				first.ctx.model = DEEPSEEK;
+				await first.emit("model_select", { type: "model_select", model: DEEPSEEK, source: "set" }, first.ctx);
+				assert.deepEqual(await first.emit("input", { text: "deepseek" }, first.ctx), [{ action: "continue" }]);
+				await first.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, first.ctx);
+
+				const second = await boot({ argv, sessionId: id, model: DEEPSEEK, oauth: false, reload: true });
+				await second.emit("session_start", { type: "session_start", reason: "reload" }, second.ctx);
+				assert.equal(second.notices.length, 0, "reload must not report a block after a deliberate switch");
+				assert.equal(second.statuses.get(STATUS_KEY), undefined);
+				assert.deepEqual(await second.emit("input", { text: "again" }, second.ctx), [{ action: "continue" }]);
+				await second.emit("before_agent_start", { type: "before_agent_start", messageType: "user" }, second.ctx);
+				await second.emit("context", { messages: [] }, second.ctx);
+				assert.deepEqual(await second.emit("cache_warming_decision", { action: "warm" }, second.ctx), [undefined]);
+				assert.equal(second.abort.calls, 0);
+			} finally {
+				deliberateSelections().delete(id);
+			}
+		}
+	});
+
+	test("a silent fallback to DeepSeek is still blocked after /reload", async () => {
+		const id = "reload-fallback-2";
+		try {
+			const first = await boot({ sessionId: id, model: DEEPSEEK, oauth: false });
+			await first.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, first.ctx);
+			const second = await boot({ sessionId: id, model: DEEPSEEK, oauth: false, reload: true });
+			await second.emit("session_start", { type: "session_start", reason: "reload" }, second.ctx);
+			assert.equal(second.notices.length, 1);
+			assert.match(second.notices[0].message, /resolved to deepseek\/deepseek-flash instead of openai\/gpt-6\.3-astra/);
+			assert.deepEqual(await second.emit("input", { text: "go" }, second.ctx), [{ action: "handled" }]);
+		} finally {
+			deliberateSelections().delete(id);
+		}
+	});
+
+	test("a deliberate switch in one session is not evidence for another session", async () => {
+		const a = "reload-session-a-3";
+		const b = "reload-session-b-3";
+		try {
+			const first = await boot({ sessionId: a, model: ASTRA, oauth: false });
+			first.ctx.model = DEEPSEEK;
+			await first.emit("model_select", { type: "model_select", model: DEEPSEEK, source: "set" }, first.ctx);
+			assert.equal(deliberateSelections().has(a), true);
+			await first.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, first.ctx);
+			const other = await boot({ sessionId: b, model: DEEPSEEK, oauth: false, reload: true });
+			await other.emit("session_start", { type: "session_start", reason: "reload" }, other.ctx);
+			assert.equal(other.notices.length, 1);
+			assert.match(other.notices[0].message, /resolved to deepseek\/deepseek-flash/);
+		} finally {
+			deliberateSelections().delete(a);
+			deliberateSelections().delete(b);
+		}
+	});
+
+	test("re-selecting Astra restores the launch question across /reload", async () => {
+		const id = "reload-back-4";
+		try {
+			const first = await boot({ sessionId: id, model: DEEPSEEK, oauth: false });
+			await first.emit("model_select", { type: "model_select", model: DEEPSEEK, source: "set" }, first.ctx);
+			assert.equal(deliberateSelections().has(id), true);
+			first.ctx.model = ASTRA;
+			await first.emit("model_select", { type: "model_select", model: ASTRA, source: "set" }, first.ctx);
+			assert.equal(deliberateSelections().has(id), false);
+			await first.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, first.ctx);
+			const second = await boot({ sessionId: id, model: DEEPSEEK, oauth: false, reload: true });
+			await second.emit("session_start", { type: "session_start", reason: "reload" }, second.ctx);
+			assert.equal(second.notices.length, 1);
+			assert.match(second.notices[0].message, /resolved to deepseek\/deepseek-flash/);
+		} finally {
+			deliberateSelections().delete(id);
+		}
+	});
+
+	test("without a session id a deliberate switch does not survive /reload", async () => {
+		const before = deliberateSelections().size;
+		const first = await boot({ model: ASTRA, oauth: false });
+		first.ctx.model = DEEPSEEK;
+		await first.emit("model_select", { type: "model_select", model: DEEPSEEK, source: "set" }, first.ctx);
+		assert.deepEqual(await first.emit("input", { text: "in-memory" }, first.ctx), [{ action: "continue" }]);
+		assert.equal(deliberateSelections().size, before, "no session id must record nothing");
+		first.ctx.model = ASTRA;
+		await first.emit("model_select", { type: "model_select", model: ASTRA, source: "set" }, first.ctx);
+		assert.equal(deliberateSelections().size, before);
+		await first.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, first.ctx);
+		assert.equal(deliberateSelections().size, before);
+		const second = await boot({ model: DEEPSEEK, oauth: false, reload: true });
+		await second.emit("session_start", { type: "session_start", reason: "reload" }, second.ctx);
+		assert.equal(second.notices.length, 1);
+		assert.match(second.notices[0].message, /instead of openai\/gpt-6\.3-astra/);
+	});
+
+	test("a model_select without a real non-astra id is never recorded across /reload", async () => {
+		const events = [
+			{ type: "model_select", source: "set" },
+			{ type: "model_select", model: { id: "" } },
+			{ type: "model_select", model: { id: 7 } },
+			undefined,
+		];
+		for (const [i, event] of events.entries()) {
+			const id = `reload-malformed-6-${i}`;
+			try {
+				const first = await boot({ sessionId: id, model: DEEPSEEK, oauth: false });
+				await first.emit("model_select", event, first.ctx);
+				assert.equal(deliberateSelections().has(id), false);
+				await first.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, first.ctx);
+				const second = await boot({ sessionId: id, model: DEEPSEEK, oauth: false, reload: true });
+				await second.emit("session_start", { type: "session_start", reason: "reload" }, second.ctx);
+				assert.equal(second.notices.length, 1, `event ${JSON.stringify(event)} must not persist`);
+			} finally {
+				deliberateSelections().delete(id);
+			}
+		}
+	});
+
+	test("a session that ends without a reload drops its record", async () => {
+		for (const reason of ["new", "resume", "fork", "quit"]) {
+			const id = `reload-shutdown-7-${reason}`;
+			try {
+				const first = await boot({ sessionId: id, model: ASTRA, oauth: false });
+				first.ctx.model = DEEPSEEK;
+				await first.emit("model_select", { type: "model_select", model: DEEPSEEK, source: "set" }, first.ctx);
+				assert.equal(deliberateSelections().has(id), true);
+				await first.emit("session_shutdown", { type: "session_shutdown", reason }, first.ctx);
+				assert.equal(deliberateSelections().has(id), false);
+				const second = await boot({ sessionId: id, model: DEEPSEEK, oauth: false, reload: true });
+				await second.emit("session_start", { type: "session_start", reason: "reload" }, second.ctx);
+				assert.equal(second.notices.length, 1, `shutdown reason ${reason} must drop the record`);
+			} finally {
+				deliberateSelections().delete(id);
+			}
+		}
+	});
+
+	test("only a reload session_start honors the recorded switch", async () => {
+		for (const reason of ["startup", "new", "resume", "fork", undefined]) {
+			const id = `reload-reason-8-${String(reason)}`;
+			try {
+				const first = await boot({ sessionId: id, model: ASTRA, oauth: false });
+				first.ctx.model = DEEPSEEK;
+				await first.emit("model_select", { type: "model_select", model: DEEPSEEK, source: "set" }, first.ctx);
+				await first.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, first.ctx);
+				const second = await boot({ sessionId: id, model: DEEPSEEK, oauth: false, reload: true });
+				await second.emit("session_start", { type: "session_start", reason }, second.ctx);
+				assert.equal(second.notices.length, 1, `reason ${String(reason)} must not drop the launch question`);
+				assert.deepEqual(await second.emit("input", { text: "go" }, second.ctx), [{ action: "handled" }]);
+			} finally {
+				deliberateSelections().delete(id);
+			}
+		}
+	});
+
+	test("after a reload every fail-closed cause still blocks when Astra is selected again", async () => {
+		const cases: {
+			name: string;
+			oauth?: boolean;
+			status?: { configured: boolean; source?: string };
+			error?: string;
+			argv?: string[];
+			model?: unknown;
+			pattern: RegExp;
+		}[] = [
+			{
+				name: "missing sign-in",
+				oauth: false,
+				status: { configured: false },
+				pattern: /no OpenAI ChatGPT sign-in is configured/,
+			},
+			{
+				name: "API key only",
+				oauth: false,
+				status: { configured: true, source: "stored" },
+				pattern: /API key, not a ChatGPT sign-in/,
+			},
+			{
+				name: "wrong provider",
+				oauth: true,
+				model: OPENROUTER_ASTRA,
+				pattern: /resolved to openrouter\/openai\/gpt-6\.3-astra/,
+			},
+			{
+				name: "registry error",
+				oauth: true,
+				error: "models.json: bad provider",
+				pattern: /model registry reported an error/,
+			},
+			{
+				name: "inline key",
+				oauth: true,
+				argv: ["node", "pi", "--provider", "openai", "--model", BOSS_MODEL_ID, "--api-key", "sk-x"],
+				pattern: /inline --api-key/,
+			},
+		];
+		for (const [i, c] of cases.entries()) {
+			const id = `reload-failclosed-9-${i}`;
+			try {
+				const first = await boot({ sessionId: id, argv: c.argv, model: ASTRA, oauth: false });
+				first.ctx.model = DEEPSEEK;
+				await first.emit("model_select", { type: "model_select", model: DEEPSEEK, source: "set" }, first.ctx);
+				await first.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, first.ctx);
+				const second = await boot({
+					sessionId: id,
+					argv: c.argv,
+					model: DEEPSEEK,
+					oauth: c.oauth,
+					status: c.status,
+					error: c.error,
+					reload: true,
+				});
+				await second.emit("session_start", { type: "session_start", reason: "reload" }, second.ctx);
+				assert.equal(second.notices.length, 0, `${c.name}: the deliberate switch still applies after reload`);
+				second.ctx.model = c.model ?? ASTRA;
+				await second.emit("model_select", { type: "model_select", model: second.ctx.model, source: "set" }, second.ctx);
+				assert.equal(second.notices.length, 1, `${c.name}: selecting Astra again must block`);
+				assert.match(second.notices[0].message, c.pattern);
+			} finally {
+				deliberateSelections().delete(id);
+			}
+		}
+	});
+
+	test("a same-model /model re-selection after /reload unblocks on the next prompt with no model_select event", async () => {
+		const id = "reload-same-model-10";
+		const branch: any[] = [
+			{ type: "message", id: "m1", message: { role: "user", content: "hi" } },
+			{ type: "model_change", id: "c1", provider: "deepseek", modelId: "deepseek-flash" },
+		];
+		try {
+			const first = await boot({ sessionId: id, branch, model: DEEPSEEK, oauth: false });
+			await first.emit("session_start", { type: "session_start", reason: "startup" }, first.ctx);
+			assert.equal(first.notices.length, 1, "old transcript entries do not unblock a launch-astra session");
+			await first.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, first.ctx);
+
+			const second = await boot({ sessionId: id, branch, model: DEEPSEEK, oauth: false, reload: true });
+			await second.emit("session_start", { type: "session_start", reason: "reload" }, second.ctx);
+			assert.equal(second.notices.length, 1, "reload alone carries no new evidence");
+			// `/model deepseek/deepseek-flash` on the current model: pi appends a model_change entry,
+			// but `_emitModelSelect` skips the equal model, so no model_select event is emitted.
+			branch.push({ type: "model_change", id: "c2", provider: "deepseek", modelId: "deepseek-flash" });
+			assert.deepEqual(await second.emit("input", { text: "next" }, second.ctx), [{ action: "continue" }]);
+			assert.equal(deliberateSelections().has(id), true);
+
+			// The transcript proof is recorded for the reload that follows.
+			await second.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, second.ctx);
+			const third = await boot({ sessionId: id, branch, model: DEEPSEEK, oauth: false, reload: true });
+			await third.emit("session_start", { type: "session_start", reason: "reload" }, third.ctx);
+			assert.equal(third.notices.length, 0);
+			assert.deepEqual(await third.emit("input", { text: "still deepseek" }, third.ctx), [{ action: "continue" }]);
+		} finally {
+			deliberateSelections().delete(id);
+		}
+	});
+
+	test("a transcript model_change back to Astra clears the recorded selection without an event", async () => {
+		const id = "reload-transcript-astra-11";
+		const branch: any[] = [];
+		try {
+			const first = await boot({ sessionId: id, branch, model: DEEPSEEK, oauth: false });
+			await first.emit("session_start", { type: "session_start", reason: "startup" }, first.ctx);
+			branch.push({ type: "model_change", id: "c1", provider: "deepseek", modelId: "deepseek-flash" });
+			assert.deepEqual(await first.emit("input", { text: "x" }, first.ctx), [{ action: "continue" }]);
+			assert.equal(deliberateSelections().has(id), true);
+			branch.push({ type: "model_change", id: "c2", provider: "openai", modelId: BOSS_MODEL_ID });
+			await first.emit("input", { text: "y" }, first.ctx);
+			assert.equal(deliberateSelections().has(id), false);
+			await first.emit("session_shutdown", { type: "session_shutdown", reason: "reload" }, first.ctx);
+			const second = await boot({ sessionId: id, branch, model: DEEPSEEK, oauth: false, reload: true });
+			await second.emit("session_start", { type: "session_start", reason: "reload" }, second.ctx);
+			assert.equal(second.notices.length, 1);
+			assert.match(second.notices[0].message, /resolved to deepseek\/deepseek-flash/);
+		} finally {
+			deliberateSelections().delete(id);
+		}
+	});
+
+	test("a transcript selection without a session id unblocks in memory but records nothing", async () => {
+		const before = deliberateSelections().size;
+		const branch: any[] = [];
+		const first = await boot({ branch, model: DEEPSEEK, oauth: false });
+		await first.emit("session_start", { type: "session_start", reason: "startup" }, first.ctx);
+		assert.equal(first.notices.length, 1);
+		branch.push({ type: "model_change", id: "c1", provider: "deepseek", modelId: "deepseek-flash" });
+		assert.deepEqual(await first.emit("input", { text: "x" }, first.ctx), [{ action: "continue" }]);
+		assert.equal(deliberateSelections().size, before, "no session id must record nothing");
+	});
+
+	test("an event-less session_start and session_shutdown never throw", async () => {
+		const id = "reload-no-event-12";
+		try {
+			const first = await boot({ sessionId: id, model: DEEPSEEK, oauth: false });
+			await first.emit("session_start", undefined, first.ctx);
+			assert.equal(first.notices.length, 1, "no event is not a reload");
+			await first.emit("session_shutdown", undefined, first.ctx);
+		} finally {
+			deliberateSelections().delete(id);
+		}
+	});
+});
+
+describe("transcript selection helpers", () => {
+	test("branchLength reads the branch array or undefined", () => {
+		assert.equal(branchLength({ sessionManager: { getBranch: () => [{}, {}] } }), 2);
+		assert.equal(branchLength({ sessionManager: { getBranch: () => "no" } }), undefined);
+		assert.equal(branchLength({ sessionManager: { getBranch: () => ({ length: 2 }) } }), undefined);
+		assert.equal(
+			branchLength({
+				sessionManager: {
+					getBranch: () => {
+						throw new Error("boom");
+					},
+				},
+			}),
+			undefined,
+		);
+		assert.equal(branchLength({ sessionManager: {} }), undefined);
+		assert.equal(branchLength({ sessionManager: undefined }), undefined);
+		assert.equal(branchLength({}), undefined);
+		assert.equal(branchLength(undefined), undefined);
+	});
+
+	test("selectionAfterBoundary returns the last real model_change after the boundary", () => {
+		const branch: any[] = [
+			{ type: "model_change", provider: "openrouter", modelId: "moonshotai/kimi-k2" },
+			undefined,
+			{ type: "message" },
+			{ type: "model_change", provider: "openai", modelId: BOSS_MODEL_ID },
+			{ type: "model_change", provider: "x" },
+			{ type: "model_change", provider: "y", modelId: "" },
+			{ type: "model_change", provider: 7, modelId: "deepseek-flash" },
+			{ type: "model_change", provider: "y2", modelId: "" },
+			{ type: "model_change", provider: "z", modelId: 7 },
+		];
+		const ctx = { sessionManager: { getBranch: () => branch } };
+		assert.equal(selectionAfterBoundary(ctx, undefined), undefined);
+		assert.equal(selectionAfterBoundary(ctx, "2" as any), undefined);
+		assert.equal(selectionAfterBoundary(ctx, branch.length), undefined);
+		assert.equal(selectionAfterBoundary(ctx, branch.length - 1), undefined);
+		assert.equal(selectionAfterBoundary(ctx, branch.length + 5), undefined);
+		assert.deepEqual(selectionAfterBoundary(ctx, 0), { provider: "", modelId: "deepseek-flash" });
+		assert.deepEqual(selectionAfterBoundary(ctx, 2), { provider: "", modelId: "deepseek-flash" });
+		assert.deepEqual(selectionAfterBoundary(ctx, 3), { provider: "", modelId: "deepseek-flash" });
+		assert.deepEqual(selectionAfterBoundary(ctx, 6), { provider: "", modelId: "deepseek-flash" });
+		const early = { sessionManager: { getBranch: () => [{ type: "model_change", provider: "openrouter", modelId: "moonshotai/kimi-k2" }] } };
+		assert.deepEqual(selectionAfterBoundary(early, 0), { provider: "openrouter", modelId: "moonshotai/kimi-k2" });
+		assert.equal(selectionAfterBoundary({ sessionManager: { getBranch: () => "no" } }, 0), undefined);
+		assert.equal(selectionAfterBoundary({ sessionManager: { getBranch: () => ({ length: 2 }) } }, 0), undefined);
+		assert.equal(selectionAfterBoundary({ sessionManager: {} }, 0), undefined);
+		assert.equal(selectionAfterBoundary({}, 0), undefined);
+		assert.equal(selectionAfterBoundary(undefined, 0), undefined);
+		assert.equal(
+			selectionAfterBoundary(
+				{
+					sessionManager: {
+						getBranch: () => {
+							throw new Error("boom");
+						},
+					},
+				},
+				0,
+			),
+			undefined,
+		);
+	});
+});
+
+describe("sessionIdOf and deliberateSelections", () => {
+	test("reads only a non-empty string session id and survives a broken manager", () => {
+		assert.equal(sessionIdOf({ sessionManager: { getSessionId: () => "s-1" } }), "s-1");
+		assert.equal(sessionIdOf({ sessionManager: { getSessionId: () => 42 } }), undefined);
+		assert.equal(sessionIdOf({ sessionManager: { getSessionId: () => "" } }), undefined);
+		assert.equal(
+			sessionIdOf({
+				sessionManager: {
+					getSessionId: () => {
+						throw new Error("gone");
+					},
+				},
+			}),
+			undefined,
+		);
+		assert.equal(sessionIdOf({ sessionManager: {} }), undefined);
+		assert.equal(sessionIdOf({ sessionManager: undefined }), undefined);
+		assert.equal(sessionIdOf({}), undefined);
+		assert.equal(sessionIdOf(undefined), undefined);
+	});
+
+	test("the record is one process-global set under the shared symbol", () => {
+		const first = deliberateSelections();
+		const second = deliberateSelections();
+		assert.ok(first instanceof Set);
+		assert.equal(first, second);
+		assert.equal((globalThis as any)[DELIBERATE_SELECTIONS_KEY], first);
+		assert.equal(Symbol.keyFor(DELIBERATE_SELECTIONS_KEY), "pi.boss-oauth-only.deliberate-selections");
 	});
 });
 
