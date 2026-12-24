@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# context-canary — one-session, opt-in canary launcher for the context budget workstream.
+#
+# Radar basis: blip 29 harness quality evaluation (a change that is not measured on real work is a
+# guess) and blip 5 progressive context disclosure. Requirements 3 (cap tool output) and 21-25
+# (component tokens, cache, cost, status, drift alerts) of specs/areas/context-budget.md each land
+# gated behind an env flag that nothing turns on by default. This launcher is how one session runs
+# with both flags on, so the same tasks can be measured before any default is changed.
+#
+# What it does, and nothing else:
+#   - starts this tree's bin/pi-bare with your arguments untouched, so the Boss OAuth gate, the
+#     worker/bare markers and pi resolution are exactly what a normal bare session already gets;
+#   - sets PI_TOOL_CONTEXT_BUDGET=1 and PI_CONTEXT_USAGE_METER=1 in the child environment only —
+#     the two opt-in flags agent/extensions/tool-context-budget.ts and context-usage-meter.ts read;
+#   - writes nothing: no settings, no session state, no log, and no record of the arguments you
+#     typed. One invocation, one session; close it and nothing stays behind.
+#
+# What it does not do: pick or change a provider, model or thinking level; touch the 120k budget,
+# the per-component limits, the char cap, the drift thresholds or the subscription quota; edit
+# settings, sessions, credentials or memory; activate anything for the next session. Running
+# `pi` or `bin/pi-bare` directly is unchanged — the extensions stay off there.
+#
+# Rollback is closing the session (or Ctrl-C): the flags were exported in this process only and
+# died with it. A failed child (auth gate refusal, pi missing, pi exiting non-zero) leaves the same
+# clean state and its exit status is passed through.
+#
+# Usage:
+#   bin/context-canary [--help] [--] [pi arguments...]
+#
+#   --help   print this text and exit 0; starts nothing
+#   --       end of canary options; the rest goes to pi verbatim
+set -uo pipefail
+# bash is resolved at runtime, before anything else runs: see bin/shell-resolve.sh. It re-execs this
+# script under a bash it finds when the shell that started it is not bash (cmd.exe, PowerShell, or a
+# minimal Git Bash with only sh.exe), and says so when there is none. A copy a Windows shim starts is
+# already bash and needs no resolver beside it; a shell that is not bash and has none is stopped here.
+# shellcheck source=bin/shell-resolve.sh
+shell_dir=$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")")
+if [ -f "$shell_dir/shell-resolve.sh" ]; then
+	. "$shell_dir/shell-resolve.sh"
+elif [ -z "${BASH_VERSION:-}" ]; then
+	printf '%s: no shell-resolve.sh next to %s — it is what finds bash: set PI_GIT_BASH or run this under bash\n' "${0##*/}" "$0" >&2
+	exit 127
+fi
+
+here=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
+PROG=${0##*/}
+BARE="$here/pi-bare"
+
+# The flags the two extensions read. Spelled here as literals so a reader of this file can see what
+# gets turned on; scripts/tests/test-context-canary.sh checks these names against each extension's
+# own ENABLE_ENV, so a rename on either side is a red test and not a silently disabled canary.
+TOOL_BUDGET_FLAG=PI_TOOL_CONTEXT_BUDGET
+METER_FLAG=PI_CONTEXT_USAGE_METER
+
+usage() {
+	cat <<EOF
+usage: $PROG [--help] [--] [pi arguments...]
+
+Start one pi session through bin/pi-bare with the context canary extensions switched on
+for that session only: $TOOL_BUDGET_FLAG=1 and $METER_FLAG=1 in the child environment.
+
+  --help   print this text and exit 0; starts nothing
+  --       end of canary options; the rest goes to pi verbatim
+
+No provider, model, thinking level, budget or threshold is changed, nothing is written
+(no settings, state, log or record of your arguments), and pi/pi-bare stay off by default.
+Close the session and the canary is gone.
+EOF
+}
+
+# Only the canary's own options are read, and only up to the first thing that is not one of them:
+# everything else, `--help` included once it follows a pi argument, belongs to pi and is not looked
+# at, parsed or written down here.
+while [ "$#" -gt 0 ]; do
+	case $1 in
+	-h | --help)
+		usage
+		exit 0
+		;;
+	--)
+		shift
+		break
+		;;
+	*)
+		break
+		;;
+	esac
+done
+
+if [ ! -x "$BARE" ]; then
+	printf '%s: no pi-bare at %s — this launcher starts pi through pi-bare so the Boss auth gate stays in front (install the harness, or run it from the tree that has bin/pi-bare)\n' "$PROG" "$BARE" >&2
+	exit 127
+fi
+
+# Child environment only: `exec` replaces this process, so the parent shell never sees these, and
+# nothing is written anywhere. No provider/model/thinking flag is added and no threshold flag is set.
+export "$TOOL_BUDGET_FLAG=1"
+export "$METER_FLAG=1"
+
+exec "$BARE" "$@"
