@@ -847,6 +847,25 @@ describe("merge-guard: the low-risk gate", () => {
 		assert.match(low([{ __typename: "CheckRun", name: "lint", status: "COMPLETED", conclusion: "CANCELLED" }]), /lint CANCELLED/);
 		assert.match(low([{ __typename: "StatusContext", context: "ci", state: "FAILURE" }]), /ci FAILURE/);
 		assert.match(low([{ __typename: "StatusContext", context: "ci", state: "ERROR" }]), /ci ERROR/);
+		// Two red checks are both named, comma-separated.
+		assert.match(
+			low([
+				{ __typename: "CheckRun", name: "lint", status: "COMPLETED", conclusion: "FAILURE" },
+				{ __typename: "StatusContext", context: "ci", state: "ERROR" },
+			]),
+			/not green \(lint FAILURE, ci ERROR\)/,
+		);
+		// A StatusContext with an unreadable state still names its check.
+		assert.match(low([{ __typename: "StatusContext", context: "ci", state: "" }]), /ci unreadable/);
+		assert.match(low([{ __typename: "StatusContext", context: "ci", state: 7 }]), /ci unreadable/);
+		// Two pending checks are both named, comma-separated.
+		assert.match(
+			low([
+				{ __typename: "CheckRun", name: "tests", status: "IN_PROGRESS", conclusion: null },
+				{ __typename: "CheckRun", name: "lint", status: "QUEUED", conclusion: null },
+			]),
+			/pending \(tests, lint\)/,
+		);
 		// A CheckRun with no status or a non-string status is pending, never a crash.
 		assert.match(low([{ __typename: "CheckRun", name: "x", conclusion: "SUCCESS" }]), /pending.*x/);
 		assert.match(low([{ __typename: "CheckRun", name: "x", status: 7, conclusion: "SUCCESS" }]), /pending.*x/);
@@ -860,6 +879,11 @@ describe("merge-guard: the low-risk gate", () => {
 		assert.match(low(["nope"]), /could not be read/);
 		// An entry with no name is still judged, under a placeholder.
 		assert.match(low([{ status: "COMPLETED", conclusion: "FAILURE" }]), /unnamed check/);
+		// A StatusContext whose context is not a string is judged under a placeholder too.
+		assert.match(
+			low([{ __typename: "StatusContext", context: 7, state: "FAILURE" }]),
+			/a status context FAILURE/,
+		);
 	});
 
 	test("the prose review blocks only when a finding is open", () => {
@@ -881,10 +905,18 @@ describe("merge-guard: the low-risk gate", () => {
 		assert.equal(comments([uncited, answer("spelling fixed")]), null);
 		// A numbered reply without the citation does not answer a cited finding.
 		assert.match(comments([review, answer("1. fixed")]) ?? "", /open finding/);
-		// A longer number that merely contains the finding's digit is not the finding.
+		// A longer number that merely contains the finding's digit is not the finding,
+		// whether the extra digit comes after it or before it.
 		assert.match(comments([review, answer("finding 12 fixed agent/AGENTS.md:23")]) ?? "", /open finding/);
+		assert.match(comments([review, answer("finding 21 fixed agent/AGENTS.md:23")]) ?? "", /open finding/);
 		// A bot or a comment posted before the review is not an answer.
 		assert.match(comments([review, answer("finding 1 fixed agent/AGENTS.md:23", "2026-12-24T00:00:02Z", "ci[bot]")]) ?? "", /open finding/);
+		assert.match(comments([review, answer("finding 1 fixed agent/AGENTS.md:23", "2026-12-24T00:00:02Z", "github-actions")]) ?? "", /open finding/);
+		// Only a login ending in [bot] is a bot; [bot] in the middle is an ordinary person.
+		assert.equal(
+			comments([review, answer("finding 1 fixed: agent/AGENTS.md:23", "2026-12-24T00:00:02Z", "mark[bot]fan")]),
+			null,
+		);
 		assert.match(comments([review, answer("finding 1 fixed agent/AGENTS.md:23", "2026-12-23T00:00:00Z")]) ?? "", /open finding/);
 		// A later clean review supersedes one with findings, whatever order it is listed in.
 		const cleanLater = proseComment("<!-- prose-review -->\n\n1. **contradiction** — no finding\n", "2026-12-24T00:00:05Z");
@@ -899,6 +931,61 @@ describe("merge-guard: the low-risk gate", () => {
 		]);
 		assert.deepEqual(proseFindings("2. **blank** — "), [
 			{ n: "2", label: "blank", text: "(the model left this answer blank)", cite: "" },
+		]);
+	});
+
+	test("the numbered finding line pins 1-9, the bold label, the anchors and the citation", () => {
+		// Every number 1 through 9 is a finding line, carrying its number and bold label.
+		for (let n = 1; n <= 9; n++) {
+			assert.deepEqual(proseFindings(`${n}. **label ${n}** — src/file${n}.ts:${n} says so`), [
+				{
+					n: String(n),
+					label: `label ${n}`,
+					text: `src/file${n}.ts:${n} says so`,
+					cite: `src/file${n}.ts:${n}`,
+				},
+			]);
+		}
+		// 0 and a two-digit number are outside the 1-9 range.
+		assert.deepEqual(proseFindings("0. **zero** — a/b.ts:1"), []);
+		assert.deepEqual(proseFindings("10. **ten** — a/b.ts:10"), []);
+		// Malformed lines are rejected: missing bold label, unclosed label, missing
+		// dot-space, a leading anchor before the number, or a trailing line
+		// separator the trailing `$` anchor cannot cross.
+		for (const malformed of [
+			"1. no bold — a/b.ts:1",
+			"1. **unclosed — a/b.ts:1",
+			"1. **spa*ced** — a/b.ts:1",
+			"1.**no space** — a/b.ts:1",
+			" 1. **indented** — a/b.ts:1",
+			"x1. **prefixed** — a/b.ts:1",
+			"1. **split** — a/b.ts:1\u2028still the same split() line",
+		]) {
+			assert.deepEqual(proseFindings(malformed), [], JSON.stringify(malformed));
+		}
+		// The text after the label is captured whole, and the first path:line is the citation.
+		assert.deepEqual(
+			proseFindings("3. **many words** — left - right, see src/a.ts:12 and src/b.ts:34"),
+			[
+				{
+					n: "3",
+					label: "many words",
+					text: "left - right, see src/a.ts:12 and src/b.ts:34",
+					cite: "src/a.ts:12",
+				},
+			],
+		);
+		// A hyphen or em dash with no surrounding spaces still separates label from text.
+		assert.deepEqual(proseFindings("4. **tight**—no-space"), [
+			{ n: "4", label: "tight", text: "no-space", cite: "" },
+		]);
+		// Only a leading separator is stripped; a separator inside the text is kept.
+		assert.deepEqual(proseFindings("5. **inner** plain - text and em — dash"), [
+			{ n: "5", label: "inner", text: "plain - text and em — dash", cite: "" },
+		]);
+		// Extra spaces around the separator and inside the bold label are stripped.
+		assert.deepEqual(proseFindings("6. **  spaced label  **   —   text"), [
+			{ n: "6", label: "spaced label", text: "text", cite: "" },
 		]);
 	});
 
@@ -928,6 +1015,11 @@ describe("merge-guard: the low-risk gate", () => {
 		assert.deepEqual(
 			toMergeFacts(prView(LOW_BODY, { comments: [{ author: null, body: "x", createdAt: "t" }] }))?.comments,
 			[{ author: "", body: "x", createdAt: "t" }],
+		);
+		// Missing body and createdAt default to empty strings, never undefined.
+		assert.deepEqual(
+			toMergeFacts(prView(LOW_BODY, { comments: [{ author: null }] }))?.comments,
+			[{ author: "", body: "", createdAt: "" }],
 		);
 		for (const bad of [
 			null,

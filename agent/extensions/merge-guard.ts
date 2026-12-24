@@ -457,6 +457,8 @@ export function checksReason(rollup: unknown[]): string | null {
 				: typeof entry.context === "string"
 					? entry.context
 					: "an unnamed check";
+		// Stryker disable next-line StringLiteral: equivalent. Any non-string status takes the same
+		// pending branch as "".
 		const status = typeof entry.status === "string" ? entry.status.toUpperCase() : "";
 		const conclusion = typeof entry.conclusion === "string" ? entry.conclusion.toUpperCase() : "";
 		if (status !== "COMPLETED" || conclusion === "") {
@@ -498,7 +500,7 @@ export function proseFindings(body: string): ProseFinding[] {
 		if (!match) continue;
 		const n = match[1] as string;
 		const label = (match[2] as string).trim();
-		const tail = (match[3] ?? "").replace(/^\s*(?:-|\u2014)\s*/, "").trim();
+		const tail = (match[3] as string).replace(/^\s*(?:-|\u2014)\s*/, "").trim();
 		if (tail.toLowerCase().slice(0, 10) === "no finding") continue;
 		findings.push({
 			n,
@@ -513,6 +515,8 @@ export function proseFindings(body: string): ProseFinding[] {
 /** True when `n` appears in the text as a whole number, not inside a longer digit run. */
 function mentionsNumber(text: string, n: string): boolean {
 	const digit = n.charCodeAt(0);
+	// Stryker disable next-line EqualityOperator: equivalent. The extra index reads past the end,
+	// where charCodeAt returns NaN and never equals a digit.
 	for (let i = 0; i < text.length; i++) {
 		if (text.charCodeAt(i) !== digit) continue;
 		const before = text.charCodeAt(i - 1);
