@@ -25,6 +25,18 @@
  *  - unknown context pressure (no usable token number or context window) fails open;
  *  - state is bounded: LRU of 64 sessions, 8 history rows each, 128 KiB of state.
  *
+ * Max-context threshold: resolved live on every hook, never captured once at load, from
+ * bin/context-settings' own files — the per-space `state/spaces/<slug>/context-settings.json`
+ * wins, then the global `state/context-settings.json`, then the role default (16000 for the
+ * Overleg role, 120000 for Boss and workers). The role comes from `PI_CONTEXT_ROLE` (bin/pi-bare
+ * exports it) or a session saved as `overleg.jsonl`; the space from `PI_SPACE_SLUG` or the space
+ * record holding the session's folder. A `PI_CONTEXT_MAX_TOKENS` in the process environment is a
+ * snapshot from launch: a settings value always wins over it, and the Overleg role follows
+ * settings and its 16000 default, so a long-lived Overleg tab started before the default or a
+ * setting changed can never keep the old 40000 threshold. Boss/worker sessions still fall back to
+ * a usable `PI_CONTEXT_MAX_TOKENS` when no settings file names the key, which keeps one-off
+ * `PI_CONTEXT_MAX_TOKENS=… bin/pi-bare` runs working.
+ *
  * Hooks and the installed trigger order, verified against the installed runtime and the installed
  * pi-observational-memory package:
  *  1. Pi's own paths — `/compact`, its between-turn threshold and overflow recovery — fire
@@ -47,8 +59,14 @@
  *     own timestamps. Nothing is cached that a reload could get wrong.
  */
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { spaceForCwd } from "./space-rules.ts";
+
+const TREE = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 export const ENV_FLAG = "PI_CONTEXT_LOOP_GUARD";
 /** Max-context threshold written by bin/context-settings (via bin/pi-bare / bin/delegate). */
@@ -56,6 +74,15 @@ export const MAX_CONTEXT_ENV = "PI_CONTEXT_MAX_TOKENS";
 export const COMMAND_NAME = "context-loop-guard";
 export const CUSTOM_TYPE = "context-loop-guard";
 export const STATUS_KEY = "context-loop-guard";
+
+/** Role hook bin/pi-bare exports; `overleg` is the one role with its own threshold key. */
+export const ROLE_ENV = "PI_CONTEXT_ROLE";
+export const OVERLEG_ROLE = "overleg";
+export const BOSS_ROLE = "boss";
+/** The Overleg role's saved session file (the name bin/space-lib.sh records as `overleg_session`). */
+export const OVERLEG_SESSION = "overleg.jsonl";
+export const MAX_CONTEXT_KEY = "max_context_tokens";
+export const OVERLEG_MAX_CONTEXT_KEY = "overleg_max_context_tokens";
 
 /** Pi's built-in `compaction.reserveTokens`, used when the hook carries no settings. */
 export const DEFAULT_RESERVE_TOKENS = 16384;
@@ -69,6 +96,9 @@ export const POLICY = Object.freeze({
 	maxSessions: 64,
 	maxStateBytes: 131072,
 });
+
+/** The Overleg role's default max-context threshold, the same default bin/context-settings prints. */
+export const DEFAULT_OVERLEG_MAX_CONTEXT = 16000;
 
 /** The policy with the max-context threshold from the environment, when it is a usable integer. */
 export function policyFromEnv(env: NodeJS.ProcessEnv = process.env, base: Policy = POLICY): Policy {
@@ -85,6 +115,157 @@ export interface Policy {
 	maxHistory: number;
 	maxSessions: number;
 	maxStateBytes: number;
+}
+
+export type ContextRole = "overleg" | "boss";
+
+/** The two keys bin/context-settings writes; anything else in the file is ignored here. */
+export interface ContextSettings {
+	max_context_tokens?: number;
+	overleg_max_context_tokens?: number;
+}
+
+export interface Threshold {
+	tokens: number;
+	source: "space" | "global" | "default";
+}
+
+/** Where this checkout keeps its state, resolved like bin/space-lib.sh: `$PI_SPACE_ROOT/state`. */
+export function stateDir(env: NodeJS.ProcessEnv = process.env): string {
+	const root = env.PI_SPACE_ROOT || env.PI_BOSS_ROOT || env.PI_MASTER_ROOT || env.PI_HOME || TREE;
+	return join(root, "state");
+}
+
+/** Parse one context-settings.json document: only positive integers for the two keys count. */
+export function parseContextSettings(raw: unknown): ContextSettings {
+	let doc: unknown = raw;
+	if (typeof raw === "string") {
+		// Stryker disable BlockStatement: equivalent. Without the catch's return the raw text
+		// reaches the object guard below, which answers {} for any non-object all the same.
+		try {
+			doc = JSON.parse(raw);
+		} catch {
+			return {};
+		}
+		// Stryker restore BlockStatement
+	}
+	if (!doc || typeof doc !== "object" || Array.isArray(doc)) return {};
+	const record = doc as Record<string, unknown>;
+	const out: ContextSettings = {};
+	for (const key of [MAX_CONTEXT_KEY, OVERLEG_MAX_CONTEXT_KEY] as const) {
+		const value = record[key];
+		if (typeof value === "number" && Number.isInteger(value) && value > 0) out[key] = value;
+	}
+	return out;
+}
+
+/** Read one settings file; a missing or unreadable file is no setting, never a fault. */
+export function readContextSettings(file: string): ContextSettings {
+	try {
+		return parseContextSettings(readFileSync(file, "utf8"));
+	} catch {
+		return {};
+	}
+}
+
+/**
+ * The effective threshold: the per-space override wins, then the global file, then the role
+ * default (16000 for Overleg, 120000 for Boss and workers). Read live on every hook, so a
+ * settings change or a new default reaches a long-lived process without a restart.
+ */
+export function effectiveThreshold(role: ContextRole, global: ContextSettings, space: ContextSettings = {}): Threshold {
+	const key = role === "overleg" ? OVERLEG_MAX_CONTEXT_KEY : MAX_CONTEXT_KEY;
+	const fromSpace = space[key];
+	if (typeof fromSpace === "number") return { tokens: fromSpace, source: "space" };
+	const fromGlobal = global[key];
+	if (typeof fromGlobal === "number") return { tokens: fromGlobal, source: "global" };
+	return {
+		tokens: role === "overleg" ? DEFAULT_OVERLEG_MAX_CONTEXT : POLICY.thresholdTokens,
+		source: "default",
+	};
+}
+
+/** The saved session file a live ctx carries, or undefined when it has none. */
+export function sessionFileOf(ctx: any): string | undefined {
+	const manager = ctx?.sessionManager;
+	if (!manager || typeof manager.getSessionFile !== "function") return undefined;
+	try {
+		const file = manager.getSessionFile();
+		return typeof file === "string" && file ? file : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Is this the Overleg role? `PI_CONTEXT_ROLE` names it (bin/pi-bare exports it for every
+ * launch); a session whose own saved file is `overleg.jsonl` counts too.
+ */
+export function isOverlegRole(env: NodeJS.ProcessEnv = process.env, sessionFile?: string): boolean {
+	const named = typeof env[ROLE_ENV] === "string" ? env[ROLE_ENV].trim().toLowerCase() : "";
+	if (named) return named === OVERLEG_ROLE;
+	return typeof sessionFile === "string" && basename(sessionFile) === OVERLEG_SESSION;
+}
+
+/** The session's own folder: ctx.cwd, then the session manager's, then this process's. */
+export function sessionCwd(ctx: any): string {
+	const direct = typeof ctx?.cwd === "string" && ctx.cwd ? ctx.cwd : "";
+	if (direct) return direct;
+	try {
+		const fromManager = ctx?.sessionManager?.getCwd?.();
+		if (typeof fromManager === "string" && fromManager) return fromManager;
+	} catch {
+		// no manager cwd: fall back to this process's folder
+	}
+	return process.cwd();
+}
+
+/** The session's space: `PI_SPACE_SLUG` when it names one, else the space holding the cwd. */
+export function sessionSpace(env: NodeJS.ProcessEnv, cwd: string, state: string = stateDir(env)): string | null {
+	const named = typeof env.PI_SPACE_SLUG === "string" ? env.PI_SPACE_SLUG.trim() : "";
+	if (named) return named;
+	return spaceForCwd(cwd, join(state, "spaces"));
+}
+
+export interface ThresholdSource {
+	env?: NodeJS.ProcessEnv;
+	role?: ContextRole;
+	/** Parsed `state/spaces/<slug>/context-settings.json` (absent or empty when there is none). */
+	space?: ContextSettings;
+	/** Parsed `state/context-settings.json` (absent or empty when there is none). */
+	global?: ContextSettings;
+	base?: Policy;
+}
+
+/**
+ * The policy a session runs with. A settings file value (per-space, then global) always wins over
+ * an environment snapshot, because `PI_CONTEXT_MAX_TOKENS` is what bin/pi-bare exported at launch
+ * and a long-lived process (an Overleg tab started before a default or setting changed) still
+ * carries the old number. When no settings file names the key, Overleg gets its own default
+ * (16000); Boss and worker sessions fall back to a usable `PI_CONTEXT_MAX_TOKENS` and then to
+ * 120000, which keeps one-off `PI_CONTEXT_MAX_TOKENS=… bin/pi-bare` runs working.
+ */
+export function policyFor(source: ThresholdSource = {}): Policy {
+	const base = source.base ?? POLICY;
+	const role: ContextRole = source.role === "overleg" ? "overleg" : "boss";
+	const threshold = effectiveThreshold(role, source.global ?? {}, source.space ?? {});
+	if (threshold.source !== "default") return { ...base, thresholdTokens: threshold.tokens };
+	if (role === "overleg") return { ...base, thresholdTokens: DEFAULT_OVERLEG_MAX_CONTEXT };
+	return policyFromEnv(source.env ?? {}, base);
+}
+
+/** The live policy for one hook: role and space from the session, settings read from disk. */
+export function policyForSession(ctx: any, env: NodeJS.ProcessEnv = process.env, base: Policy = POLICY): Policy {
+	const state = stateDir(env);
+	const role: ContextRole = isOverlegRole(env, sessionFileOf(ctx)) ? OVERLEG_ROLE : BOSS_ROLE;
+	const space = sessionSpace(env, sessionCwd(ctx), state);
+	return policyFor({
+		env,
+		role,
+		global: readContextSettings(join(state, "context-settings.json")),
+		space: space ? readContextSettings(join(state, "spaces", space, "context-settings.json")) : {},
+		base,
+	});
 }
 
 /** Opt-in: the guard is off unless this flag says otherwise (or the session is turned on). */
@@ -329,9 +510,9 @@ function safeCall<T>(fn: () => T, fallback: T): T {
 
 export default function contextLoopGuard(pi: ExtensionAPI, options: ContextLoopGuardOptions = {}) {
 	const env = () => options.env ?? process.env;
-	const policy = options.policy ?? policyFromEnv(env());
+	const policyForContext = (ctx: any): Policy => options.policy ?? policyForSession(ctx, env());
 	const now = () => (options.now ? options.now() : Date.now());
-	const store = createSessionStore(policy);
+	const store = createSessionStore(options.policy ?? POLICY);
 
 	const sessionId = (ctx: any): string =>
 		safeCall(() => String(ctx?.sessionManager?.getSessionId?.() ?? ""), "") || "unknown-session";
@@ -376,6 +557,7 @@ export default function contextLoopGuard(pi: ExtensionAPI, options: ContextLoopG
 		const active = activity(state);
 		if (!active.enabled) return undefined;
 
+		const policy = policyForContext(ctx);
 		const preparation = event?.preparation ?? {};
 		const settings = preparation.settings ?? {};
 		const decision = decideCompactionGuard(
@@ -425,9 +607,10 @@ export default function contextLoopGuard(pi: ExtensionAPI, options: ContextLoopG
 		const active = activity(state);
 		if (!active.enabled) return undefined;
 
+		const policy = policyForContext(ctx);
 		const tokens = contextTokens(ctx);
 		const atMs = now();
-		// The configured max-context threshold (PI_CONTEXT_MAX_TOKENS) is the compaction trigger:
+		// The configured max-context threshold (bin/context-settings, live) is the compaction trigger:
 		// once a completed turn leaves the context at or above it, ask Pi to compact. Pi runs the
 		// registered compaction hook (OM supplies its summary) and normal compaction rules apply.
 		// One request per backoff window, so a refused compaction cannot turn into a request storm.
@@ -508,6 +691,7 @@ export default function contextLoopGuard(pi: ExtensionAPI, options: ContextLoopG
 		description: "Opt-in compaction loop guard: on | off | status (per session)",
 		handler: async (args: string, ctx: any) => {
 			const state = getSessionState(store, sessionId(ctx));
+			const policy = policyForContext(ctx);
 			const arg = String(args ?? "").trim().toLowerCase();
 			if (arg === "on" || arg === "off") {
 				state.mode = arg;
