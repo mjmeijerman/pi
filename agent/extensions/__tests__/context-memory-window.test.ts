@@ -1,0 +1,1117 @@
+/**
+ * context-memory-window: opt-in, model-facing bound on the OM compaction summary
+ * (agent/extensions/context-memory-window.ts).
+ *
+ * The pure bounding and parsing functions are tested directly; the wiring is
+ * tested through the fake pi harness, and the payload shape is the real one:
+ * Pi's `context` event carries `CompactionSummaryMessage` entries
+ * (`role: "compactionSummary"`, `summary`, `tokensBefore`, `timestamp`) and the
+ * summary fixture is rendered exactly as pi-observational-memory's
+ * `renderSummary()` renders it (instructions header, `## Journey`,
+ * `## Memory map`, `## Observations`).
+ */
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { createFakeCtx, createFakePi } from "./helpers/fake-pi.ts";
+
+const mod = await import("../context-memory-window.ts");
+const contextMemoryWindow = mod.default;
+const {
+	BUDGET_TOKENS_ENV,
+	DEFAULT_BUDGET_TOKENS,
+	ENABLE_ENV,
+	MAX_BUDGET_TOKENS,
+	MAX_WARN_KEYS,
+	MARKER_PREFIX,
+	MIN_BUDGET_TOKENS,
+	JOURNEY_HEADING,
+	MAP_HEADING,
+	OBSERVATIONS_HEADING,
+	OM_FIRST_LINE,
+	boundMessages,
+	boundSummary,
+	estimateTokens,
+	isEnabled,
+	isProtectedLine,
+	mapEntryDate,
+	parseBudgetTokens,
+	parseOmSummary,
+	readBudget,
+	retrievalPointer,
+} = mod;
+
+/** Verbatim from pi-observational-memory src/ledger/render.ts. */
+const INSTRUCTIONS = `These are condensed memories from earlier in this session.
+
+- Journey: a short, purely descriptive history of how this work reached its current state — for orientation only. It is not an instruction or a plan; do not read intent or next steps into it.
+- Observations: timestamped events from the conversation history, in chronological order.
+
+Treat these as past records. When entries conflict, the most recent observation reflects the latest known state. Work that prior observations describe as completed should not be redone unless the user explicitly asks to revisit it.`;
+
+const MAP_INTRO_LINE =
+	"Durable long-term notes live in `.memory/`. Read a file when a topic below looks relevant; these summaries are intentionally terse.";
+
+/** Port of OM's renderSummary(): instructions + Journey + memory map + Observations. */
+function renderOm(journey: string, mapEntries: string[], observations: string[]): string {
+	const parts: string[] = [INSTRUCTIONS];
+	if (journey.trim()) parts.push(`## Journey\n${journey.trim()}`);
+	if (mapEntries.length > 0) parts.push(["## Memory map", MAP_INTRO_LINE, ...mapEntries].join("\n"));
+	if (observations.length > 0) parts.push(`## Observations\n${observations.join("\n")}`);
+	return parts.join("\n\n");
+}
+
+const PROTECTED_JOURNEY = "Agreement: the Boss never pushes to main without approval.";
+const PROTECTED_MAP = "- `.memory/abc123/agreements.md` — Hard rule: never delete user data (updated 2025-01-01)";
+const PROTECTED_OBS = "2025-01-01T00:00:02  Decision: keep the 120k context budget until measured non-regression.";
+const PROTECTED_TASK = "2025-01-01T00:00:03  Open task: verify preflight with OMP_NUM_THREADS=4.";
+
+function ts(minutes: number): string {
+	const day = String(1 + Math.floor(minutes / 1440)).padStart(2, "0");
+	const hour = String(Math.floor(minutes / 60) % 24).padStart(2, "0");
+	const minute = String(minutes % 60).padStart(2, "0");
+	return `2026-01-${day}T${hour}:${minute}:00`;
+}
+
+const MAP_FILLER =
+	"topic notes covering architecture layout, measured baselines, rollout caveats, rollback steps and archive links for durable topics in this project";
+const JOURNEY_FILLER =
+	"routine inspection of files and steady progress on the plan described above, with no new findings recorded";
+
+function bigJourney(): string[] {
+	const lines = [PROTECTED_JOURNEY];
+	for (let i = 0; i < 40; i += 1) lines.push(`2025-11-01 history entry ${i}: ${JOURNEY_FILLER}.`);
+	return lines;
+}
+
+function bigMapEntries(): string[] {
+	const entries = [PROTECTED_MAP];
+	for (let i = 0; i < 200; i += 1) {
+		const day = String((i % 28) + 1).padStart(2, "0");
+		entries.push(
+			`- \`.memory/abc123/topic-${String(i).padStart(2, "0")}.md\` — Topic ${i} summary: ${MAP_FILLER} (updated 2026-02-${day})`,
+		);
+	}
+	return entries;
+}
+
+function bigObservations(pad: number): string[] {
+	const list: string[] = [
+		"2025-01-01T00:00:00  plain old observation zero.",
+		"2025-01-01T00:00:01  plain old observation one.",
+	];
+	list.push(`2025-01-01T00:00:01  ${"z".repeat(pad)}`);
+	list.push(PROTECTED_OBS, PROTECTED_TASK, "2025-01-01T00:00:04  plain old observation four.");
+	for (let i = 0; i < 520; i += 1) {
+		list.push(`${ts(i)}  routine observation ${i} recording a small measured step.`);
+	}
+	return list;
+}
+
+/** The synthetic 93,895-character case: one identical summary of that exact length. */
+function bigSummary(): { summary: string; journey: string[]; entries: string[]; observations: string[] } {
+	const probe = renderOm(bigJourney().join("\n"), bigMapEntries(), bigObservations(1));
+	const pad = 1 + (93_895 - probe.length);
+	const journey = bigJourney();
+	const entries = bigMapEntries();
+	const observations = bigObservations(pad);
+	const summary = renderOm(journey.join("\n"), entries, observations);
+	return { summary, journey, entries, observations };
+}
+
+function transcript(summary: string) {
+	return [
+		{ role: "system", content: "prompt", timestamp: 1 },
+		{ role: "user", content: "hello", timestamp: 2 },
+		summaryMessage(summary),
+		{ role: "assistant", content: "working", toolCalls: [{ id: "call_1" }], timestamp: 3 },
+		{ role: "toolResult", toolCallId: "call_1", content: [{ type: "text", text: "big tool output" }], timestamp: 4 },
+	];
+}
+
+const BIG = bigSummary();
+assert.equal(BIG.summary.length, 93_895);
+
+function budget(maxTokens = DEFAULT_BUDGET_TOKENS) {
+	return { enabled: true, maxTokens, maxChars: maxTokens * 4 };
+}
+
+function summaryMessage(summary: string) {
+	return {
+		role: "compactionSummary",
+		summary,
+		tokensBefore: 120_000,
+		timestamp: 1_767_225_600_000,
+	};
+}
+
+function lastLineOf(lines: string[]): string {
+	return lines[lines.length - 1];
+}
+
+describe("payload format and parsing", () => {
+	test("parses OM's renderSummary sections", () => {
+		const summary = renderOm(PROTECTED_JOURNEY, [PROTECTED_MAP], [PROTECTED_OBS]);
+		const parsed = parseOmSummary(summary);
+		assert.equal(parsed.ok, true);
+		assert.ok(parsed.ok);
+		assert.equal(parsed.sections.header, INSTRUCTIONS);
+		assert.deepEqual(parsed.sections.journey, [PROTECTED_JOURNEY]);
+		assert.deepEqual(parsed.sections.map, { intro: [MAP_INTRO_LINE], entries: [PROTECTED_MAP] });
+		assert.deepEqual(parsed.sections.observations, [PROTECTED_OBS]);
+	});
+
+	test("tolerates leading blank lines (including whitespace-only) and CRLF line endings", () => {
+		const summary = `\n  \n${renderOm(PROTECTED_JOURNEY, [PROTECTED_MAP], [PROTECTED_OBS]).replace(/\n/g, "\r\n")}`;
+		const parsed = parseOmSummary(summary);
+		assert.ok(parsed.ok);
+		assert.equal(parsed.sections.header, INSTRUCTIONS);
+		assert.deepEqual(parsed.sections.journey, [PROTECTED_JOURNEY]);
+		assert.deepEqual(parsed.sections.observations, [PROTECTED_OBS]);
+	});
+
+	test("trims a whitespace-only line between the header and the first section", () => {
+		const summary = `${INSTRUCTIONS}\n   \n\n## Journey\n${PROTECTED_JOURNEY}`;
+		const parsed = parseOmSummary(summary);
+		assert.ok(parsed.ok);
+		assert.equal(parsed.sections.header, INSTRUCTIONS);
+		assert.deepEqual(parsed.sections.journey, [PROTECTED_JOURNEY]);
+	});
+
+	test("rejects a summary without the OM instructions header", () => {
+		const piSummary = "## Goal\nFix the bug\n\n## Progress\nDone";
+		const parsed = parseOmSummary(piSummary);
+		assert.equal(parsed.ok, false);
+		assert.ok(!parsed.ok);
+		assert.match(parsed.reason, /missing OM instructions header/);
+	});
+
+	test("rejects an empty string and an all-blank string", () => {
+		for (const text of ["", "   \n  \n"]) {
+			const parsed = parseOmSummary(text);
+			assert.equal(parsed.ok, false);
+		}
+	});
+
+	test("rejects a header with no OM sections", () => {
+		const parsed = parseOmSummary(`${OM_FIRST_LINE}\n\nno sections here`);
+		assert.equal(parsed.ok, false);
+		assert.ok(!parsed.ok);
+		assert.match(parsed.reason, /no OM sections/);
+	});
+
+	test("rejects a duplicated section", () => {
+		const summary = `${INSTRUCTIONS}\n\n## Journey\none\n\n## Journey\ntwo`;
+		const parsed = parseOmSummary(summary);
+		assert.equal(parsed.ok, false);
+		assert.ok(!parsed.ok);
+		assert.match(parsed.reason, /out of order or duplicated/);
+	});
+
+	test("rejects sections out of canonical order", () => {
+		const summary = `${INSTRUCTIONS}\n\n## Observations\nobs\n\n## Journey\nhistory`;
+		const parsed = parseOmSummary(summary);
+		assert.equal(parsed.ok, false);
+		assert.ok(!parsed.ok);
+	});
+
+	test("keeps markdown headings inside Journey as content, not delimiters", () => {
+		const journey = "## 2026-01-01\nsome history";
+		const summary = renderOm(journey, [], [PROTECTED_OBS]);
+		const parsed = parseOmSummary(summary);
+		assert.ok(parsed.ok);
+		assert.deepEqual(parsed.sections.journey, ["## 2026-01-01", "some history"]);
+		assert.deepEqual(parsed.sections.observations, [PROTECTED_OBS]);
+	});
+
+	test("a map section with only the intro has no entries", () => {
+		const summary = `${INSTRUCTIONS}\n\n## Memory map\n${MAP_INTRO_LINE}`;
+		const parsed = parseOmSummary(summary);
+		assert.ok(parsed.ok);
+		assert.deepEqual(parsed.sections.map, { intro: [MAP_INTRO_LINE], entries: [] });
+		assert.equal(parsed.sections.journey, null);
+		assert.equal(parsed.sections.observations, null);
+	});
+
+	test("trims whitespace-only blank lines around section bodies", () => {
+		const summary =
+			`${INSTRUCTIONS}\n\n## Journey\n   \n${PROTECTED_JOURNEY}\n   \n\n## Observations\n  \n${PROTECTED_OBS}\n  `;
+		const parsed = parseOmSummary(summary);
+		assert.ok(parsed.ok);
+		assert.deepEqual(parsed.sections.journey, [PROTECTED_JOURNEY]);
+		assert.deepEqual(parsed.sections.observations, [PROTECTED_OBS]);
+	});
+
+	test("a section heading with an empty body parses to an empty line list", () => {
+		const parsed = parseOmSummary(`${INSTRUCTIONS}\n\n## Journey\n\n## Observations\n`);
+		assert.ok(parsed.ok);
+		assert.deepEqual(parsed.sections.journey, []);
+		assert.deepEqual(parsed.sections.observations, []);
+		assert.equal(parsed.sections.map, null);
+	});
+
+	test("the 93895-character fixture parses", () => {
+		const parsed = parseOmSummary(BIG.summary);
+		assert.ok(parsed.ok);
+		assert.equal(parsed.sections.header, INSTRUCTIONS);
+		assert.equal(parsed.sections.journey?.length, BIG.journey.length);
+		assert.equal(parsed.sections.map?.entries.length, BIG.entries.length);
+		assert.equal(parsed.sections.observations?.length, BIG.observations.length);
+	});
+
+	test("mapEntryDate reads the updated date and reports missing as empty", () => {
+		assert.equal(mapEntryDate("- `.memory/s/a.md` — x (updated 2026-02-03)"), "2026-02-03");
+		assert.equal(mapEntryDate("- `.memory/s/a.md` — x (updated 2026-02-03)   "), "2026-02-03");
+		assert.equal(mapEntryDate("- `.memory/s/a.md` — x"), "");
+		assert.equal(mapEntryDate("- `.memory/s/a.md` — x (updated 2026-02-03) trailing text"), "");
+	});
+});
+
+describe("budget parsing", () => {
+	test("default when absent, blank, non-integer or below the minimum", () => {
+		assert.equal(parseBudgetTokens(undefined), DEFAULT_BUDGET_TOKENS);
+		assert.equal(parseBudgetTokens(""), DEFAULT_BUDGET_TOKENS);
+		assert.equal(parseBudgetTokens("  "), DEFAULT_BUDGET_TOKENS);
+		assert.equal(parseBudgetTokens("abc"), DEFAULT_BUDGET_TOKENS);
+		assert.equal(parseBudgetTokens("8000.5"), DEFAULT_BUDGET_TOKENS);
+		assert.equal(parseBudgetTokens(String(MIN_BUDGET_TOKENS - 1)), DEFAULT_BUDGET_TOKENS);
+	});
+
+	test("accepts in-range integers and caps above the ceiling", () => {
+		assert.equal(parseBudgetTokens(String(MIN_BUDGET_TOKENS)), MIN_BUDGET_TOKENS);
+		assert.equal(parseBudgetTokens("8000"), 8000);
+		assert.equal(parseBudgetTokens(String(MAX_BUDGET_TOKENS)), MAX_BUDGET_TOKENS);
+		assert.equal(parseBudgetTokens(String(MAX_BUDGET_TOKENS + 1)), MAX_BUDGET_TOKENS);
+		assert.equal(parseBudgetTokens("100000"), MAX_BUDGET_TOKENS);
+	});
+
+	test("the env names and marker prefix are the documented literals", () => {
+		assert.equal(ENABLE_ENV, "PI_CONTEXT_MEMORY_WINDOW");
+		assert.equal(BUDGET_TOKENS_ENV, "PI_CONTEXT_MEMORY_WINDOW_TOKENS");
+		assert.equal(MARKER_PREFIX, "[pi context-memory-window]");
+		assert.equal(isEnabled({ PI_CONTEXT_MEMORY_WINDOW: "1" }), true);
+		assert.equal(readBudget({ PI_CONTEXT_MEMORY_WINDOW: "1", PI_CONTEXT_MEMORY_WINDOW_TOKENS: "2000" }).maxChars, 8000);
+	});
+
+	test("only the literal 1 enables the hook", () => {
+		assert.equal(isEnabled({ [ENABLE_ENV]: "1" }), true);
+		assert.equal(isEnabled({ [ENABLE_ENV]: "true" }), false);
+		assert.equal(isEnabled({ [ENABLE_ENV]: "0" }), false);
+		assert.equal(isEnabled({}), false);
+	});
+
+	test("readBudget carries tokens and the exact char budget", () => {
+		assert.deepEqual(readBudget({}), { enabled: false, maxTokens: 8000, maxChars: 32_000 });
+		assert.deepEqual(readBudget({ [ENABLE_ENV]: "1", [BUDGET_TOKENS_ENV]: "2000" }), {
+			enabled: true,
+			maxTokens: 2000,
+			maxChars: 8000,
+		});
+	});
+
+	test("estimateTokens is OM's ceil(chars/4)", () => {
+		assert.equal(estimateTokens(0), 0);
+		assert.equal(estimateTokens(1), 1);
+		assert.equal(estimateTokens(4), 1);
+		assert.equal(estimateTokens(5), 2);
+		assert.equal(estimateTokens(93_895), 23_474);
+	});
+});
+
+describe("protected lines", () => {
+	test("matches agreements, decisions, tasks and Dutch rule words", () => {
+		for (const line of [
+			"Agreement: the Boss must never push to main",
+			"Hard rule: keep 120k",
+			"hard-rule: keep 120k",
+			"this is non-negotiable",
+			"this is non negotiable",
+			"you must not delete it",
+			"you mustn't delete it",
+			"you shall not delete it",
+			"you do not delete it",
+			"you don't delete it",
+			"you never delete it",
+			"you must keep it",
+			"you shall keep it",
+			"you always keep it",
+			"it is required here",
+			"it is forbidden here",
+			"it is prohibited here",
+			"Decision: ship the hook",
+			"decisions: ship the hook",
+			"We decided to keep it",
+			"we chose this path",
+			"it was chosen",
+			"dit is gekozen",
+			"Approved: yes",
+			"het is goedgekeurd",
+			"beslissing: ja",
+			"beslissingen: ja",
+			"we hebben besloten",
+			"het besluit staat",
+			"nooit doen",
+			"altijd doen",
+			"mag niet",
+			"verboden hier",
+			"TODO: finish",
+			"todo: finish",
+			"Open task: verify",
+			"Open tasks: verify",
+			"Next step: preflight",
+			"Next steps: preflight",
+			"work in progress",
+		]) {
+			assert.equal(isProtectedLine(line), true, line);
+		}
+	});
+
+	test("leaves ordinary summary lines unprotected", () => {
+		for (const line of [
+			"2026-01-01T00:00:00  routine observation recording a small measured step",
+			"- `.memory/abc123/topic.md` — Terse summary of topic",
+			"history entry 4: steady progress on the plan",
+			"mustard on the table",
+			"nevermore said the raven",
+			"the undecided voter",
+			"the taskbar is full",
+			"todos los dias",
+			"a shallot for the soup",
+			"the todoist app",
+			"reordering the arrows",
+		]) {
+			assert.equal(isProtectedLine(line), false, line);
+		}
+	});
+});
+
+describe("boundSummary", () => {
+	test("disabled leaves the summary untouched", () => {
+		const result = boundSummary(BIG.summary, { enabled: false, maxTokens: 8000, maxChars: 32_000 });
+		assert.equal(result.status, "unchanged");
+		assert.equal(result.changed, false);
+		assert.equal(result.text, BIG.summary);
+		assert.equal("reason" in result, false);
+		assert.equal("requiredChars" in result, false);
+	});
+
+	test("a summary at exactly the cap is unchanged", () => {
+		const small = renderOm(PROTECTED_JOURNEY, [], [PROTECTED_OBS]);
+		const capChars = small.length;
+		const result = boundSummary(small, { enabled: true, maxTokens: Math.ceil(capChars / 4), maxChars: capChars });
+		assert.equal(result.status, "unchanged");
+		assert.equal(result.changed, false);
+		assert.equal(result.text, small);
+		assert.equal(result.shownChars, capChars);
+	});
+
+	test("the 93895-character case is bounded under the 8000 est.-token budget", () => {
+		const result = boundSummary(BIG.summary, budget(8000));
+		assert.equal(result.status, "bounded");
+		assert.equal(result.changed, true);
+		assert.ok(result.text.length <= 32_000, `shown ${result.text.length} chars`);
+		assert.equal(result.shownChars, result.text.length);
+		assert.equal(result.originalChars, 93_895);
+		assert.equal(result.estimatedOriginalTokens, 23_474);
+		assert.ok(result.estimatedShownTokens <= 8000);
+		assert.ok(result.text.startsWith(MARKER_PREFIX));
+		assert.ok(result.text.includes(INSTRUCTIONS));
+		assert.ok(result.text.includes("original=93895 chars"));
+		assert.ok(result.text.includes("OM ceil(chars/4) heuristic"));
+		assert.ok(result.text.includes("char counts exact"));
+		assert.ok(result.text.includes("protected lines kept=4"));
+		assert.ok(result.text.includes("within 8000 est.-token budget"));
+	});
+
+	test("the marker separates measured chars from estimated tokens and names the pointers", () => {
+		const result = boundSummary(BIG.summary, budget(8000));
+		assert.ok(result.text.includes("est. tokens"));
+		assert.ok(result.text.includes(`kept=${result.shownChars - result.text.indexOf("\n") - 1} content chars`));
+		assert.ok(result.text.includes("omitted: journey="));
+		assert.ok(result.text.includes("map="));
+		assert.ok(result.text.includes("observations="));
+		assert.ok(result.text.includes(".memory/abc123/JOURNEY.md"));
+		assert.ok(result.text.includes(".memory/abc123/INDEX.md"));
+		assert.ok(result.text.includes("session ledger compaction entry"));
+	});
+
+	test("keeps every protected agreement, decision and task verbatim", () => {
+		const result = boundSummary(BIG.summary, budget(8000));
+		for (const line of [PROTECTED_JOURNEY, PROTECTED_MAP, PROTECTED_OBS, PROTECTED_TASK]) {
+			assert.ok(result.text.includes(line), `missing protected line: ${line}`);
+		}
+		assert.equal(result.keptProtectedLines, 4);
+	});
+
+	test("keeps the newest observation and journey facts, drops the oldest plain lines", () => {
+		const result = boundSummary(BIG.summary, budget(8000));
+		assert.ok(result.text.includes(lastLineOf(BIG.observations)), "newest observation kept");
+		assert.equal(result.text.includes("2025-01-01T00:00:04  plain old observation four."), false);
+		assert.equal(result.text.includes("2025-01-01T00:00:00  plain old observation zero."), false);
+		assert.equal(result.text.includes(BIG.journey[5]), false, "old plain journey line dropped");
+		assert.equal(result.text.includes(BIG.entries[9]), false, "old map entry dropped");
+		assert.ok(result.droppedJourneyLines > 0);
+		assert.ok(result.droppedMapEntries > 0);
+		assert.ok(result.droppedObservationLines > 0);
+	});
+
+	test("emits an omission pointer per truncated section and keeps all three headings", () => {
+		const result = boundSummary(BIG.summary, budget(8000));
+		assert.ok(result.text.includes(`## Journey`));
+		assert.ok(result.text.includes("## Memory map"));
+		assert.ok(result.text.includes(OBSERVATIONS_HEADING));
+		assert.ok(result.text.includes(`[... ${result.droppedJourneyLines} Journey line(s) omitted by context-memory-window`));
+		assert.ok(
+			result.text.includes(`[... ${result.droppedMapEntries} memory-map line(s) omitted by context-memory-window`),
+		);
+		assert.ok(
+			result.text.includes(
+				`[... ${result.droppedObservationLines} observation line(s) omitted by context-memory-window`,
+			),
+		);
+	});
+
+	test("a smaller budget yields a smaller summary that still holds the protected lines", () => {
+		const tighter = boundSummary(BIG.summary, budget(2000));
+		const wider = boundSummary(BIG.summary, budget(8000));
+		assert.ok(tighter.text.length <= 8000, `shown ${tighter.text.length}`);
+		assert.ok(tighter.text.length <= wider.text.length);
+		for (const line of [PROTECTED_JOURNEY, PROTECTED_MAP, PROTECTED_OBS, PROTECTED_TASK]) {
+			assert.ok(tighter.text.includes(line), `missing protected line: ${line}`);
+		}
+	});
+
+	test("falls back unchanged when the budget cannot hold header and protected lines", () => {
+		const giantProtected = `Agreement: it must never be dropped ${"z".repeat(3500)}`;
+		const summary = renderOm(giantProtected, [PROTECTED_MAP], [PROTECTED_OBS]);
+		const result = boundSummary(summary, budget(MIN_BUDGET_TOKENS));
+		assert.equal(result.status, "fallback");
+		assert.equal(result.changed, false);
+		assert.equal(result.text, summary);
+		assert.equal(result.shownChars, summary.length);
+		assert.equal(result.droppedJourneyLines, 0);
+		assert.match(result.reason ?? "", /budget too small/);
+		assert.ok(result.reason?.includes("protected line(s)"));
+		assert.ok(result.reason?.includes(`needs ${result.requiredChars} chars`));
+		assert.ok((result.requiredChars ?? 0) > MIN_BUDGET_TOKENS * 4);
+	});
+
+	test("the budget boundary is inclusive: mandatory equal to the budget still bounds", () => {
+		let boundary: { summary: string; requiredChars: number } | undefined;
+		for (let pad = 0; pad < 4 && boundary === undefined; pad += 1) {
+			const protectedLine = `Agreement must keep ${"z".repeat(2000 + pad)}`;
+			const summary = renderOm(
+				`${protectedLine}\nplain older journey line`,
+				["- `.memory/abc123/plain.md` — plain topic line", PROTECTED_MAP],
+				["2026-01-01T00:00:00  plain older observation", `2026-01-02T00:00:00  ${"q".repeat(6000)}`, PROTECTED_OBS],
+			);
+			const fallback = boundSummary(summary, budget(MIN_BUDGET_TOKENS));
+			assert.equal(fallback.status, "fallback");
+			if (fallback.requiredChars !== undefined && fallback.requiredChars % 4 === 0) {
+				boundary = { summary, requiredChars: fallback.requiredChars };
+			}
+		}
+		assert.ok(boundary, "one pad length lands the required chars on a budget multiple of 4");
+		const atBudget = boundSummary(boundary.summary, {
+			enabled: true,
+			maxTokens: boundary.requiredChars / 4,
+			maxChars: boundary.requiredChars,
+		});
+		assert.equal(atBudget.status, "bounded");
+		assert.ok(atBudget.text.includes(INSTRUCTIONS));
+		assert.ok(atBudget.text.length <= boundary.requiredChars);
+		assert.ok(atBudget.droppedJourneyLines > 0 && atBudget.droppedMapEntries > 0 && atBudget.droppedObservationLines > 0);
+		assert.ok(atBudget.text.includes("Journey line(s) omitted"));
+		assert.ok(atBudget.text.includes("memory-map line(s) omitted"));
+		assert.ok(atBudget.text.includes("observation line(s) omitted"));
+		const below = boundSummary(boundary.summary, {
+			enabled: true,
+			maxTokens: boundary.requiredChars / 4 - 1,
+			maxChars: boundary.requiredChars - 4,
+		});
+		assert.equal(below.status, "fallback");
+		assert.equal(below.requiredChars, boundary.requiredChars);
+	});
+
+	test("a non-OM summary falls back unchanged with the parse reason", () => {
+		const piSummary = `## Goal\n${"work ".repeat(8000)}`;
+		const result = boundSummary(piSummary, budget(8000));
+		assert.equal(result.status, "fallback");
+		assert.equal(result.changed, false);
+		assert.equal(result.text, piSummary);
+		assert.match(result.reason ?? "", /missing OM instructions header/);
+	});
+
+	test("is deterministic across repeated runs", () => {
+		const first = boundSummary(BIG.summary, budget(8000));
+		const second = boundSummary(BIG.summary, budget(8000));
+		assert.equal(first.text, second.text);
+		assert.equal(first.shownChars, second.shownChars);
+	});
+
+	test("a bounded summary is not re-bounded into another shape", () => {
+		const first = boundSummary(BIG.summary, budget(8000));
+		assert.equal(parseOmSummary(first.text).ok, false);
+		const second = boundSummary(first.text, budget(8000));
+		assert.equal(second.status, "unchanged");
+		assert.equal(second.text, first.text);
+	});
+
+	test("the oldest observation (index 0) is still eligible when it fits", () => {
+		const observations = [
+			"2025-01-01T00:00:00  oldest plain line at index zero",
+			`2026-01-01T00:00:00  Decision: keep the budget ${"d".repeat(5000)}`,
+		];
+		const summary = renderOm("j".repeat(10_000), [], observations);
+		let found = false;
+		for (let chars = 6000; chars <= 8000; chars += 1) {
+			const r = boundSummary(summary, { enabled: true, maxTokens: Math.ceil(chars / 4), maxChars: chars });
+			if (r.status === "bounded" && r.text.includes("oldest plain line at index zero")) {
+				found = true;
+				break;
+			}
+		}
+		assert.equal(found, true, "index 0 is reachable once it fits");
+	});
+
+	test("observations newest-first: a too-large newest line stops older plain lines too", () => {
+		const observations = [
+			"2026-01-01T00:00:00  small older plain line",
+			`2026-01-02T00:00:00  ${"y".repeat(4000)}`,
+		];
+		const summary = renderOm("", [], observations);
+		const result = boundSummary(summary, budget(MIN_BUDGET_TOKENS));
+		assert.equal(result.status, "bounded");
+		assert.equal(result.text.includes("small older plain line"), false, "older plain line dropped after the break");
+		assert.ok(result.text.includes(`[... ${2} observation line(s) omitted`));
+	});
+
+	test("journey newest-first: a too-large newest line stops older plain lines too", () => {
+		const journey = ["small older plain line", `huge newest ${"y".repeat(4000)}`];
+		const summary = renderOm(journey.join("\n"), [], ["2026-01-01T00:00:00  plain"]);
+		const result = boundSummary(summary, budget(MIN_BUDGET_TOKENS));
+		assert.equal(result.status, "bounded");
+		assert.equal(result.text.includes("small older plain line"), false);
+		assert.ok(result.droppedJourneyLines >= 1);
+	});
+
+	test("map entries are kept newest-updated first when only one fits", () => {
+		const entries = [
+			"- `.memory/s/old.md` — OLDMARKER (updated 2024-01-01)",
+			"- `.memory/s/new.md` — NEWMARKER (updated 2026-01-01)",
+		];
+		const summary = renderOm("", entries, [`2026-01-01T00:00:00  ${"q".repeat(3000)}`]);
+		let firstEntryBudget: number | undefined;
+		for (let chars = 1200; chars <= 6000; chars += 4) {
+			const result = boundSummary(summary, { enabled: true, maxTokens: chars / 4, maxChars: chars });
+			if (result.status !== "bounded") continue;
+			if (result.text.includes("NEWMARKER") || result.text.includes("OLDMARKER")) {
+				firstEntryBudget = chars;
+				break;
+			}
+		}
+		assert.ok(firstEntryBudget !== undefined, "some budget keeps a map entry");
+		const at = boundSummary(summary, { enabled: true, maxTokens: firstEntryBudget / 4, maxChars: firstEntryBudget });
+		assert.ok(at.text.includes("NEWMARKER"), "newest updated entry kept first");
+		assert.equal(at.text.includes("OLDMARKER"), false, "oldest entry dropped");
+	});
+
+	test("equal or missing updated dates keep the earlier original index first", () => {
+		const entries = [
+			"- `.memory/s/first.md` — FIRSTMARKER",
+			"- `.memory/s/second.md` — SECONDMARKER",
+		];
+		const summary = renderOm("", entries, [`2026-01-01T00:00:00  ${"q".repeat(3000)}`]);
+		let firstMarkerBudget: number | undefined;
+		for (let chars = 1200; chars <= 6000; chars += 4) {
+			const result = boundSummary(summary, { enabled: true, maxTokens: chars / 4, maxChars: chars });
+			if (result.status !== "bounded") continue;
+			if (result.text.includes("FIRSTMARKER") || result.text.includes("SECONDMARKER")) {
+				firstMarkerBudget = chars;
+				break;
+			}
+		}
+		assert.ok(firstMarkerBudget !== undefined);
+		const at = boundSummary(summary, { enabled: true, maxTokens: firstMarkerBudget / 4, maxChars: firstMarkerBudget });
+		assert.ok(at.text.includes("FIRSTMARKER"));
+		assert.equal(at.text.includes("SECONDMARKER"), false);
+	});
+
+	test("a map entry that does not fit is skipped so a smaller entry still fits", () => {
+		const entries = [
+			`- \`.memory/s/big.md\` — ${"w".repeat(3500)}`,
+			"- `.memory/s/small.md` — SMALLMARKER (updated 2020-01-01)",
+		];
+		const summary = renderOm("", entries, [`2026-01-01T00:00:00  ${"q".repeat(3000)}`]);
+		let found = false;
+		for (let chars = 1200; chars <= 6000; chars += 4) {
+			const result = boundSummary(summary, { enabled: true, maxTokens: chars / 4, maxChars: chars });
+			if (result.status === "bounded" && result.text.includes("SMALLMARKER")) {
+				found = true;
+				assert.equal(result.text.includes("w".repeat(3500)), false, "big entry was dropped");
+				break;
+			}
+		}
+		assert.equal(found, true, "the small entry fits where the big one does not");
+	});
+
+	test("a summary with no Observations section bounds without throwing", () => {
+		const longJourney = Array.from(
+			{ length: 60 },
+			(_, i) => `2025-11-01 history entry ${i}: ${JOURNEY_FILLER}.`,
+		).join("\n");
+		const summary = renderOm(longJourney, ["- `.memory/abc123/t.md` — topic (updated 2026-01-01)"], []);
+		const result = boundSummary(summary, budget(MIN_BUDGET_TOKENS));
+		assert.equal(result.status, "bounded");
+		assert.equal(result.text.includes(OBSERVATIONS_HEADING), false);
+		assert.equal(result.droppedObservationLines, 0);
+		assert.equal(result.droppedMapEntries, 0);
+	});
+
+	test("keeps the newest plain Journey lines and separates them with newlines", () => {
+		const journey = [
+			PROTECTED_JOURNEY,
+			"2025-11-01 plain journey line one",
+			"2025-11-02 plain journey line two",
+			"2025-11-03 plain journey line three",
+		];
+		const summary = renderOm(journey.join("\n"), [], [`2026-01-01T00:00:00  ${"q".repeat(4000)}`]);
+		let found:
+			| { text: string; droppedJourneyLines: number }
+			| undefined;
+		for (let chars = 900; chars <= 3000; chars += 1) {
+			const r = boundSummary(summary, { enabled: true, maxTokens: Math.ceil(chars / 4), maxChars: chars });
+			if (r.status !== "bounded") continue;
+			if (r.text.includes("plain journey line two") && !r.text.includes("plain journey line one")) {
+				found = { text: r.text, droppedJourneyLines: r.droppedJourneyLines };
+				break;
+			}
+		}
+		assert.ok(found, "a budget keeps the two newest plain Journey lines and drops the oldest");
+		assert.equal(found.droppedJourneyLines, 1);
+		assert.ok(
+			found.text.includes(
+				`${JOURNEY_HEADING}\n[... 1 Journey line(s) omitted by context-memory-window; see the full original pointer above]\n` +
+					`${PROTECTED_JOURNEY}\n2025-11-02 plain journey line two\n2025-11-03 plain journey line three`,
+			),
+		);
+	});
+
+	test("keeps the newest map entry after the intro on its own line", () => {
+		const entries = [
+			"- `.memory/s/one.md` — One (updated 2026-01-01)",
+			"- `.memory/s/two.md` — Two (updated 2026-02-01)",
+		];
+		const summary = renderOm("", entries, [`2026-01-01T00:00:00  ${"q".repeat(4000)}`]);
+		let found: { text: string; droppedMapEntries: number } | undefined;
+		for (let chars = 900; chars <= 3000; chars += 1) {
+			const r = boundSummary(summary, { enabled: true, maxTokens: Math.ceil(chars / 4), maxChars: chars });
+			if (r.status !== "bounded") continue;
+			if (r.text.includes("Two (updated") && !r.text.includes("One (updated")) {
+				found = { text: r.text, droppedMapEntries: r.droppedMapEntries };
+				break;
+			}
+		}
+		assert.ok(found, "a budget keeps the newer map entry and drops the older one");
+		assert.equal(found.droppedMapEntries, 1);
+		assert.ok(
+			found.text.includes(
+				MAP_HEADING + "\n" + MAP_INTRO_LINE + "\n- \x60.memory/s/two.md\x60 — Two (updated 2026-02-01)\n" +
+					"[... 1 memory-map line(s) omitted by context-memory-window; see the full original pointer above]",
+			),
+		);
+	});
+
+	test("a protected Journey line is not charged twice against the budget", () => {
+		const protectedJourney = `Agreement: must never drop the 120k budget ${"p".repeat(120)}`;
+		const plain = `2025-11-05 newest plain journey line ${"x".repeat(40)}`;
+		const summary = renderOm(`${protectedJourney}\n${plain}`, [], [`2026-01-01T00:00:00  ${"q".repeat(4000)}`]);
+		let found: string | undefined;
+		for (let chars = 900; chars <= 3000; chars += 1) {
+			const r = boundSummary(summary, { enabled: true, maxTokens: Math.ceil(chars / 4), maxChars: chars });
+			if (r.status !== "bounded") continue;
+			if (r.text.includes("newest plain journey line")) {
+				found = r.text;
+				break;
+			}
+		}
+		assert.ok(found, "at the tightest budget the plain line still fits");
+		assert.ok(found.includes(protectedJourney));
+	});
+
+	test("a protected Observation line is not charged twice against the budget", () => {
+		const protectedObs = `2025-01-01T00:00:00  Decision: keep the budget ${"d".repeat(80)}`;
+		const observations = [
+			`2024-01-01T00:00:00  ${"q".repeat(4000)}`,
+			"2025-01-01T00:00:01  oldest plain observation line",
+			protectedObs,
+			"2026-01-01T00:00:00  newest plain observation line",
+		];
+		const summary = renderOm("", [], observations);
+		let found: string | undefined;
+		for (let chars = 900; chars <= 3000; chars += 1) {
+			const r = boundSummary(summary, { enabled: true, maxTokens: Math.ceil(chars / 4), maxChars: chars });
+			if (r.status !== "bounded") continue;
+			if (r.text.includes("oldest plain observation line")) {
+				found = r.text;
+				break;
+			}
+		}
+		assert.ok(found, "at the tightest budget both plain lines fit");
+		assert.ok(found.includes(protectedObs));
+	});
+
+	test("a protected map entry is not charged twice against the budget", () => {
+		const protectedEntry = "- `.memory/s/rules.md` — Hard rule: keep this " + "r".repeat(80) + " (updated 2026-03-01)";
+		const plainEntry = "- `.memory/s/plain.md` — plain topic (updated 2026-01-01)";
+		const summary = renderOm("", [plainEntry, protectedEntry], [`2026-01-01T00:00:00  ${"q".repeat(4000)}`]);
+		let found: string | undefined;
+		for (let chars = 900; chars <= 3000; chars += 1) {
+			const r = boundSummary(summary, { enabled: true, maxTokens: Math.ceil(chars / 4), maxChars: chars });
+			if (r.status !== "bounded") continue;
+			if (r.text.includes("plain topic")) {
+				found = r.text;
+				break;
+			}
+		}
+		assert.ok(found, "at the tightest budget the plain map entry still fits");
+		assert.ok(found.includes(protectedEntry));
+	});
+
+	test("a summary with only observations has no Journey or Memory map heading", () => {
+		const summary = renderOm("", [], [`2026-01-01T00:00:00  ${"n".repeat(4000)}`]);
+		const result = boundSummary(summary, budget(MIN_BUDGET_TOKENS));
+		assert.equal(result.status, "bounded");
+		assert.ok(result.text.includes(OBSERVATIONS_HEADING));
+		assert.equal(result.text.includes("## Journey"), false);
+		assert.equal(result.text.includes("## Memory map"), false);
+		assert.equal(result.droppedJourneyLines, 0);
+		assert.equal(result.droppedMapEntries, 0);
+	});
+
+	test("an empty journey section still renders its heading only", () => {
+		const summary = `${INSTRUCTIONS}\n\n## Journey\n\n## Observations\n2026-01-01T00:00:00  ${"n".repeat(4000)}`;
+		const result = boundSummary(summary, budget(MIN_BUDGET_TOKENS));
+		assert.equal(result.status, "bounded");
+		assert.ok(result.text.includes("## Journey\n\n## Observations"));
+		assert.equal(result.droppedJourneyLines, 0);
+	});
+
+	test("an empty observations section still renders its heading only", () => {
+		const summary = `${INSTRUCTIONS}\n\n## Journey\n${"h".repeat(4000)}\n\n## Observations`;
+		const result = boundSummary(summary, budget(MIN_BUDGET_TOKENS));
+		assert.equal(result.status, "bounded");
+		assert.ok(result.text.endsWith("## Observations"));
+		assert.equal(result.droppedObservationLines, 0);
+	});
+
+	test("a map section with only intro keeps the intro and its heading", () => {
+		const summary = `${INSTRUCTIONS}\n\n## Memory map\n${MAP_INTRO_LINE}\n\n## Observations\n${"n".repeat(4000)}`;
+		const result = boundSummary(summary, budget(MIN_BUDGET_TOKENS));
+		assert.equal(result.status, "bounded");
+		assert.ok(result.text.includes("## Memory map"));
+		assert.ok(result.text.includes(MAP_INTRO_LINE));
+		assert.equal(result.text.includes("memory-map line(s) omitted"), false);
+		assert.equal(result.droppedMapEntries, 0);
+	});
+});
+
+describe("budget sweep invariants", () => {
+	function sweep(label: string, summary: string, from: number, to: number, protectedLines: string[] = []) {
+		for (let chars = from; chars <= to; chars += 1) {
+			const at = { enabled: true, maxTokens: Math.ceil(chars / 4), maxChars: chars };
+			const result = boundSummary(summary, at);
+			if (result.status !== "bounded") continue;
+			assert.ok(result.text.length <= chars, `${label} budget ${chars}: shown ${result.text.length} chars`);
+			assert.equal(result.shownChars, result.text.length);
+			assert.ok(result.shownChars <= result.estimatedShownTokens * 4);
+			for (const line of protectedLines) {
+				assert.ok(result.text.includes(line), `${label} budget ${chars}: lost protected line`);
+			}
+		}
+	}
+
+	const filler = `2026-01-01T00:00:00  ${"q".repeat(4000)}`;
+	const mapEntries = [
+		"- `.memory/s/a.md` — Alpha topic (updated 2026-01-01)",
+		"- `.memory/s/b.md` — Beta topic (updated 2026-02-01)",
+		"- `.memory/s/c.md` — Gamma topic (updated 2026-03-01)",
+		"- `.memory/s/d.md` — Delta topic (updated 2026-04-01)",
+	];
+	const journeyLines = [
+		PROTECTED_JOURNEY,
+		"2025-11-01 history entry a: plain journey line",
+		"2025-11-02 history entry b: another plain line",
+		"2025-11-03 history entry c: a third plain line",
+	];
+	const observationLines = [
+		PROTECTED_OBS,
+		"2026-01-01T00:00:01  plain line one",
+		"2026-01-01T00:00:05  plain line two",
+		"2026-01-01T00:00:06  plain line three",
+		"2026-01-01T00:00:07  plain line four",
+	];
+
+	test("map-heavy sweep never overflows the budget", () => {
+		sweep("map", renderOm("", mapEntries, [filler]), 200, 3000);
+	});
+
+	test("journey-heavy sweep never overflows and keeps the agreement", () => {
+		sweep("journey", renderOm(journeyLines.join("\n"), [], [filler]), 200, 3000, [PROTECTED_JOURNEY]);
+	});
+
+	test("observations-heavy sweep never overflows and keeps the decision", () => {
+		sweep("observations", renderOm("", [], [filler, ...observationLines]), 200, 3000, [PROTECTED_OBS]);
+	});
+
+	test("map-plus-journey sweep never overflows and keeps both protected lines", () => {
+		sweep("map+journey", renderOm(journeyLines.join("\n"), [...mapEntries, PROTECTED_MAP], [filler]), 200, 3000, [
+			PROTECTED_JOURNEY,
+			PROTECTED_MAP,
+		]);
+	});
+});
+
+describe("retrieval pointers", () => {
+	function sectionsOf(mapEntries: string[] | null) {
+		const parsed = parseOmSummary(`${INSTRUCTIONS}\n\n## Memory map\n${MAP_INTRO_LINE}${mapEntries ? `\n${mapEntries.join("\n")}` : ""}`);
+		assert.ok(parsed.ok);
+		return parsed.sections;
+	}
+
+	test("names JOURNEY.md and INDEX.md from the first usable map pointer", () => {
+		const pointer = retrievalPointer(sectionsOf(["- `.memory/abc123/auth.md` — x (updated 2026-01-01)"]));
+		assert.equal(
+			pointer,
+			"Full original: the session ledger compaction entry and the .memory files (.memory/abc123/JOURNEY.md, .memory/abc123/INDEX.md).",
+		);
+	});
+
+	test("ignores slashes in the summary text after the pointer", () => {
+		const pointer = retrievalPointer(
+			sectionsOf(["- `.memory/abc123/auth.md` — see docs/guide.md and other/files.md (updated 2026-01-01)"]),
+		);
+		assert.ok(pointer.includes("(.memory/abc123/JOURNEY.md, .memory/abc123/INDEX.md)"));
+	});
+
+	test("a root-at-slash pointer like /x.md is rejected as unusable", () => {
+		const pointer = retrievalPointer(sectionsOf(["- `/x.md` — x"]));
+		assert.ok(pointer.includes("the .memory files referenced by the memory map"));
+	});
+
+	test("an entry with no closing backtick is rejected instead of reading past the end", () => {
+		const parsed = parseOmSummary(INSTRUCTIONS + "\n\n## Memory map\n" + MAP_INTRO_LINE + "\n- " + "\x60" + ".memory/abc/x.md");
+		assert.ok(parsed.ok);
+		assert.deepEqual(parsed.sections.map?.entries, ["- `.memory/abc/x.md"]);
+		assert.ok(retrievalPointer(parsed.sections).includes("the .memory files referenced by the memory map"));
+	});
+
+	test("falls back to the generic .memory pointer without usable entry paths", () => {
+		const generic = "the .memory files referenced by the memory map";
+		const noMap = parseOmSummary(`${INSTRUCTIONS}\n\n## Observations\n2026-01-01T00:00:00  plain`);
+		assert.ok(noMap.ok);
+		assert.equal(retrievalPointer(noMap.sections), `Full original: the session ledger compaction entry and ${generic}.`);
+		assert.ok(retrievalPointer(sectionsOf([])).includes(generic));
+		assert.ok(retrievalPointer(sectionsOf([])).includes(generic));
+		assert.ok(retrievalPointer(sectionsOf(["- `noclosing` — x"])).includes(generic));
+		assert.ok(retrievalPointer(sectionsOf(["- `noslash` — x"])).includes(generic));
+	});
+
+	test("a map pointer with a relative .memory root is named", () => {
+		const pointer = retrievalPointer(sectionsOf(["- `.memory/s1/t.md` — x"]));
+		assert.ok(pointer.includes(".memory/s1/JOURNEY.md"));
+	});
+});
+
+describe("boundMessages", () => {
+	test("disabled returns the same array and changes nothing", () => {
+		const messages = transcript(BIG.summary);
+		const result = boundMessages(messages, { enabled: false, maxTokens: 8000, maxChars: 32_000 });
+		assert.equal(result.messages, messages);
+		assert.equal(result.changed, false);
+		assert.equal(result.boundedCount, 0);
+		assert.deepEqual(result.fallbacks, []);
+	});
+
+	test("bounds only the compaction summary and leaves tool pairs untouched by reference", () => {
+		const messages = transcript(BIG.summary);
+		const snapshot = structuredClone(messages);
+		const result = boundMessages(messages, budget(8000));
+		assert.equal(result.changed, true);
+		assert.equal(result.boundedCount, 1);
+		assert.equal(result.messages.length, messages.length);
+		assert.equal(result.messages[0], messages[0]);
+		assert.equal(result.messages[1], messages[1]);
+		assert.equal(result.messages[3], messages[3]);
+		assert.equal(result.messages[4], messages[4]);
+		const bounded = result.messages[2];
+		assert.notEqual(bounded, messages[2]);
+		assert.equal(bounded.role, "compactionSummary");
+		assert.equal(bounded.tokensBefore, 120_000);
+		assert.equal(bounded.timestamp, 1_767_225_600_000);
+		assert.ok(bounded.summary.length <= 32_000);
+		assert.ok(bounded.summary.startsWith(MARKER_PREFIX));
+		assert.deepEqual(messages, snapshot, "the input transcript is not mutated");
+	});
+
+	test("a fitting summary leaves the array untouched", () => {
+		const messages = transcript(renderOm(PROTECTED_JOURNEY, [], [PROTECTED_OBS]));
+		const result = boundMessages(messages, budget(8000));
+		assert.equal(result.changed, false);
+		assert.equal(result.boundedCount, 0);
+		assert.equal(result.messages, messages);
+	});
+
+	test("a fallback summary stays byte-identical and reports the reason", () => {
+		const messages = transcript(`## Goal\n${"w".repeat(40_000)}`);
+		const result = boundMessages(messages, budget(8000));
+		assert.equal(result.changed, false);
+		assert.equal(result.messages, messages);
+		assert.equal(result.boundedCount, 0);
+		assert.equal(result.fallbacks.length, 1);
+		assert.equal(result.fallbacks[0].originalChars, 40_008);
+		assert.match(result.fallbacks[0].reason, /missing OM instructions header/);
+	});
+
+	test("bounds every compactionSummary message in one transcript", () => {
+		const messages = [summaryMessage(BIG.summary), { role: "user", content: "x" }, summaryMessage(BIG.summary)];
+		const result = boundMessages(messages, budget(2000));
+		assert.equal(result.boundedCount, 2);
+		assert.equal(result.changed, true);
+		assert.ok(result.messages[0].summary.startsWith(MARKER_PREFIX));
+		assert.ok(result.messages[2].summary.startsWith(MARKER_PREFIX));
+		assert.equal(result.messages[1], messages[1]);
+	});
+
+	test("ignores non-compaction messages and non-string summaries", () => {
+		const messages = [
+			null,
+			{ role: "compactionSummary", summary: 42 },
+			{ role: "user", content: BIG.summary },
+		];
+		const result = boundMessages(messages as any[], budget(2000));
+		assert.equal(result.changed, false);
+		assert.equal(result.messages, messages);
+	});
+});
+
+describe("extension wiring", () => {
+	test("registers one context handler", () => {
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi);
+		assert.equal(fake.handlers.get("context")?.length, 1);
+	});
+
+	test("stays silent without the flag", async () => {
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi, { env: {} });
+		const messages = transcript(BIG.summary);
+		const results = await fake.emit("context", { messages }, createFakeCtx().ctx);
+		assert.equal(results[0], undefined);
+	});
+
+	test("with options.env flag it returns bounded messages and leaves the input intact", async () => {
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi, { env: { [ENABLE_ENV]: "1" } });
+		const messages = transcript(BIG.summary);
+		const results = await fake.emit("context", { messages }, createFakeCtx().ctx);
+		assert.ok(results[0]?.messages);
+		assert.ok(results[0].messages[2].summary.startsWith(MARKER_PREFIX));
+		assert.ok(results[0].messages[2].summary.length <= 32_000);
+		assert.equal(messages[2].summary, BIG.summary);
+		assert.equal(results[0].messages[4], messages[4]);
+	});
+
+	test("honours an explicit budget env", async () => {
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi, { env: { [ENABLE_ENV]: "1", [BUDGET_TOKENS_ENV]: "2000" } });
+		const messages = transcript(BIG.summary);
+		const results = await fake.emit("context", { messages }, createFakeCtx().ctx);
+		assert.ok(results[0].messages[2].summary.length <= 8000);
+		assert.ok(results[0].messages[2].summary.includes("within 2000 est.-token budget"));
+	});
+
+	test("with the flag but a fitting summary it returns undefined", async () => {
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi, { env: { [ENABLE_ENV]: "1" } });
+		const messages = transcript(renderOm(PROTECTED_JOURNEY, [], [PROTECTED_OBS]));
+		const results = await fake.emit("context", { messages }, createFakeCtx().ctx);
+		assert.equal(results[0], undefined);
+	});
+
+	test("a fallback warns once with a warning level and keeps the messages unchanged", async () => {
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi, { env: { [ENABLE_ENV]: "1" } });
+		const context = createFakeCtx();
+		const messages = transcript(`## Goal\n${"w".repeat(40_000)}`);
+		const first = await fake.emit("context", { messages }, context.ctx);
+		const second = await fake.emit("context", { messages }, context.ctx);
+		assert.equal(first[0], undefined);
+		assert.equal(second[0], undefined);
+		assert.equal(context.notices.length, 1);
+		assert.equal(context.notices[0].level, "warning");
+		assert.ok(context.notices[0].message.startsWith(MARKER_PREFIX));
+		assert.ok(context.notices[0].message.includes("left OM summary unchanged (40008 chars)"));
+		assert.ok(context.notices[0].message.includes("missing OM instructions header"));
+	});
+
+	test("distinct fallbacks warn separately and the warning set is bounded", async () => {
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi, { env: { [ENABLE_ENV]: "1" } });
+		const context = createFakeCtx();
+		for (let i = 0; i < MAX_WARN_KEYS; i += 1) {
+			const messages = transcript(`not om ${"w".repeat(40_000 + i)}`);
+			await fake.emit("context", { messages }, context.ctx);
+		}
+		assert.equal(context.notices.length, MAX_WARN_KEYS);
+		const extra = transcript(`not om ${"w".repeat(40_000 + MAX_WARN_KEYS)}`);
+		await fake.emit("context", { messages: extra }, context.ctx);
+		assert.equal(context.notices.length, MAX_WARN_KEYS + 1);
+		const evicted = transcript(`not om ${"w".repeat(40_000)}`);
+		await fake.emit("context", { messages: evicted }, context.ctx);
+		assert.equal(context.notices.length, MAX_WARN_KEYS + 2);
+	});
+
+	test("a missing context or one without ui never throws on fallback", async () => {
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi, { env: { [ENABLE_ENV]: "1" } });
+		const messages = transcript(`## Goal\n${"w".repeat(40_000)}`);
+		const noUi = await fake.emit("context", { messages }, {});
+		assert.equal(noUi[0], undefined);
+		const other = transcript(`## Goal\n${"w".repeat(40_001)}`);
+		const noCtx = await fake.emit("context", { messages: other }, undefined);
+		assert.equal(noCtx[0], undefined);
+	});
+
+	test("no context handler is added for any other event", () => {
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi, { env: { [ENABLE_ENV]: "1" } });
+		assert.deepEqual([...fake.handlers.keys()], ["context"]);
+	});
+});
+
+describe("non-destructive guarantees", () => {
+	const source = readFileSync(fileURLToPath(new URL("../context-memory-window.ts", import.meta.url)), "utf8");
+
+	test("the extension touches no disk, network, process or timers", () => {
+		assert.equal(/from "node:(fs|child_process|net|http|https|dns)"/.test(source), false);
+		assert.equal(/\b(writeFileSync|writeFile|appendFileSync|renameSync|rmSync|mkdirSync|unlinkSync)\b/.test(source), false);
+		assert.equal(/\bfetch\s*\(/.test(source), false);
+		assert.equal(/\b(setTimeout|setInterval)\b/.test(source), false);
+	});
+
+	test("it reads no clock and no randomness, so repeated runs are stable", () => {
+		assert.equal(/\bDate\b/.test(source), false);
+		assert.equal(/\bMath\.random\b/.test(source), false);
+	});
+
+	test("it never edits a session entry, tool result or original ledger path", () => {
+		assert.equal(/\b(role === "toolResult"|toolCallId|isError)\b/.test(source), false);
+		assert.equal(/\b(readFileSync|readdirSync|existsSync)\b/.test(source), false);
+	});
+
+	test("preserves the 120k compaction policy: the extension never names or changes it", () => {
+		assert.equal(/120_?000|120k/.test(source), false);
+	});
+});
