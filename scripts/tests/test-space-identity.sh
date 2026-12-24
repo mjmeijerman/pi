@@ -171,7 +171,7 @@ clear_log
 run "$GUARD" --once --space demo
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
 if grep -qF 'do space.new' "$HERDR_LOG"; then fail 'the live space was recreated' "$(herdr)"; else pass 'no space.new: the live space is this record'; fi
-if grep -qF 'do tab.new' "$HERDR_LOG"; then fail 'a Boss tab was opened into a space whose Boss tab is there' "$(herdr)"; else pass 'no tab.new'; fi
+if grep -F 'do tab.new' "$HERDR_LOG" | grep -qvE 'do tab.new --name (Overleg|Chat) '; then fail 'a Boss tab was opened into a space whose Boss tab is there' "$(herdr)"; else pass 'no Boss tab.new'; fi
 if [ "$(field "$(record demo)" id)" = "sp-live" ]; then pass "herdr's id is what the record now says"; else fail 'the record kept the dead id' "$(cat "$(record demo)")"; fi
 if [ "$(field "$(record demo)" uberboss_tab)" = "tb-boss" ]; then pass 'the Boss tab id is adopted too'; else fail 'uberboss_tab was not adopted' "$(cat "$(record demo)")"; fi
 if [ "$(field "$(record demo)" terminals)" = '["t9"]' ]; then pass 'the terminals that tab holds are adopted'; else fail 'terminals were not adopted' "$(cat "$(record demo)")"; fi
@@ -233,10 +233,10 @@ if printf '%s\n' "$(herdr)" | grep -qF -- "$OLDER"; then
 else
 	pass 'the stale terminal id does not choose the session'
 fi
-if [ "$(printf '%s\n' "$(herdr)" | grep -o -- '--session' | wc -l)" -eq 1 ]; then
-	pass 'exactly one --session: the argv never carries two'
+if printf '%s\n' "$(herdr)" | grep -F 'do tab.new' | awk '{c=gsub(/--session/,"&"); if (c>1) bad=1} END {exit bad?1:0}'; then
+	pass 'each role tab carries exactly one --session: an argv never carries two'
 else
-	fail 'the argv carries more than one --session' "$(herdr)"
+	fail 'a role argv carries more than one --session' "$(herdr)"
 fi
 
 # --------------------------- a closed space comes back with its conversation --
@@ -270,7 +270,7 @@ if printf '%s\n' "$OUT" | grep -qF 'Boss tab resumes session'; then pass 'the lo
 spaces '{"spaces":[]}'
 clear_log
 run "$GUARD" --once --space closed
-if [ "$(printf '%s\n' "$(herdr)" | grep -o -- '--session' | wc -l)" -eq 1 ]; then
+if printf '%s\n' "$(herdr)" | grep -F 'do tab.new' | awk '{c=gsub(/--session/,"&"); if (c>1) bad=1} END {exit bad?1:0}'; then
 	pass 'a rebuild of a record that already carries a session adds no second one'
 else
 	fail 'the second rebuild carries more than one --session' "$(herdr)"
@@ -306,19 +306,19 @@ run "$GUARD" --once --space retired
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
 if [ "$(field "$(record retired)" boss_argv)" = "$BOSS_ARGV_JSON" ]; then pass 'boss_argv is this tree'"'"'s pi-bare with the default model/thinking'; else fail 'boss_argv still points at the retired checkout' "$(cat "$(record retired)")"; fi
 if [ "$(tab_argv "$(record retired)")" = "$BOSS_ARGV_JSON" ]; then pass 'the recorded Boss tab is bare with the defaults too'; else fail 'the recorded Boss tab was left in the retired checkout' "$(cat "$(record retired)")"; fi
-if [ -s "$HERDR_LOG" ]; then fail 'a space whose Boss tab is there had something opened' "$(herdr)"; else pass 'nothing is opened: the rewrite is not a repair'; fi
+if grep -qE 'do (space\.new|tab\.new --name Boss )' "$HERDR_LOG"; then fail 'a space whose Boss tab is there had its Boss tab opened' "$(herdr)"; else pass 'no Boss tab is opened: the rewrite is not a repair'; fi
 if [ "$(printf '%s\n' "$OUT" | grep -c 'Boss argv was not bare')" -eq 1 ]; then pass 'it says so, once'; else fail 'the rewrite is said zero or twice' "$OUT"; fi
 clear_log
 run "$GUARD" --once --space retired
 if printf '%s\n' "$OUT" | grep -qF 'Boss argv was not bare'; then fail 'the same rewrite is said again on the next pass' "$OUT"; else pass 'a record that is bare already is left alone'; fi
-if [ -s "$HERDR_LOG" ]; then fail 'the second pass opened something' "$(herdr)"; else pass 'the second pass opens nothing'; fi
+if grep -qE 'do (space\.new|tab\.new --name (Boss|Overleg) )' "$HERDR_LOG"; then fail 'the second pass opened a role tab' "$(herdr)"; else pass 'the second pass opens no role tab'; fi
 # bakmark's shape: the sandboxing wrapper written down as `["pi"]`.
 make_record wrapped wrapped "$PROJ" sp-wrapped '{"boss_argv":["pi"]}'
 spaces '{"spaces":[{"id":"sp-wrapped","name":"wrapped","folder":"'"$PROJ"'","tabs":[{"id":"tb-boss","name":"Boss"}]}]}'
 clear_log
 run "$GUARD" --once --space wrapped
 if [ "$(field "$(record wrapped)" boss_argv)" = "$BOSS_ARGV_JSON" ]; then pass 'a record holding ["pi"] is rewritten to the bare Boss with the defaults'; else fail '["pi"] survived the pass' "$(cat "$(record wrapped)")"; fi
-if grep -qF 'do tab.new' "$HERDR_LOG"; then fail 'a tab was opened to fix a record' "$(herdr)"; else pass 'no tab is opened for it'; fi
+if grep -F 'do tab.new' "$HERDR_LOG" | grep -qvE 'do tab.new --name (Overleg|Chat) '; then fail 'a Boss tab was opened to fix a record' "$(herdr)"; else pass 'no Boss tab is opened for it'; fi
 
 # ------------------------------------------------------ --dry-run: the plan, no space.new --
 new_case '--dry-run names what it would do and calls no space.new'

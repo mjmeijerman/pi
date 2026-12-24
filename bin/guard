@@ -137,6 +137,16 @@ BOSS_MODEL=${PI_GUARD_BOSS_MODEL:-deepseek-flash}
 BOSS_THINKING=${PI_GUARD_BOSS_THINKING:-high}
 LEGACY_BOSS_PROVIDER=openai
 LEGACY_BOSS_MODEL=gpt-6.3-astra
+# The second fixed role per space: the Overleg (human conversation) tab. Its own name, its own argv
+# and its own saved session (`overleg`, `overleg_argv`, `overleg_session`, `overleg_tab`,
+# `overleg_terminals`, `overleg_claim`). OpenAI Astra at medium thinking by default. The env hooks
+# are where a later routing fallback or budget rule plugs in; nothing here routes yet, and worker
+# notifications never reach this tab (`delegate notify-boss` keeps the Werk-Boss terminal).
+OVERLEG_NAME=${PI_GUARD_OVERLEG_NAME:-Overleg}
+OVERLEG_PROVIDER=${PI_GUARD_OVERLEG_PROVIDER:-openai}
+OVERLEG_MODEL=${PI_GUARD_OVERLEG_MODEL:-gpt-6.3-astra}
+OVERLEG_THINKING=${PI_GUARD_OVERLEG_THINKING:-medium}
+OVERLEG_SESSION_NAME=${PI_GUARD_OVERLEG_SESSION_NAME:-overleg.jsonl}
 # The fill: `scripts/herdr-fill.mjs` reads a terminal, judges it with `scripts/herdr-terminal.mjs`
 # and types the record's argv into it when it is a quiet shell. One script for both halves — the
 # judgement and the line — because a second copy of either is how the guard and resume start
@@ -427,15 +437,19 @@ adopt_space() {
 			said.push("id " + (r.id ? String(r.id) : "(none)") + " -> " + String(m.id));
 			r.id = String(m.id);
 		}
-		const boss = String(r.boss || "Boss");
-		const tab = (Array.isArray(m.tabs) ? m.tabs : []).find(
-			(t) => t && typeof t === "object" && String(t.name ?? t.title ?? "") === boss,
-		);
-		if (tab) {
+		const roles = [
+			{ key: "boss", name: String(r.boss || "Boss"), tabField: "uberboss_tab", termsField: "terminals" },
+			{ key: "overleg", name: String(r.overleg || "Overleg"), tabField: "overleg_tab", termsField: "overleg_terminals" },
+		];
+		for (const role of roles) {
+			const tab = (Array.isArray(m.tabs) ? m.tabs : []).find(
+				(t) => t && typeof t === "object" && String(t.name ?? t.title ?? "") === role.name,
+			);
+			if (!tab) continue;
 			const tid = String(tab.id ?? tab.tab ?? "");
-			if (tid && String(r.uberboss_tab || "") !== tid) {
-				said.push("uberboss_tab -> " + tid);
-				r.uberboss_tab = tid;
+			if (tid && String(r[role.tabField] || "") !== tid) {
+				said.push(role.tabField + " -> " + tid);
+				r[role.tabField] = tid;
 			}
 			// Only a tab list that says who is in the tab is written down: an app that answered
 			// without `terminals` is "cannot tell", and erasing a terminal id there would lose the
@@ -444,9 +458,9 @@ adopt_space() {
 				const terms = tab.terminals
 					.map((t) => (typeof t === "string" ? t : String(t?.terminal ?? t?.id ?? "")))
 					.filter(Boolean);
-				if (JSON.stringify(terms) !== JSON.stringify(Array.isArray(r.terminals) ? r.terminals : [])) {
-					said.push("terminals -> " + (terms.length ? terms.join(",") : "(none)"));
-					r.terminals = terms;
+				if (JSON.stringify(terms) !== JSON.stringify(Array.isArray(r[role.termsField]) ? r[role.termsField] : [])) {
+					said.push(role.termsField + " -> " + (terms.length ? terms.join(",") : "(none)"));
+					r[role.termsField] = terms;
 				}
 			}
 		}
@@ -456,22 +470,27 @@ adopt_space() {
 	'
 }
 
-# normalise_boss_argv <slug> — a record that would bring the Boss back sandboxed is rewritten to
+# normalise_boss_argv <slug> — a record that would bring a role back sandboxed is rewritten to
 # `bin/pi-bare`, a record that still carries the legacy combined `--model openai/gpt-6.3-astra` is
 # rewritten to the explicit `--provider openai --model gpt-6.3-astra` pair, and what was rewritten is
 # printed once (one line for the whole record). Two sandbox shapes count: a sandboxing wrapper first
 # (`pi`, `pisandbox`, `pi-sandboxed` — `pi` on PATH is install.sh's sandboxing entry point), and any
 # argument pointing into the retired checkout, whose `bin/pi-bare` no longer exists.
+# Both roles are normalised with their own defaults: the Werk-Boss (`boss_argv`, the Boss tab,
+# every extra tab) on DeepSeek Flash high, the Overleg tab (`overleg_argv`, the tab named
+# `overleg`) on OpenAI Astra medium.
 normalise_boss_argv() {
-	RECORD=$(space_record "${1:-}") BARE=$PI_BARE LEGACY=$LEGACY_ROOT PROVIDER=$BOSS_PROVIDER MODEL=$BOSS_MODEL THINKING=$BOSS_THINKING LEGACY_PROVIDER=$LEGACY_BOSS_PROVIDER LEGACY_MODEL=$LEGACY_BOSS_MODEL node -e '
+	RECORD=$(space_record "${1:-}") BARE=$PI_BARE LEGACY=$LEGACY_ROOT \
+		PROVIDER=$BOSS_PROVIDER MODEL=$BOSS_MODEL THINKING=$BOSS_THINKING \
+		LEGACY_PROVIDER=$LEGACY_BOSS_PROVIDER LEGACY_MODEL=$LEGACY_BOSS_MODEL \
+		OVERLEG_NAME=$OVERLEG_NAME OVERLEG_PROVIDER=$OVERLEG_PROVIDER OVERLEG_MODEL=$OVERLEG_MODEL \
+		OVERLEG_THINKING=$OVERLEG_THINKING node -e '
 		const fs = require("fs");
 		let r = {};
 		try { r = JSON.parse(fs.readFileSync(process.env.RECORD, "utf8")); } catch { process.exit(0); }
 		const bare = process.env.BARE || "";
 		const legacy = (process.env.LEGACY || "").replace(/\/+$/, "");
 		if (!bare) process.exit(0);
-		const P = process.env.PROVIDER || "", M = process.env.MODEL || "", T = process.env.THINKING || "";
-		const LP = process.env.LEGACY_PROVIDER || "", LM = process.env.LEGACY_MODEL || "";
 		const sandboxed = (a) => {
 			if (!Array.isArray(a) || !a.length) return false;
 			const first = String(a[0] || "");
@@ -493,60 +512,67 @@ normalise_boss_argv() {
 			return s.slice(s.indexOf("=") + 1);
 		};
 		const base = (v) => String(v == null ? "" : v).trim().replace(/:(off|minimal|low|medium|high|xhigh|max)$/i, "");
-		const known = [{ p: P, m: M }, { p: LP, m: LM }].filter((k) => k.p && k.m);
-		const matchBoss = (v) => {
-			const b = base(v).toLowerCase();
-			if (!b) return null;
-			for (const k of known) {
-				if (b === k.m.toLowerCase() || b === (k.p + "/" + k.m).toLowerCase()) return k;
-			}
-			return null;
-		};
-		// canonical: a known Boss model in any shape becomes `--provider <its provider> --model <id>`,
-		// the other words stay.
-		const canonical = (a) => {
-			const out = Array.isArray(a) ? a.slice() : [];
-			const mi = out.findIndex((x) => x === "--model" || (typeof x === "string" && x.startsWith("--model=")));
-			const mv = mi < 0 ? "" : (out[mi] === "--model" ? String(out[mi + 1] ?? "") : String(out[mi]).slice(8));
-			const has = (f) => out.some((x) => x === f || (typeof x === "string" && x.startsWith(f + "=")));
-			const hit = matchBoss(mv);
-			if (hit) {
-				if (out[mi] === "--model") out[mi + 1] = hit.m; else out[mi] = "--model=" + hit.m;
-				if (!has("--provider")) out.splice(mi, 0, "--provider", hit.p);
-			}
-			return out;
-		};
-		// rewrite: a sandboxed Boss command becomes bare plus the flags it asked for, and the Boss
-		// defaults for the ones it did not.
-		const rewrite = (a) => {
-			const out = [bare];
-			const m = flag(a, "--model"), p = flag(a, "--provider"), t = flag(a, "--thinking");
-			const hit = m ? matchBoss(val(m)) : null;
-			if (m) out.push(...m);
-			if (m) { if (hit) { if (p) out.push(...p); else out.push("--provider", hit.p); } }
-			else { if (P) out.push("--provider", P); if (M) out.push("--model", M); }
-			if (T) { if (t) out.push(...t); else out.push("--thinking", T); }
-			return canonical(out);
-		};
-		// legacyBoss: a known Boss model in a non-canonical spelling or without its provider.
-		const legacyBoss = (a) => {
-			if (!Array.isArray(a) || !a.length) return false;
-			const m = flag(a, "--model");
-			if (!m) return false;
-			const hit = matchBoss(val(m));
-			if (!hit) return false;
-			const p = flag(a, "--provider");
-			return val(m) !== hit.m || !p || val(p) !== hit.p;
-		};
+		const bossName = String(r.boss || "Boss");
+		const ovName = String(r.overleg || process.env.OVERLEG_NAME || "Overleg");
+		const roleFor = (tabName) => tabName === ovName ? overleg : boss;
+		const boss = { P: process.env.PROVIDER || "", M: process.env.MODEL || "", T: process.env.THINKING || "", LP: process.env.LEGACY_PROVIDER || "", LM: process.env.LEGACY_MODEL || "" };
+		const overleg = { P: process.env.OVERLEG_PROVIDER || "", M: process.env.OVERLEG_MODEL || "", T: process.env.OVERLEG_THINKING || "", LP: "", LM: "" };
 		const said = [];
-		const apply = (name, holder, key) => {
+		const applyRole = (role, label, holder, key) => {
 			const before = holder[key];
-			if (sandboxed(before)) { said.push(name); holder[key] = rewrite(before); return; }
-			if (legacyBoss(before)) { said.push(name); holder[key] = canonical(before); }
+			const P = role.P, M = role.M, T = role.T;
+			const known = [{ p: P, m: M }, { p: role.LP, m: role.LM }].filter((k) => k.p && k.m);
+			const matchRole = (v) => {
+				const b = base(v).toLowerCase();
+				if (!b) return null;
+				for (const k of known) {
+					if (b === k.m.toLowerCase() || b === (k.p + "/" + k.m).toLowerCase()) return k;
+				}
+				return null;
+			};
+			// canonical: a known role model in any shape becomes `--provider <its provider> --model
+			// <id>`, the other words stay.
+			const canonical = (a) => {
+				const out = Array.isArray(a) ? a.slice() : [];
+				const mi = out.findIndex((x) => x === "--model" || (typeof x === "string" && x.startsWith("--model=")));
+				const mv = mi < 0 ? "" : (out[mi] === "--model" ? String(out[mi + 1] ?? "") : String(out[mi]).slice(8));
+				const has = (f) => out.some((x) => x === f || (typeof x === "string" && x.startsWith(f + "=")));
+				const hit = matchRole(mv);
+				if (hit) {
+					if (out[mi] === "--model") out[mi + 1] = hit.m; else out[mi] = "--model=" + hit.m;
+					if (!has("--provider")) out.splice(mi, 0, "--provider", hit.p);
+				}
+				return out;
+			};
+			// rewrite: a sandboxed command becomes bare plus the flags it asked for, and the role
+			// defaults for the ones it did not.
+			const rewrite = (a) => {
+				const out = [bare];
+				const m = flag(a, "--model"), p = flag(a, "--provider"), t = flag(a, "--thinking");
+				const hit = m ? matchRole(val(m)) : null;
+				if (m) out.push(...m);
+				if (m) { if (hit) { if (p) out.push(...p); else out.push("--provider", hit.p); } }
+				else { if (P) out.push("--provider", P); if (M) out.push("--model", M); }
+				if (T) { if (t) out.push(...t); else out.push("--thinking", T); }
+				return canonical(out);
+			};
+			// legacyRole: a known role model in a non-canonical spelling or without its provider.
+			const legacyRole = (a) => {
+				if (!Array.isArray(a) || !a.length) return false;
+				const m = flag(a, "--model");
+				if (!m) return false;
+				const hit = matchRole(val(m));
+				if (!hit) return false;
+				const p = flag(a, "--provider");
+				return val(m) !== hit.m || !p || val(p) !== hit.p;
+			};
+			if (sandboxed(before)) { said.push(label); holder[key] = rewrite(before); return; }
+			if (legacyRole(before)) { said.push(label); holder[key] = canonical(before); }
 		};
-		apply("boss_argv", r, "boss_argv");
+		applyRole(boss, "boss_argv", r, "boss_argv");
+		applyRole(overleg, "overleg_argv", r, "overleg_argv");
 		for (const t of Array.isArray(r.tabs) ? r.tabs : []) {
-			if (t && typeof t === "object") apply("tab " + String(t.name || "(unnamed)"), t, "argv");
+			if (t && typeof t === "object") applyRole(roleFor(String(t.name || "")), "tab " + String(t.name || "(unnamed)"), t, "argv");
 		}
 		if (!said.length) process.exit(0);
 		fs.writeFileSync(process.env.RECORD, JSON.stringify(r, null, 2) + "\n");
@@ -567,9 +593,10 @@ newest_session() {
 	local project=${1:-}
 	[ -n "$project" ] || return 0
 	command -v node >/dev/null 2>&1 || return 0
-	PI_SESSIONS_DIR=$SESSIONS_DIR SESSION_PROJECT=$project node -e '
+	PI_SESSIONS_DIR=$SESSIONS_DIR SESSION_PROJECT=$project OVERLEG_SESSION_NAME=$OVERLEG_SESSION_NAME node -e '
 		const fs = require("fs"), path = require("path");
 		const dir = process.env.PI_SESSIONS_DIR || "", want = process.env.SESSION_PROJECT || "";
+		const ovName = process.env.OVERLEG_SESSION_NAME || "overleg.jsonl";
 		if (!dir || !want) process.exit(0);
 		const DISPATCH = /^\s*<hc\s+from=/;
 		// The first user message, read line by line until it turns up: a session starts with a few
@@ -598,6 +625,9 @@ newest_session() {
 			let files = [];
 			try { files = fs.readdirSync(path.join(dir, folder)).filter((f) => f.endsWith(".jsonl")); } catch { continue; }
 			for (const f of files) {
+				// The Overleg role keeps its own named session beside the Werk-Boss in the same
+				// project folder; it is never the Boss conversation, however new it is.
+				if (f === ovName) continue;
 				const p = path.join(dir, folder, f);
 				let cwd = "";
 				try {
@@ -619,31 +649,66 @@ newest_session() {
 	'
 }
 
-# boss_session <slug> <project> — the session a Boss tab opens with: the newest for the record's
-# project, or the path a resume entry names when the folder holds none.
-boss_session() {
-	local slug=$1 project=$2 session entry
-	session=$(newest_session "$project")
-	if [ -z "$session" ]; then
-		entry=$(resume_entry "$slug")
-		[ -z "$entry" ] || session=$(printf '%s' "$entry" | field_of session_path)
+# role_overleg_session <slug> <project> — the Overleg role's own saved session file: the record
+# field `overleg_session` when it carries one, else the stable named file in the project session
+# folder (space-lib.sh says why it is named and not "newest").
+role_overleg_session() {
+	local slug=$1 project=$2 saved dir
+	saved=$(space_field "$slug" overleg_session)
+	if [ -n "$saved" ]; then
+		printf '%s' "$saved"
+		return 0
 	fi
-	printf '%s' "$session"
+	dir=$(SESSIONS_DIR=$SESSIONS_DIR PROJECT=$project node -e '
+		const p = String(process.env.PROJECT || "");
+		const enc = p.replace(/^[/\\]*/, "").replace(/[/\\:]/g, "-");
+		process.stdout.write(p ? process.env.SESSIONS_DIR + "/--" + enc + "--" : "");
+	')
+	[ -n "$dir" ] || return 0
+	printf '%s/%s' "$dir" "$OVERLEG_SESSION_NAME"
 }
 
-# boss_argv_norm <argv-json> — the Boss's canonical model flags in an argv, every other word left
-# alone: the legacy combined `--model openai/gpt-6.3-astra` becomes `--provider openai --model
-# gpt-6.3-astra`, an argv with no model gets the Boss default pair and high thinking, a missing
-# thinking level is added, and an explicit unrelated model or level is kept as given. An empty argv
-# stays empty: the caller decides when there is no record argv to default from.
+# boss_session <slug> <project> [role] — the session a role tab opens with. The Werk-Boss keeps
+# the newest session for the record project (or the resume entry when the folder holds none); the
+# Overleg tab has its own saved session and never borrows the Boss transcript.
+boss_session() {
+	local slug=$1 project=$2 role=${3:-boss} saved entry
+	if [ "$role" = overleg ]; then
+		role_overleg_session "$slug" "$project"
+		return 0
+	fi
+	saved=$(newest_session "$project")
+	if [ -z "$saved" ]; then
+		entry=$(resume_entry "$slug")
+		[ -z "$entry" ] || saved=$(printf '%s' "$entry" | field_of session_path)
+	fi
+	if [ -z "$saved" ]; then
+		saved=$(space_field "$slug" boss_session)
+	fi
+	printf '%s' "$saved"
+}
+
+# boss_argv_norm <argv-json> [role] — the role's canonical model flags in an argv, every other
+# word left alone: the legacy combined `--model openai/gpt-6.3-astra` becomes `--provider openai
+# --model gpt-6.3-astra`, an argv with no model gets the role's default pair and thinking level, a
+# missing thinking level is added, and an explicit unrelated model or level is kept as given. An
+# empty argv stays empty: the caller decides when there is no record argv to default from.
+# `boss` (default) is the Werk-Boss: DeepSeek Flash high. `overleg` is the human tab: OpenAI Astra
+# medium.
 boss_argv_norm() {
-	ARGV=${1:-[]} PROVIDER=$BOSS_PROVIDER MODEL=$BOSS_MODEL THINKING=$BOSS_THINKING LEGACY_PROVIDER=$LEGACY_BOSS_PROVIDER LEGACY_MODEL=$LEGACY_BOSS_MODEL node -e '
+	ARGV=${1:-[]} ROLE=${2:-boss} \
+		PROVIDER=$BOSS_PROVIDER MODEL=$BOSS_MODEL THINKING=$BOSS_THINKING \
+		LEGACY_PROVIDER=$LEGACY_BOSS_PROVIDER LEGACY_MODEL=$LEGACY_BOSS_MODEL \
+		OVERLEG_PROVIDER=$OVERLEG_PROVIDER OVERLEG_MODEL=$OVERLEG_MODEL OVERLEG_THINKING=$OVERLEG_THINKING node -e '
 		let a = [];
 		try { a = JSON.parse(process.env.ARGV || "[]"); } catch {}
 		if (!Array.isArray(a)) a = [];
 		if (!a.length) { process.stdout.write("[]"); process.exit(0); }
-		const P = process.env.PROVIDER || "", M = process.env.MODEL || "", T = process.env.THINKING || "";
-		const LP = process.env.LEGACY_PROVIDER || "", LM = process.env.LEGACY_MODEL || "";
+		const ov = process.env.ROLE === "overleg";
+		const P = ov ? process.env.OVERLEG_PROVIDER || "" : process.env.PROVIDER || "";
+		const M = ov ? process.env.OVERLEG_MODEL || "" : process.env.MODEL || "";
+		const T = ov ? process.env.OVERLEG_THINKING || "" : process.env.THINKING || "";
+		const LP = ov ? "" : process.env.LEGACY_PROVIDER || "", LM = ov ? "" : process.env.LEGACY_MODEL || "";
 		const base = (v) => String(v == null ? "" : v).trim().replace(/:(off|minimal|low|medium|high|xhigh|max)$/i, "");
 		const known = [{ p: P, m: M }, { p: LP, m: LM }].filter((k) => k.p && k.m);
 		const matchBoss = (v) => {
@@ -668,28 +733,31 @@ boss_argv_norm() {
 		process.stdout.write(JSON.stringify(a));'
 }
 
-# boss_argv_defaults <argv-json> — the Boss's default provider, model and thinking flags for
-# whichever the argv lacks, through the one normaliser so every path agrees.
+# boss_argv_defaults <argv-json> [role] — the role's default provider, model and thinking flags
+# for whichever the argv lacks, through the one normaliser so every path agrees.
 boss_argv_defaults() {
-	boss_argv_norm "${1:-[]}"
+	boss_argv_norm "${1:-[]}" "${2:-boss}"
 }
 
-# boss_argv_with_session <slug> <boss> <session> — the argv both resume paths open the Boss tab
-# with: the record's own command (never a resume entry's, and never a wrapper), the default provider,
-# model and thinking flags for whichever the record lacks, exactly one `--session`, and the newest
-# session when there is one. One helper for both paths because the two drifting apart is the bug:
+# boss_argv_with_session <slug> <name> <session> [role] — the argv both resume paths open a role
+# tab with: the record's own command (never a resume entry's, and never a wrapper), the default
+# provider, model and thinking flags for whichever the record lacks, exactly one `--session`, and
+# the session that role owns. One helper for both paths because the two drifting apart is the bug:
 # `restore_boss` resumed the conversation and `rebuild_space` did not, so a closed space came back
-# as a brand-new idle Boss.
+# as a brand-new idle Boss. Both `--session` and `--session-id` are dropped before the one
+# `--session` is appended: a record carrying two session selectors would start pi twice on
+# nothing.
 boss_argv_with_session() {
-	local base
-	base=$(boss_argv_json "${1:-}" "${2:-Boss}")
+	local base role=${4:-boss}
+	base=$(boss_argv_json "${1:-}" "${2:-Boss}" "$role")
 	BASE=$base BARE=$PI_BARE SESSION=${3:-} node -e '
 		let a = [];
 		try { a = JSON.parse(process.env.BASE || "[]"); } catch {}
 		if (!Array.isArray(a) || !a.length) a = process.env.BARE ? [process.env.BARE] : [];
 		const out = [];
 		for (let i = 0; i < a.length; i++) {
-			if (a[i] === "--session") { i++; continue; }
+			if (a[i] === "--session" || a[i] === "--session-id") { i++; continue; }
+			if (typeof a[i] === "string" && (a[i].startsWith("--session=") || a[i].startsWith("--session-id="))) continue;
 			out.push(a[i]);
 		}
 		const s = process.env.SESSION || "";
@@ -697,19 +765,19 @@ boss_argv_with_session() {
 		process.stdout.write(JSON.stringify(out));'
 }
 
-# boss_argv_json <slug> <boss> — the argv the Boss tab is opened with, as JSON: the record's own
-# (with the default provider/model/thinking flags added when it carries none), or `bin/pi-bare` plus
-# those flags when the record keeps none, because a Boss that comes back as a bare shell (or as a
-# sandboxed `pi`) is the thing this record exists to prevent.
+# boss_argv_json <slug> <name> [role] — the argv a role tab is opened with, as JSON: the record's
+# own (with the role's default provider/model/thinking flags added when it carries none), or
+# `bin/pi-bare` plus those flags when the record keeps none, because a Boss that comes back as a
+# bare shell (or as a sandboxed `pi`) is the thing this record exists to prevent.
 boss_argv_json() {
-	local argv base
-	argv=$(boss_argv "${1:-}" "${2:-Boss}")
+	local argv base role=${3:-boss}
+	argv=$(boss_argv "${1:-}" "${2:-Boss}" "$role")
 	if [ -n "$argv" ]; then
-		boss_argv_defaults "$argv"
+		boss_argv_defaults "$argv" "$role"
 		return 0
 	fi
 	base=$(BARE=$PI_BARE node -e 'process.stdout.write(JSON.stringify(process.env.BARE ? [process.env.BARE] : []))')
-	boss_argv_norm "$base"
+	boss_argv_norm "$base" "$role"
 }
 
 # boss_tab <slug> — the record's Boss tab as this pass sees it, as one JSON object:
@@ -737,28 +805,30 @@ boss_argv_json() {
 # `terminals` is every terminal of every tab that answered `yes` or `adopt`: the respawned Boss may
 # sit beside the empty shell it replaced, and pi in either one is a Boss that runs.
 boss_tab() {
-	RECORD=$(space_record "${1:-}") CLAIM_MS=$((${BOSS_CLAIM_SECONDS:-60} * 1000)) "$NODE" -e '
+	RECORD=$(space_record "${1:-}") ROLE=${2:-boss} CLAIM_MS=$((${BOSS_CLAIM_SECONDS:-60} * 1000)) "$NODE" -e '
 		const fs = require("fs");
 		let d = "";
 		process.stdin.on("data", (c) => (d += c)).on("end", () => {
 			const out = { present: "unknown", terminals: [], tab: "" };
+			const ov = process.env.ROLE === "overleg";
 			let s = {};
 			try { s = JSON.parse(d); } catch { process.stdout.write(JSON.stringify(out)); return; }
 			const tabs = Array.isArray(s.tabs) ? s.tabs : null;
 			if (tabs === null) { process.stdout.write(JSON.stringify(out)); return; }
 			let r = {};
 			try { r = JSON.parse(fs.readFileSync(process.env.RECORD, "utf8")); } catch {}
-			const boss = String(r.boss || "Boss");
-			const claim = r.boss_claim && typeof r.boss_claim === "object" ? r.boss_claim : null;
+			const boss = String(ov ? r.overleg || "Overleg" : r.boss || "Boss");
+			const claim = (ov ? r.overleg_claim : r.boss_claim) && typeof (ov ? r.overleg_claim : r.boss_claim) === "object" ? (ov ? r.overleg_claim : r.boss_claim) : null;
 			const at = claim ? Date.parse(String(claim.at || "")) : NaN;
 			const claimMs = Number(process.env.CLAIM_MS || 0);
 			const age = Number.isFinite(at) ? Date.now() - at : -1;
-			// The tab this program opened itself is one of the ids that answer for the Boss, while
+			// The tab this program opened itself is one of the ids that answer for the role, while
 			// the claim lasts: an older claim names a dead terminal and says nothing.
 			const fresh = claimMs > 0 && age >= 0 && age <= claimMs;
+			const terms = ov ? r.overleg_terminals : r.terminals;
 			const ids = new Set(
-				[String(r.uberboss_tab || "")]
-					.concat(Array.isArray(r.terminals) ? r.terminals.map(String) : [])
+				[String((ov ? r.overleg_tab : r.uberboss_tab) || "")]
+					.concat(Array.isArray(terms) ? terms.map(String) : [])
 					.concat(fresh && claim ? [String(claim.tab || ""), String(claim.terminal || "")] : [])
 					.filter(Boolean),
 			);
@@ -786,7 +856,7 @@ boss_tab() {
 				const mine = own(t);
 				const name = String(t.name ?? t.title ?? "");
 				if (name || mine.length) identifiable = true;
-				// 1. an id the record remembers: that tab is the Boss whatever it is called now.
+				// 1. an id the record remembers: that tab is the role tab whatever it is called now.
 				if (mine.some((v) => ids.has(v))) {
 					idHit = true;
 					if (!out.tab) out.tab = String(t.id ?? t.tab ?? "");
@@ -814,10 +884,10 @@ boss_tab() {
 				out.present = "yes";
 				out.terminals = nameTerms;
 			} else {
-				// Nothing above answered, so the space has tabs and none of them is the Boss tab:
-				// the Boss tab is gone. A named tab that carries none of the remembered ids is
-				// that same answer — a record which remembers no id cannot tell "renamed" from
-				// "gone", and guessing "renamed" is what keeps a dead Boss dead forever.
+				// Nothing above answered, so the space has tabs and none of them is the role tab:
+				// it is gone. A named tab that carries none of the remembered ids is that same
+				// answer -- a record which remembers no id cannot tell "renamed" from "gone", and
+				// guessing "renamed" is what keeps a dead tab dead forever.
 				out.present = identifiable ? "no" : "unknown";
 			}
 			process.stdout.write(JSON.stringify(out));
@@ -827,18 +897,19 @@ boss_tab() {
 # boss_present <slug> — is the record's Boss tab in this space? stdin is `space_match`'s answer.
 # The answer is one word (`yes`, `no`, `unknown`, or `adopt:<name>`), and it is about the tab, never
 # the program in it: `boss_live` asks that question, and it needs a terminal to ask.
-boss_present() { boss_tab "${1:-}" | field_of present; }
+boss_present() { boss_tab "${1:-}" "${2:-boss}" | field_of present; }
 
 # boss_claim_fresh <slug> — did this program open the Boss tab within
 # `PI_GUARD_BOSS_CLAIM_SECONDS`? A claim is a moment, not a fact: one from last boot says nothing
 # about a tab now, and `restore_boss` asks this under the record lock so two passes in one second
 # open one tab instead of two.
 boss_claim_fresh() {
-	RECORD=$(space_record "${1:-}") CLAIM_MS=$((${BOSS_CLAIM_SECONDS:-60} * 1000)) "$NODE" -e '
+	RECORD=$(space_record "${1:-}") ROLE=${2:-boss} CLAIM_MS=$((${BOSS_CLAIM_SECONDS:-60} * 1000)) "$NODE" -e '
 		const fs = require("fs");
 		let r = {};
 		try { r = JSON.parse(fs.readFileSync(process.env.RECORD, "utf8")); } catch { process.exit(1); }
-		const c = r.boss_claim && typeof r.boss_claim === "object" ? r.boss_claim : null;
+		const claim = process.env.ROLE === "overleg" ? r.overleg_claim : r.boss_claim;
+		const c = claim && typeof claim === "object" ? claim : null;
 		const at = c ? Date.parse(String(c.at || "")) : NaN;
 		const ms = Number(process.env.CLAIM_MS || 0);
 		const age = Number.isFinite(at) ? Date.now() - at : -1;
@@ -848,7 +919,7 @@ boss_claim_fresh() {
 
 # boss_terminals <slug> — the terminals of the Boss tab(s) in this space, one per line.
 boss_terminals() {
-	boss_tab "${1:-}" | "$NODE" -e 'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{let j={};try{j=JSON.parse(d)}catch{};for(const t of Array.isArray(j.terminals)?j.terminals:[])process.stdout.write(String(t)+"\n")})'
+	boss_tab "${1:-}" "${2:-boss}" | "$NODE" -e 'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{let j={};try{j=JSON.parse(d)}catch{};for(const t of Array.isArray(j.terminals)?j.terminals:[])process.stdout.write(String(t)+"\n")})'
 }
 
 # boss_live <terminal…> — is pi in the Boss tab? Answered by `scripts/herdr-fill.mjs --judge`, whose
@@ -1258,41 +1329,45 @@ guard_cancel() {
 	return 0
 }
 
-# adopt_boss_name <slug> <name> — the Boss tab answers to another name now, so the record learns it:
-# `boss`, and the `tabs[]` entry that carried the old name (or the first entry, or a new one). The
-# argv already recorded for the Boss tab is kept — a name is what was renamed, not how it starts.
+# adopt_boss_name <slug> <name> [role] — the role tab answers to another name now, so the record
+# learns it: `boss` (or `overleg`), and the `tabs[]` entry that carried the old name. The argv
+# already recorded for the tab is kept -- a name is what was renamed, not how it starts.
 adopt_boss_name() {
-	RECORD=$(space_record "${1:-}") NEWNAME=${2:-} node -e '
+	RECORD=$(space_record "${1:-}") ROLE=${3:-boss} NEWNAME=${2:-} node -e '
 		const fs = require("fs");
 		let r = {};
 		try { r = JSON.parse(fs.readFileSync(process.env.RECORD, "utf8")); } catch { process.exit(1); }
 		const name = String(process.env.NEWNAME || "");
 		if (!name) process.exit(1);
-		const old = String(r.boss || "Boss");
+		const ov = process.env.ROLE === "overleg";
+		const def = ov ? "Overleg" : "Boss";
+		const old = String(ov ? r.overleg || def : r.boss || def);
 		if (old === name) process.exit(1);
-		r.boss = name;
+		if (ov) r.overleg = name; else r.boss = name;
 		const tabs = Array.isArray(r.tabs) ? r.tabs : [];
 		const at = tabs.findIndex((t) => t && typeof t === "object" && String(t.name || "") === old);
 		if (at >= 0) tabs[at].name = name;
-		else if (tabs.length && tabs[0] && typeof tabs[0] === "object") tabs[0].name = name;
 		else tabs.push({ name, folder: String(r.project || ""), argv: [] });
 		r.tabs = tabs;
 		fs.writeFileSync(process.env.RECORD, JSON.stringify(r, null, 2) + "\n");
 	'
 }
 
-# record_boss_claim <slug> <tab.new's answer> — the Boss tab this pass just opened, and when, so the
-# pass that comes next opens nothing against a snapshot older than the tab. `boss_present` decides
-# how long a claim answers (PI_GUARD_BOSS_CLAIM_SECONDS); the lock in `restore_boss` is what lets the
-# pass that was waiting read this claim instead of its own stale answer.
+# record_boss_claim <slug> <tab.new answer> [role] — the role tab this pass just opened, and when,
+# so the pass that comes next opens nothing against a snapshot older than the tab.
+# `boss_present` decides how long a claim answers (PI_GUARD_BOSS_CLAIM_SECONDS); the lock in
+# `restore_boss` is what lets the pass that was waiting read this claim instead of its own stale
+# answer. Each role keeps its own claim, so a Boss tab opened a second ago never answers for a
+# missing Overleg tab and the other way round.
 record_boss_claim() {
-	RECORD=$(space_record "${1:-}") ANSWER=${2:-} node -e '
+	RECORD=$(space_record "${1:-}") ROLE=${3:-boss} ANSWER=${2:-} node -e '
 		const fs = require("fs");
 		let r = {};
 		try { r = JSON.parse(fs.readFileSync(process.env.RECORD, "utf8")); } catch { process.exit(0); }
 		let a = {};
 		try { a = JSON.parse(process.env.ANSWER || "{}"); } catch {}
-		r.boss_claim = {
+		const key = process.env.ROLE === "overleg" ? "overleg_claim" : "boss_claim";
+		r[key] = {
 			tab: typeof a?.tab === "string" ? a.tab : "",
 			terminal: typeof a?.terminal === "string" ? a.terminal : "",
 			at: new Date().toISOString(),
@@ -1330,9 +1405,11 @@ resume_entry() {
 	'
 }
 
-# record_extras <slug> <boss name> — one TSV line per recorded tab that is not the Boss and not a
-# worker: `name<TAB>folder<TAB>argv-json`. A tab named after a slug in `delegations.json` is a
-# worker's tab, and a worker's tab is `delegate wait --forever`'s to bring back, not this program's.
+# record_extras <slug> <boss name> [overleg name] — one TSV line per recorded tab that is not a
+# role tab and not a worker: `name<TAB>folder<TAB>argv-json`. Both fixed roles (the Werk-Boss and
+# the Overleg tab) are supervised by name above, so neither is an extra; a tab named after a slug
+# in `delegations.json` is a worker tab, and a worker tab is `delegate wait --forever`'s to bring
+# back, not this program's.
 record_extras() {
 	RECORD=$(space_record "${1:-}") DELEGATIONS=$(space_delegations "${1:-}") node -e '
 		const fs = require("fs");
@@ -1340,68 +1417,115 @@ record_extras() {
 		try { r = JSON.parse(fs.readFileSync(process.env.RECORD, "utf8")); } catch { process.exit(0); }
 		let d = {};
 		try { d = JSON.parse(fs.readFileSync(process.env.DELEGATIONS, "utf8")); } catch {}
-		const boss = process.argv[1];
+		const skip = [process.argv[1], process.argv[2]].filter(Boolean);
 		for (const t of Array.isArray(r.tabs) ? r.tabs : []) {
 			if (!t || typeof t !== "object") continue;
 			const name = String(t.name || "");
-			if (!name || name === boss) continue;
+			if (!name || skip.includes(name)) continue;
 			if (d && Object.prototype.hasOwnProperty.call(d, name)) continue;
 			const folder = String(t.folder || r.project || "");
 			const argv = Array.isArray(t.argv) && t.argv.length ? JSON.stringify(t.argv) : "";
 			process.stdout.write([name, folder, argv].join("\t") + "\n");
 		}
-	' "${2:-Boss}"
+	' "${2:-Boss}" "${3:-Overleg}"
 }
 
-# record_tabs_seed <slug> — give a record written before this field existed its `tabs` list, once.
-# A plain addition: every other field is left exactly as `bin/space` wrote it.
-record_tabs_seed() {
-	RECORD=$(space_record "${1:-}") node -e '
+# record_roles_migrate <slug> — bring a record up to the two fixed tabs of a space, once. A record
+# written before the Overleg role existed gains it here on the first guard pass: the name
+# (`overleg`), its own argv (`overleg_argv`, OpenAI Astra medium by default plus its own saved
+# session), its session path (`overleg_session`), the Overleg entry in `tabs[]`, and the Werk-Boss
+# session (`boss_session`) so the Boss keeps the conversation it already has. Every other field is
+# left exactly as `bin/space` wrote it, and a record that already carries the role is not rewritten
+# at all. Prints `overleg` when the role was added (the caller says one line), nothing otherwise.
+record_roles_migrate() {
+	local slug=$1 ov_sess boss_sess
+	ov_sess=$(role_overleg_session "$slug" "$(space_field "$slug" project)")
+	# pi opens an explicit `--session <path>` without creating its parent folder; the Overleg
+	# session lives in a named file there, so the folder is made once before it is ever opened.
+	[ -z "$ov_sess" ] || mkdir -p -- "$(dirname -- "$ov_sess")" 2>/dev/null || true
+	boss_sess=$(newest_session "$(space_field "$slug" project)")
+	RECORD=$(space_record "$slug") PROJECT=$(space_field "$slug" project) \
+		BOSS_SESSION=${boss_sess:-} OVERLEG_SESSION=${ov_sess:-} BARE=$PI_BARE \
+		OVERLEG_NAME=$OVERLEG_NAME OVERLEG_PROVIDER=$OVERLEG_PROVIDER OVERLEG_MODEL=$OVERLEG_MODEL \
+		OVERLEG_THINKING=$OVERLEG_THINKING node -e '
 		const fs = require("fs");
 		let r = {};
 		try { r = JSON.parse(fs.readFileSync(process.env.RECORD, "utf8")); } catch { process.exit(0); }
-		if (Array.isArray(r.tabs) && r.tabs.length) process.exit(0);
-		r.tabs = [{ name: String(r.boss || "Boss"), folder: String(r.project || ""), argv: [] }];
+		const said = [];
+		const project = String(process.env.PROJECT || r.project || "");
+		const bossName = String(r.boss || "Boss");
+		const ovName = String(process.env.OVERLEG_NAME || "Overleg");
+		const ovSess = String(process.env.OVERLEG_SESSION || "");
+		const bossSess = String(process.env.BOSS_SESSION || "");
+		let migrated = false;
+		if (!String(r.overleg || "")) { r.overleg = ovName; migrated = true; }
+		if (!String(r.overleg_session || "") && ovSess) r.overleg_session = ovSess;
+		if (!String(r.boss_session || "") && bossSess) r.boss_session = bossSess;
+		const defOv = [process.env.BARE, "--provider", process.env.OVERLEG_PROVIDER, "--model", process.env.OVERLEG_MODEL, "--thinking", process.env.OVERLEG_THINKING]
+			.concat(ovSess ? ["--session", ovSess] : []);
+		if (!Array.isArray(r.overleg_argv) || !r.overleg_argv.length) { r.overleg_argv = defOv; migrated = true; }
+		const tabs = Array.isArray(r.tabs) ? r.tabs.slice() : [];
+		const ensure = (name, argv, countAsMigration) => {
+			const at = tabs.findIndex((t) => t && typeof t === "object" && String(t.name || "") === name);
+			if (at < 0) {
+				tabs.push({ name, folder: project, argv: Array.isArray(argv) ? argv : [] });
+				if (countAsMigration) migrated = true;
+				return;
+			}
+			const t = tabs[at];
+			if (t && (!Array.isArray(t.argv) || !t.argv.length) && Array.isArray(argv) && argv.length) t.argv = argv;
+		};
+		const hadOvTab = tabs.some((t) => t && typeof t === "object" && String(t.name || "") === ovName);
+		ensure(bossName, Array.isArray(r.boss_argv) ? r.boss_argv : [], false);
+		ensure(ovName, r.overleg_argv, !hadOvTab);
+		r.tabs = tabs;
+		if (!migrated) process.exit(0);
 		fs.writeFileSync(process.env.RECORD, JSON.stringify(r, null, 2) + "\n");
+		process.stdout.write("overleg");
 	'
 }
 
-# boss_argv <slug> <boss name> — the argv the record kept for the Boss tab, or nothing.
+# boss_argv <slug> <name> [role] — the argv the record kept for that role tab, or nothing.
 boss_argv() {
-	RECORD=$(space_record "${1:-}") node -e '
+	RECORD=$(space_record "${1:-}") ROLE=${3:-boss} node -e '
 		const fs = require("fs");
 		let r = {};
 		try { r = JSON.parse(fs.readFileSync(process.env.RECORD, "utf8")); } catch { process.exit(0); }
+		const ov = process.env.ROLE === "overleg";
 		const want = process.argv[1];
 		const hit = (Array.isArray(r.tabs) ? r.tabs : []).find((t) => t && t.name === want);
+		const own = ov ? r.overleg_argv : r.boss_argv;
+		// `boss_argv` / `overleg_argv` is what `bin/space new` opened the tab with; a `tabs[]` entry
+		// can carry an empty argv and must not shadow it, or a rebuilt tab comes back as a bare shell.
 		if (hit && Array.isArray(hit.argv) && hit.argv.length) process.stdout.write(JSON.stringify(hit.argv));
-		// `boss_argv` is what `bin/space new` opened the tab with; a `tabs[]` entry can carry an empty
-		// argv and must not shadow it, or the rebuilt Boss tab comes back as a bare shell.
-		else if (Array.isArray(r.boss_argv) && r.boss_argv.length) process.stdout.write(JSON.stringify(r.boss_argv));
+		else if (Array.isArray(own) && own.length) process.stdout.write(JSON.stringify(own));
 	' "${2:-Boss}"
 }
 
-# record_boss_tab <slug> [argv-json] — remember the Boss tab the supervisor just opened, so the
-# next rebuild starts it the same way.
+# record_boss_tab <slug> [argv-json] [role] — remember the role tab the supervisor just touched, so
+# the next rebuild starts it the same way.
 #
-# The name comes from `boss` and never from `uberboss_tab`: that field is the tab's herdr **id**,
-# and reading it as a name is what put a tab literally named `tbe0cd445bff056584e86051e0c782ea74`
-# in this space once. An id, a bare number or the record's own id is not a tab name, so a record
-# that has one where the name should be falls back to `Boss` and no id is ever written down as
-# a tab. An empty argv keeps the argv already recorded for that tab instead of erasing it.
+# The name comes from `boss` / `overleg` and never from a tab **id** field: reading an id as a name
+# is what put a tab literally named `tbe0cd445bff056584e86051e0c782ea74` in this space once. An id, a
+# bare number or the record id is not a tab name, so a record that has one where the name should be
+# falls back to `Boss` / `Overleg` and no id is ever written down as a tab. An empty argv keeps the
+# argv already recorded for that tab instead of erasing it.
 record_boss_tab() {
-	RECORD=$(space_record "${1:-}") BOSS_ARGV=${2:-} node -e '
+	RECORD=$(space_record "${1:-}") ROLE=${3:-boss} BOSS_ARGV=${2:-} "$NODE" -e '
 		const fs = require("fs");
 		let r = {};
 		try { r = JSON.parse(fs.readFileSync(process.env.RECORD, "utf8")); } catch { process.exit(0); }
+		const ov = process.env.ROLE === "overleg";
+		const terms = ov ? r.overleg_terminals : r.terminals;
 		const ids = new Set(
-			[String(r.uberboss_tab || ""), String(r.id || "")]
-				.concat(Array.isArray(r.terminals) ? r.terminals.map(String) : [])
+			[String((ov ? r.overleg_tab : r.uberboss_tab) || ""), String(r.id || "")]
+				.concat(Array.isArray(terms) ? terms.map(String) : [])
 				.filter(Boolean),
 		);
 		const idish = (s) => !s || ids.has(s) || /^[0-9]+$/.test(s) || /^[a-z]{1,3}[0-9a-f]{6,}$/i.test(s);
-		const named = String(r.boss || "Boss");
-		const name = idish(named) ? "Boss" : named;
+		const def = ov ? "Overleg" : "Boss";
+		const named = String(ov ? r.overleg || def : r.boss || def);
+		const name = idish(named) ? def : named;
 		let argv = [];
 		try { argv = JSON.parse(process.env.BOSS_ARGV || "[]"); } catch {}
 		argv = Array.isArray(argv) ? argv : [];
@@ -1414,9 +1538,9 @@ record_boss_tab() {
 		else tabs[at] = entry;
 		r.tabs = tabs;
 		// A tab this program opened writes the argv it opened in both places the record keeps one:
-		// a boss_argv left saying something else is what the next resume reads back. No argv passed
-		// means nothing was opened, and then the record is left as it is.
-		if (opened.length) r.boss_argv = argv;
+		// an argv field left saying something else is what the next resume reads back. No argv
+		// passed means nothing was opened, and then the record is left as it is.
+		if (opened.length) { if (ov) r.overleg_argv = argv; else r.boss_argv = argv; }
 		const next = JSON.stringify(r, null, 2) + "\n";
 		const now = fs.readFileSync(process.env.RECORD, "utf8");
 		if (next !== now) fs.writeFileSync(process.env.RECORD, next);
@@ -1436,29 +1560,32 @@ tab_new() {
 	fi
 }
 
-# chat_tab_state <space id> <terminal> — does the live space already have a Chat mod tab for that
-# Boss terminal? Prints `yes`, `no` or `unknown`:
-#   yes      a tab in that space is mod `chat` with `props.terminal` (or an equivalent prop field)
-#            equal to <terminal>
+# chat_tab_scan <space id> <terminal> — what the live snapshot says about this space's Chat mod
+# tabs, as one JSON object: `{"state":"yes|no|unknown","stale":["tb…"]}`.
+#   yes      a chat mod tab in the space is bound to <terminal>
 #   no       the snapshot carries mod metadata for this space and none of its chat tabs matches
 #   unknown  the snapshot names tabs without any mod props (an app that does not expose them), so
 #            the record's own `chat_terminal` is the only witness
-chat_tab_state() {
+#   stale    chat mod tabs in that space bound to another terminal: the Chat tab a space kept
+#            from its single-tab past (bound to the Werk-Boss) is one of these, and one chat per
+#            space means it is re-bound to the Overleg terminal instead of a second one added.
+chat_tab_scan() {
 	printf '%s' "$SNAP" | SID=${1:-} TERM=${2:-} "$NODE" -e '
 		let d = "";
 		process.stdin.on("data", (c) => (d += c)).on("end", () => {
 			const sid = process.env.SID || "", term = process.env.TERM || "";
+			const out = { state: "unknown", stale: [] };
 			let j = {};
-			try { j = JSON.parse(d); } catch { process.stdout.write("unknown"); return; }
+			try { j = JSON.parse(d); } catch { process.stdout.write(JSON.stringify(out)); return; }
 			const space = (Array.isArray(j.spaces) ? j.spaces : []).find((s) => s && String(s.id || "") === sid);
 			const tabs = space && Array.isArray(space.tabs) ? space.tabs : null;
-			if (!tabs) { process.stdout.write("unknown"); return; }
+			if (!tabs) { process.stdout.write(JSON.stringify(out)); return; }
 			const parseProps = (v) => {
 				if (v && typeof v === "object") return v;
 				if (typeof v === "string") { try { const p = JSON.parse(v); return p && typeof p === "object" ? p : {}; } catch {} }
 				return {};
 			};
-			let hasModInfo = false;
+			let hasModInfo = false, matched = false;
 			for (const t of tabs) {
 				if (!t || typeof t !== "object") continue;
 				const mod = String(t.mod ?? t.modName ?? t.mod_name ?? "").trim();
@@ -1467,14 +1594,23 @@ chat_tab_state() {
 				if (mod !== "chat") continue;
 				const p = parseProps(rawProps);
 				const got = String(p.terminal ?? t.modTerminal ?? t.terminal ?? "").trim();
-				if (term && got === term) { process.stdout.write("yes"); return; }
+				if (term && got === term) matched = true;
+				else if (got) out.stale.push(String(t.id ?? t.tab ?? "").trim());
 			}
-			process.stdout.write(hasModInfo ? "no" : "unknown");
+			out.stale = out.stale.filter(Boolean);
+			out.state = matched ? "yes" : hasModInfo ? "no" : "unknown";
+			process.stdout.write(JSON.stringify(out));
 		});'
 }
 
-# record_chat_terminal <slug> <terminal> — remember which Boss terminal already got a Chat tab, so
-# a pass that cannot read mod props out of `herdr-app ls` still opens no second one.
+# chat_tab_state <space id> <terminal> — does the live space already have a Chat mod tab for that
+# terminal? Prints `yes`, `no` or `unknown` (chat_tab_scan says which is which).
+chat_tab_state() {
+	chat_tab_scan "${1:-}" "${2:-}" | field_of state
+}
+
+# record_chat_terminal <slug> <terminal> — remember which terminal the space's one Chat mod tab is
+# bound to, so a pass that cannot read mod props out of `herdr-app ls` still opens no second one.
 record_chat_terminal() {
 	RECORD=$(space_record "${1:-}") TERM=${2:-} "$NODE" -e '
 		const fs = require("fs");
@@ -1487,19 +1623,22 @@ record_chat_terminal() {
 	'
 }
 
-# ensure_chat_tab <slug> <space id> <terminal> [force] — the Chat mod tab beside the Boss tab,
-# opened once per Boss terminal: `tab.new --mod chat --props '{"terminal":<term>}' --focus false`.
+# ensure_chat_tab <slug> <space id> <terminal> [force] — the one Chat mod tab of a space, bound to
+# the terminal the human conversation lives in: the Overleg terminal. Opened with
+# `tab.new --mod chat --props {"terminal":<term>} --focus false`.
 # Idempotent against both the live snapshot and the record's `chat_terminal`:
-#   - `no` from the snapshot is proof the Chat tab is gone (the person closed it), so the record's
-#     `chat_terminal` must not keep it missing: recreate it;
+#   - `no` from the snapshot is proof no Chat tab is bound to that terminal, so it is opened;
 #   - `unknown` is an app that exposes no mod props, where the record is the only witness that a
-#     Chat tab was already made, so a recorded terminal opens no second one.
+#     Chat tab was already made, so a recorded terminal opens no second one;
+#   - a Chat tab bound to another terminal (the single-tab past, or a restarted Overleg that got a
+#     new terminal) is closed first, so the space keeps exactly one chat.
 # It takes the record lock, so two passes racing the same fill open one Chat tab, not two.
 ensure_chat_tab() {
-	local slug=${1:-} sid=${2:-} term=${3:-} force=${4:-0} rec state props out rc cur
+	local slug=${1:-} sid=${2:-} term=${3:-} force=${4:-0} rec scan state stale props out rc cur st
 	[ -n "$slug" ] && [ -n "$sid" ] && [ -n "$term" ] || return 0
 	rec=$(space_record "$slug")
-	state=$(chat_tab_state "$sid" "$term")
+	scan=$(chat_tab_scan "$sid" "$term")
+	state=$(printf '%s' "$scan" | field_of state)
 	if [ "$state" = yes ]; then
 		record_chat_terminal "$slug" "$term"
 		return 0
@@ -1516,6 +1655,13 @@ ensure_chat_tab() {
 		records_unlock "$rec"
 		return 0
 	fi
+	stale=$(printf '%s' "$scan" | "$NODE" -e 'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{let j={};try{j=JSON.parse(d)}catch{};process.stdout.write((Array.isArray(j.stale)?j.stale:[]).join(" "))})')
+	for st in $stale; do
+		[ -n "$st" ] || continue
+		if "$HERDR_APP" do tab.close --id "$st" >/dev/null 2>&1; then
+			say "harness: Chat tab $st was bound to another terminal and closed, so the space keeps one chat"
+		fi
+	done
 	props=$(node -e 'process.stdout.write(JSON.stringify({terminal:process.argv[1]}))' "$term")
 	out=$("$HERDR_APP" do tab.new --name Chat --space "$sid" --mod chat --props "$props" --focus false 2>&1)
 	rc=$?
@@ -1545,22 +1691,24 @@ resume_sweep() {
 	esac
 }
 
-# rebuild_space <slug> <name> <boss> — the space itself is gone: make it again exactly as the
-# record says, then the tabs the record lists.
+# rebuild_space <slug> <name> <boss> <overleg> — the space itself is gone: make it again exactly
+# as the record says, with both fixed role tabs (Werk-Boss and Overleg, each on its own saved
+# session and argv), then the tabs the record lists.
 rebuild_space() {
-	local slug=$1 name=$2 boss=$3 project out spaceid extras tname tfolder targv count bossargv session
+	local slug=$1 name=$2 boss=$3 overleg=$4 project out spaceid extras tname tfolder targv count
+	local bossargv ovargv session ovsession boss_term ov_term ovout
 	project=$(space_field "$slug" project)
-	extras=$(record_extras "$slug" "$boss")
-	count=1
-	[ -z "$extras" ] || count=$((1 + $(printf '%s\n' "$extras" | grep -c .)))
+	extras=$(record_extras "$slug" "$boss" "$overleg")
+	count=2
+	[ -z "$extras" ] || count=$((2 + $(printf '%s\n' "$extras" | grep -c .)))
 	# The Boss tab's own argv is passed on to `space.new`, the same way `bin/space new` does it: a
 	# rebuilt Boss tab that comes back as a bare shell is the thing this record exists to prevent,
 	# and a record that keeps none is opened bare rather than sandboxed.
 	# The command is built by the same helper `restore_boss` uses, session included: a space a
 	# person closed came back as an idle Boss on a new session while a killed Boss resumed, and
 	# that difference was this path not asking for a session at all.
-	session=$(boss_session "$slug" "$project")
-	bossargv=$(boss_argv_with_session "$slug" "$boss" "$session")
+	session=$(boss_session "$slug" "$project" boss)
+	bossargv=$(boss_argv_with_session "$slug" "$boss" "$session" boss)
 	if [ -n "$bossargv" ]; then
 		out=$("$HERDR_APP" do space.new --name "$name" --folder "$project" --tab "$boss" --argv "$bossargv" --focus false 2>&1) || {
 			say "harness: space.new failed for $name: $out"
@@ -1580,9 +1728,34 @@ rebuild_space() {
 		say "harness: $name: no session to resume, Boss tab starts a new one"
 	fi
 	spaceid=$(printf '%s' "$out" | field_of space)
+	boss_term=$(printf '%s' "$out" | field_of terminal)
 	# The argv the tab was opened with is what the record now keeps for it.
-	record_boss_tab "$slug" "$bossargv"
-	ensure_chat_tab "$slug" "$spaceid" "$(printf '%s' "$out" | field_of terminal)" 1
+	record_boss_tab "$slug" "$bossargv" boss
+	# The Overleg role: its own tab, argv and saved session, beside the Werk-Boss.
+	ovsession=$(boss_session "$slug" "$project" overleg)
+	[ -z "$ovsession" ] || mkdir -p -- "$(dirname -- "$ovsession")" 2>/dev/null || true
+	ovargv=$(boss_argv_with_session "$slug" "$overleg" "$ovsession" overleg)
+	ov_term=""
+	if [ -n "$spaceid" ]; then
+		if ovout=$(tab_new "$spaceid" "$overleg" "$project" "$ovargv" 2>&1); then
+			ov_term=$(printf '%s' "$ovout" | field_of terminal)
+			record_boss_tab "$slug" "$ovargv" overleg
+			record_boss_claim "$slug" "$ovout" overleg
+			if [ -n "$ovsession" ]; then
+				say "harness: $name: Overleg tab resumes session $ovsession"
+			fi
+		else
+			say "harness: tab.new failed for the Overleg tab $overleg in $name"
+		fi
+	fi
+	# One chat per space, bound to the Overleg terminal the person talks in.
+	if [ -n "$spaceid" ]; then
+		if [ -n "$ov_term" ]; then
+			ensure_chat_tab "$slug" "$spaceid" "$ov_term" 1
+		else
+			ensure_chat_tab "$slug" "$spaceid" "$boss_term" 1
+		fi
+	fi
 	if [ -n "$extras" ]; then
 		while IFS=$'\t' read -r tname tfolder targv; do
 			[ -n "$tname" ] || continue
@@ -1597,11 +1770,13 @@ rebuild_space() {
 	resume_sweep
 }
 
-# fill_boss <slug> <name> <boss> <space> <terminal…> — the Boss tab is there holding a plain shell:
-# type the record's launch argv into that terminal and keep the tab.
+# fill_boss <slug> <name> <roleName> <role> <space> <terminal…> — a role tab is there holding a
+# plain shell: type that role's launch argv into that terminal and keep the tab. `boss` is the
+# Werk-Boss, `overleg` the Overleg tab; each fills only its own tab, on its own saved session, so
+# one empty shell never stops the other role from running.
 #
 # This is the case a boot creates. herdr's own layout restore hands every tab back as a shell in the
-# same tab, in the same folder, so the space and the Boss tab both exist and `boss_present` answers
+# same tab, in the same folder, so the space and the tab both exist and `boss_present` answers
 # `yes`; only `boss_live` can tell that nothing is running in it. What the person needed was the line
 # `scripts/herdr-resume.mjs` types into every other recovered tab, and what they got instead was a
 # second tab with the same name beside the empty one — four of those in one boot on 2026-11-27.
@@ -1620,37 +1795,42 @@ rebuild_space() {
 #     may be looking at is not this program's to do, so the shell stays and one line says what fixed
 #     it will take.
 fill_boss() {
-	local slug=$1 name=$2 boss=$3 space=$4 rec project session argv t out outcome
-	local arm_eval armkind armreason armterm armsess spaceid tabid session_ok canary_argv
-	shift 4
+	local slug=$1 name=$2 boss=$3 role=$4 space=$5 rec project session argv t out outcome label
+	local arm_eval armkind=none armreason armterm armsess spaceid tabid session_ok canary_argv
+	shift 5
+	if [ "$role" = overleg ]; then label="Overleg tab"; else label="Boss tab"; fi
 	project=$(space_field "$slug" project)
 	rec=$(space_record "$slug")
 	if [ -z "$NODE" ] || [ -z "$FILL_SCRIPT" ] || [ ! -f "$FILL_SCRIPT" ]; then
-		say "$name: Boss tab '$boss' is an empty shell and there is no fill script ($FILL_SCRIPT) — left alone (start pi in that tab)"
+		say "$name: $label '$boss' is an empty shell and there is no fill script ($FILL_SCRIPT) — left alone (start pi in that tab)"
 		return 0
 	fi
 	# The session the tab would have been opened on: the same helper `restore_boss` uses, so a fill
-	# and a respawn of one record start the same conversation.
-	session=$(boss_session "$slug" "$project")
-	argv=$(boss_argv_with_session "$slug" "$boss" "$session")
+	# and a respawn of one role start the same conversation — and each role its own.
+	session=$(boss_session "$slug" "$project" "$role")
+	[ -z "$session" ] || mkdir -p -- "$(dirname -- "$session")" 2>/dev/null || true
+	argv=$(boss_argv_with_session "$slug" "$boss" "$session" "$role")
 	if ! records_lock "$rec"; then
-		say "$name: the record stayed locked, so the empty Boss tab was left alone this pass"
+		say "$name: the record stayed locked, so the empty $label was left alone this pass"
 		return 0
 	fi
-	if boss_claim_fresh "$slug"; then
+	if boss_claim_fresh "$slug" "$role"; then
 		records_unlock "$rec"
-		say "$name: another pass filled the Boss tab a moment ago, so not a second one"
+		say "$name: another pass filled the $label a moment ago, so not a second one"
 		return 0
 	fi
 	# The canary arm is judged under the same lock as the claim, against the exact live identities
 	# this pass sees, so a stale pass cannot consume an arm another pass already claimed, and an
 	# active arm that does not match (space, tab, terminal, session, expiry) types nothing at all.
-	spaceid=$(printf '%s' "$space" | field_of id)
-	tabid=$(printf '%s' "$space" | boss_tab "$slug" | field_of tab)
-	if [ -n "$session" ] && canary_session_valid "$session" "$project"; then session_ok=1; else session_ok=0; fi
-	arm_eval=$(canary_arm_eval "$slug" "$spaceid" "$tabid" "$session" "$session_ok" "$@")
-	armkind=$(printf '%s' "$arm_eval" | field_of kind)
-	armreason=$(printf '%s' "$arm_eval" | field_of reason)
+	# Only the Werk-Boss has a canary arm; the Overleg tab never takes the canary launcher.
+	if [ "$role" = boss ]; then
+		spaceid=$(printf '%s' "$space" | field_of id)
+		tabid=$(printf '%s' "$space" | boss_tab "$slug" boss | field_of tab)
+		if [ -n "$session" ] && canary_session_valid "$session" "$project"; then session_ok=1; else session_ok=0; fi
+		arm_eval=$(canary_arm_eval "$slug" "$spaceid" "$tabid" "$session" "$session_ok" "$@")
+		armkind=$(printf '%s' "$arm_eval" | field_of kind)
+		armreason=$(printf '%s' "$arm_eval" | field_of reason)
+	fi
 	case $armkind in
 	armed)
 		armterm=$(printf '%s' "$arm_eval" | field_of terminal)
@@ -1692,7 +1872,7 @@ fill_boss() {
 		return 0
 		;;
 	esac
-	record_boss_claim "$slug" "{\"terminal\":\"${1:-}\"}"
+	record_boss_claim "$slug" "{\"terminal\":\"${1:-}\"}" "$role"
 	records_unlock "$rec"
 	for t in "$@"; do
 		[ -n "$t" ] || continue
@@ -1700,89 +1880,96 @@ fill_boss() {
 		outcome=$(printf '%s' "$out" | field_of outcome)
 		case $outcome in
 		filled)
-			record_boss_tab "$slug" "$argv"
-			ensure_chat_tab "$slug" "$(space_field "$slug" id)" "$t"
-			say "$name: Boss tab '$boss' was an empty shell in terminal $t — filled it with the record's session, no second tab"
+			record_boss_tab "$slug" "$argv" "$role"
+			[ "$role" != overleg ] || ensure_chat_tab "$slug" "$(space_field "$slug" id)" "$t"
+			say "$name: $label '$boss' was an empty shell in terminal $t — filled it with the record's session, no second tab"
 			return 0
 			;;
 		busy)
 			# A pi turned up between the judgement and this line: nothing was typed, and the tab is
-			# the Boss, so the record keeps it instead of another being opened beside it.
-			record_boss_tab "$slug" ""
-			ensure_chat_tab "$slug" "$(space_field "$slug" id)" "$t"
-			say "$name: Boss tab '$boss' has a pi in terminal $t after all — left alone"
+			# the role tab, so the record keeps it instead of another being opened beside it.
+			record_boss_tab "$slug" "" "$role"
+			[ "$role" != overleg ] || ensure_chat_tab "$slug" "$(space_field "$slug" id)" "$t"
+			say "$name: $label '$boss' has a pi in terminal $t after all — left alone"
 			return 0
 			;;
 		not-a-shell | still-launch | send-failed)
-			say "$name: Boss tab '$boss' in terminal $t was not filled ($outcome: $(printf '%s' "$out" | field_of reason)) — left alone"
+			say "$name: $label '$boss' in terminal $t was not filled ($outcome: $(printf '%s' "$out" | field_of reason)) — left alone"
 			return 0
 			;;
 		esac
 		# `unreadable` or `nothing-started`: the tab's next terminal may still take the line.
 	done
-	record_boss_tab "$slug" ""
-	say "$name: Boss tab '$boss' is an empty shell and the line started nothing in it — left alone (start pi in that tab, or bin/space forget $slug)"
+	record_boss_tab "$slug" "" "$role"
+	say "$name: $label '$boss' is an empty shell and the line started nothing in it — left alone (start pi in that tab, or bin/space forget $slug)"
 }
 
-# restore_boss <slug> <name> <boss> <space> — open the Boss tab, because it is gone.
+# restore_boss <slug> <name> <roleName> <role> <space> — open the role tab, because it is gone.
+# Each role restores independently: its own claim, its own saved session, its own argv.
 #
 # The tab is never here holding an empty shell: that is `fill_boss`'s case, and it fills the tab
 # rather than opening a second one beside it.
 restore_boss() {
-	local slug=$1 name=$2 boss=$3 space="$4" project spaceid session argv out rc chat_term
+	local slug=$1 name=$2 boss=$3 role=$4 space="$5" project spaceid session argv out rc chat_term rec label
 	project=$(space_field "$slug" project)
 	spaceid=$(printf '%s' "$space" | field_of id)
 	rec=$(space_record "$slug")
+	if [ "$role" = overleg ]; then label="Overleg tab"; else label="Boss tab"; fi
 	# Two passes in the same second read "no Boss tab" out of one snapshot and would both open one —
 	# two `pi` appending one session, 631 ms apart, is what that looked like. So the decision is
 	# taken under the record lock and re-asked of the record that is there when the lock is ours: the
 	# pass that went first left a claim naming the tab it opened, and a claim inside
-	# `PI_GUARD_BOSS_CLAIM_SECONDS` is that pass's tab while this pass's snapshot predates it. The
-	# claim is asked and not the tab, because this function is reached two ways: a Boss tab that is
-	# gone, and a Boss tab that is there holding an empty shell. The second is a `yes` on the tab and
+	# `PI_GUARD_BOSS_CLAIM_SECONDS` is that pass's tab while this pass snapshot predates it. The
+	# claim is asked and not the tab, because this function is reached two ways: a tab that is
+	# gone, and a tab that is there holding an empty shell. The second is a `yes` on the tab and
 	# still a tab to open, so a tab-presence test here would leave the shell empty forever.
 	# The lock is held across `tab.new` on purpose — a lock released before the answer is a lock that
 	# never saw it.
 	if ! records_lock "$rec"; then
-		say "harness: $name: the record stayed locked, so no Boss tab was opened this pass"
+		say "harness: $name: the record stayed locked, so no $label was opened this pass"
 		return 0
 	fi
-	# A claim answers a snapshot that shows no Boss tab: "the one you cannot see is the one I opened".
+	# A claim answers a snapshot that shows no role tab: "the one you cannot see is the one I opened".
 	# A fill writes the same claim before it types, so a pass that was waiting behind it reads
 	# "another pass is in that terminal" instead of typing a second pi into it.
-	if boss_claim_fresh "$slug"; then
+	if boss_claim_fresh "$slug" "$role"; then
 		records_unlock "$rec"
-		say "harness: $name: another pass opened the Boss tab a moment ago, so not a second one"
+		say "harness: $name: another pass opened the $label a moment ago, so not a second one"
 		return 0
 	fi
-	# The session is found by the record's project folder, not by the terminal an entry happens to
-	# name: after a reboot the parked tab carries the dead terminal's id, and a stale id is not a
-	# reason to hand the Boss an empty session when the real conversation is on disk.
-	session=$(boss_session "$slug" "$project")
-	# The Boss's command is the record's, never the resume entry's. An entry written before the
+	# The Werk-Boss session is found by the record project folder, not by the terminal an entry
+	# happens to name: after a reboot the parked tab carries the dead terminal id, and a stale id is
+	# not a reason to hand the Boss an empty session when the real conversation is on disk. The
+	# Overleg tab has its own named session and never borrows the Boss transcript.
+	session=$(boss_session "$slug" "$project" "$role")
+	[ -z "$session" ] || mkdir -p -- "$(dirname -- "$session")" 2>/dev/null || true
+	# The command is the record's, never the resume entry's. An entry written before the
 	# bare-Boss rule carries `["pi"]` — or a sandbox wrapper — and using it as the base hands the
 	# person a sandboxed Boss on every resume, which `record_boss_tab` then spreads into the record.
 	# A flag in an entry is the same stale trust as an interpreter in an entry, so the entry says
 	# nothing about the command either. It is only asked for a session path when the folder has none.
-	# One `--session`, and the newest one: the helper drops one the record already carried.
-	argv=$(boss_argv_with_session "$slug" "$boss" "$session")
+	# One `--session`, and the role's own: the helper drops one the record already carried.
+	argv=$(boss_argv_with_session "$slug" "$boss" "$session" "$role")
 	out=$(tab_new "$spaceid" "$boss" "$project" "$argv" 2>&1)
 	rc=$?
 	if [ "$rc" -eq 0 ]; then
 		if [ -n "$session" ]; then
-			say "harness: Boss tab resumed from session $session"
+			say "harness: $label resumed from session $session"
 		else
-			say "harness: Boss tab recreated in $name, no session to resume"
+			say "harness: $label recreated in $name, no session to resume"
 		fi
-		record_boss_tab "$slug" "$argv"
+		record_boss_tab "$slug" "$argv" "$role"
 		chat_term=$(printf '%s' "$out" | field_of terminal)
 		# The tab's own ids, and the second this pass opened it: what the waiting pass reads.
-		record_boss_claim "$slug" "$out"
+		record_boss_claim "$slug" "$out" "$role"
 	else
-		say "harness: tab.new failed for the Boss tab of $name"
+		say "harness: tab.new failed for the $label of $name"
 	fi
 	records_unlock "$rec"
-	[ -z "$chat_term" ] || ensure_chat_tab "$slug" "$spaceid" "$chat_term"
+	# The space's one Chat tab follows the Overleg terminal, never the Werk-Boss.
+	if [ "$role" = overleg ]; then
+		[ -z "$chat_term" ] || ensure_chat_tab "$slug" "$spaceid" "$chat_term"
+	fi
 }
 
 # ---------------------------------------------------------------- the unlock watcher (5b) --
@@ -1842,9 +2029,12 @@ start_unlock_watch() {
 	say "$name: project folder $project is not readable yet — started the unlock watcher (pid $pid): it runs this pass for $slug and the resume sweep once $marker is readable (log: $UNLOCK_LOG)"
 }
 
-# one_space <slug> — everything one pass does about one space.
+# one_space <slug> — everything one pass does about one space: both fixed role tabs (the
+# Werk-Boss and the Overleg tab), each started and restarted on its own saved session and argv, and
+# the space's one Chat mod tab kept bound to the Overleg terminal.
 one_space() {
-	local slug=$1 name project boss match mid other present chg _terms alive adopted_term chat_term
+	local slug=$1 name project boss overleg role rname label match mid other present chg _terms
+	local alive adopted_term chat_term migrated
 	if ! space_exists "$slug"; then
 		say "$slug: no record, left alone — bin/space list"
 		return 0
@@ -1880,7 +2070,11 @@ one_space() {
 	# anything is opened: the record is what a reboot replays.
 	chg=$(normalise_boss_argv "$slug")
 	[ -z "$chg" ] || say "$name: Boss argv was not bare ($chg), recorded $PI_BARE"
-	record_tabs_seed "$slug"
+	# A record from the single-tab past gains the Overleg role here, on its first pass.
+	migrated=$(record_roles_migrate "$slug")
+	overleg=$(space_field "$slug" overleg)
+	[ -n "$overleg" ] || overleg=$OVERLEG_NAME
+	[ "$migrated" != overleg ] || say "$name: existing space migrated to two tabs — added the Overleg tab $overleg with its own saved session"
 	match=$(space_match "$slug")
 	mid=$(printf '%s' "$match" | field_of id)
 	if [ -z "$mid" ]; then
@@ -1889,72 +2083,82 @@ one_space() {
 			say "$name: a space on $project is already open as '$other' — not cloning it (bin/space forget $slug if this record is stale)"
 			return 0
 		fi
-		rebuild_space "$slug" "$name" "$boss"
+		rebuild_space "$slug" "$name" "$boss" "$overleg"
 		return 0
 	fi
 	# The live space is this record's: herdr's ids are adopted into the record and nothing opens.
 	chg=$(adopt_space "$slug" "$match")
 	[ -z "$chg" ] || say "$name: adopted herdr's space $mid: $chg"
-	present=$(printf '%s' "$match" | boss_present "$slug")
-	case $present in
-	yes)
-		# The tab is there. That is not the same as pi being in it: after a reboot herdr hands
-		# every tab back as a plain shell in the same tab, in the same folder, so a name test alone
-		# called an empty prompt a live Boss. The terminal itself is asked — and only a terminal
-		# that is *positively* a shell is acted on, because a second pi on the same session file is
-		# two writers of one conversation.
-		_terms=$(printf '%s' "$match" | boss_terminals "$slug")
-		# shellcheck disable=SC2086 # terminal ids (t15): a word each, no spaces in one
-		alive=$(boss_live $_terms)
-		case $alive in
-		unknown)
-			say "$name: Boss tab '$boss' is there and nothing says pi is in it — left alone (hc: ${HC:-(not found)}, HERDR_APP ls says the tab's names only)"
-			return 0
-			;;
-		no)
-			if respawn_done "$slug"; then
-				say "$name: Boss tab '$boss' is an empty shell again after this guard filled it once — left alone (start pi in that tab, or bin/space forget $slug)"
-				return 0
-			fi
-			# The tab is there, in the right folder, with a shell in it: fill that tab. A second tab
-			# beside it is the same name twice, which is what the 2026-11-27 boot left the person with.
-			respawn_mark "$slug"
+	for role in boss overleg; do
+		if [ "$role" = overleg ]; then rname=$overleg; label="Overleg tab"; else rname=$boss; label="Boss tab"; fi
+		present=$(printf '%s' "$match" | boss_present "$slug" "$role")
+		case $present in
+		yes)
+			# The tab is there. That is not the same as pi being in it: after a reboot herdr hands
+			# every tab back as a plain shell in the same tab, in the same folder, so a name test
+			# alone called an empty prompt a live tab. The terminal itself is asked — and only a
+			# terminal that is *positively* a shell is acted on, because a second pi on the same
+			# session file is two writers of one conversation. Each role is judged alone, so one
+			# dead shell never holds the other role back.
+			_terms=$(printf '%s' "$match" | boss_terminals "$slug" "$role")
 			# shellcheck disable=SC2086 # terminal ids (t15): a word each, no spaces in one
-			fill_boss "$slug" "$name" "$boss" "$match" $_terms
-			return 0
+			alive=$(boss_live $_terms)
+			case $alive in
+			unknown)
+				say "$name: $label '$rname' is there and nothing says pi is in it — left alone (hc: ${HC:-(not found)}, HERDR_APP ls says the tab's names only)"
+				;;
+			no)
+				if respawn_done "$slug:$role"; then
+					say "$name: $label '$rname' is an empty shell again after this guard filled it once — left alone (start pi in that tab, or bin/space forget $slug)"
+				else
+					# The tab is there, in the right folder, with a shell in it: fill that tab. A
+					# second tab beside it is the same name twice, which is what the 2026-11-27 boot
+					# left the person with. One respawn per role per run: a Boss respawn says
+					# nothing about the Overleg tab and the other way round.
+					respawn_mark "$slug:$role"
+					# shellcheck disable=SC2086 # terminal ids (t15): a word each, no spaces in one
+					fill_boss "$slug" "$name" "$rname" "$role" "$match" $_terms
+				fi
+				;;
+			*)
+				# A role tab that is there and running pi is recorded, never opened again: the next
+				# pass must find the same tab by name, and an empty argv keeps whatever argv the
+				# record has.
+				record_boss_tab "$slug" "" "$role"
+				if [ "$role" = overleg ]; then
+					# The space's one Chat tab is the human conversation's face: if the person
+					# closed it, the next pass puts it back on the live Overleg terminal.
+					chat_term=$(printf '%s\n' "$_terms" | grep -m1 .)
+					[ -z "$chat_term" ] || ensure_chat_tab "$slug" "$mid" "$chat_term"
+				fi
+				;;
+			esac
+			;;
+		unknown)
+			say "$name: herdr-app listed no tab names or ids for it, left alone"
+			;;
+		adopt:*)
+			# The tab carries the id the record remembers and answers to another name: the person
+			# renamed it. Writing the name down is the whole repair — opening a tab beside it is a
+			# second `pi` appending the same session.
+			chg=${present#adopt:}
+			if adopt_boss_name "$slug" "$chg" "$role"; then
+				say "$name: adopted '$chg' as the $label's name — the tab carries the id the record remembers, so it is the same role tab"
+				if [ "$role" = overleg ]; then overleg=$chg; else boss=$chg; fi
+				record_boss_tab "$slug" "" "$role"
+				adopted_term=$(printf '%s' "$match" | boss_terminals "$slug" "$role" | head -n 1)
+				if [ "$role" = overleg ] && [ -n "$adopted_term" ]; then
+					ensure_chat_tab "$slug" "$mid" "$adopted_term"
+				fi
+			else
+				say "$name: the $label is called '$chg' now, and the record could not be written"
+			fi
+			;;
+		*)
+			restore_boss "$slug" "$name" "$rname" "$role" "$match"
 			;;
 		esac
-		# A Boss tab that is there and running pi is recorded, never opened again: the next pass
-		# must find the same tab by name, and an empty argv keeps whatever argv the record has.
-		record_boss_tab "$slug" ""
-		# Its Chat tab is the same promise as the Boss tab itself: if the person closed it, the
-		# next pass puts it back beside the live Boss terminal.
-		chat_term=$(printf '%s\n' "$_terms" | grep -m1 .)
-		[ -z "$chat_term" ] || ensure_chat_tab "$slug" "$mid" "$chat_term"
-		return 0
-		;;
-	unknown)
-		say "$name: herdr-app listed no tab names or ids for it, left alone"
-		return 0
-		;;
-	adopt:*)
-		# The tab carries the id the record remembers and answers to another name: the person
-		# renamed it. Writing the name down is the whole repair — opening a Boss tab beside it is
-		# a second `pi` appending the same session.
-		chg=${present#adopt:}
-		if adopt_boss_name "$slug" "$chg"; then
-			say "$name: adopted '$chg' as the Boss tab's name — the tab carries the id the record remembers, so it is the same Boss"
-			boss=$chg
-			record_boss_tab "$slug" ""
-			adopted_term=$(printf '%s' "$match" | boss_terminals "$slug" | head -n 1)
-			[ -z "$adopted_term" ] || ensure_chat_tab "$slug" "$mid" "$adopted_term"
-		else
-			say "$name: the Boss tab is called '$chg' now, and the record could not be written"
-		fi
-		return 0
-		;;
-	esac
-	restore_boss "$slug" "$name" "$boss" "$match"
+	done
 }
 
 # notify_boss_sweep — tell a boss that is not polling that a worker has news.

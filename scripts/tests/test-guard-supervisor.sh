@@ -222,7 +222,7 @@ case $(herdr) in
 	;;
 *) fail 'the recorded extra tab was not opened' "$(herdr)" ;;
 esac
-if printf '%s\n' "$OUT" | grep -qF 'guard: harness: space gone, recreating with 2 tabs'; then
+if printf '%s\n' "$OUT" | grep -qF 'guard: harness: space gone, recreating with 3 tabs'; then
 	pass 'one line says how many tabs it rebuilt'
 else
 	fail 'the rebuild line is missing or miscounts' "$OUT"
@@ -316,15 +316,15 @@ clear_log
 run "$GUARD" --once --space filled
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
 FILLED_SESSION=$(node -e 'console.log(require(process.argv[1]).session_path)' "$PI_HERDR_RESUME_DIR/t-filled.json")
-if grep -F 'do tab.new' "$HERDR_LOG" | grep -qvF 'do tab.new --name Chat '; then
+if grep -F 'do tab.new' "$HERDR_LOG" | grep -qvE 'do tab.new --name (Chat|Overleg) '; then
 	fail 'a second terminal tab was opened beside the shell: one name, two tabs' "$(herdr)"
 else
 	pass 'no terminal tab was opened: the shell was filled in place'
 fi
-if [ "$(grep -cF 'do tab.new --name Chat --space s-filled --mod chat --props {"terminal":"t-filled"} --focus false' "$HERDR_LOG" 2>/dev/null || true)" -eq 1 ]; then
-	pass 'one Chat mod tab was opened for the Boss terminal'
+if [ "$(grep -cF 'do tab.new --name Chat --space s-filled --mod chat --props {"terminal":"t9"} --focus false' "$HERDR_LOG" 2>/dev/null || true)" -eq 1 ]; then
+	pass 'one Chat mod tab was opened for the Overleg terminal'
 else
-	fail 'the Chat mod tab was not opened for the filled Boss terminal' "$(herdr)"
+	fail 'the Chat mod tab was not opened for the Overleg terminal' "$(herdr)"
 fi
 SEND_N=$(grep -cE '^send t-filled ' "$HC_LOG" 2>/dev/null || true)
 if [ "${SEND_N:-0}" -eq 1 ]; then pass 'exactly one line was typed into the empty shell'; else fail "$SEND_N lines were typed into one shell" "$(cat "$HC_LOG")"; fi
@@ -353,8 +353,8 @@ run "$GUARD" --once --space filled
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
 if [ -s "$HERDR_LOG" ]; then fail 'the pass after a fill opened something' "$(herdr)"; else pass 'nothing was opened'; fi
 if grep -qE '^send ' "$HC_LOG"; then fail 'the pass after a fill typed the line again: two pi in one tab' "$(cat "$HC_LOG")"; else pass 'nothing was typed a second time'; fi
-if printf '%s\n' "$OUT" | grep -qE 'empty shell|nothing says pi'; then
-	fail 'the pass after a fill still calls the tab an empty shell' "$OUT"
+if printf '%s\n' "$OUT" | grep -qE "Boss tab 'Boss' is an empty shell|Boss tab 'Boss' is there and nothing says pi"; then
+	fail 'the pass after a fill still calls the Boss tab an empty shell' "$OUT"
 else
 	pass 'the filled tab is a Boss the pass agrees with'
 fi
@@ -372,10 +372,10 @@ unset HC_SEND_STARTS
 clear_log
 run "$GUARD" --once --space nofill
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
-if grep -qF 'do tab.new' "$HERDR_LOG"; then
-	fail 'a tab was opened beside a shell that did not take the line' "$(herdr)"
+if grep -qE 'do (space\.new|tab\.new --name Boss )' "$HERDR_LOG"; then
+	fail 'a Boss tab was opened beside a shell that did not take the line' "$(herdr)"
 else
-	pass 'no second tab: one name, one tab'
+	pass 'no second Boss tab: one name, one tab'
 fi
 if grep -qF 'do tab.close' "$HERDR_LOG"; then
 	fail 'the tab the person may be looking at was closed' "$(herdr)"
@@ -422,7 +422,7 @@ if [ "${RACE_SEND:-0}" -eq 1 ]; then
 else
 	fail "$RACE_SEND lines were typed into one shell by two passes" "$(cat "$HC_LOG")"
 fi
-if grep -F 'do tab.new' "$HERDR_LOG" | grep -qvF 'do tab.new --name Chat '; then fail 'a second terminal tab was opened in the race' "$(herdr)"; else pass 'neither pass opened a terminal tab'; fi
+if grep -F 'do tab.new' "$HERDR_LOG" | grep -qvE 'do tab.new --name (Chat|Overleg) '; then fail 'a second terminal tab was opened in the race' "$(herdr)"; else pass 'neither pass opened a terminal tab'; fi
 if [ "$(grep -cF 'do tab.new --name Chat ' "$HERDR_LOG" 2>/dev/null || true)" -eq 1 ]; then pass 'the race opened exactly one Chat tab'; else fail 'the race opened more than one Chat tab' "$(herdr)"; fi
 unset HC_SEND_STARTS
 rm -rf -- "$(sd racetab)"
@@ -436,12 +436,12 @@ hc_facts t-demo pi
 clear_log
 run "$GUARD" --once
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
-if [ -s "$HERDR_LOG" ]; then
+if grep -qE 'do (space\.new|tab\.new --name Boss )' "$HERDR_LOG"; then
 	fail 'a Boss that runs was opened a second time: two pi on one session file' "$(herdr)"
 else
-	pass 'no tab was opened for a Boss that runs'
+	pass 'no Boss tab was opened for a Boss that runs'
 fi
-if printf '%s\n' "$OUT" | grep -qE 'empty shell|nothing says pi'; then
+if printf '%s\n' "$OUT" | grep -qE "Boss tab 'Boss' is an empty shell|Boss tab 'Boss' is there and nothing says pi"; then
 	fail 'a running Boss was reported as empty or unreadable' "$OUT"
 else
 	pass 'a Boss that runs is reported as nothing at all'
@@ -451,10 +451,10 @@ new_case 'a terminal nothing answers for is left alone, and the line says so'
 rm -f "$HC_FACTS_FILE"
 clear_log
 run "$GUARD" --once
-if [ -s "$HERDR_LOG" ]; then
+if grep -qE 'do (space\.new|tab\.new --name Boss )' "$HERDR_LOG"; then
 	fail 'a guess opened a second Boss tab on the same session file' "$(herdr)"
 else
-	pass 'no tab was opened on a terminal that did not answer'
+	pass 'no Boss tab was opened on a terminal that did not answer'
 fi
 if printf '%s\n' "$OUT" | grep -qF 'nothing says pi is in it'; then
 	pass 'the line says the tab was left alone and why'
@@ -478,7 +478,7 @@ spaces "{\"spaces\":[{\"id\":\"s-renamed\",\"name\":\"renamed\",\"tabs\":[{\"id\
 clear_log
 run "$GUARD" --once --space renamed
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
-if grep -F 'do tab.new' "$HERDR_LOG" | grep -qvF 'do tab.new --name Chat '; then
+if grep -F 'do tab.new' "$HERDR_LOG" | grep -qvE 'do tab.new --name (Chat|Overleg) '; then
 	fail 'a second Boss tab was opened for a renamed tab: two pi appending one session' "$(herdr)"
 else
 	pass 'no terminal tab was opened: the id named the tab the name did not'
@@ -508,7 +508,7 @@ spaces "{\"spaces\":[{\"id\":\"s-noname\",\"name\":\"noname\",\"tabs\":[{\"id\":
 clear_log
 run "$GUARD" --once --space noname
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
-if [ -s "$HERDR_LOG" ]; then
+if grep -qE 'do (space\.new|tab\.new --name Boss )' "$HERDR_LOG"; then
 	fail 'a tab was opened beside the one the terminal id named' "$(herdr)"
 else
 	pass 'the remembered terminal id found the Boss tab, unnamed or not'

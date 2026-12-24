@@ -439,22 +439,40 @@ space_herdr_terminals() {
 	printf '%s' "$space_herdr_terminals_out"
 }
 
-# space_boss_terminal <slug> — the terminal the space's Boss tab holds right now, or nothing.
+# space_sessions_dir <project> — the pi session folder for a project folder, encoded the way pi
+# encodes it: `--<folder with a leading slash dropped and / \ : -> -->--` under the session store.
+# One encoder for both tools that need it (the Overleg session path and the guard's session
+# lookup), so a record and a running pi never disagree about where the conversation lives.
+space_sessions_dir() {
+	local project=${1:-} root=${PI_SESSIONS_DIR:-${HOME:-}/.pi/agent/sessions} enc
+	[ -n "$project" ] || return 0
+	enc=$(printf '%s' "$project" | sed -e 's#^[/\\]*##' -e 's#[/\\:]#-#g')
+	printf '%s/--%s--' "$root" "$enc"
+}
+
+# space_overleg_session <slug> — the Overleg role's own saved session file: a named file in the
+# project's session folder, never "the newest session there". The two roles share the project
+# folder, so newest-by-mtime cannot tell the human conversation from the Werk-Boss's, and a
+# restarted Overleg tab that guessed would resume the Boss's transcript. The name is stable, so
+# the guard, `bin/space new` and the chats mod all derive the same path without reading the record.
+space_overleg_session() {
+	local dir
+	dir=$(space_sessions_dir "$(space_field "${1:-}" project)")
+	[ -n "$dir" ] || return 0
+	printf '%s/overleg.jsonl' "$dir"
+}
+
+# space_role_terminal <slug> <role> — the terminal a space's role tab holds right now, or nothing.
 #
-# This is `boss_terminal` in `bin/delegate` (itself `bossTerminal` in herdr-mods/prs/route.mjs),
-# read against `hc ls` here because bin/space cannot source bin/delegate: the record's `uberboss_tab`
-# matched against what herdr lists, else the tab named after the record's `boss` (default "Boss"),
-# else the first terminal the record remembers. A space with no Boss tab answers nothing and the
-# caller sends nothing: a space nobody sits in is not broken.
-#
-# stdin is `hc ls --all --json`, or nothing when herdr cannot be asked. A herdr that says nothing at
-# all is not a herdr that says the tab is gone, so an empty answer falls back to the record, while a
-# list that holds terminals and omits the remembered one means that tab is gone.
-space_boss_terminal() {
+# `boss` is the Werk-Boss (the record's `boss` / `uberboss_tab` / `terminals`), `overleg` the
+# human Overleg tab (`overleg` / `overleg_tab` / `overleg_terminals`). One resolver with the role
+# as a parameter, because a second copy of this reading is how two callers start disagreeing
+# about which tab a message goes to.
+space_role_terminal() {
 	local record
 	record=$(space_record "${1:-}")
 	[ -f "$record" ] || return 0
-	RECORD=$record node -e '
+	RECORD=$record ROLE=${2:-boss} node -e '
 		const fs = require("fs");
 		let raw = "";
 		process.stdin.on("data", (c) => (raw += c)).on("end", () => {
@@ -462,8 +480,9 @@ space_boss_terminal() {
 			try { r = JSON.parse(fs.readFileSync(process.env.RECORD, "utf8")); } catch { return; }
 			let j = {};
 			if (raw) { try { j = JSON.parse(raw); } catch {} }
-			const boss = String(r.boss || "Boss").trim() || "Boss";
-			const want = String(r.uberboss_tab || "").trim();
+			const overleg = process.env.ROLE === "overleg";
+			const boss = String((overleg ? r.overleg || "Overleg" : r.boss || "Boss")).trim() || (overleg ? "Overleg" : "Boss");
+			const want = String((overleg ? r.overleg_tab : r.uberboss_tab) || "").trim();
 			const entries = [], listed = [];
 			const push = (e) => { if (e && typeof e === "object" && !entries.includes(e)) entries.push(e); };
 			for (const k of ["tabs", "spaces"]) if (Array.isArray(j[k])) for (const e of j[k]) push(e);
@@ -491,12 +510,30 @@ space_boss_terminal() {
 				if (t.length) { process.stdout.write(t[0]); return; }
 			}
 			// 3. the first terminal the record remembers, unless a live list contradicts it.
-			const remembered = (Array.isArray(r.terminals) ? r.terminals : [])
+			const remembered = (Array.isArray(overleg ? r.overleg_terminals : r.terminals) ? (overleg ? r.overleg_terminals : r.terminals) : [])
 				.map((t) => String(t || "").trim()).filter(Boolean)[0] || "";
 			if (!remembered) return;
 			if (!listed.length || listed.includes(remembered)) process.stdout.write(remembered);
 		});'
 }
+
+# space_overleg_terminal <slug> — the terminal the space's Overleg (human conversation) tab holds.
+# A hook for later routing (the human's messages and the chats mod target this tab); nothing
+# sends work notifications here, and `space_boss_terminal` stays the Werk-Boss endpoint.
+space_overleg_terminal() { space_role_terminal "${1:-}" overleg; }
+
+# space_boss_terminal <slug> — the terminal the space's Boss tab holds right now, or nothing.
+#
+# This is `boss_terminal` in `bin/delegate` (itself `bossTerminal` in herdr-mods/prs/route.mjs),
+# read against `hc ls` here because bin/space cannot source bin/delegate: the record's `uberboss_tab`
+# matched against what herdr lists, else the tab named after the record's `boss` (default "Boss"),
+# else the first terminal the record remembers. A space with no Boss tab answers nothing and the
+# caller sends nothing: a space nobody sits in is not broken.
+#
+# stdin is `hc ls --all --json`, or nothing when herdr cannot be asked. A herdr that says nothing at
+# all is not a herdr that says the tab is gone, so an empty answer falls back to the record, while a
+# list that holds terminals and omits the remembered one means that tab is gone.
+space_boss_terminal() { space_role_terminal "${1:-}" boss; }
 
 # space_boss_send <slug> <text> — one line typed into that space's Boss tab, and whether it went.
 #

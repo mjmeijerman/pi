@@ -51,6 +51,47 @@ export function bossTabId(record, space) {
 }
 
 /**
+ * The Overleg tab's id: the record's `overleg_tab`, else a live tab named like `overleg`, else
+ * empty (a record from the single-tab past has no Overleg role).
+ */
+export function overlegTabId(record, space) {
+	const tabs = Array.isArray(space?.tabs) ? space.tabs : [];
+	const tabId = String(record?.overleg_tab ?? "").trim();
+	if (tabId && tabs.some((tab) => String(tab?.id ?? "").trim() === tabId)) return tabId;
+	const name = String(record?.overleg ?? "").trim();
+	if (!name) return "";
+	const named = tabs.find((tab) => String(tab?.name ?? "").trim() === name);
+	return named ? String(named.id ?? "").trim() : "";
+}
+
+/**
+ * The Overleg terminal of a space — the human conversation's tab — a live terminal pane in that
+ * tab (by id, else by name), else the first terminal the record remembers for it. Empty when no
+ * Overleg role is recorded: the caller then falls back to the Werk-Boss.
+ */
+export function overlegTerminal(record, panes, space) {
+	if (!record) return "";
+	const list = Array.isArray(panes) ? panes : [];
+	const tabId = String(record.overleg_tab ?? "").trim();
+	const name = String(record.overleg ?? "").trim();
+	const tabs = Array.isArray(space?.tabs) ? space.tabs : [];
+	const wanted = new Set();
+	if (tabId) wanted.add(tabId);
+	if (name) {
+		const named = tabs.find((tab) => String(tab?.name ?? "").trim() === name);
+		if (named?.id) wanted.add(String(named.id).trim());
+	}
+	for (const id of wanted) {
+		const pane = list.find((p) => String(p?.tab ?? "").trim() === id && String(p?.terminal ?? "").trim());
+		if (pane) return String(pane.terminal).trim();
+	}
+	const recorded = (Array.isArray(record.overleg_terminals) ? record.overleg_terminals : [])
+		.map((term) => String(term ?? "").trim())
+		.filter(Boolean);
+	return recorded[0] ?? "";
+}
+
+/**
  * The Boss terminal of a space: a live terminal pane in the Boss tab (by id, else by name),
  * else the first terminal the record remembers. Empty when none is known.
  */
@@ -134,7 +175,7 @@ export function clickPlan({ space, record, panes } = {}) {
 	const spaceId = String(space?.id ?? "").trim();
 	if (!spaceId) return [];
 	const commands = [{ name: "space.select", args: { id: spaceId } }];
-	const terminal = bossTerminal(record, panes, space);
+	const terminal = chatTerminal(record, panes, space);
 	const chatTab = chatTabId(space, panes, terminal);
 	if (chatTab) {
 		commands.push({ name: "tab.select", args: { id: chatTab } });
@@ -147,8 +188,8 @@ export function clickPlan({ space, record, panes } = {}) {
 		});
 		return commands;
 	}
-	const bossTab = bossTabId(record, space);
-	if (bossTab) commands.push({ name: "tab.select", args: { id: bossTab } });
+	const roleTab = overlegTabId(record, space) || bossTabId(record, space);
+	if (roleTab) commands.push({ name: "tab.select", args: { id: roleTab } });
 	return commands;
 }
 
@@ -748,8 +789,38 @@ export function bossSessionPath(record, space) {
 	return sessionArg(space?.argv);
 }
 
-/** The Boss chat's terminal: the live/recorded Boss terminal, else the record's chat_terminal. */
+/**
+ * The Overleg chat's session file: its own saved session (`overleg_session`), else the `--session`
+ * in the Overleg tab's argv. Empty when the record has no Overleg role.
+ */
+export function overlegSessionPath(record, space) {
+	if (!record) return "";
+	const name = String(record.overleg ?? "").trim();
+	const tabs = Array.isArray(record.tabs) ? record.tabs : [];
+	if (name) {
+		const tab = tabs.find((one) => String(one?.name ?? "").trim() === name);
+		const fromTab = sessionArg(tab?.argv);
+		if (fromTab) return fromTab;
+	}
+	const fromArgv = sessionArg(record.overleg_argv);
+	if (fromArgv) return fromArgv;
+	return String(record.overleg_session ?? "").trim();
+}
+
+/** The chat's session file: the Overleg conversation when the space has that role, else the Boss. */
+export function chatSessionPath(record, space) {
+	const overleg = overlegSessionPath(record, space);
+	if (overleg) return overleg;
+	return bossSessionPath(record, space);
+}
+
+/**
+ * The chat's terminal: the Overleg terminal when the space has one (the human conversation lives
+ * there), else the live/recorded Boss terminal, else the record's chat_terminal.
+ */
 export function chatTerminal(record, panes, space) {
+	const overleg = overlegTerminal(record, panes, space);
+	if (overleg) return overleg;
 	const boss = bossTerminal(record, panes, space);
 	if (boss) return boss;
 	return String(record?.chat_terminal ?? "").trim();

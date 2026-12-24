@@ -88,6 +88,13 @@ done
 boss_provider=deepseek
 boss_model=deepseek-flash
 boss_thinking=high
+# The second fixed tab per space: the Overleg role, where the person talks. OpenAI Astra at medium
+# thinking by default, in its own saved session; the guard restarts it independently of the Werk-Boss.
+# The env hooks are the place a later routing fallback plugs in — nothing here falls back yet.
+overleg_name=${PI_SPACE_OVERLEG_NAME:-Overleg}
+overleg_provider=${PI_SPACE_OVERLEG_PROVIDER:-openai}
+overleg_model=${PI_SPACE_OVERLEG_MODEL:-gpt-6.3-astra}
+overleg_thinking=${PI_SPACE_OVERLEG_THINKING:-medium}
 
 prog=space
 die() { printf '%s: error: %s\n' "$prog" "$*" >&2; exit 1; }
@@ -395,15 +402,58 @@ cmd_new() {
 		fs.writeFileSync(process.argv[1], JSON.stringify(rec, null, 2) + "\n");
 	' "$(space_record "$name")"
 
-	# The Chat mod tab sits beside the Boss tab so the space's left column always has its chat:
-	# opened in the same space, with the Boss terminal as its props, and never focused — opening a
-	# space must not take the keyboard from whoever is reading. A failure here leaves the space and
-	# its Boss in place; the guard adds the Chat tab on its next pass.
-	if [ -n "$terminal" ]; then
-		local chat_props chat_out
-		chat_props=$(node -e 'process.stdout.write(JSON.stringify({terminal:process.argv[1]}))' "$terminal")
+	# The Overleg tab: the second fixed role, with its own saved session and argv. It is opened
+	# beside the Werk-Boss and recorded even when the app refuses the tab, so the guard's next pass
+	# puts it back from the record. The session folder is made here: pi opens an explicit
+	# `--session <path>` without creating its parent, and a missing folder is a pi that never starts.
+	local overleg_argv out_overleg o_tab o_terminal o_session o_provider o_model o_thinking
+	o_provider=${PI_SPACE_OVERLEG_PROVIDER:-$overleg_provider}
+	o_model=${PI_SPACE_OVERLEG_MODEL:-$overleg_model}
+	o_thinking=${PI_SPACE_OVERLEG_THINKING:-$overleg_thinking}
+	o_session=$(space_overleg_session "$name")
+	[ -z "$o_session" ] || mkdir -p -- "$(dirname -- "$o_session")" 2>/dev/null || true
+	overleg_argv=$(BARE=$pi_bare PROVIDER=$o_provider MODEL=$o_model THINK=$o_thinking SESSION=$o_session node -e 'process.stdout.write(JSON.stringify([process.env.BARE,"--provider",process.env.PROVIDER,"--model",process.env.MODEL,"--thinking",process.env.THINK,"--session",process.env.SESSION]))')
+	o_terminal=""
+	o_tab=""
+	if out_overleg=$("$app" do tab.new --name "$overleg_name" --space "$space" --folder "$project" --argv "$overleg_argv" --focus false 2>&1); then
+		o_tab=$(json_field tab <<<"$out_overleg")
+		o_terminal=$(json_field terminal <<<"$out_overleg")
+	else
+		printf '%s: warning: %s was created, but its %s tab could not be opened: %s\n' \
+			"$prog" "$name" "$overleg_name" "$out_overleg" >&2
+	fi
+	NAME=$name OVERLEG=$overleg_name OVERLEG_ARGV=$overleg_argv OVERLEG_SESSION=$o_session \
+		OVERLEG_TAB=$o_tab OVERLEG_TERMINAL=$o_terminal BOSS=$tabname BOSS_ARGV=$boss_argv node -e '
+		const fs = require("fs");
+		const file = process.argv[1];
+		let r = {};
+		try { r = JSON.parse(fs.readFileSync(file, "utf8")); } catch { process.exit(1); }
+		const parse = (v) => { try { const a = JSON.parse(v || "[]"); return Array.isArray(a) ? a : []; } catch { return []; } };
+		const bossName = String(r.boss || process.env.BOSS || "Boss");
+		const ovName = process.env.OVERLEG || "Overleg";
+		const ovArgv = parse(process.env.OVERLEG_ARGV);
+		const bossArgv = parse(process.env.BOSS_ARGV);
+		r.overleg = ovName;
+		r.overleg_argv = ovArgv;
+		r.overleg_session = process.env.OVERLEG_SESSION || "";
+		if (process.env.OVERLEG_TAB) r.overleg_tab = process.env.OVERLEG_TAB;
+		if (process.env.OVERLEG_TERMINAL) r.overleg_terminals = [process.env.OVERLEG_TERMINAL];
+		const tabs = [];
+		for (const t of [{ name: bossName, folder: r.project, argv: bossArgv }, { name: ovName, folder: r.project, argv: ovArgv }]) tabs.push(t);
+		r.tabs = tabs;
+		fs.writeFileSync(file, JSON.stringify(r, null, 2) + "\n");
+	' "$(space_record "$name")"
+
+	# The Chat mod tab is the human conversation's face, so it binds to the Overleg terminal (the
+	# Werk-Boss keeps worker notifications and never shows the person's chat). One Chat tab per
+	# space; the guard keeps it bound to the Overleg terminal when that tab is restarted.
+	local chat_props chat_out chat_target
+	chat_target=$o_terminal
+	[ -n "$chat_target" ] || chat_target=$terminal
+	if [ -n "$chat_target" ]; then
+		chat_props=$(node -e 'process.stdout.write(JSON.stringify({terminal:process.argv[1]}))' "$chat_target")
 		if chat_out=$("$app" do tab.new --name Chat --space "$space" --mod chat --props "$chat_props" --focus false 2>&1); then
-			space_set_field "$name" chat_terminal "$terminal" || true
+			space_set_field "$name" chat_terminal "$chat_target" || true
 		else
 			printf '%s: warning: %s was created, but its Chat tab could not be opened: %s\n' \
 				"$prog" "$name" "$chat_out" >&2
@@ -415,7 +465,7 @@ cmd_new() {
 			"$prog" "$name" "$(space_rules_file "$name")" "$SPACE_RULES_TEMPLATE" >&2
 	fi
 
-	say "space: $name on $project (${tabname} tab opened)"
+	say "space: $name on $project (${tabname} and $overleg_name tabs opened)"
 	say "next: cd $project && bin/delegate spawn <worker> --cwd $project \"<task>\""
 }
 
@@ -1067,7 +1117,7 @@ cmd_forget() {
 #   - a tab a tracked worker still uses (`delegations.json`, by worker slug or by tab id): closing
 #     the record of a working tab leaves a worker nobody can find.
 cmd_tab_forget() {
-	local slug="" name="" json=0 tabs left live boss rc=0
+	local slug="" name="" json=0 tabs left live boss overleg rc=0
 	while [ "$#" -gt 0 ]; do
 		case $1 in
 		--json) json=1; shift ;;
@@ -1091,6 +1141,12 @@ cmd_tab_forget() {
 	[ -n "$boss" ] || boss=Boss
 	if [ "$name" = "$boss" ]; then
 		die "$name is the Boss tab of $slug, and the Boss is never closed — the guard restores it from this record, so removing it would open an empty space
+A space nobody wants is dropped whole: bin/space forget $slug"
+	fi
+	overleg=$(space_field "$slug" overleg)
+	[ -n "$overleg" ] || overleg=Overleg
+	if [ "$name" = "$overleg" ]; then
+		die "$name is the Overleg tab of $slug, and both fixed tabs (Werk-Boss and Overleg) are never closed — the guard restores it from this record, so removing it would leave the space with one role
 A space nobody wants is dropped whole: bin/space forget $slug"
 	fi
 	tabs=$(space_tabs "$slug")

@@ -479,5 +479,32 @@ if cmp -s "$RUNS" "$WORK/runs.before"; then pass 'the runs log is not rewritten'
 if grep -q 'learn-t1' "$NOTICED" 2>/dev/null; then pass 'the dedupe is recorded beside the state'; else fail 'nothing recorded in learn-noticed.json' "$(cat "$NOTICED" 2>/dev/null)"; fi
 unset PI_LEARN_RUNS
 
+# ------------------- the second fixed role: worker notices never go to the Overleg tab ---------
+new_case 'worker news goes to the Werk-Boss terminal only, never the Overleg tab'
+: >"$HC_LIVE"
+live t-boss tb-boss harness-boss
+live t-overleg tb-overleg Overleg
+node -e '
+	const fs=require("fs");
+	const r={name:"notify",id:"spa-notify",kind:"project",project:process.env.WORK,git:false,created:"2026-01-01T00:00:00.000Z",
+		boss:"harness-boss",uberboss_tab:"tb-boss",terminals:["t-boss"],
+		overleg:"Overleg",overleg_tab:"tb-overleg",overleg_terminals:["t-overleg"]};
+	fs.writeFileSync(process.argv[1],JSON.stringify(r,null,2)+"\n");' "$(sd)/space.json"
+report r2
+rec r2 t-r2 "$(sd)/reports/r2.md"
+: >"$HC_SENT"
+run "$DELEGATE" notify-boss r2
+if [ "$RC" -eq 0 ]; then pass 'the sweep exits 0'; else fail 'notify-boss failed' "$OUT"; fi
+if [ "$(sent_n)" = 1 ] && [ "$(sent_term)" = t-boss ]; then pass 'it goes to the Werk-Boss terminal'; else fail "it went to '$(sent_term)'" "$(cat "$HC_SENT")"; fi
+if grep -q 't-overleg' "$HC_SENT"; then fail 'the Overleg tab was typed into' "$(cat "$HC_SENT")"; else pass 'the Overleg tab is never a notification target'; fi
+# No Werk-Boss tab live: nothing is sent, and the Overleg terminal is not used as a fallback.
+: >"$HC_LIVE"
+live t-overleg tb-overleg Overleg
+report r3
+rec r3 t-r3 "$(sd)/reports/r3.md"
+: >"$HC_SENT"
+run "$DELEGATE" notify-boss r3
+if [ "$(sent_n)" = 0 ]; then pass 'a space with no Werk-Boss tab sends nothing to the Overleg tab'; else fail "it fell back to the Overleg tab: $(cat "$HC_SENT")"; fi
+
 printf '\n%d passed, %d failed\n' "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]
