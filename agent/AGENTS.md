@@ -6,20 +6,19 @@
 
 ## Every turn says what to do
 
-- End every turn with one line: `Do: <the exact command, key, or word>` — or `Do: nothing` when
-  nothing is asked of them.
-- Read each sentence back and file it: what happened, what broke, or a choice only they can make. A sentence you cannot file is deleted.
-- A turn that is neither explaining something nor pasting evidence is ≤ 60 words. Explaining and
-  evidence are unlimited; nothing else gets room.
+- End every turn with: `Do: <the exact command, key, or word>` — or `Do: nothing` when nothing is
+  asked.
+- File each sentence: what happened, what broke, or a choice only they can make. A sentence you cannot file is deleted.
+- A turn neither explaining nor pasting evidence is ≤ 60 words; explaining and evidence are unlimited.
 - A report is a mergeable PR: `pr-ready` 0, MERGEABLE, findings answered; less names the check out.
 
 ## Sandbox
 
-- `pi` runs sandboxed by default (`install.sh` wraps it); `pi-bare` quits it; `pisandbox --no-net` is for repo scripts, not agents — no net means no model (blip 1). Native Windows has no bwrap, so there `pi` and its workers run bare.
+- `pi` runs sandboxed by default (`install.sh` wraps it); `pi-bare` quits it; `pisandbox --no-net` is for repo scripts, not agents — no net means no model (blip 1). On native Windows (no bwrap) they run bare.
 
 ## Landing changes
 
-- Never merge, push to main, or commit on main without the user's explicit permission in this session. Ask, wait for a yes, then `/mergeguard allow` and run that one command. `merge-guard` blocks all of those; green CI is not permission.
+- Never merge, push to main, or commit on main without the user's explicit yes — except a green `Review tier: Low` PR (all checks green, `MERGEABLE`, findings answered), which `merge-guard` auto-merges (blip 17). Medium/High need a yes: ask, then `/mergeguard allow`; High is never auto-merged. Green CI is not permission.
 - Body gates: run `make pr-check BODY=<file>` before the PR goes out — seconds, same `pr-tier` verdict; the tier goes in the body (blips 17, 42): High = `agent/extensions/`, `agent/AGENTS.md`, `.github/`, `git-hooks/`, `sandbox/`, auth, secrets, money, deletion → read line by line, never auto-merged; Medium = code, tests, migrations → diff read, tests green; Low = docs, comments, formatting → CI green, skim. A mission is a literal `Mission:` line (20+ chars); a harness path in the diff is High whatever the body says.
 - `gh pr checks` prose proves nothing, and a hand-over is gated by CI run locally: `bin/preflight --ci` (all of `gh pr checks`, in parallel); `delegate finish` refuses without it. A worker starting or reporting is not news.
 - Vague request, more than one file, or a design choice → `/grill` first; no code before the answers (blip 13).

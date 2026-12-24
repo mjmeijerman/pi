@@ -1,15 +1,18 @@
 /**
  * Merge guard — landing changes is the user's decision, not the agent's.
  *
- * A merge is gated by the reviews on the pull request, not by a blanket refusal:
- * `gh pr merge` and the REST merge endpoint run when GitHub reports no
- * `CHANGES_REQUESTED` and at least one review whose latest state is `APPROVED` —
- * from someone other than the authenticated `gh` user when the pull request is
- * that user's own. Unresolved threads and plain comments never block: the review
- * state is what the person asked to trust. Dismissing a stale changes-requested
- * review is not a merge and is left alone, and the refusal names that command.
- * A review state that cannot be read fails closed: the merge is blocked with the
- * reason, because a merge nobody checked is not an approval.
+ * One exception is verified here and no other: a pull request the body marks
+ * `Review tier: Low` may be merged without asking when every check on it finished
+ * green, GitHub reports `MERGEABLE`, and the prose review has no finding left
+ * open. Medium and High still need the user's explicit permission through
+ * `/mergeguard allow`, and High is never auto-merged. Dismissing a stale
+ * changes-requested review is not a merge and is left alone, and the refusal
+ * names that command.
+ *
+ * The gate fails closed: an unreadable body, no tier, a pending or red check, a
+ * rollup with no checks, a pull request that is not `MERGEABLE`, a prose-review
+ * finding nobody answered, a prose review that cannot be read, or any `gh`
+ * answer that cannot be parsed all block the merge with the reason.
  *
  * Still blocked: any push whose target is the main branch or the branch HEAD is
  * already on, and any commit or merge made *while on* the main branch. Everything
@@ -48,7 +51,8 @@
  * a broken file is no override.
  *
  * Radar basis: #17 risk-tiered human oversight, #42 human-in-the-loop theater —
- * an approval that a machine grants itself is not an approval.
+ * the oversight follows the risk tier: full gates for Low, a person for Medium/High,
+ * and an unreadable tier or gate never passes as Low.
  */
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -333,64 +337,279 @@ export function mergeTargets(command: string): MergeTarget[] {
 	return targets;
 }
 
-/** The review facts the merge gate decides on, as GitHub answered them. */
-export interface ReviewState {
-	/** The pull request author's login. */
-	author: string;
-	/** The authenticated `gh` user's login. */
-	viewer: string;
-	/** GitHub's own verdict: `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED` or null. */
-	reviewDecision: string | null;
-	/** Every review, oldest first, the way `gh pr view` lists them. */
-	reviews: { login: string; state: string }[];
-}
-
-/** The latest review each login left, lower-cased login to upper-cased state. */
-function latestReviews(reviews: ReviewState["reviews"]): Map<string, string> {
-	const latest = new Map<string, string>();
-	for (const review of reviews) latest.set(review.login.toLowerCase(), review.state.toUpperCase());
-	return latest;
-}
-
-/** How to take back a review nobody needs any more, spelled out for the refusal. */
-const DISMISS =
-	'gh api -X PUT repos/<owner>/<repo>/pulls/<n>/reviews/<id>/dismissals -f message="<why>"';
-
-/**
- * Reason the reviews on this pull request do not clear a merge, or null when they do.
- * Pure: the facts are supplied, so every rule below is decided in a test.
- *
- * A requested change outranks any approval, and it is the state that blocks — not an
- * unresolved thread. On your own pull request your own approval is not a review.
- */
-export function approvalReason(state: ReviewState): string | null {
-	const approved: string[] = [];
-	let requesting = false;
-	for (const [login, reviewState] of latestReviews(state.reviews)) {
-		if (reviewState === "APPROVED") approved.push(login);
-		if (reviewState === "CHANGES_REQUESTED") requesting = true;
-	}
-	if (state.reviewDecision === "CHANGES_REQUESTED" || requesting) {
-		return (
-			"the pull request has changes requested, and a requested change outranks any approval. " +
-			`If the change was really made, dismiss that review first — ${DISMISS} — then retry the merge.`
-		);
-	}
-	const viewer = state.viewer.toLowerCase();
-	if (state.author.toLowerCase() !== viewer) {
-		return approved.length > 0 ? null : "the pull request has no approving review yet.";
-	}
-	if (approved.some((login) => login !== viewer)) return null;
-	return approved.length > 0
-		? "your own approval is not a review: this pull request is yours, so it needs an approval from someone else."
-		: "this pull request is yours and has no approving review: it needs one from someone else.";
-}
-
 /** The answer of one `gh` call: what it printed, or why it could not be read. */
 export type GhAnswer = { ok: true; stdout: string } | { ok: false; error: string };
 
 /** How the guard asks `gh`. Injected, so the gate is decided without a network in a test. */
 export type GhRun = (args: string[]) => GhAnswer;
+
+/** How to take back a review nobody needs any more, spelled out for the refusal. */
+const DISMISS =
+	'gh api -X PUT repos/<owner>/<repo>/pulls/<n>/reviews/<id>/dismissals -f message="<why>"';
+
+/** The `Review tier:` line the PR body states, lower-cased, or null when it states none. */
+export function reviewTier(body: string): "low" | "medium" | "high" | null {
+	const match = /review\s+tier\s*:\s*\**\s*(high|medium|low)/i.exec(body);
+	return (match?.[1]?.toLowerCase() as "low" | "medium" | "high" | undefined) ?? null;
+}
+
+/** One comment the prose review and its answers are read from. */
+export interface ProseComment {
+	author: string;
+	body: string;
+	createdAt: string;
+}
+
+/** The facts the low-risk auto-merge gate decides on, as GitHub answered them. */
+export interface MergeFacts {
+	body: string;
+	mergeable: string | null;
+	reviewDecision: string | null;
+	statusCheckRollup: unknown[];
+	comments: ProseComment[];
+}
+
+/**
+ * `gh pr view`'s JSON, reduced to the facts the gate reads, or null for a shape the
+ * guard cannot judge — which the caller treats as unreadable, never as verified.
+ */
+export function toMergeFacts(view: unknown): MergeFacts | null {
+	const record = view as {
+		body?: unknown;
+		mergeable?: unknown;
+		reviewDecision?: unknown;
+		statusCheckRollup?: unknown;
+		comments?: unknown;
+	} | null;
+	const body = record?.body;
+	const mergeable = record?.mergeable;
+	const decision = record?.reviewDecision;
+	const rollup = record?.statusCheckRollup;
+	const comments = record?.comments;
+	if (typeof body !== "string") return null;
+	if (mergeable != null && typeof mergeable !== "string") return null;
+	if (decision != null && typeof decision !== "string") return null;
+	if (!Array.isArray(rollup) || !Array.isArray(comments)) return null;
+	const parsed: ProseComment[] = [];
+	for (const comment of comments) {
+		const one = comment as {
+			author?: { login?: unknown } | null;
+			body?: unknown;
+			createdAt?: unknown;
+		} | null;
+		if (one === null || typeof one !== "object") return null;
+		const login = one.author?.login;
+		if (login != null && typeof login !== "string") return null;
+		if (one.body != null && typeof one.body !== "string") return null;
+		if (one.createdAt != null && typeof one.createdAt !== "string") return null;
+		parsed.push({
+			author: (login as string | undefined) ?? "",
+			body: (one.body as string | undefined) ?? "",
+			createdAt: (one.createdAt as string | undefined) ?? "",
+		});
+	}
+	return {
+		body,
+		mergeable: (mergeable as string | undefined) ?? null,
+		reviewDecision: (decision as string | undefined) ?? null,
+		statusCheckRollup: rollup,
+		comments: parsed,
+	};
+}
+
+/** Conclusions that count as a green check, the same set pr-ready trusts. */
+const GREEN = new Set(["SUCCESS", "SKIPPED", "NEUTRAL"]);
+/** States a check reports while it is not finished. */
+const PENDING_STATES = new Set(["PENDING", "EXPECTED", "IN_PROGRESS", "QUEUED", "WAITING", "REQUESTED"]);
+
+/**
+ * Reason the rollup is not all green, or null when every check finished green.
+ * Pure: the entries are supplied, so every shape is decided in a test.
+ */
+export function checksReason(rollup: unknown[]): string | null {
+	if (rollup.length === 0) {
+		return "the pull request reports no checks, and no checks is not green.";
+	}
+	const pending: string[] = [];
+	const red: string[] = [];
+	for (const raw of rollup) {
+		const entry = raw as {
+			__typename?: unknown;
+			name?: unknown;
+			context?: unknown;
+			status?: unknown;
+			conclusion?: unknown;
+			state?: unknown;
+		} | null;
+		if (entry === null || typeof entry !== "object") {
+			return "a check entry could not be read, so the rollup is not green.";
+		}
+		if (entry.__typename === "StatusContext") {
+			const name = typeof entry.context === "string" ? entry.context : "a status context";
+			const state = typeof entry.state === "string" ? entry.state.toUpperCase() : "";
+			if (PENDING_STATES.has(state)) pending.push(name);
+			else if (!GREEN.has(state)) red.push(`${name} ${state || "unreadable"}`);
+			continue;
+		}
+		const name =
+			typeof entry.name === "string"
+				? entry.name
+				: typeof entry.context === "string"
+					? entry.context
+					: "an unnamed check";
+		// Stryker disable next-line StringLiteral: equivalent. Any non-string status takes the same
+		// pending branch as "".
+		const status = typeof entry.status === "string" ? entry.status.toUpperCase() : "";
+		const conclusion = typeof entry.conclusion === "string" ? entry.conclusion.toUpperCase() : "";
+		if (status !== "COMPLETED" || conclusion === "") {
+			pending.push(name);
+			continue;
+		}
+		if (!GREEN.has(conclusion)) red.push(`${name} ${conclusion}`);
+	}
+	if (pending.length > 0) {
+		return `checks are still pending (${pending.join(", ")}); all checks must be green.`;
+	}
+	if (red.length > 0) return `checks are not green (${red.join(", ")}); all checks must be green.`;
+	return null;
+}
+
+/** The marker `.github/scripts/prose-review.mjs` writes at the start of its one comment. */
+export const PROSE_MARK = "<!-- prose-review -->";
+
+/** One numbered finding line of the prose review: `1. **label** — text`. */
+const FINDING_LINE = /^([1-9])\. \*\*([^*]+)\*\*(.*)$/;
+/** A citation the finding carries, `path:line`, which a reply must quote to answer it. */
+const CITATION = /[A-Za-z0-9_./-]+:[0-9]+/;
+/** Words a reply uses to name a finding by its number. */
+const FIX_WORDS = /finding|answer|rebutted|fixed/i;
+
+/** One numbered finding the prose review carries. */
+export interface ProseFinding {
+	n: string;
+	label: string;
+	text: string;
+	cite: string;
+}
+
+/** The numbered findings a marked comment carries, `no finding` lines dropped. */
+export function proseFindings(body: string): ProseFinding[] {
+	const findings: ProseFinding[] = [];
+	for (const line of body.split("\n")) {
+		const match = FINDING_LINE.exec(line);
+		if (!match) continue;
+		const n = match[1] as string;
+		const label = (match[2] as string).trim();
+		const tail = (match[3] as string).replace(/^\s*(?:-|\u2014)\s*/, "").trim();
+		if (tail.toLowerCase().slice(0, 10) === "no finding") continue;
+		findings.push({
+			n,
+			label,
+			text: tail === "" ? "(the model left this answer blank)" : tail,
+			cite: CITATION.exec(tail)?.[0] ?? "",
+		});
+	}
+	return findings;
+}
+
+/** True when `n` appears in the text as a whole number, not inside a longer digit run. */
+function mentionsNumber(text: string, n: string): boolean {
+	const digit = n.charCodeAt(0);
+	// Stryker disable next-line EqualityOperator: equivalent. The extra index reads past the end,
+	// where charCodeAt returns NaN and never equals a digit.
+	for (let i = 0; i < text.length; i++) {
+		if (text.charCodeAt(i) !== digit) continue;
+		const before = text.charCodeAt(i - 1);
+		const after = text.charCodeAt(i + 1);
+		if (!(before >= 48 && before <= 57) && !(after >= 48 && after <= 57)) return true;
+	}
+	return false;
+}
+
+/** True when a later, non-bot reply names this finding, quoting its citation when it has one. */
+function findingAnswered(finding: ProseFinding, replies: ProseComment[]): boolean {
+	for (const reply of replies) {
+		const text = reply.body.toLowerCase();
+		const names =
+			(mentionsNumber(text, finding.n) && FIX_WORDS.test(reply.body)) ||
+			text.includes(finding.label.toLowerCase());
+		if (!names) continue;
+		if (finding.cite && !text.includes(finding.cite.toLowerCase())) continue;
+		return true;
+	}
+	return false;
+}
+
+/**
+ * Reason the prose review has a finding nobody answered, or null when none is open.
+ * The latest marked comment is the review; a finding is answered by a later
+ * non-bot comment naming its number or label, quoting its citation when it has one.
+ * No marked comment is nothing to answer; a marked comment with no numbered line
+ * is unreadable, and unreadable is never a pass.
+ */
+export function proseReason(comments: ProseComment[]): string | null {
+	let review: ProseComment | undefined;
+	for (const comment of comments) {
+		if (!comment.body.startsWith(PROSE_MARK)) continue;
+		if (!review || comment.createdAt > review.createdAt) review = comment;
+	}
+	if (!review) return null;
+	const findings = proseFindings(review.body);
+	if (findings.length === 0) {
+		const hasNumberedLine = review.body.split("\n").some((line) => FINDING_LINE.test(line));
+		return hasNumberedLine
+			? null
+			: "the prose-review comment could not be read as numbered findings.";
+	}
+	const replies = comments.filter(
+		(comment) =>
+			comment.createdAt > review.createdAt &&
+			!comment.body.startsWith(PROSE_MARK) &&
+			!/\[bot\]$/.test(comment.author.toLowerCase()) &&
+			comment.author !== "github-actions",
+	);
+	const open = findings.filter((finding) => !findingAnswered(finding, replies));
+	if (open.length === 0) return null;
+	return `prose-review has ${open.length} open finding(s), first: ${open[0]?.label}.`;
+}
+
+/**
+ * Reason this pull request is not a verified low-risk auto-merge, or null when it
+ * is: Review tier Low, all checks green, GitHub says MERGEABLE, no changes
+ * requested, and every prose-review finding answered. Pure so every rule is
+ * decided offline in a test.
+ */
+export function lowRiskReason(facts: MergeFacts): string | null {
+	const tier = reviewTier(facts.body);
+	const ask = " Ask the user for explicit permission, then /mergeguard allow and retry.";
+	if (tier === null) {
+		return (
+			"the pull request body states no review tier, and an unknown tier is not auto-merged. " +
+			"Add `Review tier: Low` if this is a docs-only change, or ask the user, then /mergeguard allow and retry."
+		);
+	}
+	if (tier === "high") {
+		return `the pull request is Review tier High, and High is never auto-merged.${ask}`;
+	}
+	if (tier === "medium") {
+		return `the pull request is Review tier Medium, which needs the user's explicit permission.${ask}`;
+	}
+	if (facts.reviewDecision === "CHANGES_REQUESTED") {
+		return (
+			"the pull request has changes requested, which outranks a low-risk auto-merge. " +
+			`If the change was really made, dismiss that review first — ${DISMISS} — then retry; ` +
+			"otherwise ask the user and /mergeguard allow."
+		);
+	}
+	if (facts.mergeable !== "MERGEABLE") {
+		return `GitHub reports the pull request is ${facts.mergeable ?? "unknown"} rather than MERGEABLE, so it is not auto-merged.${ask}`;
+	}
+	const checks = checksReason(facts.statusCheckRollup);
+	if (checks) return `${checks}${ask}`;
+	const prose = proseReason(facts.comments);
+	if (prose) return `${prose}${ask}`;
+	return null;
+}
 
 /**
  * `gh`, with a timeout and with stderr captured. A GraphQL refusal is text for the
@@ -413,68 +632,44 @@ export function defaultGhRun(args: string[]): GhAnswer {
 	}
 }
 
-/**
- * `gh pr view`'s JSON, reduced to the facts the gate reads, or null for a shape the
- * guard cannot judge — which the caller treats as unreadable, never as approved.
- */
-export function toReviewState(view: unknown, viewer: string): ReviewState | null {
-	const record = view as { author?: { login?: unknown }; reviewDecision?: unknown; reviews?: unknown } | null;
-	const login = record?.author?.login;
-	const reviews = record?.reviews;
-	const decision = record?.reviewDecision;
-	if (typeof login !== "string" || !Array.isArray(reviews)) return null;
-	// No reviewDecision at all is GitHub's "not judged yet", which is a null, not a fault.
-	if (decision != null && typeof decision !== "string") return null;
-	const parsed: ReviewState["reviews"] = [];
-	for (const review of reviews) {
-		const one = review as { author?: { login?: unknown }; state?: unknown } | null;
-		const reviewLogin = one?.author?.login;
-		if (typeof reviewLogin !== "string") return null;
-		// Stryker disable next-line OptionalChaining: `one` is non-null here — the guard above
-		// already dereferenced it and returned when it was not a review.
-		if (typeof one?.state !== "string") return null;
-		parsed.push({ login: reviewLogin, state: one.state });
-	}
-	return { author: login, viewer, reviewDecision: (decision as string) ?? null, reviews: parsed };
-}
+/** The fields `gh pr view` is asked for: the tier body, mergeability and the gates. */
+const VIEW_FIELDS = "body,mergeable,reviewDecision,statusCheckRollup,comments";
 
-/** Fail closed: a merge whose reviews could not be read is blocked, with the reason. */
+/** Fail closed: a merge whose tier or gates could not be read is blocked, with the reason. */
 function unreadable(why: string, target: MergeTarget): string {
 	const which = target.number ? `pull request ${target.number}` : "the current branch's pull request";
 	const number = target.number ? ` ${target.number}` : "";
 	return (
-		`merge-guard: could not read the review state of ${which} — ${why}. ` +
+		`merge-guard: could not read the review tier and gates of ${which} — ${why}. ` +
 		"The merge is blocked rather than guessed: check it with " +
-		`gh pr view${number} --json author,reviewDecision,reviews, then /mergeguard allow and retry.`
+		`gh pr view${number} --json ${VIEW_FIELDS}, then /mergeguard allow and retry.`
 	);
 }
 
 /**
- * Reason merging this pull request is refused, or null when its reviews clear it.
- * Every `gh` answer that cannot be read — an error, a timeout, junk JSON, a shape
- * the guard does not know — is a refusal, never a pass.
+ * Reason merging this pull request is refused, or null when it is a verified
+ * low-risk merge. Every `gh` answer that cannot be read — an error, a timeout,
+ * junk JSON, a shape the guard does not know — is a refusal, never a pass.
  */
-export function reviewRefusal(target: MergeTarget, gh: GhRun): string | null {
+export function mergeRefusal(target: MergeTarget, gh: GhRun): string | null {
 	const view = gh([
 		"pr",
 		"view",
 		...(target.number ? [target.number] : []),
 		...(target.repo ? ["-R", target.repo] : []),
 		"--json",
-		"author,reviewDecision,reviews",
+		VIEW_FIELDS,
 	]);
 	if (!view.ok) return unreadable(`gh pr view failed: ${view.error}`, target);
-	const viewer = gh(["api", "user", "--jq", ".login"]);
-	if (!viewer.ok) return unreadable(`gh api user failed: ${viewer.error}`, target);
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(view.stdout);
 	} catch {
 		return unreadable("gh's answer was not JSON", target);
 	}
-	const state = toReviewState(parsed, viewer.stdout.trim());
-	if (!state) return unreadable("gh's answer was not the shape the guard reads", target);
-	return approvalReason(state);
+	const facts = toMergeFacts(parsed);
+	if (!facts) return unreadable("gh's answer was not the shape the guard reads", target);
+	return lowRiskReason(facts);
 }
 
 /** True when the space `cwd` belongs to switched merge-guard off in its guards.json. */
@@ -524,17 +719,17 @@ export default function mergeGuard(pi: ExtensionAPI, options: { gh?: GhRun } = {
 			ctx.ui.notify("merge-guard: allowed once, as you approved", "info");
 			return;
 		}
-		// A merge is judged by the reviews on the pull request; a commit or push on the
-		// default branch is not a merge at all and keeps the refusal below.
+		// A merge is judged by the tier and gates on the pull request; a commit or push on
+		// the default branch is not a merge at all and keeps the refusal below.
 		const targets = mergeTargets(event.input.command);
 		if (targets.length > 0) {
 			for (const target of targets) {
-				const refusal = reviewRefusal(target, gh);
+				const refusal = mergeRefusal(target, gh);
 				if (!refusal) continue;
-				ctx.ui.notify("merge-guard: blocked a merge — its reviews do not clear it", "warning");
+				ctx.ui.notify("merge-guard: blocked a merge — not a verified low-risk merge", "warning");
 				return { block: true, reason: refusal };
 			}
-			ctx.ui.notify("merge-guard: merge allowed — an approving review is on the pull request", "info");
+			ctx.ui.notify("merge-guard: merge allowed — low-risk, green, mergeable and no open finding", "info");
 			return;
 		}
 		ctx.ui.notify("merge-guard: blocked a merge — ask the user first", "warning");

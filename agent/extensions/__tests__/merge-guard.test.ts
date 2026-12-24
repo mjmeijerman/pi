@@ -24,8 +24,12 @@ const {
 	parkReason,
 	isDefaultBranch,
 	mergeTargets,
-	approvalReason,
-	toReviewState,
+	reviewTier,
+	checksReason,
+	proseFindings,
+	proseReason,
+	lowRiskReason,
+	toMergeFacts,
 	defaultGhRun,
 } = mod;
 
@@ -49,29 +53,44 @@ type GhRun = (args: string[]) => { ok: true; stdout: string } | { ok: false; err
 /** `gh` that cannot answer at all: no test reaches the network, and the gate must fail closed. */
 const noGh: GhRun = () => ({ ok: false, error: "gh: not available in this test" });
 
-/** `gh` whose review answer a test sets, so the gate is decided offline. */
-function ghSaying(view: unknown, user: string | { error: string } = "me"): GhRun {
-	return (args) =>
-		args[0] === "api"
-			? typeof user === "string"
-				? { ok: true as const, stdout: `${user}\n` }
-				: { ok: false as const, error: user.error }
-			: { ok: true as const, stdout: JSON.stringify(view) };
+/** `gh` whose pull-request answer a test sets, so the gate is decided offline. */
+function ghSaying(view: unknown): GhRun {
+	return () => ({ ok: true as const, stdout: JSON.stringify(view) });
 }
 
-/** What `gh pr view --json author,reviewDecision,reviews` prints, as a test writes it. */
-/** Review pairs as the gate reads them: one latest review per login. */
-function rv(pairs: [string, string][]): { login: string; state: string }[] {
-	return pairs.map(([login, state]) => ({ login, state }));
+/** What `gh pr view --json body,mergeable,reviewDecision,statusCheckRollup,comments` prints. */
+interface PrOverrides {
+	mergeable?: string | null;
+	reviewDecision?: string | null;
+	statusCheckRollup?: unknown[];
+	comments?: unknown[];
 }
 
-function prView(author: string, reviewDecision: string | null, reviews: [string, string][]) {
+function prView(body: string, over: PrOverrides = {}) {
 	return {
-		author: { login: author },
-		reviewDecision,
-		reviews: reviews.map(([login, state]) => ({ author: { login }, state })),
+		body,
+		mergeable: "mergeable" in over ? over.mergeable : "MERGEABLE",
+		reviewDecision: "reviewDecision" in over ? over.reviewDecision : null,
+		statusCheckRollup: over.statusCheckRollup ?? [
+			{ __typename: "CheckRun", name: "pr-tier", status: "COMPLETED", conclusion: "SUCCESS" },
+		],
+		comments: over.comments ?? [],
 	};
 }
+
+/** One prose-review comment, by the bot that posts it. */
+function proseComment(body: string, at = "2026-12-24T00:00:01Z", login = "github-actions[bot]") {
+	return { author: { login }, body, createdAt: at };
+}
+
+/** A clean prose review: no finding lines at all, which is a pass. */
+function cleanProse() {
+	return proseComment(
+		"<!-- prose-review -->\n**prose-review** — five questions (stub).\n\n1. **contradiction** — no finding\n",
+	);
+}
+
+const LOW_BODY = "Mission: a low-risk docs change.\n\nReview tier: Low\n";
 
 function setup(gh: GhRun = noGh) {
 	const fake = createFakePi();
@@ -333,14 +352,14 @@ describe("merge-guard: handler", () => {
 		const [popped] = await emit("tool_call", { toolName: "bash", input: { command: "git stash pop" } }, ctx);
 		assert.equal(popped, undefined);
 	});
-	test("a merge whose reviews cannot be read is blocked, not guessed", async () => {
+	test("a merge whose tier or gates cannot be read is blocked, not guessed", async () => {
 		const { emit, ctx, notices } = setup();
 		const [result] = await emit("tool_call", { toolName: "bash", input: { command: "gh pr merge 1 --squash" } }, ctx);
 		assert.equal(result?.block, true);
-		assert.match(result.reason, /could not read the review state/);
+		assert.match(result.reason, /could not read the review tier and gates/);
 		assert.match(result.reason, /gh: not available in this test/);
 		assert.match(result.reason, /\/mergeguard allow and retry/);
-		assert.equal(notices.at(-1)?.message, "merge-guard: blocked a merge — its reviews do not clear it");
+		assert.equal(notices.at(-1)?.message, "merge-guard: blocked a merge — not a verified low-risk merge");
 		assert.equal(notices.at(-1)?.level, "warning");
 	});
 
@@ -782,194 +801,337 @@ describe("merge-guard: the pull request a merge command means", () => {
 });
 
 /** The approval rule itself, decided offline from the facts GitHub returned. */
-describe("merge-guard: the approval gate", () => {
-	test("someone else's pull request needs any approving review", () => {
+/** The low-risk gate itself, decided offline from the facts GitHub returned. */
+describe("merge-guard: the low-risk gate", () => {
+	test("the tier is read from the body, case- and markdown-insensitively", () => {
+		assert.equal(reviewTier(LOW_BODY), "low");
+		assert.equal(reviewTier("Mission: x\n\nReview tier: **Medium** — code\n"), "medium");
+		assert.equal(reviewTier("Review tier : HIGH\n"), "high");
+		assert.equal(reviewTier("Review tier:Low"), "low");
+		assert.equal(reviewTier("Review  tier: Low"), "low");
+		assert.equal(reviewTier("Mission: x\n\nno tier line here\n"), null);
+		assert.equal(reviewTier("Review tier: Unknown\n"), null);
+		// A word glued after the markdown stars is not a tier.
+		assert.equal(reviewTier("Review tier: **xLow\n"), null);
+	});
+
+	test("a verified green Low pull request clears the gate", () => {
+		assert.equal(lowRiskReason(toMergeFacts(prView(LOW_BODY)) as never), null);
 		assert.equal(
-			approvalReason({ author: "someone", viewer: "me", reviewDecision: "APPROVED", reviews: rv([["me", "APPROVED"]]) }),
+			lowRiskReason(toMergeFacts(prView(LOW_BODY, { comments: [cleanProse()] })) as never),
 			null,
 		);
-		assert.match(
-			approvalReason({ author: "someone", viewer: "me", reviewDecision: "REVIEW_REQUIRED", reviews: [] }) ?? "",
-			/no approving review/,
-		);
-		// A review that is not an approval is not one, however it is phrased.
-		assert.match(
-			approvalReason({
-				author: "someone",
-				viewer: "me",
-				reviewDecision: "REVIEW_REQUIRED",
-				reviews: rv([["me", "COMMENTED"]]),
-			}) ?? "",
-			/no approving review/,
-		);
 	});
 
-	test("your own pull request needs an approval that is not yours", () => {
-		const own = (reviews: [string, string][]) => ({
-			author: "me",
-			viewer: "me",
-			reviewDecision: "APPROVED",
-			reviews: rv(reviews),
-		});
-		assert.equal(approvalReason(own([["someone", "APPROVED"]])), null);
-		// So does an approval from a different login, whatever its case.
-		assert.equal(approvalReason(own([["ME", "APPROVED"], ["Someone", "APPROVED"]])), null);
-		assert.match(approvalReason(own([["me", "APPROVED"]])) ?? "", /your own approval is not a review/);
-		assert.match(approvalReason(own([])) ?? "", /needs one from someone else/);
-	});
-
-	test("changes requested outranks an approval, and names the dismissal", () => {
-		const reason =
-			approvalReason({
-				author: "someone",
-				viewer: "me",
-				reviewDecision: "CHANGES_REQUESTED",
-				reviews: rv([["me", "APPROVED"], ["other", "CHANGES_REQUESTED"]]),
-			}) ?? "";
-		assert.match(reason, /changes requested/);
-		assert.match(reason, /dismissals/);
-		// GitHub's own verdict is enough: the review list can be empty and still block.
-		assert.match(
-			approvalReason({ author: "someone", viewer: "me", reviewDecision: "CHANGES_REQUESTED", reviews: [] }) ?? "",
-			/dismissals/,
-		);
-	});
-
-	test("the latest review from a login is the one that counts", () => {
+	test("every check must be finished and green", () => {
+		const low = (rollup: unknown[]) => lowRiskReason(toMergeFacts(prView(LOW_BODY, { statusCheckRollup: rollup })) as never) ?? "";
+		// SUCCESS, SKIPPED and NEUTRAL are green; a StatusContext SUCCESS is too.
 		assert.equal(
-			approvalReason({
-				author: "someone",
-				viewer: "me",
-				reviewDecision: "APPROVED",
-				reviews: rv([["other", "CHANGES_REQUESTED"], ["other", "APPROVED"]]),
-			}),
+			low([
+				{ __typename: "CheckRun", name: "a", status: "COMPLETED", conclusion: "SUCCESS" },
+				{ __typename: "CheckRun", name: "b", status: "COMPLETED", conclusion: "SKIPPED" },
+				{ __typename: "CheckRun", name: "c", status: "COMPLETED", conclusion: "NEUTRAL" },
+				{ __typename: "StatusContext", context: "d", state: "SUCCESS" },
+			]),
+			"",
+		);
+		// No checks at all is not green.
+		assert.match(low([]), /no checks/);
+		// Pending: a check run not completed, or a status context pending/expected.
+		assert.match(low([{ __typename: "CheckRun", name: "tests", status: "IN_PROGRESS", conclusion: null }]), /pending.*tests/);
+		assert.match(low([{ __typename: "CheckRun", name: "tests", status: "COMPLETED", conclusion: "" }]), /pending.*tests/);
+		assert.match(low([{ __typename: "StatusContext", context: "ci", state: "PENDING" }]), /pending.*ci/);
+		assert.match(low([{ __typename: "StatusContext", context: "ci", state: "EXPECTED" }]), /pending.*ci/);
+		// Red: anything not in the green set, named with its conclusion.
+		assert.match(low([{ __typename: "CheckRun", name: "lint", status: "COMPLETED", conclusion: "FAILURE" }]), /lint FAILURE/);
+		assert.match(low([{ __typename: "CheckRun", name: "lint", status: "COMPLETED", conclusion: "CANCELLED" }]), /lint CANCELLED/);
+		assert.match(low([{ __typename: "StatusContext", context: "ci", state: "FAILURE" }]), /ci FAILURE/);
+		assert.match(low([{ __typename: "StatusContext", context: "ci", state: "ERROR" }]), /ci ERROR/);
+		// Two red checks are both named, comma-separated.
+		assert.match(
+			low([
+				{ __typename: "CheckRun", name: "lint", status: "COMPLETED", conclusion: "FAILURE" },
+				{ __typename: "StatusContext", context: "ci", state: "ERROR" },
+			]),
+			/not green \(lint FAILURE, ci ERROR\)/,
+		);
+		// A StatusContext with an unreadable state still names its check.
+		assert.match(low([{ __typename: "StatusContext", context: "ci", state: "" }]), /ci unreadable/);
+		assert.match(low([{ __typename: "StatusContext", context: "ci", state: 7 }]), /ci unreadable/);
+		// Two pending checks are both named, comma-separated.
+		assert.match(
+			low([
+				{ __typename: "CheckRun", name: "tests", status: "IN_PROGRESS", conclusion: null },
+				{ __typename: "CheckRun", name: "lint", status: "QUEUED", conclusion: null },
+			]),
+			/pending \(tests, lint\)/,
+		);
+		// A CheckRun with no status or a non-string status is pending, never a crash.
+		assert.match(low([{ __typename: "CheckRun", name: "x", conclusion: "SUCCESS" }]), /pending.*x/);
+		assert.match(low([{ __typename: "CheckRun", name: "x", status: 7, conclusion: "SUCCESS" }]), /pending.*x/);
+		// A CheckRun named only by its context still carries that name in the refusal.
+		assert.match(
+			low([{ __typename: "CheckRun", context: "ci", status: "COMPLETED", conclusion: "FAILURE" }]),
+			/ci FAILURE/,
+		);
+		// A shape that cannot be read fails closed.
+		assert.match(low([null]), /could not be read/);
+		assert.match(low(["nope"]), /could not be read/);
+		// An entry with no name is still judged, under a placeholder.
+		assert.match(low([{ status: "COMPLETED", conclusion: "FAILURE" }]), /unnamed check/);
+		// A StatusContext whose context is not a string is judged under a placeholder too.
+		assert.match(
+			low([{ __typename: "StatusContext", context: 7, state: "FAILURE" }]),
+			/a status context FAILURE/,
+		);
+	});
+
+	test("the prose review blocks only when a finding is open", () => {
+		const review = proseComment(
+			"<!-- prose-review -->\n**prose-review** — one question.\n\n1. **too long** — agent/AGENTS.md:23 says it twice\n",
+		);
+		const comments = (list: ReturnType<typeof proseComment>[]) =>
+			proseReason(list.map((c) => ({ author: c.author.login, body: c.body, createdAt: c.createdAt })));
+		// No prose-review comment is nothing to answer.
+		assert.equal(comments([]), null);
+		// A finding nobody answered blocks, and names its label.
+		assert.match(comments([review]) ?? "", /open finding.*too long/);
+		// An answer posted later by a person, naming the number and the citation, clears it.
+		const answer = (body: string, at = "2026-12-24T00:00:02Z", login = "mark") =>
+			proseComment(body, at, login);
+		assert.equal(comments([review, answer("finding 1 fixed: agent/AGENTS.md:23 now says it once")]), null);
+		// Naming the label alone answers a finding with no citation.
+		const uncited = proseComment("<!-- prose-review -->\n\n1. **spelling** — a typo\n");
+		assert.equal(comments([uncited, answer("spelling fixed")]), null);
+		// A numbered reply without the citation does not answer a cited finding.
+		assert.match(comments([review, answer("1. fixed")]) ?? "", /open finding/);
+		// A longer number that merely contains the finding's digit is not the finding,
+		// whether the extra digit comes after it or before it.
+		assert.match(comments([review, answer("finding 12 fixed agent/AGENTS.md:23")]) ?? "", /open finding/);
+		assert.match(comments([review, answer("finding 21 fixed agent/AGENTS.md:23")]) ?? "", /open finding/);
+		// A bot or a comment posted before the review is not an answer.
+		assert.match(comments([review, answer("finding 1 fixed agent/AGENTS.md:23", "2026-12-24T00:00:02Z", "ci[bot]")]) ?? "", /open finding/);
+		assert.match(comments([review, answer("finding 1 fixed agent/AGENTS.md:23", "2026-12-24T00:00:02Z", "github-actions")]) ?? "", /open finding/);
+		// Only a login ending in [bot] is a bot; [bot] in the middle is an ordinary person.
+		assert.equal(
+			comments([review, answer("finding 1 fixed: agent/AGENTS.md:23", "2026-12-24T00:00:02Z", "mark[bot]fan")]),
 			null,
 		);
-		assert.match(
-			approvalReason({
-				author: "someone",
-				viewer: "me",
-				reviewDecision: null,
-				reviews: rv([["other", "APPROVED"], ["other", "CHANGES_REQUESTED"]]),
-			}) ?? "",
-			/changes requested/,
-		);
+		assert.match(comments([review, answer("finding 1 fixed agent/AGENTS.md:23", "2026-12-23T00:00:00Z")]) ?? "", /open finding/);
+		// A later clean review supersedes one with findings, whatever order it is listed in.
+		const cleanLater = proseComment("<!-- prose-review -->\n\n1. **contradiction** — no finding\n", "2026-12-24T00:00:05Z");
+		assert.equal(comments([review, cleanLater]), null);
+		assert.equal(comments([cleanLater, review]), null);
+		// A marked comment with no numbered line at all is unreadable, never a pass.
+		assert.match(comments([proseComment("<!-- prose-review -->\nI could not answer these.")]) ?? "", /could not be read/);
+		// A "no finding" line is not a finding.
+		assert.deepEqual(proseFindings("1. **contradiction** — no finding"), []);
+		assert.deepEqual(proseFindings("1. **too long** — a/b.ts:4 repeats"), [
+			{ n: "1", label: "too long", text: "a/b.ts:4 repeats", cite: "a/b.ts:4" },
+		]);
+		assert.deepEqual(proseFindings("2. **blank** — "), [
+			{ n: "2", label: "blank", text: "(the model left this answer blank)", cite: "" },
+		]);
 	});
 
-	test("an answer the gate cannot read is null, so the merge can fail closed", () => {
-		const good = prView("someone", "APPROVED", [["me", "APPROVED"]]);
-		assert.deepEqual(toReviewState(good, "me"), {
-			author: "someone",
-			viewer: "me",
-			reviewDecision: "APPROVED",
-			reviews: [{ login: "me", state: "APPROVED" }],
-		});
-		assert.equal(toReviewState({ ...good, reviewDecision: null }, "me")?.reviewDecision, null);
-		// A pull request GitHub has not judged yet has no reviewDecision at all.
-		assert.deepEqual(toReviewState({ author: { login: "x" }, reviews: [] }, "me"), {
-			author: "x",
-			viewer: "me",
+	test("the numbered finding line pins 1-9, the bold label, the anchors and the citation", () => {
+		// Every number 1 through 9 is a finding line, carrying its number and bold label.
+		for (let n = 1; n <= 9; n++) {
+			assert.deepEqual(proseFindings(`${n}. **label ${n}** — src/file${n}.ts:${n} says so`), [
+				{
+					n: String(n),
+					label: `label ${n}`,
+					text: `src/file${n}.ts:${n} says so`,
+					cite: `src/file${n}.ts:${n}`,
+				},
+			]);
+		}
+		// 0 and a two-digit number are outside the 1-9 range.
+		assert.deepEqual(proseFindings("0. **zero** — a/b.ts:1"), []);
+		assert.deepEqual(proseFindings("10. **ten** — a/b.ts:10"), []);
+		// Malformed lines are rejected: missing bold label, unclosed label, missing
+		// dot-space, a leading anchor before the number, or a trailing line
+		// separator the trailing `$` anchor cannot cross.
+		for (const malformed of [
+			"1. no bold — a/b.ts:1",
+			"1. **unclosed — a/b.ts:1",
+			"1. **spa*ced** — a/b.ts:1",
+			"1.**no space** — a/b.ts:1",
+			" 1. **indented** — a/b.ts:1",
+			"x1. **prefixed** — a/b.ts:1",
+			"1. **split** — a/b.ts:1\u2028still the same split() line",
+		]) {
+			assert.deepEqual(proseFindings(malformed), [], JSON.stringify(malformed));
+		}
+		// The text after the label is captured whole, and the first path:line is the citation.
+		assert.deepEqual(
+			proseFindings("3. **many words** — left - right, see src/a.ts:12 and src/b.ts:34"),
+			[
+				{
+					n: "3",
+					label: "many words",
+					text: "left - right, see src/a.ts:12 and src/b.ts:34",
+					cite: "src/a.ts:12",
+				},
+			],
+		);
+		// A hyphen or em dash with no surrounding spaces still separates label from text.
+		assert.deepEqual(proseFindings("4. **tight**—no-space"), [
+			{ n: "4", label: "tight", text: "no-space", cite: "" },
+		]);
+		// Only a leading separator is stripped; a separator inside the text is kept.
+		assert.deepEqual(proseFindings("5. **inner** plain - text and em — dash"), [
+			{ n: "5", label: "inner", text: "plain - text and em — dash", cite: "" },
+		]);
+		// Extra spaces around the separator and inside the bold label are stripped.
+		assert.deepEqual(proseFindings("6. **  spaced label  **   —   text"), [
+			{ n: "6", label: "spaced label", text: "text", cite: "" },
+		]);
+	});
+
+	test("Medium, High and an unknown tier are never auto-merged", () => {
+		const reason = (tier: string) => lowRiskReason(toMergeFacts(prView(tier)) as never) ?? "";
+		assert.match(reason("Review tier: Medium\n"), /Medium.*explicit permission/);
+		assert.match(reason("Review tier: **High**\n"), /High.*never auto-merged/);
+		assert.match(reason("Mission: no tier here\n"), /states no review tier/);
+	});
+
+	test("not mergeable, changes requested and an unreadable shape fail closed", () => {
+		const withFacts = (over: PrOverrides) => lowRiskReason(toMergeFacts(prView(LOW_BODY, over)) as never) ?? "";
+		assert.match(withFacts({ mergeable: "CONFLICTING" }), /CONFLICTING rather than MERGEABLE/);
+		assert.match(withFacts({ mergeable: "UNKNOWN" }), /UNKNOWN rather than MERGEABLE/);
+		assert.match(withFacts({ mergeable: null }), /unknown rather than MERGEABLE/);
+		assert.match(withFacts({ reviewDecision: "CHANGES_REQUESTED" }), /changes requested/);
+		assert.match(withFacts({ reviewDecision: "CHANGES_REQUESTED" }), /dismissals/);
+		const good = prView(LOW_BODY);
+		assert.deepEqual(toMergeFacts(good), {
+			body: LOW_BODY,
+			mergeable: "MERGEABLE",
 			reviewDecision: null,
-			reviews: [],
+			statusCheckRollup: good.statusCheckRollup,
+			comments: [],
 		});
+		// A comment with no author (a deleted account) is read, not refused.
+		assert.deepEqual(
+			toMergeFacts(prView(LOW_BODY, { comments: [{ author: null, body: "x", createdAt: "t" }] }))?.comments,
+			[{ author: "", body: "x", createdAt: "t" }],
+		);
+		// Missing body and createdAt default to empty strings, never undefined.
+		assert.deepEqual(
+			toMergeFacts(prView(LOW_BODY, { comments: [{ author: null }] }))?.comments,
+			[{ author: "", body: "", createdAt: "" }],
+		);
 		for (const bad of [
 			null,
 			"nope",
-			{ reviews: [] },
-			{ author: {}, reviews: [] },
-			{ author: { login: "x" } },
-			{ author: { login: "x" }, reviews: "nope" },
-			{ author: { login: "x" }, reviews: [], reviewDecision: 7 },
-			{ author: { login: "x" }, reviews: [{ author: { login: "me" } }] },
-			{ author: { login: "x" }, reviews: [{ state: "APPROVED" }] },
-			{ author: { login: "x" }, reviews: [null] },
-			{ author: { login: "x" }, reviews: [{ author: null, state: "APPROVED" }] },
-			{ author: { login: "x" }, reviews: [{ author: { login: 7 }, state: "APPROVED" }] },
-			{ author: { login: "x" }, reviews: [{ author: { login: "me" }, state: 7 }] },
-			{ author: null, reviews: [] },
+			{ ...good, body: 7 },
+			{ ...good, mergeable: 7 },
+			{ ...good, reviewDecision: 7 },
+			{ ...good, statusCheckRollup: "nope" },
+			{ ...good, comments: "nope" },
+			{ ...good, comments: [null] },
+			{ ...good, comments: ["nope"] },
+			{ ...good, comments: [7] },
+			{ ...good, comments: [{ author: { login: 7 } }] },
+			{ ...good, comments: [{ body: 7 }] },
+			{ ...good, comments: [{ createdAt: 7 }] },
 		]) {
-			assert.equal(toReviewState(bad, "me"), null, JSON.stringify(bad));
+			assert.equal(toMergeFacts(bad), null, JSON.stringify(bad));
 		}
 	});
 });
 
 /** The gate through the handler: blocked, allowed, and never a guess. */
-describe("merge-guard: the approval gate through the handler", () => {
+describe("merge-guard: the low-risk gate through the handler", () => {
 	async function merge(command: string, gh: GhRun) {
 		const { emit, ctx, notices } = setup(gh);
 		const [result] = await emit("tool_call", { toolName: "bash", input: { command } }, ctx);
 		return { result, notices };
 	}
 
-	test("a pull request with an outside approval is merged", async () => {
-		const { result, notices } = await merge("gh pr merge 4", ghSaying(prView("me", "APPROVED", [["someone", "APPROVED"]])));
+	test("a Low pull request that is green, mergeable and clean is merged", async () => {
+		const { result, notices } = await merge("gh pr merge 4", ghSaying(prView(LOW_BODY, { comments: [cleanProse()] })));
 		assert.equal(result, undefined);
-		assert.equal(notices.at(-1)?.message, "merge-guard: merge allowed — an approving review is on the pull request");
+		assert.equal(notices.at(-1)?.message, "merge-guard: merge allowed — low-risk, green, mergeable and no open finding");
 		assert.equal(notices.at(-1)?.level, "info");
 	});
 
-	test("your own approval on your own pull request is not enough", async () => {
-		const { result, notices } = await merge("gh pr merge 4 --auto", ghSaying(prView("me", "APPROVED", [["me", "APPROVED"]])));
-		assert.equal(result?.block, true);
-		assert.match(String(result?.reason), /your own approval is not a review/);
-		assert.equal(notices.at(-1)?.level, "warning");
+	test("Medium and High block, and the refusal says who may allow it", async () => {
+		const medium = await merge("gh pr merge 4", ghSaying(prView("Review tier: Medium\n")));
+		assert.equal(medium.result?.block, true);
+		assert.match(String(medium.result?.reason), /explicit permission/);
+		const high = await merge("gh pr merge 4", ghSaying(prView("Review tier: High\n")));
+		assert.equal(high.result?.block, true);
+		assert.match(String(high.result?.reason), /never auto-merged/);
+		assert.equal(high.notices.at(-1)?.level, "warning");
 	});
 
-	test("changes requested blocks, and the refusal names the dismissal command", async () => {
-		const { result } = await merge(
-			"gh pr merge 4 --admin",
-			ghSaying(prView("me", "CHANGES_REQUESTED", [["someone", "CHANGES_REQUESTED"]])),
-		);
+	test("a pending check blocks a Low pull request and names the check", async () => {
+		const view = prView(LOW_BODY, {
+			statusCheckRollup: [{ __typename: "CheckRun", name: "suites", status: "QUEUED", conclusion: null }],
+		});
+		const { result } = await merge("gh pr merge 4 --auto", ghSaying(view));
 		assert.equal(result?.block, true);
-		assert.match(String(result?.reason), /dismissals/);
+		assert.match(String(result?.reason), /pending.*suites/);
+	});
+
+	test("an open finding blocks a Low pull request", async () => {
+		const view = prView(LOW_BODY, {
+			comments: [proseComment("<!-- prose-review -->\n\n1. **a finding** — bin/x:1 is wrong\n")],
+		});
+		const { result } = await merge("gh pr merge 4", ghSaying(view));
+		assert.equal(result?.block, true);
+		assert.match(String(result?.reason), /open finding.*a finding/);
 	});
 
 	test("the merge API endpoint is gated the same way, and asked about the right repo", async () => {
 		const asked: string[][] = [];
-		const answer = ghSaying(prView("someone", "APPROVED", [["me", "APPROVED"]]));
+		const answer = ghSaying(prView(LOW_BODY));
 		const { result } = await merge("gh api -X PUT repos/o/r/pulls/7/merge", (args) => {
 			asked.push(args);
 			return answer(args);
 		});
 		assert.equal(result, undefined);
-		assert.deepEqual(asked[0], ["pr", "view", "7", "-R", "o/r", "--json", "author,reviewDecision,reviews"]);
+		assert.deepEqual(asked, [
+			["pr", "view", "7", "-R", "o/r", "--json", "body,mergeable,reviewDecision,statusCheckRollup,comments"],
+		]);
 	});
 
 	test("each way gh can fail is blocked with its reason", async () => {
 		const failures: [string, GhRun][] = [
 			["gh pr view failed", () => ({ ok: false, error: "HTTP 502" })],
-			["gh api user failed", (args) => (args[0] === "api" ? { ok: false, error: "no auth" } : { ok: true, stdout: "{}" })],
 			["was not JSON", () => ({ ok: true, stdout: "not json" })],
-			["was not the shape the guard reads", () => ({ ok: true, stdout: '{"author":{"login":"x"},"reviews":"nope"}' })],
+			["was not the shape the guard reads", () => ({ ok: true, stdout: '{"body":7}' })],
 		];
 		for (const [why, gh] of failures) {
 			const { result } = await merge("gh pr merge 4", gh);
 			assert.equal(result?.block, true, why);
-			assert.match(String(result?.reason), /could not read the review state/, why);
+			assert.match(String(result?.reason), /could not read the review tier and gates/, why);
 			assert.match(String(result?.reason), new RegExp(why), why);
 		}
 	});
 
 	test("the current branch's pull request is asked about by name, and no repo flag is invented", async () => {
 		const asked: string[][] = [];
-		const answer = ghSaying(prView("someone", "APPROVED", [["me", "APPROVED"]]));
+		const answer = ghSaying(prView(LOW_BODY));
 		const gh: GhRun = (args) => {
 			asked.push(args);
 			return answer(args);
 		};
 		const { result } = await merge("gh pr merge --auto", gh);
 		assert.equal(result, undefined);
-		assert.deepEqual(asked[0], ["pr", "view", "--json", "author,reviewDecision,reviews"]);
-		assert.deepEqual(asked[1], ["api", "user", "--jq", ".login"]);
+		assert.deepEqual(asked, [
+			["pr", "view", "--json", "body,mergeable,reviewDecision,statusCheckRollup,comments"],
+		]);
 	});
 
 	test("the refusal names the pull request it could not read", async () => {
 		const numbered = await merge("gh pr merge 4", () => ({ ok: false, error: "timeout" }));
-		assert.match(String(numbered.result?.reason), /review state of pull request 4/);
+		assert.match(String(numbered.result?.reason), /review tier and gates of pull request 4/);
 		assert.match(String(numbered.result?.reason), /gh pr view 4 --json/);
 		assert.match(String(numbered.result?.reason), /blocked rather than guessed/);
 		const branch = await merge("gh pr merge", () => ({ ok: false, error: "timeout" }));
-		assert.match(String(branch.result?.reason), /review state of the current branch's pull request/);
+		assert.match(String(branch.result?.reason), /review tier and gates of the current branch's pull request/);
 		assert.match(String(branch.result?.reason), /gh pr view --json/);
 	});
 
@@ -983,11 +1145,6 @@ describe("merge-guard: the approval gate through the handler", () => {
 	});
 });
 
-/**
- * `gh` itself: the real runner, with a stand-in `gh` on PATH. It is the one piece the
- * table above cannot reach, and a probe that leaks its stderr into the pane is the
- * bug the guard is supposed to prevent.
- */
 describe("merge-guard: the gh runner", () => {
 	/** A `gh` on PATH that runs `body`; the return value puts PATH back and deletes it. */
 	function fakeGh(body: string): () => void {
