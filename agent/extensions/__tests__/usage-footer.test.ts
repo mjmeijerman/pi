@@ -4,10 +4,13 @@
  * The footer is exercised end-to-end: a fake session branch is rendered and the
  * resulting lines are asserted. calculateCost comes from the real pi-ai package
  * (see stubs/pi-ai.mjs), so the cost expectations below are pi's own math.
+ *
+ * Also covers agent/extensions/lib/context-limits.ts and its calm footer lines.
  */
 import "./helpers/hooks.ts";
 import assert from "node:assert/strict";
-import { homedir } from "node:os";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { createFakeCtx, createFakePi, tick } from "./helpers/fake-pi.ts";
@@ -45,6 +48,8 @@ interface RenderOptions {
 	thinkingLevel?: string | null;
 	calm?: boolean;
 	omitGetSessionId?: boolean;
+	sessionFile?: string;
+	env?: Record<string, string | undefined>;
 }
 
 /** Install the footer through the extension and render it once. */
@@ -63,7 +68,18 @@ async function renderFooter(options: RenderOptions): Promise<string[]> {
 		thinkingLevel = "off",
 		calm = false,
 		omitGetSessionId = false,
+		sessionFile,
+		env,
 	} = options;
+
+	const savedEnv = new Map<string, string | undefined>();
+	if (env) {
+		for (const [k, v] of Object.entries(env)) {
+			savedEnv.set(k, process.env[k]);
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+	}
 
 	const STATES_KEY = Symbol.for("pi.calm-view.states");
 	const globalRecord = globalThis as unknown as Record<symbol, Map<string, boolean> | undefined>;
@@ -82,6 +98,7 @@ async function renderFooter(options: RenderOptions): Promise<string[]> {
 			getCwd: () => cwd,
 			getSessionName: () => sessionName,
 			...(omitGetSessionId ? {} : { getSessionId: () => (sessionId === null ? undefined : sessionId) }),
+			...(sessionFile ? { getSessionFile: () => sessionFile } : {}),
 		},
 		getContextUsage: () => contextUsage,
 	});
@@ -101,6 +118,10 @@ async function renderFooter(options: RenderOptions): Promise<string[]> {
 	if (calm) {
 		if (previous === undefined) delete globalRecord[STATES_KEY];
 		else globalRecord[STATES_KEY] = previous;
+	}
+	for (const [k, v] of savedEnv) {
+		if (v === undefined) delete process.env[k];
+		else process.env[k] = v;
 	}
 	return lines;
 }
@@ -322,14 +343,14 @@ describe("calm view footer", () => {
 				cwd: join(homedir(), "project"),
 			});
 			assert.equal(sandboxed.length, 1);
-			assert.match(sandboxed[0], /<muted>test-model · high · sandboxed<\/>/);
+			assert.match(sandboxed[0], /<muted>test-model · high · sandboxed · tokens/);
 			assert.match(sandboxed[0], /<muted>project<\/>/);
 			assert.ok(!/input|output|cost|messages|tool calls/.test(sandboxed[0]));
 
 			delete process.env.PI_SANDBOX_MODE;
 			const bare = await renderFooter({ branch, calm: true, thinkingLevel: "high" });
 			assert.equal(bare.length, 1);
-			assert.match(bare[0], /test-model · high · bare/);
+			assert.match(bare[0], /test-model · high · bare · tokens/);
 		} finally {
 			if (savedMode === undefined) delete process.env.PI_SANDBOX_MODE;
 			else process.env.PI_SANDBOX_MODE = savedMode;
@@ -404,6 +425,186 @@ describe("calm view footer", () => {
 		const lines = await renderFooter({ branch, calm: false });
 		assert.ok(lines.length >= 2);
 		assert.match(lines[1], /cost/);
+	});
+});
+
+describe("calm footer tokens and limits", () => {
+	interface TempState {
+		root: string;
+		state: string;
+		project: string;
+		cleanup(): void;
+	}
+	function tempState(): TempState {
+		const root = mkdtempSync(join(tmpdir(), "usage-footer-"));
+		const state = join(root, "state");
+		const project = join(root, "project");
+		mkdirSync(state, { recursive: true });
+		mkdirSync(project, { recursive: true });
+		return {
+			root,
+			state,
+			project,
+			cleanup: () => rmSync(root, { recursive: true, force: true }),
+		};
+	}
+
+	const usageBranch = (totalTokens: number) => [
+		{ type: "message", message: { role: "user", content: "hi" } },
+		{ type: "message", message: { role: "assistant", usage: { totalTokens }, timestamp: 0 } },
+	];
+
+	test("calm Boss footer shows token usage, effective limit and both configured limits", async () => {
+		const t = tempState();
+		try {
+			const lines = await renderFooter({
+				branch: usageBranch(66500),
+				calm: true,
+				cwd: t.project,
+				env: { PI_HOME: t.root, PI_SPACE_ROLE: undefined, PI_SPACE_SLUG: undefined },
+				thinkingLevel: "high",
+			});
+			assert.equal(lines.length, 1);
+			assert.match(lines[0], /test-model · high ·/);
+			assert.match(lines[0], /tokens 66,5k \/ 120k/);
+			assert.match(lines[0], /limiet 120k · Overleg 16k/);
+			assert.match(lines[0], /project/);
+		} finally {
+			t.cleanup();
+		}
+	});
+
+	test("calm worker footer uses max_context_tokens and keeps 120k as 120k", async () => {
+		const t = tempState();
+		try {
+			const lines = await renderFooter({
+				branch: usageBranch(120000),
+				calm: true,
+				cwd: t.project,
+				sessionFile: join(t.root, "worker.jsonl"),
+				env: { PI_HOME: t.root, PI_WORKER: "1", PI_SPACE_ROLE: undefined, PI_SPACE_SLUG: undefined },
+			});
+			assert.match(lines[0], /tokens 120k \/ 120k/);
+			assert.match(lines[0], /limiet 120k · Overleg 16k/);
+		} finally {
+			t.cleanup();
+		}
+	});
+
+	test("space override wins over global for both effective and displayed limits", async () => {
+		const t = tempState();
+		try {
+			writeFileSync(
+				join(t.state, "context-settings.json"),
+				JSON.stringify({ max_context_tokens: 200000, overleg_max_context_tokens: 20000 }),
+			);
+			const spaceDir = join(t.state, "spaces", "demo");
+			mkdirSync(spaceDir, { recursive: true });
+			writeFileSync(join(spaceDir, "space.json"), JSON.stringify({ project: t.project }));
+			writeFileSync(
+				join(spaceDir, "context-settings.json"),
+				JSON.stringify({ max_context_tokens: 100000, overleg_max_context_tokens: 40000 }),
+			);
+			const lines = await renderFooter({
+				branch: usageBranch(50000),
+				calm: true,
+				cwd: t.project,
+				env: { PI_HOME: t.root, PI_SPACE_ROLE: undefined, PI_SPACE_SLUG: undefined },
+			});
+			assert.match(lines[0], /tokens 50k \/ 100k/);
+			assert.match(lines[0], /limiet 100k · Overleg 40k/);
+		} finally {
+			t.cleanup();
+		}
+	});
+
+	test("missing and invalid settings fall back to the defaults", async () => {
+		const t = tempState();
+		try {
+			const missing = await renderFooter({
+				branch: usageBranch(0),
+				calm: true,
+				cwd: t.project,
+				env: { PI_HOME: t.root, PI_SPACE_ROLE: undefined, PI_SPACE_SLUG: undefined },
+			});
+			assert.match(missing[0], /tokens 0 \/ 120k/);
+			assert.match(missing[0], /limiet 120k · Overleg 16k/);
+
+			writeFileSync(join(t.state, "context-settings.json"), "{not json");
+			const spaceDir = join(t.state, "spaces", "demo");
+			mkdirSync(spaceDir, { recursive: true });
+			writeFileSync(join(spaceDir, "context-settings.json"), JSON.stringify({ max_context_tokens: -5 }));
+			const invalid = await renderFooter({
+				branch: usageBranch(100),
+				calm: true,
+				cwd: t.project,
+				env: { PI_HOME: t.root, PI_SPACE_SLUG: "demo", PI_SPACE_ROLE: undefined },
+			});
+			assert.match(invalid[0], /tokens 100 \/ 120k/);
+			assert.match(invalid[0], /limiet 120k · Overleg 16k/);
+		} finally {
+			t.cleanup();
+		}
+	});
+
+	test("Overleg role uses overleg_max_context_tokens for the effective limit", async () => {
+		const t = tempState();
+		try {
+			const fromFile = await renderFooter({
+				branch: usageBranch(66500),
+				calm: true,
+				cwd: t.project,
+				sessionFile: join(t.root, "overleg.jsonl"),
+				env: { PI_HOME: t.root, PI_SPACE_ROLE: undefined, PI_SPACE_SLUG: undefined },
+			});
+			assert.match(fromFile[0], /tokens 66,5k \/ 16k/);
+			assert.match(fromFile[0], /limiet 120k · Overleg 16k/);
+
+			const fromEnv = await renderFooter({
+				branch: usageBranch(12000),
+				calm: true,
+				cwd: t.project,
+				env: { PI_HOME: t.root, PI_SPACE_ROLE: "overleg", PI_SPACE_SLUG: undefined },
+			});
+			assert.match(fromEnv[0], /tokens 12k \/ 16k/);
+		} finally {
+			t.cleanup();
+		}
+	});
+
+	test("falls back to context usage when no assistant totalTokens exists", async () => {
+		const t = tempState();
+		try {
+			const lines = await renderFooter({
+				branch: [
+					{ type: "message", message: { role: "assistant", usage: usage(1000, 500, 0, 0), timestamp: 0 } },
+				],
+				calm: true,
+				cwd: t.project,
+				contextUsage: { contextWindow: 1000000, percent: 12.5, tokens: 125000 },
+				env: { PI_HOME: t.root, PI_SPACE_ROLE: undefined, PI_SPACE_SLUG: undefined },
+			});
+			assert.match(lines[0], /tokens 125k \/ 120k/);
+		} finally {
+			t.cleanup();
+		}
+	});
+
+	test("non-calm footer is unchanged and still shows the rich usage lines", async () => {
+		const t = tempState();
+		try {
+			const lines = await renderFooter({
+				branch: usageBranch(66500),
+				calm: false,
+				cwd: t.project,
+				env: { PI_HOME: t.root },
+			});
+			assert.ok(lines.length >= 2);
+			assert.match(lines[1], /cost/);
+			assert.ok(!lines.some((l) => /limiet|Overleg 16k/.test(l)));
+		} finally {
+			t.cleanup();
+		}
 	});
 });
 
