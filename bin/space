@@ -82,13 +82,12 @@ for boss_cmd in "$here/pi-bare.cmd" "${HOME:-}/.local/bin/pi-bare.cmd"; do
 		break
 	fi
 done
-# A new Boss's default model, provider and thinking level: OpenAI gpt-6.3-astra at medium thinking,
-# pinned to the provider: `--provider openai` keeps pi's resolver from picking OpenRouter's paid
-# `openai/gpt-6.3-astra` when OpenAI has no login (the $26.16 incident). Workers keep their own
-# model (`bin/delegate`, deepseek-flash); an explicit `--argv` is recorded as given, never rewritten.
-boss_provider=openai
-boss_model=gpt-6.3-astra
-boss_thinking=medium
+# A new Boss's default model, provider and thinking level: DeepSeek Flash at high thinking,
+# pinned to the provider beside it. Workers keep their own model (`bin/delegate`, deepseek-flash);
+# an explicit `--argv` (including an OpenAI Astra one) is recorded as given, never rewritten.
+boss_provider=deepseek
+boss_model=deepseek-flash
+boss_thinking=high
 
 prog=space
 die() { printf '%s: error: %s\n' "$prog" "$*" >&2; exit 1; }
@@ -104,7 +103,7 @@ usage: bin/space new [<slug>] [--project PATH | --here | --clone URL] [--kind ha
                                 script path)
        The name is the one positional: `bin/space new demo` in a project folder means --project $PWD.
        --argv is the Boss tab's command as a JSON array (default ["<pi home>/bin/pi-bare","--provider",
-       "openai","--model","gpt-6.3-astra","--thinking","medium"]); it is opened with it and the record
+       "deepseek","--model","deepseek-flash","--thinking","high"]); it is opened with it and the record
        keeps it, so the guard reopens the same command. The Boss is bare: an --argv naming pi,
        pisandbox or pi-sandboxed is refused.
        bin/space list [--json]

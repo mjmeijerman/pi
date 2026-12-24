@@ -127,14 +127,16 @@ PI_HOME=${PI_HOME:-$(cd -- "$here/.." && pwd)}
 PI_BARE=${PI_GUARD_PI_BARE:-$PI_HOME/bin/pi-bare}
 # The Boss's default provider, model and thinking level, added to a Boss argv that carries no model
 # (a record with no argv, an old record from before these flags, a rewritten sandboxed/legacy argv).
-# `--provider openai` is pinned so pi's resolver cannot pick OpenRouter's paid
-# `openai/gpt-6.3-astra` when OpenAI has no login (the $26.16 incident); the legacy record form
-# `--model openai/gpt-6.3-astra` is rewritten to the pair. An explicit --model or --thinking in the
-# record is kept, and so are its own words and --session; the workers keep deepseek-flash
-# (`bin/delegate`), never this.
-BOSS_PROVIDER=${PI_GUARD_BOSS_PROVIDER:-openai}
-BOSS_MODEL=${PI_GUARD_BOSS_MODEL:-gpt-6.3-astra}
-BOSS_THINKING=${PI_GUARD_BOSS_THINKING:-medium}
+# The default is DeepSeek Flash at high thinking; the provider is pinned beside it. An explicit
+# --model or --thinking in the record is kept, and so are its own words and --session. The old
+# OpenAI default keeps its provider pin: a legacy `--model openai/gpt-6.3-astra` record is rewritten
+# to `--provider openai --model gpt-6.3-astra`, never to `openrouter/openai/gpt-6.3-astra` (the
+# $26.16 incident). The workers keep deepseek-flash (`bin/delegate`), never this.
+BOSS_PROVIDER=${PI_GUARD_BOSS_PROVIDER:-deepseek}
+BOSS_MODEL=${PI_GUARD_BOSS_MODEL:-deepseek-flash}
+BOSS_THINKING=${PI_GUARD_BOSS_THINKING:-high}
+LEGACY_BOSS_PROVIDER=openai
+LEGACY_BOSS_MODEL=gpt-6.3-astra
 # The fill: `scripts/herdr-fill.mjs` reads a terminal, judges it with `scripts/herdr-terminal.mjs`
 # and types the record's argv into it when it is a quiet shell. One script for both halves — the
 # judgement and the line — because a second copy of either is how the guard and resume start
@@ -461,7 +463,7 @@ adopt_space() {
 # (`pi`, `pisandbox`, `pi-sandboxed` — `pi` on PATH is install.sh's sandboxing entry point), and any
 # argument pointing into the retired checkout, whose `bin/pi-bare` no longer exists.
 normalise_boss_argv() {
-	RECORD=$(space_record "${1:-}") BARE=$PI_BARE LEGACY=$LEGACY_ROOT PROVIDER=$BOSS_PROVIDER MODEL=$BOSS_MODEL THINKING=$BOSS_THINKING node -e '
+	RECORD=$(space_record "${1:-}") BARE=$PI_BARE LEGACY=$LEGACY_ROOT PROVIDER=$BOSS_PROVIDER MODEL=$BOSS_MODEL THINKING=$BOSS_THINKING LEGACY_PROVIDER=$LEGACY_BOSS_PROVIDER LEGACY_MODEL=$LEGACY_BOSS_MODEL node -e '
 		const fs = require("fs");
 		let r = {};
 		try { r = JSON.parse(fs.readFileSync(process.env.RECORD, "utf8")); } catch { process.exit(0); }
@@ -469,6 +471,7 @@ normalise_boss_argv() {
 		const legacy = (process.env.LEGACY || "").replace(/\/+$/, "");
 		if (!bare) process.exit(0);
 		const P = process.env.PROVIDER || "", M = process.env.MODEL || "", T = process.env.THINKING || "";
+		const LP = process.env.LEGACY_PROVIDER || "", LM = process.env.LEGACY_MODEL || "";
 		const sandboxed = (a) => {
 			if (!Array.isArray(a) || !a.length) return false;
 			const first = String(a[0] || "");
@@ -490,16 +493,26 @@ normalise_boss_argv() {
 			return s.slice(s.indexOf("=") + 1);
 		};
 		const base = (v) => String(v == null ? "" : v).trim().replace(/:(off|minimal|low|medium|high|xhigh|max)$/i, "");
-		const isBoss = (v) => { const b = base(v).toLowerCase(); return Boolean(M) && (b === M.toLowerCase() || b === (P + "/" + M).toLowerCase()); };
-		// canonical: a Boss model in any shape becomes `--provider P --model M`, the other words stay.
+		const known = [{ p: P, m: M }, { p: LP, m: LM }].filter((k) => k.p && k.m);
+		const matchBoss = (v) => {
+			const b = base(v).toLowerCase();
+			if (!b) return null;
+			for (const k of known) {
+				if (b === k.m.toLowerCase() || b === (k.p + "/" + k.m).toLowerCase()) return k;
+			}
+			return null;
+		};
+		// canonical: a known Boss model in any shape becomes `--provider <its provider> --model <id>`,
+		// the other words stay.
 		const canonical = (a) => {
 			const out = Array.isArray(a) ? a.slice() : [];
 			const mi = out.findIndex((x) => x === "--model" || (typeof x === "string" && x.startsWith("--model=")));
 			const mv = mi < 0 ? "" : (out[mi] === "--model" ? String(out[mi + 1] ?? "") : String(out[mi]).slice(8));
 			const has = (f) => out.some((x) => x === f || (typeof x === "string" && x.startsWith(f + "=")));
-			if (P && M && isBoss(mv)) {
-				if (out[mi] === "--model") out[mi + 1] = M; else out[mi] = "--model=" + M;
-				if (!has("--provider")) out.splice(mi, 0, "--provider", P);
+			const hit = matchBoss(mv);
+			if (hit) {
+				if (out[mi] === "--model") out[mi + 1] = hit.m; else out[mi] = "--model=" + hit.m;
+				if (!has("--provider")) out.splice(mi, 0, "--provider", hit.p);
 			}
 			return out;
 		};
@@ -508,19 +521,22 @@ normalise_boss_argv() {
 		const rewrite = (a) => {
 			const out = [bare];
 			const m = flag(a, "--model"), p = flag(a, "--provider"), t = flag(a, "--thinking");
+			const hit = m ? matchBoss(val(m)) : null;
 			if (m) out.push(...m);
-			if (P && (m ? isBoss(val(m)) : true)) { if (p) out.push(...p); else out.push("--provider", P); }
-			if (M && !m) out.push("--model", M);
+			if (m) { if (hit) { if (p) out.push(...p); else out.push("--provider", hit.p); } }
+			else { if (P) out.push("--provider", P); if (M) out.push("--model", M); }
 			if (T) { if (t) out.push(...t); else out.push("--thinking", T); }
 			return canonical(out);
 		};
-		// legacyBoss: the pre-provider record shape, `--model openai/gpt-6.3-astra` (or the bare id) with
-		// no `--provider`, or the Boss model in a non-canonical spelling.
+		// legacyBoss: a known Boss model in a non-canonical spelling or without its provider.
 		const legacyBoss = (a) => {
 			if (!Array.isArray(a) || !a.length) return false;
 			const m = flag(a, "--model");
 			if (!m) return false;
-			return isBoss(val(m)) && (val(m) !== M || !flag(a, "--provider"));
+			const hit = matchBoss(val(m));
+			if (!hit) return false;
+			const p = flag(a, "--provider");
+			return val(m) !== hit.m || !p || val(p) !== hit.p;
 		};
 		const said = [];
 		const apply = (name, holder, key) => {
@@ -617,24 +633,34 @@ boss_session() {
 
 # boss_argv_norm <argv-json> — the Boss's canonical model flags in an argv, every other word left
 # alone: the legacy combined `--model openai/gpt-6.3-astra` becomes `--provider openai --model
-# gpt-6.3-astra`, an argv with no model gets the Boss default pair and medium thinking, a missing
+# gpt-6.3-astra`, an argv with no model gets the Boss default pair and high thinking, a missing
 # thinking level is added, and an explicit unrelated model or level is kept as given. An empty argv
 # stays empty: the caller decides when there is no record argv to default from.
 boss_argv_norm() {
-	ARGV=${1:-[]} PROVIDER=$BOSS_PROVIDER MODEL=$BOSS_MODEL THINKING=$BOSS_THINKING node -e '
+	ARGV=${1:-[]} PROVIDER=$BOSS_PROVIDER MODEL=$BOSS_MODEL THINKING=$BOSS_THINKING LEGACY_PROVIDER=$LEGACY_BOSS_PROVIDER LEGACY_MODEL=$LEGACY_BOSS_MODEL node -e '
 		let a = [];
 		try { a = JSON.parse(process.env.ARGV || "[]"); } catch {}
 		if (!Array.isArray(a)) a = [];
 		if (!a.length) { process.stdout.write("[]"); process.exit(0); }
 		const P = process.env.PROVIDER || "", M = process.env.MODEL || "", T = process.env.THINKING || "";
+		const LP = process.env.LEGACY_PROVIDER || "", LM = process.env.LEGACY_MODEL || "";
 		const base = (v) => String(v == null ? "" : v).trim().replace(/:(off|minimal|low|medium|high|xhigh|max)$/i, "");
-		const isBoss = (v) => { const b = base(v).toLowerCase(); return Boolean(M) && (b === M.toLowerCase() || b === (P + "/" + M).toLowerCase()); };
+		const known = [{ p: P, m: M }, { p: LP, m: LM }].filter((k) => k.p && k.m);
+		const matchBoss = (v) => {
+			const b = base(v).toLowerCase();
+			if (!b) return null;
+			for (const k of known) {
+				if (b === k.m.toLowerCase() || b === (k.p + "/" + k.m).toLowerCase()) return k;
+			}
+			return null;
+		};
 		const has = (f) => a.some((x) => x === f || (typeof x === "string" && x.startsWith(f + "=")));
 		const mi = a.findIndex((x) => x === "--model" || (typeof x === "string" && x.startsWith("--model=")));
 		const mv = mi < 0 ? "" : (a[mi] === "--model" ? String(a[mi + 1] == null ? "" : a[mi + 1]) : String(a[mi]).slice(8));
-		if (P && M && isBoss(mv)) {
-			if (a[mi] === "--model") a[mi + 1] = M; else a[mi] = "--model=" + M;
-			if (!has("--provider")) a.splice(mi, 0, "--provider", P);
+		const hit = matchBoss(mv);
+		if (hit) {
+			if (a[mi] === "--model") a[mi + 1] = hit.m; else a[mi] = "--model=" + hit.m;
+			if (!has("--provider")) a.splice(mi, 0, "--provider", hit.p);
 		} else if (P && M && mi < 0) {
 			a.push("--provider", P, "--model", M);
 		}

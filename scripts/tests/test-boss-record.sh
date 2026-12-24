@@ -120,15 +120,14 @@ tabs_name() { # <record> — every recorded tab name, one per line
 }
 
 ID="tbe0cd445bff056584e86051e0c782ea74"
-# The Boss is bare and, since the OpenAI default, opens on OpenAI gpt-6.3-astra at medium thinking,
-# pinned to its provider: when --argv is not given, what `space new` opens is this tree's
-# `bin/pi-bare` plus those three flags, so that is what the record keeps and what every assertion
-# below compares against. A custom --argv is kept as given, and the guard adds the same defaults to
-# one that carries neither.
+# The Boss is bare and defaults to DeepSeek Flash at high thinking, pinned to its provider: when
+# --argv is not given, what `space new` opens is this tree's `bin/pi-bare` plus those three flags,
+# so that is what the record keeps and what every assertion below compares against. A custom
+# --argv is kept as given, and the guard adds the same defaults to one that carries neither.
 BARE="$ROOT/bin/pi-bare"
-BOSS_PROVIDER="openai"
-BOSS_MODEL="gpt-6.3-astra"
-BOSS_THINKING="medium"
+BOSS_PROVIDER="deepseek"
+BOSS_MODEL="deepseek-flash"
+BOSS_THINKING="high"
 BOSS_ARGV_JSON="[\"$BARE\",\"--provider\",\"$BOSS_PROVIDER\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\"]"
 CUSTOM_ARGV_JSON="[\"sh\",\"-lc\",\"pi\",\"--provider\",\"$BOSS_PROVIDER\",\"--model\",\"$BOSS_MODEL\",\"--thinking\",\"$BOSS_THINKING\"]"
 PROJ="$WORK/proj"

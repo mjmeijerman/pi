@@ -14,7 +14,7 @@
 #   2. the guard rewrites a legacy record that still carries the combined
 #      `--model openai/gpt-6.3-astra` into `--provider openai --model gpt-6.3-astra` and opens the
 #      Boss with the provider pinned;
-#   3. `space new` writes the pinned default (covered in test-space-new.sh).
+#   3. `space new` writes its provider-pinned Boss default (covered in test-space-new.sh).
 #
 # No network, no real credentials, nothing written outside $WORK: pi is a stub that logs its argv
 # and answers `auth check` from a fixture.
@@ -267,8 +267,8 @@ node -e '
 	fs.writeFileSync(file, JSON.stringify({
 		name: "custom", id: "sp-custom", project, git: false, remote: "", created: "2026-01-01T00:00:00.000Z",
 		boss: "Boss", uberboss_tab: "", terminals: [],
-		boss_argv: [bare, "--model", "deepseek-flash"],
-		tabs: [{ name: "Boss", folder: project, argv: [bare, "--model", "deepseek-flash"] }],
+		boss_argv: [bare, "--model", "gpt-6.2-astra"],
+		tabs: [{ name: "Boss", folder: project, argv: [bare, "--model", "gpt-6.2-astra"] }],
 	}, null, 2) + "\n");
 ' "$(record custom)" "$BARE" "$PROJ"
 spaces '{"spaces":[{"id":"sp-custom","name":"custom","folder":"'"$PROJ"'","tabs":[{"id":"tb-other","name":"other"}]}]}'
@@ -277,14 +277,14 @@ spaces '{"spaces":[{"id":"sp-custom","name":"custom","folder":"'"$PROJ"'","tabs"
 run "$GUARD" --once --space custom
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
 case $(herdr) in
-*"--argv [\"$BARE\",\"--model\",\"deepseek-flash\",\"--thinking\",\"medium\""*)
+*"--argv [\"$BARE\",\"--model\",\"gpt-6.2-astra\",\"--thinking\",\"high\""*)
 	pass 'the custom model kept its id and got only the thinking default'
 	;;
 *) fail 'the custom model argv was rewritten' "$(herdr)" ;;
 esac
 case $(herdr) in
-*"--provider"*) fail 'a provider flag was added to a non-astra model' "$(herdr)" ;;
-*) pass 'no provider flag on a non-astra model' ;;
+*"--provider"*) fail 'a provider flag was added to a non-default model' "$(herdr)" ;;
+*) pass 'no provider flag on a non-default model' ;;
 esac
 
 printf '\n%s: %d passed, %d failed\n' "${0##*/}" "$PASS_N" "$FAIL_N"

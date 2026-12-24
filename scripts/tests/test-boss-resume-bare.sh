@@ -9,7 +9,7 @@
 #
 #   1. an entry carrying `["pi"]` opens this tree's `bin/pi-bare` with the default model/thinking;
 #   2. an entry carrying a sandbox wrapper (`pisandbox -- pi`) opens the same bare argv;
-#   3. an entry carrying `--thinking high` opens bare, with the default `medium`, no flag of the
+#   3. an entry carrying `--thinking low` opens bare, with the default `high`, no flag of the
 #      entry's;
 #   4. an entry that already carried `--session` opens the newest session, exactly once.
 #
@@ -43,9 +43,9 @@ done
 # The tree the tools live in: that is where a bare Boss is, and the guard reads its own `..`.
 PI_HOME=$(cd -- "$BINDIR/.." && pwd)
 BARE="$PI_HOME/bin/pi-bare"
-BOSS_PROVIDER="openai"
-BOSS_MODEL="gpt-6.3-astra"
-BOSS_THINKING="medium"
+BOSS_PROVIDER="deepseek"
+BOSS_MODEL="deepseek-flash"
+BOSS_THINKING="high"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf -- "$WORK"' EXIT
@@ -215,20 +215,20 @@ expect_bare sand "$NEW"
 new_case 'a flag in a dead entry is not carried over'
 make_record flag flag "$PROJ" sp-flag
 park_space flag flag sp-flag
-park_entry t-flag sp-flag "$OLD" "$PROJ" '["pi","--thinking","high"]'
+park_entry t-flag sp-flag "$OLD" "$PROJ" '["pi","--thinking","low"]'
 clear_log
 run "$GUARD" --once --space flag
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
 expect_bare flag "$NEW"
-if printf '%s\n' "$(herdr)" | grep -qF -- '"--thinking","high"'; then
-	fail 'the entry'"'"'s --thinking high survived into the opened argv' "$(herdr)"
+if printf '%s\n' "$(herdr)" | grep -qF -- '"--thinking","low"'; then
+	fail 'the entry'"'"'s --thinking low survived into the opened argv' "$(herdr)"
 else
-	pass 'the entry'"'"'s --thinking high is dropped: a flag from an entry is the same stale trust'
+	pass 'the entry'"'"'s --thinking low is dropped: a flag from an entry is the same stale trust'
 fi
-if printf '%s\n' "$(herdr)" | grep -qF -- '"--thinking","medium"'; then
-	pass 'the opened argv carries the default thinking level medium, not the entry'"'"'s flag'
+if printf '%s\n' "$(herdr)" | grep -qF -- '"--thinking","high"'; then
+	pass 'the opened argv carries the default thinking level high, not the entry'"'"'s flag'
 else
-	fail 'the default --thinking medium is missing from the opened argv' "$(herdr)"
+	fail 'the default --thinking high is missing from the opened argv' "$(herdr)"
 fi
 
 # ------------------------------------------------------- one --session, even from an entry --
