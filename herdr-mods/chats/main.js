@@ -3,9 +3,9 @@
  *
  * Title "Chats"; rows are the space names in the Spaces list's order, with no grouping
  * headers and no second column. Clicking a row selects the space and activates that space's
- * Boss chat: the Chat mod tab for the Boss terminal when one is open, otherwise a new chat
- * tab (`tab.new`, mod chat, props {"terminal": <boss terminal>}, focused), else the Boss
- * terminal tab. The list reads herdr's live `spaces()` and `panes()` on a short timer, and
+ * Overleg chat: the Chat mod tab for the Overleg terminal when one is open, otherwise a new chat
+ * tab (`tab.new`, mod chat, props {"terminal": <overleg terminal>}, focused), else the Overleg
+ * tab and, for a record from the single-tab past, the Boss terminal and tab. The list reads herdr's live `spaces()` and `panes()` on a short timer, and
  * the space records in `~/.pi/state/spaces` for the Boss tab and terminal. Each row shows the
  * number of workers (agents/terminals with a working status) busy in that space, wrapped in a
  * running spinner while it is at least 1 and nothing at 0, and a badge with the unread
@@ -51,6 +51,7 @@ import {
 	bossSessionPath,
 	bossTerminal,
 	chatRows,
+	chatSessionPath,
 	chatTerminal,
 	chatViewed,
 	clickPlan,
@@ -60,6 +61,7 @@ import {
 	newScan,
 	newestSessionName,
 	nextScanLimit,
+	overlegTerminal,
 	openReadPlan,
 	parseBaselineOutput,
 	parseChatRead,
@@ -398,7 +400,7 @@ export default class Chats extends View {
 	/** The Boss chat's session file for a row: the record's argv, the Boss terminal's herdr-resume
 	 * session_path (the same source the chat mod uses), else the newest session in the folder. */
 	async sessionFile(row) {
-		const fromRecord = bossSessionPath(row.record, row.space);
+		const fromRecord = chatSessionPath(row.record, row.space);
 		if (fromRecord) return fromRecord;
 		const terminal = chatTerminal(row.record, this.panes, row.space);
 		const resumeFile = resumeEntryFile(home(), terminal);
@@ -641,7 +643,7 @@ export default class Chats extends View {
 
 	/** The shared read state key of a row: its Boss terminal id. */
 	readKey(row) {
-		return bossTerminal(row.record, this.panes, row.space) || row.id;
+		return overlegTerminal(row.record, this.panes, row.space) || bossTerminal(row.record, this.panes, row.space) || row.id;
 	}
 
 	/** The unread count of a row from the sidebar's own seen count; unknown count is 0. */

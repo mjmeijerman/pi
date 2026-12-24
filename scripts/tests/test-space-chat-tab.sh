@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Tests for the Chat mod tab beside every Boss tab.
+# Tests for the one Chat mod tab per space, bound to the Overleg terminal.
 #
-# Why these exist: the left column's "Chats" list opens the Chat mod tab that belongs to a
-# space's Boss terminal. A new space must get that tab beside its Boss, and the guard must open
-# one after it rebuilds or fills a Boss tab — and never a second one for the same terminal.
+# Why these exist: the left column's "Chats" list opens the space's Chat mod tab, and the human
+# conversation lives in the Overleg tab, so that is the terminal the Chat tab carries in its props.
+# A new space must get both role tabs (Werk-Boss and Overleg) plus one Chat tab on the Overleg
+# terminal; the guard must open one after it rebuilds or restores an Overleg tab, re-bind a Chat tab
+# still bound to the Werk-Boss terminal from the single-tab past, and never open a second one.
 # Everything is checked in the argv a stub herdr-app saw: no network, no real app, nothing
 # written outside $WORK.
 set -uo pipefail
@@ -44,6 +46,7 @@ case "$1 $2" in
 	printf '%s\n' "$*" >>"$HERDR_LOG"
 	printf '{"space":"s1","tab":"tb-chat","pane":"p-chat","terminal":"t-chat"}\n'
 	;;
+"do "*) printf '%s\n' "$*" >>"$HERDR_LOG" ;;
 *) printf '{}\n' ;;
 esac
 STUB
@@ -105,16 +108,21 @@ case $CHAT_LINE in
 *" --mod chat "*) pass 'it is the chat mod' ;;
 *) fail 'the Chat tab is not mod chat' "$CHAT_LINE" ;;
 esac
+if grep -qF 'do tab.new --name Overleg --space s1 ' "$HERDR_LOG" && grep -qF '"--provider","openai","--model","gpt-6.3-astra","--thinking","medium"' "$HERDR_LOG"; then
+	pass 'an Overleg tab is opened on its own argv with the OpenAI Astra default'
+else
+	fail 'no Overleg tab with the Overleg default was opened' "$(herdr)"
+fi
 case $CHAT_LINE in
-*' --props {"terminal":"t-boss"} '*) pass 'its props carry the Boss terminal' ;;
-*) fail 'the Chat tab does not carry the Boss terminal prop' "$CHAT_LINE" ;;
+*' --props {"terminal":"t-chat"} '*) pass 'its props carry the Overleg terminal' ;;
+*) fail 'the Chat tab does not carry the Overleg terminal prop' "$CHAT_LINE" ;;
 esac
 case $CHAT_LINE in
 *" --focus false"*) pass 'it never takes the keyboard' ;;
 *) fail 'the Chat tab would focus' "$CHAT_LINE" ;;
 esac
-if node -e 'const j=require(process.argv[1]);process.exit(j.chat_terminal==="t-boss"?0:1)' "$(record demo)" 2>/dev/null; then
-	pass 'the record remembers the Boss terminal that has its Chat tab'
+if node -e 'const j=require(process.argv[1]);process.exit(j.chat_terminal==="t-chat"?0:1)' "$(record demo)" 2>/dev/null; then
+	pass 'the record remembers the Overleg terminal that has its Chat tab'
 else
 	fail 'the record does not carry chat_terminal' "$(cat "$(record demo)")"
 fi
@@ -135,8 +143,8 @@ NAME=demo2 PROJECT="$PROJ" node -e '
 ' "$PI_SPACE_ROOT"
 run "$GUARD" --once --space demo2
 if [ "$RC" -eq 0 ]; then pass 'the rebuild pass exits 0'; else fail 'the rebuild pass failed' "$OUT"; fi
-if grep -qF 'do tab.new --name Chat --space s1 --mod chat --props {"terminal":"t-boss"} --focus false' "$HERDR_LOG"; then
-	pass 'the rebuild opens a Chat tab for the new Boss terminal'
+if grep -qF 'do tab.new --name Chat --space s1 --mod chat --props {"terminal":"t-chat"} --focus false' "$HERDR_LOG"; then
+	pass 'the rebuild opens the Chat tab for the new Overleg terminal'
 else
 	fail 'the rebuild opened no Chat tab' "$(herdr)" "$OUT"
 fi
@@ -200,10 +208,15 @@ node -e '
 clear_log
 run "$GUARD" --once --space filled2
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
-if grep -qF 'do tab.new --name Chat ' "$HERDR_LOG"; then
-	fail 'a duplicate Chat tab was opened although the terminal already had one' "$(herdr)"
+if grep -qF 'do tab.close --id tb-chat2' "$HERDR_LOG"; then
+	pass 'the Chat tab still bound to the Werk-Boss terminal is closed, so one chat stays'
 else
-	pass 'the existing chat-mod tab for that terminal was kept, no second opened'
+	fail 'the stale Chat tab bound to the Werk-Boss terminal was left beside the new one' "$(herdr)"
+fi
+if [ "$(grep -cF 'do tab.new --name Chat ' "$HERDR_LOG" 2>/dev/null || true)" -eq 1 ]; then
+	pass 'exactly one Chat tab is opened, for the Overleg terminal'
+else
+	fail 'the Chat tab was not re-bound to the Overleg terminal' "$(herdr)" "$OUT"
 fi
 unset HC_SEND_STARTS
 
@@ -230,8 +243,8 @@ node -e '
 clear_log
 run "$GUARD" --once --space livechat
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
-if [ "$(grep -cF 'do tab.new --name Chat --space s-live --mod chat --props {"terminal":"t-live"} --focus false' "$HERDR_LOG" 2>/dev/null || true)" -eq 1 ]; then
-	pass 'the next pass opens the missing Chat tab for the live Boss terminal'
+if [ "$(grep -cF 'do tab.new --name Chat --space s-live --mod chat --props {"terminal":"t-chat"} --focus false' "$HERDR_LOG" 2>/dev/null || true)" -eq 1 ]; then
+	pass 'the next pass opens the missing Chat tab for the live Overleg terminal'
 else
 	fail 'the missing Chat tab was not recreated' "$(herdr)" "$OUT"
 fi
@@ -258,10 +271,10 @@ node -e '
 clear_log
 run "$GUARD" --once --space livechat2
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
-if grep -qF 'do tab.new --name Chat ' "$HERDR_LOG"; then
-	fail 'a duplicate Chat tab was opened for a live Boss that already has one' "$(herdr)"
+if grep -qF 'do tab.close --id tb-chat-live2' "$HERDR_LOG" && grep -qF 'do tab.new --name Chat --space s-live2 --mod chat --props {"terminal":"t-chat"} --focus false' "$HERDR_LOG"; then
+	pass 'the Chat tab bound to the Werk-Boss terminal is replaced by one bound to Overleg'
 else
-	pass 'no second Chat tab was opened for the live Boss terminal'
+	fail 'the Chat tab was not re-bound to the Overleg terminal' "$(herdr)"
 fi
 
 printf '\n== test-space-chat-tab: %d passed, %d failed\n' "$PASS_N" "$FAIL_N"

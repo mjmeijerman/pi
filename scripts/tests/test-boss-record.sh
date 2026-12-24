@@ -217,7 +217,7 @@ spaces '{"spaces":[{"id":"sp-live","name":"live","tabs":[{"id":"tb-boss","name":
 clear_log
 run "$GUARD" --once --space live
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
-if [ -s "$HERDR_LOG" ]; then fail 'the guard opened something it did not need to' "$(herdr)"; else pass 'no tab.new and no space.new'; fi
+if grep -qE 'do (space\.new|tab\.new --name Boss)' "$HERDR_LOG"; then fail 'the guard opened the Boss tab it did not need to' "$(herdr)"; else pass 'no Boss tab.new and no space.new'; fi
 if [ "$(argv_of "$(record live)" boss_argv)" = '' ]; then
 	pass 'an empty argv on the command line does not erase one'
 else
