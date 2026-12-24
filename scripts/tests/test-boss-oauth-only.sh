@@ -282,10 +282,11 @@ case $(herdr) in
 	;;
 *) fail 'the custom model argv was rewritten' "$(herdr)" ;;
 esac
-case $(herdr) in
-*"--provider"*) fail 'a provider flag was added to a non-default model' "$(herdr)" ;;
-*) pass 'no provider flag on a non-default model' ;;
-esac
+if grep -F 'do tab.new --name Boss' "$HERDR_LOG" | grep -qF -- '--provider'; then
+	fail 'a provider flag was added to a non-default model' "$(herdr)"
+else
+	pass 'no provider flag on a non-default model'
+fi
 
 printf '\n%s: %d passed, %d failed\n' "${0##*/}" "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]

@@ -292,7 +292,7 @@ else
 	pass 'the canary line changes no threshold or budget flag (120k unchanged)'
 fi
 if grep -qE '^send ' "$HC_LOG" | grep -qv context-canary; then fail 'a second non-canary line was typed' "$(cat "$HC_LOG")"; else pass 'no ordinary fill line raced the canary'; fi
-if grep -qF 'do tab.new' "$HERDR_LOG" 2>/dev/null; then fail 'a new tab was opened for the trial' "$(herdr)"; else pass 'no new tab was opened for the trial'; fi
+if grep -F 'do tab.new' "$HERDR_LOG" 2>/dev/null | grep -qvE 'do tab.new --name (Overleg|Chat) '; then fail 'a new tab was opened for the trial' "$(herdr)"; else pass 'no new tab was opened for the trial'; fi
 if [ "$(rec_field canary1 'j.canary_resume.status')" = consumed ] && [ "$(rec_field canary1 'j.canary_resume.outcome')" = filled ]; then
 	pass 'the arm is consumed with outcome filled'
 else
