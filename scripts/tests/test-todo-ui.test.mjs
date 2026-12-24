@@ -197,6 +197,9 @@ test("chat mod source: Jouw taken panel, Klaar, source link, bin/todo JSON, foot
 	assert.match(CHAT_MAIN, /id\("chat-composer"\)[\s\S]{0,300}\.border_color\(t\.input\)\s*\.bg\("#1c1c1c"\)/);
 	assert.match(CHAT_MAIN, /\.border_t_1\(\)[\s\S]{0,120}\.bg\("#101010"\)/);
 	assert.match(CHAT_MAIN, /footerLine\(/);
+	assert.match(CHAT_MAIN, /usageLine\(/);
+	assert.match(CHAT_MAIN, /limitsLine\(/);
+	assert.match(CHAT_MAIN, /tokenLimitFor\(/);
 	assert.match(CHAT_MAIN, /id\("chat-composer"\)/);
 	assert.doesNotMatch(CHAT_PURE, /^\s*import\s/m, "the pure module stays app-free");
 	assert.doesNotMatch(CHAT_PURE, /readTextFile|from "herdr"|from "gpui-/);
@@ -456,9 +459,11 @@ test("functional: the Overleg chat renders Jouw taken (N) with why/priority/sour
 	tree = view.render(cx);
 	assert.ok(treeTexts(tree).includes("Jouw taken (1)"), "the done todo leaves the panel at once");
 	assert.ok(!treeTexts(tree).some((t) => t === "Keur de spec goed"));
-	// The chat chrome survives: composer and footer still render.
+	// The chat chrome survives: composer and footer still render, with Overleg usage and limits.
 	assert.ok(treeIds(tree).includes("chat-composer"));
 	assert.ok(treeIds(tree).includes("chat-root"));
+	assert.ok(treeTexts(tree).some((t) => t.includes("tokens 0 / 40k")), "Overleg uses overleg_max_context_tokens");
+	assert.ok(treeTexts(tree).some((t) => t.includes("limiet 120k · Overleg 40k")), "both configured limits stay visible");
 });
 
 test("functional: a Boss chat shows no Jouw taken panel even with todos loaded", async () => {
@@ -475,6 +480,8 @@ test("functional: a Boss chat shows no Jouw taken panel even with todos loaded",
 	await view.loadTodos();
 	const tree = view.render(makeContext());
 	assert.ok(!treeIds(tree).includes("chat-todo-panel"), "a Boss chat is not the space Overleg chat");
+	const bossTree = view.render(makeContext());
+	assert.ok(treeTexts(bossTree).some((t) => t.includes("tokens 0 / 120k")), "a Boss chat uses max_context_tokens");
 });
 
 function chatsView() {

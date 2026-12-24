@@ -186,6 +186,10 @@ for line in lines:
                     record[k] = e[k]
                 elif isinstance(m.get(k), str) and m.get(k):
                     record[k] = m[k]
+            u = m.get("usage") if isinstance(m.get("usage"), dict) else e.get("usage")
+            t = u.get("totalTokens") if isinstance(u, dict) else None
+            if isinstance(t, (int, float)) and not isinstance(t, bool) and t >= 0:
+                record["message"]["usage"] = {"totalTokens": t}
         out.append(json.dumps(record, ensure_ascii=False))
     elif typ in ("session", "model_change", "thinking_level_change"):
         out.append(line)
@@ -218,9 +222,13 @@ export function paneVisible(panes, spaces, paneId) {
 	return false;
 }
 
-/** Session-level facts the footer needs: the newest model/thinking record wins. */
+/** Session-level facts the footer needs: the newest model/thinking/usage record wins. */
 export function parseSessionMeta(jsonl) {
-	const meta = { cwd: "", model: "", thinking: "" };
+	const meta = { cwd: "", model: "", thinking: "", usage: 0 };
+	const totalTokens = (holder) => {
+		const n = holder?.usage?.totalTokens;
+		return Number.isFinite(n) && n >= 0 ? n : null;
+	};
 	const setModel = (provider, id) => {
 		if (!id) return;
 		meta.model = provider ? `${provider}/${id}` : id;
@@ -250,6 +258,8 @@ export function parseSessionMeta(jsonl) {
 			if (id) setModel(provider, id);
 			const thinking = source("thinkingLevel");
 			if (thinking) meta.thinking = thinking;
+			const usage = totalTokens(message) ?? totalTokens(entry);
+			if (usage !== null) meta.usage = usage;
 		}
 	}
 	return meta;
@@ -1103,6 +1113,64 @@ export function containmentLabel({ mode, argv, record } = {}) {
 /** `model · thinking · sandboxed|bare` — empty parts are dropped, never shown as `undefined`. */
 export function footerLine({ model, thinking, containment } = {}) {
 	return [clean(model), clean(thinking), containment === "bare" ? "bare" : "sandboxed"].filter(Boolean).join(" · ");
+}
+
+/** Limits from bin/context-settings storage, matching the shell defaults and validation. */
+export const DEFAULT_MAX_CONTEXT_TOKENS = 120000;
+export const DEFAULT_OVERLEG_MAX_CONTEXT_TOKENS = 40000;
+
+function settingObject(value) {
+	if (typeof value === "string") {
+		try {
+			value = JSON.parse(value);
+		} catch {
+			return {};
+		}
+	}
+	return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+
+const positiveTokens = (value) => (Number.isInteger(value) && value > 0 ? value : undefined);
+
+/** Merge global and per-space context-settings: a valid space key wins over global over default. */
+export function parseContextSettings(globalSettings, spaceSettings) {
+	const g = settingObject(globalSettings);
+	const s = settingObject(spaceSettings);
+	const pick = (key, def) => positiveTokens(s[key]) ?? positiveTokens(g[key]) ?? def;
+	return {
+		max_context_tokens: pick("max_context_tokens", DEFAULT_MAX_CONTEXT_TOKENS),
+		overleg_max_context_tokens: pick("overleg_max_context_tokens", DEFAULT_OVERLEG_MAX_CONTEXT_TOKENS),
+	};
+}
+
+/** The effective limit for a chat role: the Overleg tab uses overleg_max_context_tokens. */
+export function tokenLimitFor(limits, role) {
+	const l = settingObject(limits);
+	const overleg = String(role ?? "").trim().toLowerCase() === "overleg";
+	return overleg
+		? positiveTokens(l.overleg_max_context_tokens) ?? DEFAULT_OVERLEG_MAX_CONTEXT_TOKENS
+		: positiveTokens(l.max_context_tokens) ?? DEFAULT_MAX_CONTEXT_TOKENS;
+}
+
+/** Compact token count: 66500 -> 66,5k, 120000 -> 120k, 0 -> 0. */
+export function formatTokens(value) {
+	let n = Number(value);
+	if (!Number.isFinite(n) || n < 0) n = 0;
+	n = Math.round(n);
+	if (n < 1000) return String(n);
+	const compact = (divisor, suffix) => `${String(Math.round((n / divisor) * 10) / 10).replace(".", ",")}${suffix}`;
+	return n < 1000000 ? compact(1000, "k") : compact(1000000, "m");
+}
+
+/** `tokens 66,5k / 120k` — usage and the effective limit. */
+export function usageLine({ usage, limit } = {}) {
+	return `tokens ${formatTokens(usage)} / ${formatTokens(limit)}`;
+}
+
+/** `limiet 120k · Overleg 40k` — both configured limits, always visible. */
+export function limitsLine(limits) {
+	const l = parseContextSettings(limits, {});
+	return `limiet ${formatTokens(l.max_context_tokens)} · Overleg ${formatTokens(l.overleg_max_context_tokens)}`;
 }
 
 /** Rows for the empty state: live pi terminals, with the session file each one owns. */
