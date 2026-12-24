@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests for bin/context-settings and the one central default it feeds into bin/pi-bare (and
 # bin/delegate): all seven context savings on by default, PI_CONTEXT_SAVINGS=0 as the explicit
-# opt-out, Overleg at 40k max context while Werk-Boss/workers stay at 120k, and global and
+# opt-out, Overleg at 16k max context while Werk-Boss/workers stay at 120k, and global and
 # per-space overrides without a code change. Synthetic records only, under one mktemp -d.
 set -uo pipefail
 # Hermetic: the suite runs the real launchers under a shell that may already carry the defaults
@@ -101,16 +101,16 @@ run_bare() {
 }
 
 # ------------------------------------------------------------------ defaults --
-new_case 'defaults: all seven savings on, boss/worker 120k, Overleg 40k'
+new_case 'defaults: all seven savings on, boss/worker 120k, Overleg 16k'
 run show
 expect_rc 0
 expect_out 'savings=1 (default)'
 expect_out 'max_context_tokens=120000 (default)'
-expect_out 'overleg_max_context_tokens=40000 (default)'
+expect_out 'overleg_max_context_tokens=16000 (default)'
 run get max_context_tokens
 expect_out '120000'
 run get overleg_max_context_tokens
-expect_out '40000'
+expect_out '16000'
 run env --space demo --role boss
 expect_rc 0
 for v in PI_TOOL_CONTEXT_BUDGET PI_CONTEXT_USAGE_METER PI_CONTEXT_READ_WINDOW PI_CONTEXT_MEMORY_WINDOW PI_CONTEXT_RETRIEVAL PI_CONTEXT_LOOP_GUARD PI_CONTEXT_SKILL_ROUTING; do
@@ -120,11 +120,11 @@ expect_env 'export PI_CONTEXT_MAX_TOKENS=120000'
 run env --space demo --role worker
 expect_env 'export PI_CONTEXT_MAX_TOKENS=120000'
 run env --space demo --role overleg
-expect_env 'export PI_CONTEXT_MAX_TOKENS=40000'
+expect_env 'export PI_CONTEXT_MAX_TOKENS=16000'
 run show --json
 expect_rc 0
 expect_out '"savings": 1'
-expect_out '"overleg_max_context_tokens": 40000'
+expect_out '"overleg_max_context_tokens": 16000'
 
 # ------------------------------------------------------------------ opt-out --
 new_case 'PI_CONTEXT_SAVINGS=0 opts out completely; explicit PI_CONTEXT_MAX_TOKENS wins per run'
@@ -167,7 +167,7 @@ expect_out 'max_context_tokens=90000 (global)'
 run env --space demo --role boss
 expect_env 'export PI_CONTEXT_MAX_TOKENS=90000'
 run env --space demo --role overleg
-expect_env 'export PI_CONTEXT_MAX_TOKENS=40000'
+expect_env 'export PI_CONTEXT_MAX_TOKENS=16000'
 run set overleg_max_context_tokens 50000
 expect_rc 0
 run env --space other --role overleg
@@ -175,24 +175,32 @@ expect_env 'export PI_CONTEXT_MAX_TOKENS=50000'
 run unset overleg_max_context_tokens
 expect_rc 0
 run env --space other --role overleg
-expect_env 'export PI_CONTEXT_MAX_TOKENS=40000'
+expect_env 'export PI_CONTEXT_MAX_TOKENS=16000'
 
 # ------------------------------------------------------------ per-space set --
 new_case 'per-space setting wins over global and leaves other spaces alone'
+run set overleg_max_context_tokens 50000
+expect_rc 0
 run set overleg_max_context_tokens 32000 --space demo
 expect_rc 0
 expect_out 'overleg_max_context_tokens=32000 in space demo'
 run show --space demo
 expect_out 'overleg_max_context_tokens=32000 (space)'
 expect_out 'max_context_tokens=90000 (global)'
+run show --space other
+expect_out 'overleg_max_context_tokens=50000 (global)'
 run env --space demo --role overleg
 expect_env 'export PI_CONTEXT_MAX_TOKENS=32000'
 run unset overleg_max_context_tokens --space demo
 expect_rc 0
 run env --space demo --role overleg
-expect_env 'export PI_CONTEXT_MAX_TOKENS=40000'
+expect_env 'export PI_CONTEXT_MAX_TOKENS=50000'
 run env --space other --role overleg
-expect_env 'export PI_CONTEXT_MAX_TOKENS=40000'
+expect_env 'export PI_CONTEXT_MAX_TOKENS=50000'
+run unset overleg_max_context_tokens
+expect_rc 0
+run env --space demo --role overleg
+expect_env 'export PI_CONTEXT_MAX_TOKENS=16000'
 run set max_context_tokens 64000 --space demo
 expect_rc 0
 run env --space demo --role boss
