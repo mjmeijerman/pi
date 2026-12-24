@@ -42,6 +42,7 @@ const {
 	parseLimit,
 	parseQuota,
 	readConfig,
+	defaultComponentLimit,
 	readUsage,
 	resolveRole,
 	statusLine,
@@ -158,6 +159,18 @@ describe("opt-in flag and config", () => {
 		assert.equal(LIMIT_ENV_PREFIX, "PI_CONTEXT_USAGE_METER_LIMIT_");
 		assert.equal(GROWTH_FACTOR_ENV, "PI_CONTEXT_USAGE_METER_GROWTH_FACTOR");
 		assert.equal(GROWTH_MIN_TOKENS_ENV, "PI_CONTEXT_USAGE_METER_GROWTH_MIN_TOKENS");
+	});
+
+	test("PI_CONTEXT_MAX_TOKENS replaces the unset component-limit fallback only", () => {
+		assert.equal(defaultComponentLimit({}), DEFAULT_COMPONENT_LIMIT);
+		assert.equal(defaultComponentLimit({ PI_CONTEXT_MAX_TOKENS: "40000" }), 40000);
+		assert.equal(defaultComponentLimit({ PI_CONTEXT_MAX_TOKENS: "bogus" }), DEFAULT_COMPONENT_LIMIT);
+		assert.equal(readConfig({ PI_CONTEXT_MAX_TOKENS: "40000" }).limits.input, 40000);
+		assert.equal(
+			readConfig({ PI_CONTEXT_MAX_TOKENS: "40000", [LIMIT_ENV_PREFIX + "INPUT"]: "9000" }).limits.input,
+			9000,
+		);
+		assert.equal(DEFAULT_COMPONENT_LIMIT, 120_000);
 	});
 
 	test("disabled unless PI_CONTEXT_USAGE_METER=1", () => {

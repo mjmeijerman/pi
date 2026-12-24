@@ -39,6 +39,7 @@ const {
 	parseBudgetTokens,
 	parseOmSummary,
 	readBudget,
+	defaultBudgetTokens,
 	retrievalPointer,
 } = mod;
 
@@ -299,6 +300,19 @@ describe("budget parsing", () => {
 		assert.equal(isEnabled({ [ENABLE_ENV]: "true" }), false);
 		assert.equal(isEnabled({ [ENABLE_ENV]: "0" }), false);
 		assert.equal(isEnabled({}), false);
+	});
+
+	test("PI_CONTEXT_MAX_TOKENS bounds the default budget, explicit budget wins", () => {
+		assert.equal(defaultBudgetTokens({}), DEFAULT_BUDGET_TOKENS);
+		assert.equal(defaultBudgetTokens({ PI_CONTEXT_MAX_TOKENS: "40000" }), 4000);
+		assert.equal(defaultBudgetTokens({ PI_CONTEXT_MAX_TOKENS: "120000" }), DEFAULT_BUDGET_TOKENS);
+		assert.equal(defaultBudgetTokens({ PI_CONTEXT_MAX_TOKENS: "2000" }), MIN_BUDGET_TOKENS);
+		assert.equal(defaultBudgetTokens({ PI_CONTEXT_MAX_TOKENS: "bogus" }), DEFAULT_BUDGET_TOKENS);
+		assert.equal(readBudget({ [ENABLE_ENV]: "1", PI_CONTEXT_MAX_TOKENS: "40000" }).maxTokens, 4000);
+		assert.equal(
+			readBudget({ [ENABLE_ENV]: "1", PI_CONTEXT_MAX_TOKENS: "40000", [BUDGET_TOKENS_ENV]: "7000" }).maxTokens,
+			7000,
+		);
 	});
 
 	test("readBudget carries tokens and the exact char budget", () => {

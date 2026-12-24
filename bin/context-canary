@@ -105,12 +105,16 @@ fi
 
 # Child environment only: `exec` replaces this process, so the parent shell never sees these, and
 # nothing is written anywhere. No provider/model/thinking flag is added and no threshold flag is set.
-export "$TOOL_BUDGET_FLAG=1"
-export "$METER_FLAG=1"
-export "$READ_WINDOW_FLAG=1"
-export "$MEMORY_WINDOW_FLAG=1"
-export "$RETRIEVAL_FLAG=1"
-export "$LOOP_GUARD_FLAG=1"
-export "$SKILL_ROUTING_FLAG=1"
+# PI_CONTEXT_SAVINGS=0 is the explicit opt-out for a baseline comparison run: the same launcher
+# then starts pi-bare with none of the seven savings exported.
+if [ "${PI_CONTEXT_SAVINGS:-}" != "0" ]; then
+	export "$TOOL_BUDGET_FLAG=1"
+	export "$METER_FLAG=1"
+	export "$READ_WINDOW_FLAG=1"
+	export "$MEMORY_WINDOW_FLAG=1"
+	export "$RETRIEVAL_FLAG=1"
+	export "$LOOP_GUARD_FLAG=1"
+	export "$SKILL_ROUTING_FLAG=1"
+fi
 
 exec "$BARE" "$@"

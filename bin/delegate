@@ -390,6 +390,19 @@ self_bin_stats() {
 	die "no stats.mjs in $self_bin — bin/ of this checkout is where the tools live"
 }
 
+
+# worker_context_exports <space> [role] — the effective context-savings flags and max-context
+# threshold for one worker, as a `&&`-joined run of `export K=V` statements from the one
+# central setting command, or empty when the settings opt out. A worker tab is started by herdr
+# with its own environment, so the exports go into the command line the tab runs.
+worker_context_exports() {
+	local space=${1:-} role=${2:-worker} out
+	[ -x "$self_bin/context-settings" ] || return 0
+	out=$("$self_bin/context-settings" env --space "$space" --role "$role" 2>/dev/null) || out=""
+	[ -n "$out" ] || return 0
+	printf '%s\n' "$out" | awk 'NF { printf "%s%s", (n++ ? " && " : ""), $0 }'
+}
+
 # non_git_changes <project> <since-file> — what changed in a folder that has no git to ask. The
 # spec's mtime is the moment the worker was started, so "newer than the spec" is the honest
 # boundary, and the junk folders are dropped because they are not the worker's change.
@@ -3724,7 +3737,10 @@ EOF
 		# gets the same skeleton and two copies of it would drift.
 		write_report_skeleton "$report" "$spawn_slug" "$is_git"
 
-	argv=$(worker_tab_argv "cd $(printf '%q' "$cwd") && export AGENT_SLUG=$(printf '%q' "$spawn_slug") PI_WORKER_PORT=$port_first PI_WORKER_PORTS=$port_last && exec $(printf '%q' "$runner") --thinking $(printf '%q' "$jev_level") -a") ||
+	ctx_exports=$(worker_context_exports "$SPACE" worker)
+	ctx_seg=""
+	[ -z "$ctx_exports" ] || ctx_seg="$ctx_exports && "
+	argv=$(worker_tab_argv "cd $(printf '%q' "$cwd") && export AGENT_SLUG=$(printf '%q' "$spawn_slug") PI_WORKER_PORT=$port_first PI_WORKER_PORTS=$port_last && ${ctx_seg}exec $(printf '%q' "$runner") --thinking $(printf '%q' "$jev_level") -a") ||
 		die "cannot start $spawn_slug: the argv its tab is started with could not be built, so no tab was opened and nothing was sent.
 It is a bash this Windows can spell: install Git for Windows, or set PI_GIT_BASH=C:/Program Files/Git/bin/bash.exe"
 	# The worker arrives as a tab in the space that asked for it: `tab.new` takes the space's id,
@@ -3844,7 +3860,10 @@ restart_worker() {
 
 	printf '\n---\n\nRestart %s: the previous terminal died before the report was written. Same spec,\nsame slug, a fresh tab in the same space.\n' "$attempt" >>"$spec"
 	write_report_skeleton "$report" "$slug" "$(space_field "$SPACE" git)"
-	argv=$(worker_tab_argv "cd $(printf '%q' "$cwd") && export AGENT_SLUG=$(printf '%q' "$slug") PI_WORKER_PORT=$port_first PI_WORKER_PORTS=$port_last && exec $(printf '%q' "$runner") --thinking $(printf '%q' "$level") -a") ||
+	ctx_exports=$(worker_context_exports "$SPACE" worker)
+	ctx_seg=""
+	[ -z "$ctx_exports" ] || ctx_seg="$ctx_exports && "
+	argv=$(worker_tab_argv "cd $(printf '%q' "$cwd") && export AGENT_SLUG=$(printf '%q' "$slug") PI_WORKER_PORT=$port_first PI_WORKER_PORTS=$port_last && ${ctx_seg}exec $(printf '%q' "$runner") --thinking $(printf '%q' "$level") -a") ||
 		die "cannot restart $slug: the argv its tab is started with could not be built, so no tab was opened.
 It is a bash this Windows can spell: install Git for Windows, or set PI_GIT_BASH=C:/Program Files/Git/bin/bash.exe"
 	# A restart is a fresh tab in the space that asked for the worker, not a space of its own: the
