@@ -54,15 +54,17 @@ allowed_paths() { printf '%s\n' "$ALLOW" | sed -n 's/^\([^|]*\)|.*/\1/p'; }
 # that would break is TypeScript; the spec's list stopped at `.service`.
 FILES=$(git ls-files '*.sh' '*.mjs' '*.md' '*.json' '*.service' '*.ts' '*.ps1' '*.yml' '*.yaml' '*.txt')
 
-# The search: strip the login entry's own name (`big-boss-pi-guard`), and what is
-# left is a reference to the folder. awk, not `grep -P`: lint on a Mac has no -P.
-# This file is skipped — a test that searches for a string has to contain it.
+# The search: strip the login entry's own name (`big-boss-pi-guard`) and this
+# test's own filename (`test-no-big-boss-pi.sh`) — both must be spellable
+# without meaning the folder — and what is left is a reference to the folder.
+# awk, not `grep -P`: lint on a Mac has no -P. This file is skipped too — a
+# test that searches for a string has to contain it.
 hits=$(
 	printf '%s\n' "$FILES" | while IFS= read -r f; do
 		[ -n "$f" ] || continue
 		[ "$f" = "scripts/tests/test-no-big-boss-pi.sh" ] && continue
 		awk -v F="$f" '
-			{ line = $0; gsub(/big-boss-pi-guard/, "", line)
+			{ line = $0; gsub(/big-boss-pi-guard/, "", line); gsub(/test-no-big-boss-pi/, "", line)
 			  if (line ~ /big-boss-pi/) printf "%s:%d:%s\n", F, NR, $0 }
 		' "$f"
 	done
@@ -114,11 +116,11 @@ if [ -f "$lib" ]; then
 		fail 'install-lib.mjs no longer names the entry it has to remove'
 	fi
 	# Every spelling left there must be one of the three entry names, never a path.
-	awk '/big-boss-pi/ { line=$0; gsub(/big-boss-pi-guard/, "", line); if (line ~ /big-boss-pi/) print NR": "$0 }' "$lib" >/dev/null
+	awk '/big-boss-pi/ { line=$0; gsub(/big-boss-pi-guard/, "", line); gsub(/test-no-big-boss-pi/, "", line); if (line ~ /big-boss-pi/) print NR": "$0 }' "$lib" >/dev/null
 	# LEGACY_GUARD is the only place; the rest of the file must be clean.
 	outside=$(awk '
 		/LEGACY_GUARD/ || /^};$/ { inblock = ($0 ~ /LEGACY_GUARD/) ? 1 : 0; next }
-		{ line=$0; gsub(/big-boss-pi-guard/, "", line); if (line ~ /big-boss-pi/ && !inblock) print NR": "$0 }
+		{ line=$0; gsub(/big-boss-pi-guard/, "", line); gsub(/test-no-big-boss-pi/, "", line); if (line ~ /big-boss-pi/ && !inblock) print NR": "$0 }
 	' "$lib")
 	if [ -z "$outside" ]; then
 		pass 'outside LEGACY_GUARD, install-lib.mjs names no part of it'
