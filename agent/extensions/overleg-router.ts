@@ -56,6 +56,7 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readdirSync, readFileSync } from "node:fs";
+import { handleStatusInput } from "./overleg-status-gate.ts";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -461,6 +462,10 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 
 	pi.on("input", async (event: any, ctx: any) => {
 		if (!active(ctx)) return;
+		// A verified internal status envelope is handled locally before any model call or context
+		// injection; a human message, fake prefix or forged envelope returns null and routes as before.
+		const gated = handleStatusInput(event, ctx, { env, now });
+		if (gated?.handled) return { action: "handled" };
 		state.astraCalls = 0;
 		state.capNotified = false;
 		if (isAutomatedInput(event)) {
