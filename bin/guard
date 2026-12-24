@@ -1561,7 +1561,7 @@ tab_new() {
 }
 
 # chat_tab_scan <space id> <terminal> — what the live snapshot says about this space's Chat mod
-# tabs, as one JSON object: `{"state":"yes|no|unknown","stale":["tb…"]}`.
+# tabs, as one JSON object: `{"state":"yes|no|unknown","stale":["tb…"],"chat":["tb…"]}`.
 #   yes      a chat mod tab in the space is bound to <terminal>
 #   no       the snapshot carries mod metadata for this space and none of its chat tabs matches
 #   unknown  the snapshot names tabs without any mod props (an app that does not expose them), so
@@ -1569,12 +1569,14 @@ tab_new() {
 #   stale    chat mod tabs in that space bound to another terminal: the Chat tab a space kept
 #            from its single-tab past (bound to the Werk-Boss) is one of these, and one chat per
 #            space means it is re-bound to the Overleg terminal instead of a second one added.
+#   chat     only when state is unknown: the space's tabs named Chat, the one existing tab the
+#            closing half of a re-bind must close while the app cannot say which mod it is.
 chat_tab_scan() {
 	printf '%s' "$SNAP" | SID=${1:-} TERM=${2:-} "$NODE" -e '
 		let d = "";
 		process.stdin.on("data", (c) => (d += c)).on("end", () => {
 			const sid = process.env.SID || "", term = process.env.TERM || "";
-			const out = { state: "unknown", stale: [] };
+			const out = { state: "unknown", stale: [], chat: [] };
 			let j = {};
 			try { j = JSON.parse(d); } catch { process.stdout.write(JSON.stringify(out)); return; }
 			const space = (Array.isArray(j.spaces) ? j.spaces : []).find((s) => s && String(s.id || "") === sid);
@@ -1586,19 +1588,23 @@ chat_tab_scan() {
 				return {};
 			};
 			let hasModInfo = false, matched = false;
+			const named = [];
 			for (const t of tabs) {
 				if (!t || typeof t !== "object") continue;
 				const mod = String(t.mod ?? t.modName ?? t.mod_name ?? "").trim();
 				const rawProps = t.props ?? t.modProps ?? t.mod_props;
 				if (mod || rawProps !== undefined) hasModInfo = true;
+				const tid = String(t.id ?? t.tab ?? "").trim();
+				if (tid && String(t.name ?? t.title ?? "").trim().toLowerCase() === "chat") named.push(tid);
 				if (mod !== "chat") continue;
 				const p = parseProps(rawProps);
 				const got = String(p.terminal ?? t.modTerminal ?? t.terminal ?? "").trim();
 				if (term && got === term) matched = true;
-				else if (got) out.stale.push(String(t.id ?? t.tab ?? "").trim());
+				else if (got) out.stale.push(tid);
 			}
 			out.stale = out.stale.filter(Boolean);
 			out.state = matched ? "yes" : hasModInfo ? "no" : "unknown";
+			out.chat = out.state === "unknown" ? named.filter((id) => id && !out.stale.includes(id)) : [];
 			process.stdout.write(JSON.stringify(out));
 		});'
 }
@@ -1628,13 +1634,15 @@ record_chat_terminal() {
 # `tab.new --mod chat --props {"terminal":<term>} --focus false`.
 # Idempotent against both the live snapshot and the record's `chat_terminal`:
 #   - `no` from the snapshot is proof no Chat tab is bound to that terminal, so it is opened;
-#   - `unknown` is an app that exposes no mod props, where the record is the only witness that a
-#     Chat tab was already made, so a recorded terminal opens no second one;
+#   - `unknown` is an app that exposes no mod props, where the record is the only witness: a
+#     `chat_terminal` that already is this terminal opens no second one, and one that is empty or
+#     still names the Werk-Boss terminal (the single-tab past) is re-bound — the space's existing
+#     Chat tab is closed first, so the space keeps exactly one chat;
 #   - a Chat tab bound to another terminal (the single-tab past, or a restarted Overleg that got a
 #     new terminal) is closed first, so the space keeps exactly one chat.
 # It takes the record lock, so two passes racing the same fill open one Chat tab, not two.
 ensure_chat_tab() {
-	local slug=${1:-} sid=${2:-} term=${3:-} force=${4:-0} rec scan state stale props out rc cur st
+	local slug=${1:-} sid=${2:-} term=${3:-} force=${4:-0} rec scan state stale props out rc cur st chats
 	[ -n "$slug" ] && [ -n "$sid" ] && [ -n "$term" ] || return 0
 	rec=$(space_record "$slug")
 	scan=$(chat_tab_scan "$sid" "$term")
@@ -1643,7 +1651,8 @@ ensure_chat_tab() {
 		record_chat_terminal "$slug" "$term"
 		return 0
 	fi
-	if [ "$state" = unknown ] && [ "$force" != 1 ] && [ -n "$(space_field "$slug" chat_terminal)" ]; then
+	cur=$(space_field "$slug" chat_terminal)
+	if [ "$state" = unknown ] && [ "$force" != 1 ] && [ "$cur" = "$term" ]; then
 		return 0
 	fi
 	if ! records_lock "$rec"; then
@@ -1651,12 +1660,13 @@ ensure_chat_tab() {
 		return 0
 	fi
 	cur=$(space_field "$slug" chat_terminal)
-	if [ "$force" != 1 ] && [ "$state" = unknown ] && [ -n "$cur" ]; then
+	if [ "$force" != 1 ] && [ "$state" = unknown ] && [ "$cur" = "$term" ]; then
 		records_unlock "$rec"
 		return 0
 	fi
 	stale=$(printf '%s' "$scan" | "$NODE" -e 'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{let j={};try{j=JSON.parse(d)}catch{};process.stdout.write((Array.isArray(j.stale)?j.stale:[]).join(" "))})')
-	for st in $stale; do
+	chats=$(printf '%s' "$scan" | "$NODE" -e 'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{let j={};try{j=JSON.parse(d)}catch{};process.stdout.write((Array.isArray(j.chat)?j.chat:[]).join(" "))})')
+	for st in $stale $chats; do
 		[ -n "$st" ] || continue
 		if "$HERDR_APP" do tab.close --id "$st" >/dev/null 2>&1; then
 			say "harness: Chat tab $st was bound to another terminal and closed, so the space keeps one chat"
@@ -2125,12 +2135,6 @@ one_space() {
 				# pass must find the same tab by name, and an empty argv keeps whatever argv the
 				# record has.
 				record_boss_tab "$slug" "" "$role"
-				if [ "$role" = overleg ]; then
-					# The space's one Chat tab is the human conversation's face: if the person
-					# closed it, the next pass puts it back on the live Overleg terminal.
-					chat_term=$(printf '%s\n' "$_terms" | grep -m1 .)
-					[ -z "$chat_term" ] || ensure_chat_tab "$slug" "$mid" "$chat_term"
-				fi
 				;;
 			esac
 			;;
@@ -2159,6 +2163,12 @@ one_space() {
 			;;
 		esac
 	done
+	# The space's one Chat tab is the human conversation's face: every pass over a space that is
+	# already here checks it is still bound to the Overleg terminal (and re-binds the one left on
+	# the Werk-Boss), not only a pass that opened or restored a tab. The snapshot's Overleg terminal
+	# is the only term trusted here: a record terminal can be the dead one from before a reboot.
+	chat_term=$(printf '%s' "$match" | boss_terminals "$slug" overleg | grep -m1 .)
+	[ -z "$chat_term" ] || ensure_chat_tab "$slug" "$mid" "$chat_term"
 }
 
 # notify_boss_sweep — tell a boss that is not polling that a worker has news.
