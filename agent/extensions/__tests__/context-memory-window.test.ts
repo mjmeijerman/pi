@@ -151,6 +151,51 @@ function lastLineOf(lines: string[]): string {
 	return lines[lines.length - 1];
 }
 
+/**
+ * The measured production failure shape of 2026-12-24: an 89,546-character, 310-line OM
+ * summary whose narrative lines mention task, todo, decision, approved and must without being
+ * protected items, plus four real protected lines. Under the old word patterns 89 lines
+ * matched (35,224 chars) and the budget fell back instead of bounding.
+ */
+const FAILURE_PROTECTED = [PROTECTED_JOURNEY, PROTECTED_MAP, PROTECTED_OBS, PROTECTED_TASK];
+
+/** Narrative lines from the failure shape: they mention task/todo/decision/approved/must only in prose. */
+const FAILURE_NARRATIVE = [
+	"2025-11-01 history entry 0: the worker planned the todo list and reviewed each decided approach, approved by the reviewer who must stay on Astra.",
+	"- `.memory/abc123/topic-00.md` — todo state UI, decision rows and approved fixes that must stay in the plan (updated 2026-01-01)",
+	"2026-01-01T00:00:00  Assistant noted the todo-hooks task spec and the decided two-worker split: the approved three-layer plan must hold.",
+];
+
+function failureShapeSummary(): string {
+	const journey = [PROTECTED_JOURNEY];
+	for (let i = 0; i < 30; i += 1) {
+		journey.push(
+			`2025-11-01 history entry ${i}: the worker planned the todo list and reviewed each decided approach, approved by the reviewer who must stay on Astra.`,
+		);
+	}
+	const entries = [PROTECTED_MAP];
+	for (let i = 0; i < 170; i += 1) {
+		const day = String((i % 28) + 1).padStart(2, "0");
+		entries.push(
+			`- \`.memory/abc123/topic-${String(i).padStart(2, "0")}.md\` — todo state UI, decision rows and approved fixes that must stay in the plan (updated 2026-02-${day})`,
+		);
+	}
+	const observations = [PROTECTED_OBS, PROTECTED_TASK];
+	for (let i = 0; i < 100; i += 1) {
+		observations.push(
+			`${ts(i)}  Assistant noted the todo-hooks task spec and the decided two-worker split: the approved three-layer plan must hold.`,
+		);
+	}
+	const probe = renderOm(journey.join("\n"), entries, observations);
+	const target = 89_546;
+	const pad = target - probe.length - 1;
+	assert.ok(pad > 0, `failure-shape probe is ${probe.length} chars, already past ${target}`);
+	observations.push(`${ts(200)}  ${"z".repeat(pad - ts(200).length - 2)}`);
+	const summary = renderOm(journey.join("\n"), entries, observations);
+	assert.equal(summary.length, target);
+	return summary;
+}
+
 describe("payload format and parsing", () => {
 	test("parses OM's renderSummary sections", () => {
 		const summary = renderOm(PROTECTED_JOURNEY, [PROTECTED_MAP], [PROTECTED_OBS]);
@@ -398,6 +443,28 @@ describe("protected lines", () => {
 			assert.equal(isProtectedLine(line), false, line);
 		}
 	});
+
+	test("narrative lines that only mention task, todo, decision, approved or must stay unprotected", () => {
+		for (const line of FAILURE_NARRATIVE) assert.equal(isProtectedLine(line), false, line);
+	});
+
+	test("structural labels, checkboxes, DECISION NEEDED and strong rule phrases protect the line", () => {
+		for (const line of [
+			"Decision: keep the 120k budget",
+			"2026-01-01T00:00:02  Decision: keep the 120k context budget until measured non-regression.",
+			"- **Hard rule:** never delete user data",
+			"- [ ] verify preflight before publishing",
+			"- [x] ship the bound",
+			"DECISION NEEDED: may this test change?",
+			"Beslissing nodig: kies een budget",
+			"2025-01-01T00:00:03  Open task: verify preflight with OMP_NUM_THREADS=4.",
+			"2025-01-01T00:00:04  Next step: run bin/preflight",
+			"Agreement must keep the 8000-token default",
+			"2026-12-24T21:08:00  Overleg (t3cy) relayed a hard requirement from Mark for phase 2: Qwen must be used exclusively locally and NEVER via OpenRouter.",
+		]) {
+			assert.equal(isProtectedLine(line), true, line);
+		}
+	});
 });
 
 describe("boundSummary", () => {
@@ -456,6 +523,29 @@ describe("boundSummary", () => {
 			assert.ok(result.text.includes(line), `missing protected line: ${line}`);
 		}
 		assert.equal(result.keptProtectedLines, 4);
+	});
+
+	test("the 89546-char failure shape bounds to the budget with only the true protected lines kept", () => {
+		const summary = failureShapeSummary();
+		assert.equal(summary.length, 89_546);
+		const result = boundSummary(summary, budget(8000));
+		assert.equal(result.status, "bounded", result.reason);
+		assert.equal(result.changed, true);
+		assert.equal(result.reason, undefined);
+		assert.ok(result.text.length <= 32_000, `shown ${result.text.length} chars`);
+		assert.ok(result.estimatedShownTokens <= 8000);
+		assert.equal(result.keptProtectedLines, FAILURE_PROTECTED.length);
+		assert.ok(result.text.includes(`protected lines kept=${FAILURE_PROTECTED.length}`));
+		const outLines = result.text.split("\n");
+		for (const line of FAILURE_PROTECTED) {
+			assert.ok(outLines.includes(line), `protected line missing or truncated: ${line}`);
+		}
+		for (const line of FAILURE_NARRATIVE) {
+			assert.equal(isProtectedLine(line), false, `narrative line was protected: ${line}`);
+		}
+		const protectedChars = FAILURE_PROTECTED.reduce((n, line) => n + line.length + 1, 0);
+		const markerEnd = result.text.indexOf("\n");
+		assert.ok(markerEnd > 0 && protectedChars + markerEnd <= 32_000);
 	});
 
 	test("keeps the newest observation and journey facts, drops the oldest plain lines", () => {

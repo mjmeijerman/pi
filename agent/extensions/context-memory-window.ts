@@ -33,10 +33,14 @@
  *     to disk, no original ledger or session entry is edited, no network call is made.
  *   - Only OM summaries are touched: a summary that does not start with OM's instructions
  *     header (for example Pi's built-in Goal/Progress summary) stays exactly as it was.
- *   - Protected lines are kept verbatim in every section: hard rules and agreements
- *     ("must", "never", "always", "hard rule", "non-negotiable", Dutch equivalents), active
- *     decisions ("decision", "decided", "approved", "besloten", …) and active tasks
- *     ("task", "TODO", "next step", "in progress"). The newest facts survive too: the newest
+ *   - Protected lines are kept verbatim in every section, and only real protected items
+ *     match: structural labels at the start of a line (after an observation timestamp, a
+ *     bullet, a checkbox or bold emphasis) such as "Decision:", "Approved:", "Open task:",
+ *     "TODO:", "Next step:", "Agreement:", "DECISION NEEDED:" and their Dutch forms, plus
+ *     explicit strong rule phrases anywhere ("hard rule", "non-negotiable", "must never",
+ *     "must not", "do not", "never", "always", "nooit", "mag niet", …). Bare words like
+ *     "task", "todo", "decision", "approved" or "must" inside narrative prose no longer
+ *     protect the line. The newest facts survive too: the newest
  *     memory-map topics (by `updated` date) and the newest observation and Journey lines.
  *   - Explicit warning: a bounded summary starts with a marker naming the exact original
  *     and kept character counts (measured), the estimated token counts (OM's own
@@ -172,38 +176,65 @@ export function estimateTokens(chars: number): number {
 	return Math.ceil(chars / 4);
 }
 
+/** Observation timestamp prefix (`2026-01-01T00:00:00  ...`), optional fractional seconds. */
+const LINE_TIMESTAMP_RE = /^\s*\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+/;
+
+/** Strip the timestamp, bullets, quote/heading marks, bold emphasis and numeric enumeration. */
+function lineHead(line: string): string {
+	let head = line.replace(LINE_TIMESTAMP_RE, "");
+	head = head.replace(/^[\s>*\-+#]+/, "");
+	head = head.replace(/^(?:\*\*|__)/, "");
+	head = head.replace(/^\d+[.)]\s+/, "");
+	return head;
+}
+
 /**
- * Protected-line markers (English and Dutch): hard rules and agreements, active decisions,
- * active tasks. Deterministic, the same vocabulary the read-only om-injection-budget audit uses,
- * plus task terms. A matching line is kept verbatim wherever it appears.
+ * Structural label at the start of a protected item (English and Dutch): a keyword followed
+ * immediately by a colon (`Decision: …`, `TODO: …`, `DECISION NEEDED: …`) or by whitespace and
+ * a separator or strong rule modal (`Agreement must keep …`, `- Task — verify`). A keyword glued
+ * into a slug (`todo-hooks task spec`, `taskbar`) does not match.
+ */
+export const PROTECTED_LABEL_RE =
+	/^(?:hard[- ]rules?|agreements?|afspraken?|decision needed|beslissing nodig|beslissing vereist|decisions?|beslissing(?:en)?|besluit|approved|goedgekeurd|(?:open|active|remaining)\s+tasks?|tasks?|todos?|next steps?|actiepunten?|vervolgstappen?)\b(?:\*\*|__)?(?::|\s+[:\-–—]|\s+(?:must|shall|never|always|nooit|altijd)\b)/i;
+
+/** A markdown task checkbox at the start of the line (`- [ ] …`, `- [x] …`). */
+export const PROTECTED_CHECKBOX_RE = /^\[[ xX]\]\s+/;
+
+/**
+ * Explicit strong rule phrases anywhere in a line (English and Dutch): never a common single
+ * word like task, todo, decision, approved or must on its own.
  */
 export const PROTECTED_PATTERNS: readonly RegExp[] = [
 	/\bhard[- ]rules?\b/i,
-	/\bnon[- ]negotiable\b/i,
+	/\bnon[- ]negotiable\b|\bnon negotiable\b/i,
 	/\bmust never\b/i,
 	/\bmust not\b|\bmustn't\b/i,
 	/\bshall not\b/i,
 	/\bdo not\b|\bdon't\b/i,
 	/\bnever\b/i,
-	/\bmust\b/i,
-	/\bshall\b/i,
 	/\balways\b/i,
 	/\brequired\b/i,
 	/\bforbidden\b|\bprohibited\b/i,
 	/\bnooit\b/i,
 	/\baltijd\b/i,
 	/\bmag niet\b|\bverboden\b/i,
-	/\bdecisions?\b|\bdecided\b/i,
-	/\bchosen\b|\bwe chose\b|\bgekozen\b/i,
-	/\bapproved\b|\bgoedgekeurd\b/i,
-	/\bbeslissing(?:en)?\b|\bbesloten\b|\bbesluit\b/i,
-	/\btasks?\b/i,
-	/\btodo\b/i,
-	/\bnext steps?\b/i,
+	/\b(?:you|we) (?:must|shall)\b/i,
+	/\bwe decided\b/i,
+	/\bwe chose\b|\bchosen\b|\bgekozen\b/i,
+	/\bbesloten\b|\bbesluit\b/i,
+	/\bgoedgekeurd\b/i,
+	/\bbeslissing nodig\b|\bbeslissing vereist\b/i,
 	/\bin progress\b/i,
 ];
 
+/**
+ * A line is protected when it starts with a structural label or checkbox, or carries an explicit
+ * strong rule phrase. Ordinary narrative that merely mentions task, todo, decision, approved or
+ * must stays unprotected so the budget can bound it.
+ */
 export function isProtectedLine(line: string): boolean {
+	const head = lineHead(line);
+	if (PROTECTED_LABEL_RE.test(head) || PROTECTED_CHECKBOX_RE.test(head)) return true;
 	return PROTECTED_PATTERNS.some((re) => re.test(line));
 }
 
