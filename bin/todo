@@ -1,0 +1,486 @@
+#!/usr/bin/env bash
+# todo — the per-space todo list and decision inbox.
+#
+#   bin/todo add <space> "<text>" [--why TEXT] [--source KEY] [--priority high|normal|low] [--json]
+#   bin/todo list <space> [--status open|done|all] [--json]
+#   bin/todo list --all [--status open|done|all] [--json]
+#   bin/todo --all [--status open|done|all] [--json]
+#   bin/todo done <space> <id> [--json]
+#   bin/todo auto-resolve <space> --source KEY [--reason TEXT] [--json]
+#
+# One source per space: state/spaces/<slug>/todos.jsonl, one JSON object per line:
+#
+#   { "id": "t-…", "space": "<slug>", "text": "…", "why": "…", "source": "…",
+#     "status": "open|done", "priority": "high|normal|low",
+#     "resolved_by": "manual|auto|null", "resolved_at": "…|null", "resolution_reason": "…|null",
+#     "created_at": "…", "updated_at": "…" }
+#
+# A todo is added when the person is needed (spec approval, DECISION NEEDED, missing access or
+# secret, merge permission, a repeated block, final acceptance) — never for routine worker progress.
+# `auto-resolve --source KEY` closes every open todo from that source once its condition is gone
+# (the answer is recorded, the PR is merged, the approval is given); `done` closes one by hand.
+#
+# Stable ids: with --source the id is `t-` + the first 10 hex of sha1("<space>\n<source>"), so the
+# same source condition always maps to the same todo — adding it again updates and reopens that
+# record instead of piling up duplicates. Without a source the id is random and unique.
+#
+# Concurrent writers: every mutation takes the records lock on the file beside todos.jsonl
+# (bin/records-lib.sh: flock where present, the identity-checked mkdir lock otherwise), rewrites
+# the whole file through a temp file and renames it over the old one; reads take no lock and see
+# a whole old file or a whole new one, never a partial line.
+#
+# Sourceable by later workers: sourcing defines todo_add, todo_list_json, todo_done,
+# todo_auto_resolve and runs nothing; executed it is the CLI below. Space state follows
+# PI_SPACE_ROOT / PI_HOME exactly as bin/space and bin/delegate do.
+_todo_bin_dir=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
+# shellcheck source=bin/space-lib.sh disable=SC1091
+. "$_todo_bin_dir/space-lib.sh"
+# shellcheck source=bin/records-lib.sh disable=SC1091
+. "$_todo_bin_dir/records-lib.sh"
+
+todo_usage() {
+	cat <<'EOF'
+usage:
+  bin/todo add <space> "<text>" [--why TEXT] [--source KEY] [--priority high|normal|low] [--json]
+  bin/todo list <space> [--status open|done|all] [--json]
+  bin/todo list --all [--status open|done|all] [--json]
+  bin/todo done <space> <id> [--json]
+  bin/todo auto-resolve <space> --source KEY [--reason TEXT] [--json]
+EOF
+}
+
+todo_file() { printf '%s/%s/todos.jsonl' "$SPACES_DIR" "$1"; }
+
+todo_valid_status() { case ${1:-} in open | done | all) return 0 ;; *) return 1 ;; esac; }
+
+todo_err() { printf 'todo: %s\n' "$*" >&2; return 2; }
+
+# todo_add <space> <text> [why] [source] [priority] — add (or update/reopen) one todo, print the
+# record as one line of JSON. Returns 0 on success, 2 on bad input, 1 when the file could not be
+# locked or written.
+todo_add() {
+	local slug=${1:-} text=${2:-} why=${3:-} source=${4:-} priority=${5:-normal}
+	local file rc out
+	space_valid_slug "$slug" || { todo_err "invalid space name: ${slug:-<empty>}"; return 2; }
+	case $priority in high | normal | low) ;; *)
+		todo_err "priority must be high, normal or low, not '$priority'"
+		return 2
+		;;
+	esac
+	file=$(todo_file "$slug")
+	mkdir -p -- "$(dirname -- "$file")" || {
+		todo_err "could not make $(dirname -- "$file")"
+		return 1
+	}
+	records_lock "$file" || return 1
+	out=$(node -e '
+		const fs = require("fs"), crypto = require("crypto");
+		const [file, space, textIn, whyIn, sourceIn, priority] = process.argv.slice(1);
+		const clean = s => String(s || "").trim();
+		const text = clean(textIn), why = clean(whyIn), source = clean(sourceIn);
+		if (!text) { console.error("todo: add needs non-empty text"); process.exit(2); }
+		const readRows = f => {
+			const rows = [];
+			try {
+				for (const line of fs.readFileSync(f, "utf8").split("\n")) {
+					const t = line.trim();
+					if (!t) continue;
+					try {
+						const o = JSON.parse(t);
+						if (o && typeof o === "object" && !Array.isArray(o) && typeof o.id === "string") rows.push(o);
+					} catch {}
+				}
+			} catch {}
+			return rows;
+		};
+		const writeRows = (f, rows) => {
+			const tmp = f + ".tmp." + process.pid;
+			const body = rows.length ? rows.map(r => JSON.stringify(r)).join("\n") + "\n" : "";
+			fs.writeFileSync(tmp, body);
+			fs.renameSync(tmp, f);
+		};
+		const rows = readRows(file);
+		const ts = new Date().toISOString();
+		let id;
+		if (source) {
+			id = "t-" + crypto.createHash("sha1").update(space + "\n" + source).digest("hex").slice(0, 10);
+		} else {
+			const used = new Set(rows.map(r => r.id));
+			do { id = "t-" + crypto.randomBytes(4).toString("hex"); } while (used.has(id));
+		}
+		const idx = rows.findIndex(r => r.id === id);
+		let rec;
+		if (idx >= 0) {
+			const prev = rows[idx];
+			rec = Object.assign({}, prev, {
+				text: text || prev.text,
+				why: why || prev.why || "",
+				source: source || prev.source || "",
+				priority,
+				status: "open",
+				updated_at: ts,
+			});
+			if (prev.status === "done") {
+				rec.resolved_by = null;
+				rec.resolved_at = null;
+				rec.resolution_reason = null;
+				rec.reopened_at = ts;
+			}
+			rows[idx] = rec;
+		} else {
+			rec = {
+				id, space, text, why, source, status: "open", priority,
+				resolved_by: null, resolved_at: null, resolution_reason: null,
+				created_at: ts, updated_at: ts,
+			};
+			rows.push(rec);
+		}
+		writeRows(file, rows);
+		process.stdout.write(JSON.stringify(rec) + "\n");
+	' "$file" "$slug" "$text" "$why" "$source" "$priority") && rc=0 || rc=$?
+	records_unlock "$file"
+	[ "$rc" -eq 0 ] || return "$rc"
+	printf '%s\n' "$out"
+}
+
+# todo_list_json <space|--all> [status] — the filtered todos as a one-line JSON array.
+todo_list_json() {
+	local which=${1:-} status=${2:-open}
+	local -a files=()
+	todo_valid_status "$status" || { todo_err "status must be open, done or all, not '$status'"; return 2; }
+	if [ "$which" = "--all" ]; then
+		local d
+		for d in "$SPACES_DIR"/*/todos.jsonl; do
+			[ -f "$d" ] && files+=("$d")
+		done
+	else
+		space_valid_slug "$which" || { todo_err "invalid space name: ${which:-<empty>}"; return 2; }
+		local f
+		f=$(todo_file "$which")
+		[ -f "$f" ] && files+=("$f")
+	fi
+	node -e '
+		const fs = require("fs"), path = require("path");
+		const [status, ...files] = process.argv.slice(1);
+		const rows = [];
+		for (const file of files) {
+			const space = path.basename(path.dirname(file));
+			let lines = [];
+			try { lines = fs.readFileSync(file, "utf8").split("\n"); } catch { continue; }
+			for (const line of lines) {
+				const t = line.trim();
+				if (!t) continue;
+				let o;
+				try { o = JSON.parse(t); } catch { continue; }
+				if (!o || typeof o !== "object" || Array.isArray(o) || typeof o.id !== "string") continue;
+				if (typeof o.space !== "string" || !o.space) o.space = space;
+				if (status !== "all" && o.status !== status) continue;
+				rows.push(o);
+			}
+		}
+		process.stdout.write(JSON.stringify(rows) + "\n");
+	' "$status" "${files[@]}"
+}
+
+# todo_list_text <space|--all> [status] — the same filtered todos, one readable line each.
+todo_list_text() {
+	local which=${1:-} status=${2:-open} show_space=0
+	local -a files=()
+	todo_valid_status "$status" || { todo_err "status must be open, done or all, not '$status'"; return 2; }
+	if [ "$which" = "--all" ]; then
+		show_space=1
+		local d
+		for d in "$SPACES_DIR"/*/todos.jsonl; do
+			[ -f "$d" ] && files+=("$d")
+		done
+	else
+		space_valid_slug "$which" || { todo_err "invalid space name: ${which:-<empty>}"; return 2; }
+		local f
+		f=$(todo_file "$which")
+		[ -f "$f" ] && files+=("$f")
+	fi
+	node -e '
+		const fs = require("fs"), path = require("path");
+		const [status, showSpace, ...files] = process.argv.slice(1);
+		for (const file of files) {
+			const space = path.basename(path.dirname(file));
+			let lines = [];
+			try { lines = fs.readFileSync(file, "utf8").split("\n"); } catch { continue; }
+			for (const line of lines) {
+				const t = line.trim();
+				if (!t) continue;
+				let o;
+				try { o = JSON.parse(t); } catch { continue; }
+				if (!o || typeof o !== "object" || Array.isArray(o) || typeof o.id !== "string") continue;
+				if (typeof o.space !== "string" || !o.space) o.space = space;
+				if (status !== "all" && o.status !== status) continue;
+				let out = "";
+				if (showSpace === "1") out += o.space + "  ";
+				out += o.id + "  " + (o.status || "open") + "  " + (o.priority || "normal") + "  " + o.text;
+				if (o.source) out += "  source=" + o.source;
+				if (o.why) out += "  why=" + o.why;
+				process.stdout.write(out + "\n");
+			}
+		}
+	' "$status" "$show_space" "${files[@]}"
+}
+
+# todo_done <space> <id> — mark one todo done by hand, print the record as one line of JSON.
+todo_done() {
+	local slug=${1:-} id=${2:-} file rc out
+	space_valid_slug "$slug" || { todo_err "invalid space name: ${slug:-<empty>}"; return 2; }
+	[ -n "$id" ] || { todo_err "done needs a todo id"; return 2; }
+	file=$(todo_file "$slug")
+	[ -f "$file" ] || { todo_err "no such todo $id in space $slug (no todos yet)"; return 1; }
+	records_lock "$file" || return 1
+	out=$(node -e '
+		const fs = require("fs");
+		const [file, space, id] = process.argv.slice(1);
+		const readRows = f => {
+			const rows = [];
+			try {
+				for (const line of fs.readFileSync(f, "utf8").split("\n")) {
+					const t = line.trim();
+					if (!t) continue;
+					try {
+						const o = JSON.parse(t);
+						if (o && typeof o === "object" && !Array.isArray(o) && typeof o.id === "string") rows.push(o);
+					} catch {}
+				}
+			} catch {}
+			return rows;
+		};
+		const writeRows = (f, rows) => {
+			const tmp = f + ".tmp." + process.pid;
+			fs.writeFileSync(tmp, rows.map(r => JSON.stringify(r)).join("\n") + "\n");
+			fs.renameSync(tmp, f);
+		};
+		const rows = readRows(file);
+		const idx = rows.findIndex(r => r.id === id);
+		if (idx < 0) { console.error("todo: no such todo " + id + " in space " + space); process.exit(1); }
+		const prev = rows[idx];
+		if (prev.status === "done") { process.stdout.write(JSON.stringify(prev) + "\n"); process.exit(0); }
+		const ts = new Date().toISOString();
+		const rec = Object.assign({}, prev, {
+			status: "done", resolved_by: "manual", resolved_at: ts, resolution_reason: null, updated_at: ts,
+		});
+		rows[idx] = rec;
+		writeRows(file, rows);
+		process.stdout.write(JSON.stringify(rec) + "\n");
+	' "$file" "$slug" "$id") && rc=0 || rc=$?
+	records_unlock "$file"
+	[ "$rc" -eq 0 ] || return "$rc"
+	printf '%s\n' "$out"
+}
+
+# todo_auto_resolve <space> <source> [reason] — close every open todo from <source>; print a JSON
+# array of the records it closed (empty array when the condition was already gone).
+todo_auto_resolve() {
+	local slug=${1:-} source=${2:-} reason=${3:-} file rc out
+	space_valid_slug "$slug" || { todo_err "invalid space name: ${slug:-<empty>}"; return 2; }
+	[ -n "${source//[[:space:]]/}" ] || { todo_err "auto-resolve needs --source <key>"; return 2; }
+	file=$(todo_file "$slug")
+	if [ ! -f "$file" ]; then
+		printf '[]\n'
+		return 0
+	fi
+	records_lock "$file" || return 1
+	out=$(node -e '
+		const fs = require("fs");
+		const [file, space, sourceIn, reasonIn] = process.argv.slice(1);
+		const source = String(sourceIn || "").trim();
+		const reason = String(reasonIn || "").trim() || null;
+		const readRows = f => {
+			const rows = [];
+			try {
+				for (const line of fs.readFileSync(f, "utf8").split("\n")) {
+					const t = line.trim();
+					if (!t) continue;
+					try {
+						const o = JSON.parse(t);
+						if (!o || typeof o !== "object" || Array.isArray(o) || typeof o.id !== "string") continue;
+						rows.push(o);
+					} catch {}
+				}
+			} catch {}
+			return rows;
+		};
+		const writeRows = (f, rows) => {
+			const tmp = f + ".tmp." + process.pid;
+			fs.writeFileSync(tmp, rows.map(r => JSON.stringify(r)).join("\n") + "\n");
+			fs.renameSync(tmp, f);
+		};
+		const rows = readRows(file);
+		const ts = new Date().toISOString();
+		const resolved = [];
+		let changed = false;
+		for (let i = 0; i < rows.length; i++) {
+			const r = rows[i];
+			if (r.status === "open" && r.source === source) {
+				const rec = Object.assign({}, r, {
+					status: "done", resolved_by: "auto", resolved_at: ts, resolution_reason: reason, updated_at: ts,
+				});
+				rows[i] = rec;
+				resolved.push(rec);
+				changed = true;
+			}
+		}
+		if (changed) writeRows(file, rows);
+		process.stdout.write(JSON.stringify(resolved) + "\n");
+	' "$file" "$slug" "$source" "$reason") && rc=0 || rc=$?
+	records_unlock "$file"
+	[ "$rc" -eq 0 ] || return "$rc"
+	printf '%s\n' "$out"
+}
+
+# todo_print_record <json> [prefix] — one record from any command as its readable line.
+todo_print_record() {
+	node -e '
+		const [json, prefix] = process.argv.slice(1);
+		const r = JSON.parse(json);
+		let out = (prefix || "") + r.id + "  " + (r.status || "open") + "  " + (r.priority || "normal") + "  " + r.text;
+		if (r.source) out += "  source=" + r.source;
+		if (r.why) out += "  why=" + r.why;
+		process.stdout.write(out + "\n");
+	' "$1" "${2:-}"
+}
+
+# todo_emit_bad — a bad command line is exit 2 with the usage on stderr.
+todo_usage_err() { todo_err "$*"; todo_usage >&2; return 2; }
+
+todo_main() {
+	local cmd=${1:-}
+	[ "$#" -gt 0 ] && shift
+	case $cmd in
+	"" | -h | --help | help)
+		todo_usage
+		[ -n "$cmd" ] && return 0
+		return 2
+		;;
+	--all)
+		todo_main_list --all "$@"
+		return $?
+		;;
+	add) todo_main_add "$@" ;;
+	list) todo_main_list "$@" ;;
+	done) todo_main_done "$@" ;;
+	auto-resolve | resolve-source) todo_main_auto_resolve "$@" ;;
+	*) todo_usage_err "unknown command: $cmd" ;;
+	esac
+}
+
+todo_main_add() {
+	local space="" text="" why="" source="" priority="normal" json=0 rc
+	while [ "$#" -gt 0 ]; do
+		case $1 in
+		--why)
+			[ "$#" -ge 2 ] || { todo_usage_err "--why needs a value"; return 2; }
+			why=$2; shift 2 ;;
+		--source)
+			[ "$#" -ge 2 ] || { todo_usage_err "--source needs a value"; return 2; }
+			source=$2; shift 2 ;;
+		--priority)
+			[ "$#" -ge 2 ] || { todo_usage_err "--priority needs a value"; return 2; }
+			priority=$2; shift 2 ;;
+		--json) json=1; shift ;;
+		-*) todo_usage_err "unknown option: $1"; return 2 ;;
+		*)
+			if [ -z "$space" ]; then space=$1; else text="${text:+$text }$1"; fi
+			shift
+			;;
+		esac
+	done
+	[ -n "$space" ] || { todo_usage_err 'add needs a space: bin/todo add <space> "<text>"'; return 2; }
+	local rec
+	rec=$(todo_add "$space" "$text" "$why" "$source" "$priority") || { rc=$?; return "$rc"; }
+	if [ "$json" = 1 ]; then printf '%s\n' "$rec"; else todo_print_record "$rec"; fi
+}
+
+todo_main_list() {
+	local space="" all=0 status="open" json=0 rc
+	while [ "$#" -gt 0 ]; do
+		case $1 in
+		--all) all=1; shift ;;
+		--status)
+			[ "$#" -ge 2 ] || { todo_usage_err "--status needs open, done or all"; return 2; }
+			status=$2; shift 2 ;;
+		--status=*) status=${1#--status=}; shift ;;
+		--json) json=1; shift ;;
+		-*) todo_usage_err "unknown option: $1"; return 2 ;;
+		*)
+			if [ -z "$space" ]; then space=$1; else todo_usage_err "list takes one space, not '$space' and '$1'"; return 2; fi
+			shift
+			;;
+		esac
+	done
+	todo_valid_status "$status" || { todo_usage_err "status must be open, done or all, not '$status'"; return 2; }
+	if [ "$all" = 1 ]; then
+		[ -z "$space" ] || { todo_usage_err "--all lists every space; drop '$space'"; return 2; }
+		if [ "$json" = 1 ]; then todo_list_json --all "$status"; else todo_list_text --all "$status"; fi
+		return $?
+	fi
+	[ -n "$space" ] || { todo_usage_err "list needs a space or --all"; return 2; }
+	if [ "$json" = 1 ]; then todo_list_json "$space" "$status"; else todo_list_text "$space" "$status"; fi
+}
+
+todo_main_done() {
+	local space="" id="" json=0 rc rec
+	while [ "$#" -gt 0 ]; do
+		case $1 in
+		--json) json=1; shift ;;
+		-*) todo_usage_err "unknown option: $1"; return 2 ;;
+		*)
+			if [ -z "$space" ]; then space=$1
+			elif [ -z "$id" ]; then id=$1
+			else todo_usage_err "done takes a space and one id"; return 2
+			fi
+			shift
+			;;
+		esac
+	done
+	[ -n "$space" ] && [ -n "$id" ] || { todo_usage_err "usage: bin/todo done <space> <id>"; return 2; }
+	rec=$(todo_done "$space" "$id") || { rc=$?; return "$rc"; }
+	if [ "$json" = 1 ]; then printf '%s\n' "$rec"; else todo_print_record "$rec" "done  "; fi
+}
+
+todo_main_auto_resolve() {
+	local space="" source="" reason="" json=0 rc out
+	while [ "$#" -gt 0 ]; do
+		case $1 in
+		--source)
+			[ "$#" -ge 2 ] || { todo_usage_err "--source needs a value"; return 2; }
+			source=$2; shift 2 ;;
+		--reason)
+			[ "$#" -ge 2 ] || { todo_usage_err "--reason needs a value"; return 2; }
+			reason=$2; shift 2 ;;
+		--json) json=1; shift ;;
+		-*) todo_usage_err "unknown option: $1"; return 2 ;;
+		*)
+			if [ -z "$space" ]; then space=$1; else todo_usage_err "auto-resolve takes one space, not '$space' and '$1'"; return 2; fi
+			shift
+			;;
+		esac
+	done
+	[ -n "$space" ] || { todo_usage_err "usage: bin/todo auto-resolve <space> --source <key>"; return 2; }
+	out=$(todo_auto_resolve "$space" "$source" "$reason") || { rc=$?; return "$rc"; }
+	if [ "$json" = 1 ]; then
+		printf '%s\n' "$out"
+		return 0
+	fi
+	node -e '
+		const [json] = process.argv.slice(1);
+		const rows = JSON.parse(json);
+		if (!rows.length) { process.stdout.write("resolved 0\n"); process.exit(0); }
+		for (const r of rows) {
+			let out = "resolved  " + r.id + "  " + (r.priority || "normal") + "  " + r.text;
+			if (r.source) out += "  source=" + r.source;
+			process.stdout.write(out + "\n");
+		}
+	' "$out"
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+	set -uo pipefail
+	todo_main "$@"
+	exit $?
+fi
