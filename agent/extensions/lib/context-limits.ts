@@ -192,11 +192,16 @@ export type RetentionRole = "overleg" | "boss" | "worker";
  * `PI_CONTEXT_ROLE`/`PI_SPACE_ROLE` (bin/pi-bare). A worker wins over an inherited role:
  * only workers have `AGENT_SLUG`.
  */
+function knownRole(value: unknown): RetentionRole | undefined {
+	if (typeof value !== "string") return undefined;
+	const named = value.trim().toLowerCase();
+	if (named === "overleg" || named === "boss" || named === "worker") return named;
+	return undefined;
+}
+
 export function roleSignal(env: NodeJS.ProcessEnv = process.env): RetentionRole | undefined {
 	if (typeof env.AGENT_SLUG === "string" && env.AGENT_SLUG.trim() !== "") return "worker";
-	const named = String(env.PI_CONTEXT_ROLE ?? env.PI_SPACE_ROLE ?? "").trim().toLowerCase();
-	if (named === "overleg" || named === "worker" || named === "boss") return named;
-	return undefined;
+	return knownRole(env.PI_CONTEXT_ROLE ?? env.PI_SPACE_ROLE);
 }
 
 /** Role from the environment, defaulting to the Boss when nothing names one. */
@@ -210,13 +215,13 @@ export function retentionRole(env: NodeJS.ProcessEnv = process.env): RetentionRo
  * one, so a plain run gets the type maxima without a role ceiling.
  */
 export function toolRole(env: NodeJS.ProcessEnv = process.env, ctx?: any): RetentionRole | undefined {
-	const named = String(env.PI_SPACE_ROLE ?? env.PI_CONTEXT_ROLE ?? "").trim().toLowerCase();
-	if (named === "overleg" || named === "worker" || named === "boss") return named;
-	try {
-		const file = ctx?.sessionManager?.getSessionFile?.();
-		if (typeof file === "string" && file !== "" && basename(file) === "overleg.jsonl") return "overleg";
-	} catch {
-		// no session manager: fall through to the env signals
+	const named = knownRole(env.PI_SPACE_ROLE ?? env.PI_CONTEXT_ROLE);
+	if (named !== undefined) return named;
+	const session = ctx === undefined || ctx === null ? undefined : ctx.sessionManager;
+	const getSessionFile = session === undefined || session === null ? undefined : session.getSessionFile;
+	if (typeof getSessionFile === "function") {
+		const sessionFile = getSessionFile.call(session);
+		if (typeof sessionFile === "string" && basename(sessionFile) === "overleg.jsonl") return "overleg";
 	}
 	if (typeof env.AGENT_SLUG === "string" && env.AGENT_SLUG.trim() !== "") return "worker";
 	return undefined;
@@ -314,19 +319,22 @@ export const TOOL_CHAR_TARGETS = Object.freeze({
 
 export type ToolOutputKind = keyof typeof TOOL_CHAR_TARGETS;
 
-const GIT_STATUS_RE = /^(?:On branch |HEAD detached |Changes not staged |Changes to be committed|Untracked files:|nothing to commit)|^\s*(?:modified|deleted|new file|renamed):\s/m;
-const TEST_FAIL_RE = /^(?:not ok \d+|# fail [1-9]|FAIL\b|\s*FAIL )|\bAssertionError\b|# tests \d+\s*\n# pass \d+\s*\n# fail [1-9]/m;
-const TEST_PASS_RE = /^(?:ok \d+ - |# pass [1-9]|# fail 0\b|PASS\b|\d+ passing)/m;
-const SEARCH_LINE_RE = /^[\w./@+-]+:\d+(?::\d+)?[:\s]/m;
+const GIT_STATUS_RE =
+	/^\s*(?:On branch |HEAD detached |Changes not staged |Changes to be committed:|Untracked files:|nothing to commit,|modified: |deleted: |new file: |renamed: )/m;
+const TEST_FAIL_RE = /^(?:not ok \d+ - |# fail [1-9])|\bFAIL\b|\bAssertionError\b/m;
+const TEST_PASS_RE = /^(?:ok \d+ - |# pass [1-9]|# fail 0\b|PASS\b)|\b\d+ passing/m;
+const SEARCH_LINE_RE = /^[\w./@+-]+:\d+[:\s]/m;
 const LISTING_LINE_RE = /^[\w.@+/-]+\/?$/;
 
 /** Deterministic classification of one tool result's text (no model, no guess). */
 export function classifyToolOutput(toolName: string | undefined, text: string): ToolOutputKind {
-	const name = String(toolName ?? "").trim().toLowerCase();
-	const body = String(text ?? "");
-	if (/^(?:ls|list|list_dir|list_files|dir)$/.test(name)) return "fileList";
-	if (/^(?:grep|rg|search|glob|find|context_retrieval)$/.test(name)) return "search";
-	if (/^(?:read|view|cat|open_file)$/.test(name)) return "sourceCode";
+	const name = typeof toolName === "string" ? toolName.trim().toLowerCase() : String();
+	const body = typeof text === "string" ? text : String();
+	if (name === "ls" || name === "list" || name === "list_dir" || name === "list_files" || name === "dir") return "fileList";
+	if (name === "grep" || name === "rg" || name === "search" || name === "glob" || name === "find" || name === "context_retrieval") {
+		return "search";
+	}
+	if (name === "read" || name === "view" || name === "cat" || name === "open_file") return "sourceCode";
 	if (GIT_STATUS_RE.test(body)) return "gitStatus";
 	if (TEST_FAIL_RE.test(body)) return "failedTest";
 	if (TEST_PASS_RE.test(body)) return "passingTest";
@@ -430,18 +438,18 @@ export type RetentionCategory = (typeof RETENTION_CATEGORIES)[number];
 
 const INTENT_RE = /^(?:\*\*|__)?(?:mission|intent|doel|opdracht|task|goal|decision needed|beslissing nodig)\b/i;
 const AGREEMENT_RE =
-	/\b(?:agreements?|afspraken?|decisions?|beslissing(?:en)?|besluit|we decided|we chose|besloten|goedgekeurd|approved)\b/i;
+	/\b(?:agreements?|afspra(?:ak|ken)|decisions?|beslissing(?:en)?|besluit|we decided|we chose|besloten|goedgekeurd|approved)\b/i;
 const CONSTRAINT_RE =
 	/\b(?:hard[- ]rules?|must never|must not|mustn't|shall not|do not|don't|never|always|nooit|altijd|mag niet|verboden|forbidden|prohibited|required|non[- ]negotiable)\b/i;
 const OPEN_WORK_RE =
-	/^(?:\*\*|__)?(?:open|active|remaining)\s+(?:work|tasks?|points?)\b|^(?:\*\*|__)?(?:tasks?|todos?|next steps?|actiepunten?|vervolgstappen?)\b\s*[:\-–—]|^[-*]\s*\[ \]/i;
+	/^(?:\*\*|__)?(?:open|active|remaining)\s+(?:work|tasks?|points?)\b|^(?:\*\*|__)?(?:tasks?|todos?|next steps?|actiepunt(?:en)?|vervolgstap(?:pen)?)\b\s*[:\-–—]|^[-*]\s*\[ \]/i;
 const FOLLOW_UP_RE = /^(?:\*\*|__)?(?:do|next action|volgende stap|volgende|vervolg|next step)\b\s*[:\-–—]/i;
 /** A path-like token: at least one slash, so `bin/delegate` and `/home/mark/.pi/state` both match. */
-const PATH_TOKEN_SPLIT_RE = /[\s"'`()[\]{}<>,;:|]+/;
+const PATH_TOKEN_SPLIT_RE = /[\s"'`()[\]{}<>,;:|]/;
 const PATH_TOKEN_RE = /^(?:\/)?(?:[\w.@+-]+\/)+[\w.@+-]+$/;
 const COMMAND_SPAN_RE = /`([^`\n]{3,200})`/g;
 const COMMAND_HEAD_RE =
-	/^(?:\.\/)?(?:bin\/[\w.-]+|node |make |git |bash |sh |gw |gh |npm |pnpm |npx |python3? |cargo |go |delegate |space |preflight|test-changed|merge-guard|local-run|jev )/;
+	/^(?:\.\/)?(?:bin\/[\w.-]+(?:\s|$)|node |make |git |bash |sh |gw |gh |npm |pnpm |npx |python3? |cargo |go |delegate |space |preflight|test-changed|merge-guard|local-run|jev )/;
 
 /**
  * Exact paths mentioned in a text, in order, deduplicated. Linear in the text length:
@@ -451,10 +459,9 @@ const COMMAND_HEAD_RE =
 export function extractPaths(text: string): string[] {
 	const out: string[] = [];
 	const seen = new Set<string>();
-	for (const raw of String(text ?? "").split(PATH_TOKEN_SPLIT_RE)) {
-		if (raw === "") continue;
+	for (const raw of text.split(PATH_TOKEN_SPLIT_RE)) {
 		const token = raw.replace(/[.:,;]+$/, "");
-		if (token.length < 4 || token.startsWith("//") || seen.has(token)) continue;
+		if (token.length < 4 || seen.has(token)) continue;
 		if (!PATH_TOKEN_RE.test(token)) continue;
 		seen.add(token);
 		out.push(token);
@@ -466,7 +473,7 @@ export function extractPaths(text: string): string[] {
 export function extractCommands(text: string): string[] {
 	const out: string[] = [];
 	const seen = new Set<string>();
-	for (const match of String(text ?? "").matchAll(COMMAND_SPAN_RE)) {
+	for (const match of text.matchAll(COMMAND_SPAN_RE)) {
 		const span = match[1].trim();
 		if (!COMMAND_HEAD_RE.test(span) || seen.has(span)) continue;
 		seen.add(span);
@@ -493,20 +500,17 @@ export function findRetentionState(text: string): RetentionState {
 		constraints: [],
 		"open-work": [],
 		"follow-up": [],
-		paths: [],
-		commands: [],
+		paths: extractPaths(text),
+		commands: extractCommands(text),
 	};
-	for (const raw of String(text ?? "").split("\n")) {
+	for (const raw of text.split("\n")) {
 		const line = raw.trim();
-		if (!line) continue;
 		if (INTENT_RE.test(line)) state.intent.push(line);
 		if (AGREEMENT_RE.test(line)) state.agreements.push(line);
 		if (CONSTRAINT_RE.test(line)) state.constraints.push(line);
 		if (OPEN_WORK_RE.test(line)) state["open-work"].push(line);
 		if (FOLLOW_UP_RE.test(line)) state["follow-up"].push(line);
 	}
-	state.paths = extractPaths(text);
-	state.commands = extractCommands(text);
 	return state;
 }
 
@@ -520,16 +524,16 @@ export interface MissingRetention {
  * (compared on its first 80 characters, so a clipped line still counts) and every path or
  * command the retained narrative had must still be present after retention.
  */
-export function verifyRetention(before: string, after: string): { ok: boolean; missing: MissingRetention[] } {
+export function verifyRetention(before: string, after: string | readonly string[]): { ok: boolean; missing: MissingRetention[] } {
 	const had = findRetentionState(before);
-	const kept = String(after ?? "");
+	const kept: readonly string[] = Array.isArray(after) ? after : [after as string];
 	const missing: MissingRetention[] = [];
 	const seen = new Set<string>();
 	const check = (category: RetentionCategory, value: string): void => {
 		const key = `${category}\u0000${value}`;
 		if (seen.has(key)) return;
 		seen.add(key);
-		if (!kept.includes(value)) missing.push({ category, value });
+		if (!kept.some((part) => part.includes(value))) missing.push({ category, value });
 	};
 	for (const category of ["intent", "agreements", "constraints", "open-work", "follow-up"] as const) {
 		for (const line of had[category]) check(category, stateHead(line, 80));
@@ -577,24 +581,26 @@ export function readRetentionOptions(env: NodeJS.ProcessEnv = process.env): Rete
 	};
 }
 
-function safeJson(value: unknown): string {
+/** JSON text of a value; a value JSON cannot serialize (circular, function) becomes a named marker. */
+export function safeJson(value: unknown): string {
 	try {
-		return JSON.stringify(value) ?? "";
+		const json = JSON.stringify(value);
+		return typeof json === "string" ? json : "[unserializable]";
 	} catch {
-		return "";
+		return "[unserializable]";
 	}
 }
 
 /** Model-facing text of one transcript message: content text, thinking, tool-call arguments and summary. */
 export function messageText(msg: any): string {
-	if (!msg || typeof msg !== "object") return "";
+	if (!msg) return String();
 	if (typeof msg.summary === "string") return msg.summary;
 	const parts: string[] = [];
 	const content = msg.content;
 	if (typeof content === "string") parts.push(content);
 	else if (Array.isArray(content)) {
 		for (const block of content) {
-			if (!block || typeof block !== "object") continue;
+			if (!block) continue;
 			if (block.type === "text" && typeof block.text === "string") parts.push(block.text);
 			else if (block.type === "thinking" && typeof block.thinking === "string") parts.push(block.thinking);
 			else if (block.type === "toolCall") {
@@ -608,8 +614,7 @@ export function messageText(msg: any): string {
 }
 
 /** Not-mid-surrogate-pair index, so a clip never leaves a lone half of an emoji. */
-function safeCut(text: string, index: number): number {
-	if (index <= 0 || index >= text.length) return index;
+export function safeCut(text: string, index: number): number {
 	const prev = text.charCodeAt(index - 1);
 	const next = text.charCodeAt(index);
 	return prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff ? index - 1 : index;
@@ -623,7 +628,7 @@ export function clipText(text: string, maxChars: number): string {
 	return `${text.slice(0, safeCut(text, room))}${marker}`;
 }
 
-function clipToolText(text: string, maxChars: number, path?: string): string {
+export function clipToolText(text: string, maxChars: number, path?: string): string {
 	// Only called for text longer than maxChars; the marker carries the provenance and the path.
 	const at = path === undefined ? "" : ` path=${path}`;
 	const marker = ` …[clipped by context-retention: original=${text.length} chars${at}; full original in session history, re-read with offset/limit or context_retrieval]`;
@@ -632,16 +637,16 @@ function clipToolText(text: string, maxChars: number, path?: string): string {
 	return `${text.slice(0, safeCut(text, room))}${marker}`;
 }
 
-function isRetentionStateMessage(msg: any): boolean {
+export function isRetentionStateMessage(msg: any): boolean {
 	return typeof msg?.content === "string" && msg.content.startsWith(`${RETENTION_MARKER_PREFIX} retained state`);
 }
 
 /** The lines/paths/commands an earlier pass already distilled (carried, never duplicated or lost). */
-function parseStateMessage(text: string): { lines: string[]; paths: string[]; commands: string[] } {
+export function parseStateMessage(text: string): { lines: string[]; paths: string[]; commands: string[] } {
 	const lines: string[] = [];
 	const paths: string[] = [];
 	const commands: string[] = [];
-	for (const raw of String(text ?? "").split("\n")) {
+	for (const raw of text.split("\n")) {
 		const line = raw.trim();
 		if (line.startsWith("- ")) lines.push(line.slice(2));
 		else if (line.startsWith("Paths:")) {
@@ -650,7 +655,7 @@ function parseStateMessage(text: string): { lines: string[]; paths: string[]; co
 				if (value) paths.push(value);
 			}
 		} else if (line.startsWith("Commands:")) {
-			for (const match of line.slice(9).matchAll(/`([^`]+)`/g)) commands.push(match[1]);
+			for (const match of line.matchAll(/`([^`]+)`/g)) commands.push(match[1]);
 		}
 	}
 	return { lines, paths, commands };
@@ -668,7 +673,7 @@ export function isRetentionMessage(msg: any): boolean {
 /** Exact model-facing character count of a payload (what the provider receives, minus prompt/tools). */
 export function payloadChars(messages: readonly any[]): number {
 	let total = 0;
-	for (const msg of messages ?? []) total += messageText(msg).length;
+	for (const msg of messages) total += messageText(msg).length;
 	return total;
 }
 
@@ -691,7 +696,7 @@ export interface PayloadComponents {
 /** Exact character counts and estimated tokens per payload component. */
 export function payloadComponents(messages: readonly any[]): PayloadComponents {
 	const chars = { summary: 0, tools: 0, recent: 0, lines: 0, status: 0, other: 0, total: 0 };
-	for (const msg of messages ?? []) {
+	for (const msg of messages) {
 		const n = messageText(msg).length;
 		chars.total += n;
 		if (msg?.role === "compactionSummary" || msg?.role === "branchSummary") chars.summary += n;
@@ -714,12 +719,12 @@ export function payloadComponents(messages: readonly any[]): PayloadComponents {
 	};
 }
 
-function hasToolCalls(msg: any): boolean {
-	if (Array.isArray(msg?.content) && msg.content.some((block: any) => block?.type === "toolCall")) return true;
-	return Array.isArray(msg?.toolCalls) && msg.toolCalls.length > 0;
+export function hasToolCalls(msg: any): boolean {
+	if (Array.isArray(msg.content) && msg.content.some((block: any) => block?.type === "toolCall")) return true;
+	return Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0;
 }
 
-function lineCharsOf(msg: any): number {
+export function lineCharsOf(msg: any): number {
 	if (!msg || msg.role === "toolResult") return 0;
 	if (Array.isArray(msg.content)) {
 		let total = 0;
@@ -749,12 +754,12 @@ interface RetentionUnit {
 }
 
 /** Group the retained tail into units: a plain message, or an assistant tool-call message plus its results. */
-function buildUnits(messages: readonly any[]): RetentionUnit[] {
+export function buildUnits(messages: readonly any[]): RetentionUnit[] {
 	const units: RetentionUnit[] = [];
 	let i = 0;
 	while (i < messages.length) {
 		const msg = messages[i];
-		const role = msg?.role;
+		const role = msg.role;
 		if (role !== "user" && role !== "assistant" && role !== "toolResult") {
 			units.push({ kind: "system", start: i, end: i + 1, lineChars: 0, toolChars: 0 });
 			i += 1;
@@ -768,7 +773,7 @@ function buildUnits(messages: readonly any[]): RetentionUnit[] {
 		if (role === "assistant" && hasToolCalls(msg)) {
 			let j = i + 1;
 			let toolChars = 0;
-			while (j < messages.length && messages[j]?.role === "toolResult") {
+			while (j < messages.length && messages[j].role === "toolResult") {
 				toolChars += messageText(messages[j]).length;
 				j += 1;
 			}
@@ -794,7 +799,7 @@ export function toolStubText(msg: any, originalChars: number): string {
 	);
 }
 
-function boundToolMessage(msg: any, maxChars: number): any {
+export function boundToolMessage(msg: any, maxChars: number): any {
 	if (!Array.isArray(msg.content)) return msg;
 	const path = extractPaths(messageText(msg))[0];
 	let touched = false;
@@ -807,15 +812,11 @@ function boundToolMessage(msg: any, maxChars: number): any {
 	return touched ? { ...msg, content } : msg;
 }
 
-function clipMessage(msg: any, maxChars: number): any {
+export function clipMessage(msg: any, maxChars: number): any {
 	if (!msg) return msg;
-	if (typeof msg.content === "string") {
-		const text = clipText(msg.content, maxChars);
-		return text === msg.content ? msg : { ...msg, content: text };
-	}
+	if (typeof msg.content === "string") return { ...msg, content: clipText(msg.content, maxChars) };
 	if (!Array.isArray(msg.content)) return msg;
 	let remaining = maxChars;
-	let touched = false;
 	const blocks = msg.content.map((block: any) => {
 		if (!block || block.type !== "text" || typeof block.text !== "string") return block;
 		if (block.text.length <= remaining) {
@@ -824,10 +825,9 @@ function clipMessage(msg: any, maxChars: number): any {
 		}
 		const text = clipText(block.text, Math.max(200, remaining));
 		remaining = 0;
-		touched = true;
 		return { ...block, text };
 	});
-	return touched ? { ...msg, content: blocks } : msg;
+	return { ...msg, content: blocks };
 }
 
 export interface RetentionResult {
@@ -863,7 +863,7 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 	const level = retentionLevelFor(options.role, tokensBefore);
 	let lastSummary = -1;
 	source.forEach((msg, i) => {
-		if (msg?.role === "compactionSummary") lastSummary = i;
+		if (msg.role === "compactionSummary") lastSummary = i;
 	});
 	const hasSummary = lastSummary >= 0;
 	const full = hasSummary || level === "compact" || level === "pause" || level === "block";
@@ -908,44 +908,28 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 	//    lines; at replace-tools they stay and only old tool results are stubbed. During a long
 	//    uninterrupted tool chain there is one user message at the start, so the chain itself is
 	//    budgeted and only its newest turn stays verbatim.
-	let newestUserUnit = -1;
-	let newestUnit = -1;
-	for (let u = units.length - 1; u >= 0; u -= 1) {
-		if (units[u].kind === "system") continue;
-		if (newestUnit < 0) newestUnit = u;
-		if (tail[units[u].start]?.role === "user") {
-			newestUserUnit = u;
-			break;
-		}
-	}
-	const forced = (u: number): boolean => {
-		if (units[u].kind === "system") return true;
-		return u === newestUnit || u === newestUserUnit;
-	};
+	const newestUnit = units.findLastIndex((unit) => unit.kind !== "system");
+	const newestUserUnit = units.findLastIndex((unit) => tail[unit.start].role === "user");
+	const forced = (u: number): boolean => units[u].kind === "system" || u === newestUnit || u === newestUserUnit;
 	const keep = new Set<number>();
 	let droppedUnits = 0;
-	const droppedText: string[] = [];
 	let linesUsed = 0;
 	let toolsUsed = 0;
 	for (let u = units.length - 1; u >= 0; u -= 1) {
 		const unit = units[u];
-		if (forced(u)) {
-			keep.add(u);
-			if (!full) continue;
-			linesUsed += unit.lineChars;
-			toolsUsed += unit.toolChars;
-			continue;
-		}
 		if (!full) {
 			keep.add(u);
+			continue;
+		}
+		if (forced(u)) {
+			keep.add(u);
+			linesUsed += unit.lineChars;
+			toolsUsed += unit.toolChars;
 			continue;
 		}
 		const fits = linesUsed + unit.lineChars <= recentMax && toolsUsed + unit.toolChars <= toolsMax;
 		if (!fits) {
 			droppedUnits += 1;
-			for (let k = unit.start; k < unit.end; k += 1) {
-				if (tail[k]?.role !== "toolResult") droppedText.push(messageText(tail[k]));
-			}
 			continue;
 		}
 		keep.add(u);
@@ -960,22 +944,18 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 	for (const u of keptOrder) {
 		const unit = units[u];
 		for (let k = unit.start; k < unit.end; k += 1) {
-			if (tail[k]?.role === "toolResult") keptToolIndexes.push(k);
+			if (tail[k].role === "toolResult") keptToolIndexes.push(k);
 		}
 	}
 	const toolKeep = new Map<number, boolean>();
 	let toolCharsUsed = 0;
-	for (let t = keptToolIndexes.length - 1; t >= 0; t -= 1) {
-		const idx = keptToolIndexes[t];
+	for (const idx of [...keptToolIndexes].reverse()) {
 		const msg = tail[idx];
 		const original = messageText(msg).length;
-		const bounded = msg?.isError === true ? original : Math.min(original, options.toolChars);
-		if (t === keptToolIndexes.length - 1 || toolCharsUsed + bounded <= toolsMax) {
-			toolKeep.set(idx, true);
-			toolCharsUsed += bounded;
-		} else {
-			toolKeep.set(idx, false);
-		}
+		const bounded = msg.isError === true ? original : Math.min(original, options.toolChars);
+		const fitsTools = toolCharsUsed + bounded <= toolsMax;
+		toolKeep.set(idx, fitsTools);
+		if (fitsTools) toolCharsUsed += bounded;
 	}
 
 	// 3. Emit the kept messages, in order; the recent (lines) budget is allocated newest-first so
@@ -987,7 +967,6 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 		const unit = units[u];
 		for (let k = unit.start; k < unit.end; k += 1) {
 			const msg = tail[k];
-			if (!msg) continue;
 			if (msg.role === "toolResult") {
 				if (msg.isError === true) {
 					entries.push({ msg });
@@ -1010,8 +989,7 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 	const clippedEntries = new Map<number, any>();
 	for (let i = entries.length - 1; i >= 0; i -= 1) {
 		const msg = entries[i].msg;
-		if (msg?.role === "toolResult" || msg?.role === "system") continue;
-		if (msg?.role !== "user" && msg?.role !== "assistant") continue;
+		if (msg.role !== "user" && msg.role !== "assistant") continue;
 		const len = lineCharsOf(msg);
 		if (len <= remainingRecent) {
 			remainingRecent -= len;
@@ -1025,12 +1003,17 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 	// 4. Distil the dropped messages into the retained-state lines (intent, agreements, constraints,
 	//    open work, exact paths/commands, follow-up) — never a silent drop.
 	const narrativeBefore = tail
-		.filter((m) => m?.role !== "toolResult" && m?.role !== "system")
-		.map(messageText)
-		.join("\n");
+		.filter((m) => m.role !== "toolResult")
+		.map(messageText);
 	let stateText = "";
-	if (droppedUnits > 0 || droppedText.length > 0 || carried !== "") {
-		const droppedNarrative = droppedText.join("\n");
+	if (droppedUnits > 0 || carried.length > 0) {
+		let droppedNarrative = "";
+		for (const [u, unit] of units.entries()) {
+			if (keep.has(u)) continue;
+			for (let k = unit.start; k < unit.end; k += 1) {
+				if (tail[k].role !== "toolResult") droppedNarrative += messageText(tail[k]) + "\n";
+			}
+		}
 		const droppedState = findRetentionState(droppedNarrative);
 		const before = parseStateMessage(carried);
 		const matched = new Set<string>();
@@ -1041,10 +1024,10 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 		const seenState = new Set<string>();
 		// Duplicate chronology is removed: a state line or pointer the OM summary already carries
 		// (the prefix above) is not repeated in the distilled state.
-		const summaryText = lastSummary >= 0 ? messageText(source[lastSummary]) : "";
+		const summaryText = messageText(source[lastSummary]);
 		const addStateLine = (line: string, clip: boolean): void => {
 			const key = line.slice(0, 80);
-			if (seenState.has(key) || (summaryText !== "" && summaryText.includes(key))) return;
+			if (seenState.has(key) || summaryText.includes(key)) return;
 			seenState.add(key);
 			stateLines.push(clip ? clipText(line, 400) : line);
 		};
@@ -1099,7 +1082,7 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 	// 5. Deterministic retention check: when a category would be lost, leave the tail as it was.
 	const provisional = [...prefix, ...keptMessages];
 	if (stateText !== "") provisional.push({ role: "user", content: stateText });
-	const verification = verifyRetention(narrativeBefore, provisional.map(messageText).join("\n"));
+	const verification = verifyRetention(narrativeBefore.join("\n"), provisional.map(messageText));
 	if (!verification.ok) {
 		const sample = verification.missing
 			.slice(0, 3)
@@ -1114,13 +1097,13 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 	// 6. The dynamic status goes at the very bottom, so the prefix above stays cache-stable.
 	const keptUnits = realKept.length;
 	const ladderMax = ladder.blockMaxTokens > ladder.pauseStartsAtTokens ? ladder.pauseStartsAtTokens : ladder.blockMaxTokens - 1;
-	const buildStatus = (tokensAfterValue: number, blocked: boolean, reasonText?: string): string => {
+	const buildStatus = (tokensAfterValue: number, blockReason?: string): string => {
 		const lines = [
 			`${RETENTION_MARKER_PREFIX} status: level=${level} role=${options.role} session=same ` +
 				`est.tokens=${tokensBefore}->${tokensAfterValue} target<=${options.budget.total} after compaction ` +
 				`(ladder ${ladder.normalMaxTokens}/${ladder.replaceToolsMaxTokens}/${ladderMax})`,
 			`kept units=${keptUnits} messages=${keptMessages.length} dropped=${droppedUnits} tool results stubbed=${stubbedToolResults} ` +
-				`verification=${verification.ok ? "ok" : "failed"}`,
+				"verification=ok",
 		];
 		if (
 			ladder.blockMaxTokens > ladder.pauseStartsAtTokens &&
@@ -1133,22 +1116,22 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 					"no cloud fallback; originals stay in the session history.",
 			);
 		}
-		if (blocked) {
+		if (blockReason !== undefined) {
 			lines.push(
-				`BLOCKED/DEFERRED: ${reasonText ?? `payload is over the ${ladderMax} est.-token ceiling`} — same session and worker; ` +
+				`BLOCKED/DEFERRED: ${blockReason} — same session and worker; ` +
 					"no new model call before reduction; continue after compaction or a smaller step; originals stay in the session history.",
 			);
 		}
 		return clipText(lines.join("\n"), statusMax);
 	};
-	let statusText = buildStatus(retentionTokens(payloadChars(provisional)), false);
+	let statusText = buildStatus(retentionTokens(payloadChars(provisional)));
 	let out = [...provisional, { role: "user", content: statusText }];
 	let tokensAfter = payloadTokens(out);
 	let blocked = tokensAfter >= ladder.blockMaxTokens;
 	let reason: string | undefined;
 	if (blocked) {
 		reason = `payload is still ${tokensAfter} est. tokens >= ${ladder.blockMaxTokens} after retention`;
-		statusText = buildStatus(tokensAfter, true, reason);
+		statusText = buildStatus(tokensAfter, reason);
 		out = [...provisional, { role: "user", content: statusText }];
 		tokensAfter = payloadTokens(out);
 	}
@@ -1173,7 +1156,7 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 /** A line key: leading timestamp stripped, trimmed, first max chars (default 60). */
 export function stateHead(line: string, max = 60): string {
 	return String(line ?? "")
-		.replace(/^\s*\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+/, "")
+		.replace(/^\s*\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?\s/, "")
 		.trim()
 		.slice(0, max);
 }
@@ -1182,18 +1165,14 @@ export function stateHead(line: string, max = 60): string {
 export function currentTurnText(messages: readonly any[]): string {
 	let from = 0;
 	messages.forEach((msg, i) => {
-		if (msg?.role === "compactionSummary") from = i + 1;
+		if (msg.role === "compactionSummary") from = i + 1;
 	});
-	for (let i = messages.length - 1; i >= from; i -= 1) {
-		if (messages[i]?.role === "user") {
-			from = i;
-			break;
-		}
-	}
+	const lastUser = messages.findLastIndex((msg) => msg.role === "user");
+	from = Math.max(from, lastUser);
 	const parts: string[] = [];
 	for (let i = from; i < messages.length; i += 1) {
 		const msg = messages[i];
-		if (!msg || msg.role === "toolResult" || msg.role === "compactionSummary") continue;
+		if (msg.role === "toolResult") continue;
 		parts.push(messageText(msg));
 	}
 	return parts.join("\n");

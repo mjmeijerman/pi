@@ -479,3 +479,53 @@ describe("per-kind tool-output targets (Mark approved 2026-12-25)", () => {
 		}
 	});
 });
+
+describe("role key, role caps and toolName in the marker", () => {
+	test("readBudget carries role only when a role is named, and the named role sets the fallback cap", () => {
+		const overleg = readBudget({ [ENABLE_ENV]: "1", PI_CONTEXT_ROLE: "overleg" });
+		assert.deepEqual(overleg, { enabled: true, maxChars: 1500, role: "overleg" });
+		assert.equal("role" in readBudget({}), false, "no role named: no role key");
+		assert.equal("role" in readBudget({ [ENABLE_ENV]: "1" }), false);
+		assert.deepEqual(readBudget({ [ENABLE_ENV]: "1", AGENT_SLUG: "w" }), { enabled: true, maxChars: 6000, role: "worker" });
+		assert.deepEqual(readBudget({}, "boss"), { enabled: false, maxChars: 3000, role: "boss" });
+	});
+
+	test("boundMessages: an explicit budget caps the kind target (min, not max) and a role cap is a second ceiling", () => {
+		const text = "l".repeat(5000);
+		const noRole = boundMessages([toolResult({ toolName: "read", content: [{ type: "text", text }] })], { enabled: true, maxChars: 4000 });
+		assert.ok(noRole.messages[0].content[0].text.length <= 4000, `budget 4000 must cap a 6000 kind target, got ${noRole.messages[0].content[0].text.length}`);
+		assert.ok(noRole.messages[0].content[0].text.includes("[pi tool-context-budget]"));
+		const withRole = boundMessages([toolResult({ toolName: "read", content: [{ type: "text", text }] })], { enabled: true, maxChars: 4000, role: "overleg" });
+		assert.ok(withRole.messages[0].content[0].text.length <= 1500, `overleg caps at 1500, got ${withRole.messages[0].content[0].text.length}`);
+		const worker = boundMessages([toolResult({ toolName: "read", content: [{ type: "text", text }] })], { enabled: true, maxChars: 60000, role: "worker" });
+		assert.equal(worker.messages[0].content[0].text, text, "under the worker cap of 6000 nothing is clipped");
+	});
+
+	test("the marker names a string toolName and omits a non-string one", () => {
+		const text = "x".repeat(9000);
+		const named = boundMessages([toolResult({ toolName: "read", content: [{ type: "text", text }] })], { enabled: true, maxChars: 1000 });
+		assert.ok(named.messages[0].content[0].text.includes("tool=read"), named.messages[0].content[0].text.slice(0, 200));
+		const numbered = boundMessages([toolResult({ toolName: 42, content: [{ type: "text", text }] })], { enabled: true, maxChars: 1000 });
+		const out = numbered.messages[0].content[0].text;
+		assert.ok(out.length <= 1000 + 20);
+		assert.equal(out.includes("tool="), false, "a non-string toolName is not printed");
+	});
+
+	test("with the flag off the hook returns undefined and leaves a long tool result untouched", async () => {
+		const fake = createFakePi();
+		toolContextBudget(fake.pi);
+		const saved = { ...process.env };
+		Object.assign(process.env, { AGENT_SLUG: "w" });
+		delete process.env[ENABLE_ENV];
+		delete process.env.PI_CONTEXT_ROLE;
+		delete process.env.PI_SPACE_ROLE;
+		try {
+			const text = "y".repeat(20000);
+			const result = await fake.emit("context", { messages: [toolResult({ content: [{ type: "text", text }] })] }, createFakeCtx());
+			assert.equal(result[0], undefined, "disabled: the context hook changes nothing");
+		} finally {
+			for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+			Object.assign(process.env, saved);
+		}
+	});
+});

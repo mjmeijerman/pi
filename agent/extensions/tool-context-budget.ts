@@ -286,7 +286,6 @@ export default function (pi: ExtensionAPI) {
 	pi.on("context", async (event: any, ctx: any) => {
 		if (!isEnabled(process.env)) return undefined;
 		const budget = readBudget(process.env, toolRole(process.env, ctx));
-		if (!budget.enabled) return undefined;
 		const result = boundMessages(event.messages, budget);
 		if (result.truncatedBlocks === 0) return undefined;
 		return { messages: result.messages };

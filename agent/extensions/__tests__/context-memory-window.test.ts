@@ -2072,3 +2072,90 @@ describe("worker ladder (approved 32/48/64/80k) and the long uninterrupted tool 
 		}
 	});
 });
+
+describe("compaction retention wiring: dedupe guards and warnings", () => {
+	const RETENTION_ON = { PI_CONTEXT_RETENTION: "1", PI_SPACE_ROLE: "overleg" };
+
+	test("dedupe keeps unique and empty-key lines and skips a null section", async () => {
+		const decision = "Decision: keep the same session and worker after compaction";
+		const unique = `2026-01-01T00:00:50  unique observation ${"u".repeat(60)}`;
+		const emptyKey = "2026-01-01T00:00:51  ";
+		const filler = Array.from({ length: 12 }, (_, i) => `2026-01-01T00:00:${String(i).padStart(2, "0")}  ${"history ".repeat(120)}`);
+		const mapFiller = Array.from({ length: 8 }, (_, i) => `- \`.memory/abc${i}/notes.md\` — topic ${i} ${"m".repeat(300)}`);
+		const summary = renderOm("", mapFiller, [...filler, unique, emptyKey, decision]);
+		assert.ok(summary.length > 6000);
+		const messages = [
+			{ role: "system", content: "prompt" },
+			summaryMessage(summary),
+			{ role: "user", content: `${decision}\ncontinue` },
+			{ role: "assistant", content: "acknowledged" },
+		];
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi, { env: RETENTION_ON });
+		const out = (await fake.emit("context", { messages }, createFakeCtx().ctx))[0].messages;
+		const summaryAfter = messageText(out.find((m: any) => m.role === "compactionSummary"));
+		assert.ok(summaryAfter.startsWith(MARKER_PREFIX));
+		assert.equal(summaryAfter.includes(decision), false, "the duplicated decision is dropped");
+		assert.ok(summaryAfter.includes("unique observation"), "a unique observation survives");
+		assert.ok(summaryAfter.includes("2026-01-01T00:00:51"), "a line that stateHead reduces to empty survives");
+	});
+
+	test("with retention off a synthetic state message is left in place", async () => {
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi, { env: { PI_CONTEXT_RETENTION: "0", PI_SPACE_ROLE: "overleg" } });
+		const state = { role: "user", content: `${RETENTION_MARKER_PREFIX} retained state: old pass` };
+		const messages = [{ role: "system", content: "prompt" }, summaryMessage("S"), state, { role: "user", content: "task" }];
+		const out = await fake.emit("context", { messages }, createFakeCtx().ctx);
+		assert.equal(out[0], undefined, "nothing changed");
+		assert.equal(state.content.includes("retained state"), true);
+	});
+
+	test("a successful compaction emits no warning", async () => {
+		const decision = "Decision: keep the same session and worker after compaction";
+		const filler = Array.from({ length: 12 }, (_, i) => `2026-01-01T00:00:${String(i).padStart(2, "0")}  ${"history ".repeat(120)}`);
+		const summary = renderOm("- started", [], [decision, ...filler]);
+		const messages = [{ role: "system", content: "prompt" }, summaryMessage(summary), { role: "user", content: "task" }, { role: "assistant", content: "ack" }];
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi, { env: RETENTION_ON });
+		const ctx = createFakeCtx();
+		await fake.emit("context", { messages }, ctx.ctx);
+		assert.equal(ctx.notices.length, 0);
+	});
+
+	test("a fail-open retention warns once with the exact reason", async () => {
+		const prev = { role: "user", content: `${RETENTION_MARKER_PREFIX} retained state: distilled from 0 dropped message(s) of this same session; full text stays in the session history (fetch on demand with read offset/limit or context_retrieval).\n- ${"Z".repeat(5780)}` };
+		const filler = Array.from({ length: 12 }, (_, i) => ({ role: "assistant", content: `filler ${String(i).padStart(2, "0")} ` + "f".repeat(987) }));
+		const messages = [
+			{ role: "system", content: "prompt" },
+			summaryMessage("S"),
+			prev,
+			{ role: "assistant", content: "Mission: keep the required thing" },
+			...filler,
+			{ role: "user", content: "Do: end" },
+			{ role: "assistant", content: "ack" },
+		];
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi, { env: RETENTION_ON });
+		const ctx = createFakeCtx();
+		await fake.emit("context", { messages }, ctx.ctx);
+		const reason = "context-retention would drop 2 retained state item(s): intent: Mission: keep the required thing; constraints: Mission: keep the required thing";
+		assert.equal(ctx.notices.length, 1, JSON.stringify(ctx.notices));
+		assert.equal(ctx.notices[0].level, "warning");
+		assert.equal(ctx.notices[0].message, `${RETENTION_MARKER_PREFIX} left the retained tail unchanged: ${reason}`);
+	});
+
+	test("a payload still over the worker ceiling warns blocked/deferred with the measured reason", async () => {
+		const messages = [
+			{ role: "system", content: "s".repeat(400000) },
+			summaryMessage("S"),
+			{ role: "user", content: "Mission: keep x" },
+		];
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi, { env: { PI_CONTEXT_RETENTION: "1", AGENT_SLUG: "w" } });
+		const ctx = createFakeCtx();
+		const out = await fake.emit("context", { messages }, ctx.ctx);
+		assert.ok(Array.isArray(out[0]?.messages));
+		assert.equal(ctx.notices.length, 1, JSON.stringify(ctx.notices));
+		assert.match(ctx.notices[0].message, /^\[pi context-retention\] blocked\/deferred: payload is still \d+ est\. tokens >= 80000 after retention$/);
+	});
+});

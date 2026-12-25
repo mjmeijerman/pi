@@ -362,7 +362,7 @@ function linesOf(raw: string[]): LineInfo[] {
  * twice: the model pays for the summary and the retained turn on every later request.
  */
 function dedupeLines(lines: LineInfo[] | null, duplicateText?: string): LineInfo[] | null {
-	if (lines === null || duplicateText === undefined || duplicateText === "") return lines;
+	if (lines === null || duplicateText === undefined) return lines;
 	return lines.filter((line) => {
 		const key = stateHead(line.text);
 		return key === "" || !duplicateText.includes(key);
@@ -664,10 +664,10 @@ export default function contextMemoryWindow(pi: ExtensionAPI, options: Extension
 		if (retention.enabled) {
 			const kept = retainTail(messages, retention);
 			if (!kept.verification.ok) {
-				warnOnce(ctx, `${RETENTION_MARKER_PREFIX} left the retained tail unchanged: ${kept.reason ?? "retention check failed"}`);
+				warnOnce(ctx, `${RETENTION_MARKER_PREFIX} left the retained tail unchanged: ${kept.reason!}`);
 			}
 			if (kept.blocked) {
-				warnOnce(ctx, `${RETENTION_MARKER_PREFIX} blocked/deferred: ${kept.reason ?? "payload is over the 16k ceiling"}`);
+				warnOnce(ctx, `${RETENTION_MARKER_PREFIX} blocked/deferred: ${kept.reason!}`);
 			}
 			if (kept.changed) {
 				messages = kept.messages;

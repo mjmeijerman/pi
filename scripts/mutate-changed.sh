@@ -53,10 +53,30 @@
 # mutants a range holds, so the number printed is the number stryker would have
 # reported after the run rather than an estimate of it.
 #
-# Usage: scripts/mutate-changed.sh [--list-only] [--base REF] [--patch-file FILE]
-#                                 [--cap N] [--mutants-file FILE]
+# Test scope. A mutant only changes extension code, so only the suites this
+# diff can break can kill it. That map already exists in bin/test-changed (a
+# suite runs when it names a changed path, a changed test runs itself, and it
+# falls back to every suite when a path is named by no test or the diff touches
+# the gate itself), so this script reuses it instead of keeping a second one.
+# Measured on the compaction-retention branch (1549 mutants, 36 node test
+# files): the suite's wall time is dominated by two self-learn tests (~10s of
+# sleeps) that cannot see the extension code, and under load 31 parallel
+# `node --test` full-suite children each exceeded stryker's timeout, so the
+# prepush gate's 600s cap stopped at 53%. Scoped to the five selected suites
+# one mutant costs a fraction of that. The selection reaches
+# agent/stryker.conf.json as STRYKER_TEST_FILES because stryker's command
+# runner cannot see which mutant it runs; unset, the config runs the same full
+# glob as before (CI's full and capped-PR jobs are unchanged). Nothing is
+# silently skipped: --patch-file runs, a missing bin/test-changed, unmapped
+# paths or an empty selection all leave the full glob.
+#
+# Usage: scripts/mutate-changed.sh [--list-only] [--list-tests] [--base REF]
+#                                 [--patch-file FILE] [--cap N]
+#                                 [--mutants-file FILE]
 #   --list-only        print the derived --mutate values, one per line, and stop
 #                      (exit 0 even when there are none — the caller decides)
+#   --list-tests       print the space-joined STRYKER_TEST_FILES selection and
+#                      stop (empty = the full glob)
 #   --base REF         diff against REF...HEAD (default origin/main)
 #   --patch-file FILE  read `git diff -U0` output from FILE instead of running
 #                      git; the test seam, not for daily use
@@ -82,12 +102,14 @@ STRIP_PREFIX='agent/'
 BASE="origin/main"
 PATCH_FILE=""
 LIST_ONLY=0
+LIST_TESTS=0
 CAP=0
 MUTANTS_FILE=""
 
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--list-only) LIST_ONLY=1; shift ;;
+	--list-tests) LIST_TESTS=1; shift ;;
 	--base) BASE="${2:?--base needs a ref}"; shift 2 ;;
 	--patch-file) PATCH_FILE="${2:?--patch-file needs a path}"; shift 2 ;;
 	--cap) CAP="${2:?--cap needs a number}"; shift 2 ;;
@@ -159,6 +181,25 @@ mutate_ranges() {
 		'
 }
 
+
+# test_scope — the node test files a mutant on this diff can fail, as
+# space-joined paths relative to agent/ (the working directory stryker runs
+# in). Empty means the stryker config's full glob. See the header for why.
+test_scope() {
+	[ -n "$PATCH_FILE" ] && return 0
+	[ -x "$ROOT/bin/test-changed" ] || return 0
+	json="$(cd "$ROOT" && bin/test-changed --dry-run --json --base "$BASE" 2>/dev/null)" || return 0
+	[ -n "$json" ] || return 0
+	STRYKER_JSON="$json" node -e '
+const j = JSON.parse(process.env.STRYKER_JSON);
+if ((j.unmapped || []).length > 0) process.exit(0);
+const tests = (j.ran || [])
+	.filter((t) => /^agent\/extensions\/__tests__\/.*\.test\.ts$/.test(t))
+	.map((t) => t.replace(/^agent\//, ""));
+if (tests.length > 0) process.stdout.write(tests.join(" "));
+' 2>/dev/null
+}
+
 case "$CAP" in
 '' | *[!0-9]*)
 	printf 'mutate-changed: --cap needs a whole number, not "%s"\n' "$CAP" >&2
@@ -225,6 +266,12 @@ if [ "$LIST_ONLY" -eq 1 ]; then
 	exit 0
 fi
 
+if [ "$LIST_TESTS" -eq 1 ]; then
+	scope="$(test_scope)"
+	[ -n "$scope" ] && printf '%s\n' "$scope"
+	exit 0
+fi
+
 count="$(printf '%s\n' "$ranges" | wc -l | tr -d ' ')"
 if [ "$CAP" -gt 0 ]; then
 	printf '== mutate-changed: %s capped range(s) against %s, cap %s mutants\n' "$count" "$BASE" "$CAP"
@@ -233,6 +280,15 @@ else
 fi
 printf '%s\n' "$ranges" | sed 's/^/   agent\//'
 printf '== mutate-changed: npx stryker run --mutate <above, comma joined> --force\n'
+
+# The suites a mutant can fail, from bin/test-changed's own map; unset leaves
+# the full glob in agent/stryker.conf.json.
+scope="$(test_scope)"
+if [ -n "$scope" ]; then
+	export STRYKER_TEST_FILES="$scope"
+	printf '== mutate-changed: mutant tests scoped to %d file(s) by bin/test-changed:\n' "$(printf '%s\n' $scope | wc -l | tr -d ' ')"
+	printf '%s\n' $scope | sed 's/^/   agent\//'
+fi
 
 cd "$ROOT/agent" || {
 	printf 'mutate-changed: %s/agent is missing — this is not a harness checkout, so there is nothing to run stryker in\n' "$ROOT" >&2
