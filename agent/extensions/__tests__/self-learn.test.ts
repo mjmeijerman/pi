@@ -36,6 +36,9 @@ process.env.PI_CODING_AGENT_DIR = scratch;
 // extension's default path was the real one.
 process.env.PI_LEARN_FAIL_LOG = join(scratch, "learn-publish.log");
 delete process.env.PI_SELF_LEARN;
+// Automatic starts are off by default (selflearn-off); the cases below pin the gates that
+// run once a person has opted in, and the opt-out cases delete this again.
+process.env.PI_SELF_LEARN_AUTO = "1";
 // A developer running `npm test` inside `pisandbox` must see the same wiring as CI.
 delete process.env.PI_SANDBOX_MODE;
 // A learner is a tab in the space that owns the compacted session's project, so a test
@@ -1310,6 +1313,9 @@ describe("wiring", () => {
 			// reads ~/.pi/agent/proposals/runs.jsonl or opens the real workspace.
 			ciRuns: async () => ({ runs: [], warning: null }),
 			workspace: async () => ({ reports: [], decisions: [], present: false, warnings: [] }),
+			// No `gh` and no real lessons file: a start proposal reads only what a case passes in.
+			openPrs: async () => [],
+			lessons: async () => [],
 			// One person turn in the default transcript: the space learner starts at every
 			// compaction now, and a test about the failure gate opts out with `transcriptPath: () => null`.
 			transcriptPath: () => join(scratch, "transcript.jsonl"),

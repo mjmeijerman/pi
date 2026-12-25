@@ -17,6 +17,9 @@ const scratch = await mkdtemp(join(tmpdir(), "self-learn-space-test-"));
 process.env.PI_CODING_AGENT_DIR = scratch;
 process.env.PI_SPACE_ROOT = scratch;
 delete process.env.PI_SELF_LEARN;
+// Automatic starts are off by default (selflearn-off); these cases pin the gates that run
+// after a person opts in, and the opt-out cases delete this again.
+process.env.PI_SELF_LEARN_AUTO = "1";
 delete process.env.PI_SANDBOX_MODE;
 
 const project = join(scratch, "proj");
@@ -57,6 +60,12 @@ const {
 	HARNESS_PATHS,
 	snippet,
 	MAX_SNIPPET_CHARS,
+	autoLearnEnabled,
+	repeatedErrors,
+	startProposal,
+	proposalStampPath,
+	readProposalStamp,
+	writeProposalStamp,
 } = mod;
 
 const NOW = 1_800_000_000_000;
@@ -307,6 +316,9 @@ function setup(options: { proposal?: string; transcriptText?: string | null; now
 		closeSpace: async () => {},
 		ciRuns: async () => ({ runs: [], warning: null }),
 		workspace: async () => ({ reports: [], decisions: [], present: false, warnings: [] }),
+		// No `gh` and no real lessons file: a start proposal reads only what a case passes in.
+		openPrs: async () => [],
+		lessons: async () => [],
 		transcriptPath: () => (options.transcriptText ? join(scratch, "session.jsonl") : null),
 		transcript: async () => options.transcriptText ?? null,
 		proposalExists: () => true,
@@ -619,5 +631,173 @@ describe("wiring the space learner", () => {
 		assert.equal((await applySpaceProposal({ proposal, slug: "s", now: NOW, root: dir })).outcome, "nothing");
 		assert.equal(existsSync(join(dir, "s", "space-rules.md")), false);
 		await rm(dir, { recursive: true, force: true });
+	});
+});
+
+describe("automatic self-learn is off by default (selflearn-off)", () => {
+	/** Run with the automatic opt-in removed: the state every real session starts in. */
+	async function autoOff<T>(fn: () => Promise<T>): Promise<T> {
+		const before = process.env.PI_SELF_LEARN_AUTO;
+		delete process.env.PI_SELF_LEARN_AUTO;
+		try {
+			return await fn();
+		} finally {
+			if (before === undefined) delete process.env.PI_SELF_LEARN_AUTO;
+			else process.env.PI_SELF_LEARN_AUTO = before;
+		}
+	}
+
+	const queueDir = (): string => join(scratch, "proposals", "queue");
+	const requestFile = (slug: string): string => join(queueDir(), `${slug}.spawn.json`);
+
+	async function writeRequest(slug: string, trigger: "compact" | "manual"): Promise<void> {
+		await mkdir(queueDir(), { recursive: true });
+		await writeFile(
+			requestFile(slug),
+			JSON.stringify({
+				slug,
+				trigger,
+				queue: join(queueDir(), `${slug}.md`),
+				proposal: join(scratch, "proposals", `${slug}.md`),
+				reason: "two identical failures",
+				evidence: "# evidence\n\nnothing to read yet\n",
+				ts: new Date(NOW).toISOString(),
+				judged: [],
+				cwd: project,
+				purpose: "harness",
+			}),
+			"utf8",
+		);
+	}
+
+	test("the switch is off unless the env says 1, and nothing a space records flips it", () => {
+		assert.equal(autoLearnEnabled({}), false);
+		assert.equal(autoLearnEnabled({ PI_SELF_LEARN_AUTO: "" }), false);
+		assert.equal(autoLearnEnabled({ PI_SELF_LEARN_AUTO: "yes" }), false);
+		assert.equal(autoLearnEnabled({ PI_SELF_LEARN_AUTO: "1" }), true);
+	});
+
+	test("a compaction starts zero learners and writes the reason to the run log", async () => {
+		await clearStamp();
+		await rm(proposalStampPath("proj"), { force: true });
+		await autoOff(async () => {
+			const started = setup({ transcriptText: transcript([{ role: "user", text: "hello", at: NOW - 1000 }]) });
+			const before = (await readRuns()).length;
+			await started.emit("session_compact", { reason: "threshold" }, started.ctx);
+			const row = await waitRow((r) => r.kind === "spawn-skipped" && /automatic self-learn is off/.test(r.reason ?? ""), before);
+			assert.equal(row.space, "proj");
+			assert.equal(started.started.length, 0, "a compaction starts no learner of any kind");
+		});
+	});
+
+	test("a compaction committed on a running session's branch starts zero learners", async () => {
+		await autoOff(async () => {
+			const started = setup({ transcriptText: transcript([{ role: "user", text: "hello", at: NOW - 1000 }]) });
+			const branch: any[] = [{ type: "message", id: "m1", message: { role: "user", content: "hi" } }];
+			started.ctx.sessionManager = { getBranch: () => branch };
+			await started.emit("session_start", { reason: "startup" }, started.ctx);
+			await started.emit("tool_result", boom, started.ctx);
+			await started.emit("tool_result", boom, started.ctx);
+			await started.emit("tool_result", boom, started.ctx);
+			branch.push({ type: "compaction", id: "c-off-1", summary: "s", firstKeptEntryId: "m1", tokensBefore: 120_000 });
+			await started.emit("turn_start", { type: "turn_start" }, started.ctx);
+			await started.emit("before_agent_start", { type: "before_agent_start" }, started.ctx);
+			await new Promise((resolve) => setTimeout(resolve, 80));
+			assert.equal(started.started.length, 0, "a running session's boundary compaction starts nothing");
+		});
+	});
+
+	test("a restart drops a queued automatic start, and still launches a manual one", async () => {
+		await autoOff(async () => {
+			await writeRequest("learn-09-01", "compact");
+			const compact = setup({ transcriptText: null });
+			const before = (await readRuns()).length;
+			await compact.emit("session_start", { reason: "startup" }, compact.ctx);
+			const row = await waitRow((r) => r.kind === "spawn-skipped" && r.slug === "learn-09-01", before);
+			assert.match(row.reason, /automatic self-learn is off/);
+			assert.equal(compact.started.length, 0, "a restart never resumes an automatic start");
+			assert.equal(existsSync(requestFile("learn-09-01")), false, "the request is dropped, not left to retry");
+
+			await writeRequest("learn-09-02", "manual");
+			const manual = setup({ transcriptText: null });
+			await manual.emit("session_start", { reason: "startup" }, manual.ctx);
+			await waitFor(() => manual.started.length === 1, 2000);
+			assert.equal(manual.started[0].env.PI_SELF_LEARN_SLUG, "learn-09-02", "a person's own /learn still launches");
+			assert.equal(existsSync(requestFile("learn-09-02")), false);
+		});
+	});
+
+	test("manual /learn still starts a learner with automatic starts off", async () => {
+		await clearStamp();
+		await autoOff(async () => {
+			const started = setup({ transcriptText: transcript([{ role: "user", text: "hello", at: NOW - 1000 }]) });
+			const decision = await started.api.learn("manual", started.ctx);
+			assert.equal(decision.spawn, true, "the manual path is not gated by the automatic switch");
+			await waitFor(() => started.started.length >= 1, 2000);
+		});
+	});
+
+	test("three of the same error surface one local proposal a day and never start a learner", async () => {
+		await clearStamp();
+		await rm(proposalStampPath("proj"), { force: true });
+		await autoOff(async () => {
+			const started = setup({ transcriptText: null });
+			const before = (await readRuns()).length;
+			await started.emit("tool_result", boom, started.ctx);
+			await started.emit("tool_result", boom, started.ctx);
+			await started.emit("tool_result", boom, started.ctx);
+			await started.emit("session_compact", { reason: "threshold" }, started.ctx);
+			const row = await waitRow((r) => r.kind === "start-proposal", before);
+			assert.match(row.reason, /failed 3× the same way/);
+			assert.equal(started.started.length, 0, "a proposal is not a start");
+			assert.ok(
+				started.notices.some((notice: any) => /No learner was started/.test(notice.message) && /\/learn/.test(notice.message)),
+				"the person sees the local proposal and the one command that starts a learner",
+			);
+			assert.equal(await readProposalStamp("proj"), NOW, "the day is stamped on the space");
+
+			await started.emit("session_compact", { reason: "threshold" }, started.ctx);
+			const later = await waitRow(
+				(r) => r.kind === "spawn-skipped" && /no proposal: .*at most one per day/.test(r.reason ?? ""),
+				before,
+			);
+			assert.match(later.reason, /at most one per day/);
+			assert.equal((await readRuns()).slice(before).filter((r) => r.kind === "start-proposal").length, 1, "one proposal a day");
+		});
+	});
+
+	test("startProposal needs three repeats, and skips a lesson or an open PR that already covers it", () => {
+		const failure = (count: number) => ({ bash: { count, tool: "bash", sample: "command not found: zizmor" } });
+		const base = { lastProposalAt: null, now: NOW, space: "proj", lessons: [] as string[], openPrs: [] as string[] };
+		const repeated = repeatedErrors(new Map(Object.entries(failure(3))));
+		assert.equal(repeated.length, 1);
+		assert.equal(repeatedErrors(new Map(Object.entries(failure(2)))).length, 0, "two repeats is below the threshold");
+
+		const signature = repeated[0][0];
+		const shown = startProposal({ ...base, repeated });
+		assert.equal(shown.surface, true, "three repeats surface a proposal");
+
+		const lesson = startProposal({ ...base, repeated, lessons: [`- bash fails: ${signature}`] });
+		assert.equal(lesson.surface, false, "a signature already learned is not proposed again");
+		const pr = startProposal({ ...base, repeated, openPrs: [`Fix the gate ${signature}`] });
+		assert.equal(pr.surface, false, "a signature an open PR covers is not proposed again");
+		const today = startProposal({ ...base, repeated, lastProposalAt: NOW - HOUR });
+		assert.equal(today.surface, false, "a second proposal inside a day is refused");
+		const tomorrow = startProposal({ ...base, repeated, lastProposalAt: NOW - 25 * HOUR });
+		assert.equal(tomorrow.surface, true, "the next day may propose again");
+		assert.equal(startProposal({ ...base, repeated: [] }).surface, false, "nothing repeated, nothing to propose");
+	});
+
+	test("the proposal stamp file round-trips and reads a broken file as null", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "proposal-stamp-"));
+		try {
+			assert.equal(await readProposalStamp("s", dir), null, "no stamp is null");
+			await writeProposalStamp("s", NOW, dir);
+			assert.equal(await readProposalStamp("s", dir), NOW);
+			await writeFile(proposalStampPath("s", dir), "not a number", "utf8");
+			assert.equal(await readProposalStamp("s", dir), null);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
 	});
 });
