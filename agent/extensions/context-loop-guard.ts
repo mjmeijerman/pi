@@ -57,6 +57,20 @@
  *  3. Because `session_compact` is not fired on the OM path, committed history is always read
  *     from the session branch's own `compaction` entries — the actual committed record, with its
  *     own timestamps. Nothing is cached that a reload could get wrong.
+ *  4. Safe moment for the max-context request: Pi's `compact()` starts with `abort()`, so calling
+ *     `ctx.compact()` from `turn_end` kills the active run (and cancels a manual compaction in
+ *     flight) — nine of ten Boss compactions were preceded by an `aborted` turn. This guard
+ *     therefore only *arms* the request at `turn_end` and calls `ctx.compact()` from
+ *     `agent_settled`, after Pi marked the run settled: only when `aborted` is false (a manual
+ *     Escape never compacts into or restarts the cancelled run), `ctx.isIdle()` is true (no
+ *     active run, no compaction in flight), no messages are queued, and a compaction has not
+ *     committed since the request was armed. One request per backoff window, one in flight.
+ *     `agent_before_settle` records whether open work remained (`context.canContinue` and not
+ *     already continued by Pi or a queued message); a completed compaction (or a failed one that
+ *     did not cancel, so the session is not stranded) then sends exactly one hidden continuation
+ *     run via `pi.sendMessage(..., { triggerTurn: true })`, never after a cancel and never when
+ *     Pi is already continuing on its own. `onError`/a synchronous throw clears the in-flight
+ *     flag and says why, so an error path leaves the session usable and never stuck.
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -73,6 +87,9 @@ export const ENV_FLAG = "PI_CONTEXT_LOOP_GUARD";
 export const MAX_CONTEXT_ENV = "PI_CONTEXT_MAX_TOKENS";
 export const COMMAND_NAME = "context-loop-guard";
 export const CUSTOM_TYPE = "context-loop-guard";
+export const CONTINUE_CUSTOM_TYPE = "context-loop-guard-continue";
+export const CONTINUE_PROMPT =
+	"context-loop-guard: the context was just compacted; continue the open work without repeating steps or tool calls that already completed.";
 export const STATUS_KEY = "context-loop-guard";
 
 /** Role hook bin/pi-bare exports; `overleg` is the one role with its own threshold key. */
@@ -441,6 +458,14 @@ export interface SessionState {
 	lastDeferredUntilMs: number | null;
 	/** When this extension last requested ctx.compact() at the max-context threshold. */
 	lastCompactRequestMs: number | null;
+	/** A completed turn crossed the threshold; ctx.compact() waits for the safe idle moment. */
+	pendingCompact: boolean;
+	/** Committed compactions in the branch when pendingCompact was armed (detects one since). */
+	compactionsAtArm: number;
+	/** True from the ctx.compact() call until its onComplete/onError callback: one request. */
+	compacting: boolean;
+	/** The last settle boundary left open work the model still has to answer. */
+	openWork: boolean;
 }
 
 export interface SessionStore {
@@ -470,6 +495,10 @@ export function getSessionState(store: SessionStore, id: string): SessionState {
 		history: [],
 		lastDeferredUntilMs: null,
 		lastCompactRequestMs: null,
+		pendingCompact: false,
+		compactionsAtArm: 0,
+		compacting: false,
+		openWork: false,
 	};
 	store.sessions.set(key, state);
 	while (store.sessions.size > store.policy.maxSessions) {
@@ -552,6 +581,69 @@ export default function contextLoopGuard(pi: ExtensionAPI, options: ContextLoopG
 		safeCall(() => ctx?.ui?.notify?.(describeDefer(decision, hashes), "warning"), undefined);
 	};
 
+	const idleNow = (ctx: any): boolean =>
+		safeCall(() => (typeof ctx?.isIdle === "function" ? ctx.isIdle() !== false : true), true) === true;
+
+	const hasQueuedMessages = (ctx: any): boolean =>
+		safeCall(() => (typeof ctx?.hasPendingMessages === "function" ? ctx.hasPendingMessages() === true : false), false) ===
+		true;
+
+	/** Pi throws/marks "Compaction cancelled" on user Escape during compaction or a cancel hook. */
+	const isCompactionCancel = (error: unknown): boolean => {
+		const message = error instanceof Error ? error.message : String((error as any)?.message ?? error ?? "");
+		const name = error instanceof Error ? error.name : "";
+		return name === "AbortError" || /cancel(?:led|ed)?/i.test(message);
+	};
+
+	/**
+	 * The compaction this guard requested finished (or failed/cancelled). Clears in-flight state
+	 * first so the session can never stay stuck, says why on error, then sends the one allowed
+	 * continuation only when open work remained, the compaction was not cancelled, and Pi is not
+	 * already continuing on its own.
+	 */
+	const finishCompaction = (
+		ctx: any,
+		state: SessionState,
+		failed: boolean,
+		openWork: boolean,
+		error?: unknown,
+	) => {
+		// One callback per request: a repeated or stale callback cannot clear a newer request or
+		// send a second continuation.
+		if (!state.compacting) return;
+		state.compacting = false;
+		state.pendingCompact = false;
+		const cancelled = failed && isCompactionCancel(error);
+		if (failed) {
+			const detail = error instanceof Error ? error.message : String(error ?? "unknown error");
+			const tail = cancelled
+				? "nothing was restarted; the next completed turn over the threshold retries"
+				: openWork
+					? "continuing the open work once in the uncompacted context; the next completed turn over the threshold retries"
+					: "no compaction this time; the next completed turn over the threshold retries";
+			safeCall(
+				() =>
+					ctx?.ui?.notify?.(
+						`context-loop-guard: compaction ${cancelled ? "cancelled" : `failed (${detail})`} — ${tail}`,
+						"warning",
+					),
+				undefined,
+			);
+		}
+		if (!openWork || cancelled) return;
+		if (!activity(state).enabled) return;
+		// Exactly one continuation, and only when nothing else is already continuing the work.
+		if (!idleNow(ctx) || hasQueuedMessages(ctx)) return;
+		safeCall(
+			() =>
+				pi.sendMessage(
+					{ customType: CONTINUE_CUSTOM_TYPE, content: CONTINUE_PROMPT, display: false },
+					{ triggerTurn: true },
+				),
+			undefined,
+		);
+	};
+
 	pi.on("session_before_compact", async (event: any, ctx: any) => {
 		const state = getSessionState(store, sessionId(ctx));
 		const active = activity(state);
@@ -611,17 +703,20 @@ export default function contextLoopGuard(pi: ExtensionAPI, options: ContextLoopG
 		const tokens = contextTokens(ctx);
 		const atMs = now();
 		// The configured max-context threshold (bin/context-settings, live) is the compaction trigger:
-		// once a completed turn leaves the context at or above it, ask Pi to compact. Pi runs the
-		// registered compaction hook (OM supplies its summary) and normal compaction rules apply.
-		// One request per backoff window, so a refused compaction cannot turn into a request storm.
+		// once a completed turn leaves the context at or above it, arm the request for the next safe
+		// moment. Never call ctx.compact() here: Pi's compact() begins with abort(), which would kill
+		// this active run (and any manual compaction in flight). `agent_settled` requests it when the
+		// session is idle, one per backoff window; the compaction hook (OM supplies the summary) and
+		// normal compaction rules still apply there.
 		const completed = event?.outcome === undefined || event.outcome === "completed";
-		if (drafts.length === 0 && completed && tokens !== null && tokens >= policy.thresholdTokens) {
-			const last = state.lastCompactRequestMs;
-			if (last === null || atMs - last >= policy.backoffSeconds[0] * 1000) {
-				state.lastCompactRequestMs = atMs;
-				safeCall(() => {
-					if (typeof ctx?.compact === "function") ctx.compact({});
-				}, undefined);
+		if (drafts.length === 0 && completed) {
+			if (tokens !== null && tokens >= policy.thresholdTokens) {
+				if (!state.pendingCompact) {
+					state.pendingCompact = true;
+					state.compactionsAtArm = committedCompactions(branchEntries(ctx)).length;
+				}
+			} else if (tokens !== null && state.pendingCompact) {
+				state.pendingCompact = false;
 			}
 			return undefined;
 		}
@@ -685,6 +780,70 @@ export default function contextLoopGuard(pi: ExtensionAPI, options: ContextLoopG
 				},
 			],
 		};
+	});
+
+	pi.on("agent_before_settle", async (event: any, ctx: any) => {
+		const state = getSessionState(store, sessionId(ctx));
+		const context = event?.context ?? {};
+		const queued = Array.isArray(context.pendingMessages) ? context.pendingMessages.length : 0;
+		// Open work: the transcript ends where the model still must answer (for example a trailing
+		// tool result), and Pi is not already continuing it (continue requested or queued messages).
+		// Errored turns never trigger compaction or a continuation.
+		const continuesItself = event?.continue === true || queued > 0;
+		state.openWork = event?.outcome !== "error" && context.canContinue === true && !continuesItself;
+		return undefined;
+	});
+
+	pi.on("agent_settled", async (event: any, ctx: any) => {
+		const state = getSessionState(store, sessionId(ctx));
+		const active = activity(state);
+		if (!active.enabled) {
+			state.pendingCompact = false;
+			state.openWork = false;
+			return undefined;
+		}
+		if (event?.aborted === true) {
+			// The person cancelled this run (Escape) or something else aborted it: never compact
+			// into the cancelled run and never restart it. A later completed turn re-arms.
+			state.pendingCompact = false;
+			state.openWork = false;
+			return undefined;
+		}
+		if (!state.pendingCompact || state.compacting) return undefined;
+		const policy = policyForContext(ctx);
+		if (committedCompactions(branchEntries(ctx)).length !== state.compactionsAtArm) {
+			// Something compacted the session since the threshold was crossed (OM boundary draft,
+			// manual /compact, Pi's own path): no second compaction.
+			state.pendingCompact = false;
+			state.openWork = false;
+			return undefined;
+		}
+		const tokens = contextTokens(ctx);
+		if (tokens !== null && tokens < policy.thresholdTokens) {
+			state.pendingCompact = false;
+			state.openWork = false;
+			return undefined;
+		}
+		const atMs = now();
+		const last = state.lastCompactRequestMs;
+		if (last !== null && atMs - last < policy.backoffSeconds[0] * 1000) return undefined;
+		// Safe moment: Pi is idle (no active run, no compaction in flight) and nothing is queued,
+		// so compact()'s abort() has no active work or manual compaction to cancel.
+		if (!idleNow(ctx) || hasQueuedMessages(ctx)) return undefined;
+		if (typeof ctx?.compact !== "function") return undefined;
+		state.lastCompactRequestMs = atMs;
+		state.compacting = true;
+		const openWork = state.openWork;
+		state.openWork = false;
+		try {
+			ctx.compact({
+				onComplete: () => finishCompaction(ctx, state, false, openWork),
+				onError: (error: unknown) => finishCompaction(ctx, state, true, openWork, error),
+			});
+		} catch (error) {
+			finishCompaction(ctx, state, true, openWork, error);
+		}
+		return undefined;
 	});
 
 	pi.registerCommand(COMMAND_NAME, {

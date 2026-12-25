@@ -32,6 +32,7 @@ import { createFakeCtx, createFakePi } from "./helpers/fake-pi.ts";
 import contextLoopGuard, {
 	BOSS_ROLE,
 	COMMAND_NAME,
+	CONTINUE_CUSTOM_TYPE,
 	CUSTOM_TYPE,
 	DEFAULT_OVERLEG_MAX_CONTEXT,
 	ENV_FLAG,
@@ -77,6 +78,7 @@ interface Harness {
 	notices: { message: string; level: string }[];
 	statuses: Map<string, string | undefined>;
 	appended: any[];
+	sent: { message: any; opts: any }[];
 	branch: any[];
 	tick: number;
 	setNow(ms: number): void;
@@ -101,9 +103,13 @@ function mount(
 	} = {},
 ): Harness {
 	const appended: any[] = [];
+	const sent: { message: any; opts: any }[] = [];
 	const fake = createFakePi({
 		appendEntry: (customType: string, data: any) => {
 			appended.push({ customType, data });
+		},
+		sendMessage: (message: any, opts: any) => {
+			sent.push({ message, opts });
 		},
 	});
 	const session: Harness = {
@@ -112,6 +118,7 @@ function mount(
 		notices: [],
 		statuses: new Map(),
 		appended,
+		sent,
 		branch: [],
 		tick: options.now ?? 0,
 		setNow(ms: number) {
@@ -182,6 +189,56 @@ function commitDraft(h: Harness, draft: any, tokensBefore: number, atMs: number)
 	});
 }
 
+/** Stub ctx.compact as Pi calls it back: onComplete by default, onError or a synchronous throw. */
+function stubCompact(
+	h: Harness,
+	outcome: "complete" | "pending" | { error: unknown; syncThrow?: boolean } = "complete",
+) {
+	const calls: any[] = [];
+	h.ctx.compact = (opts: any) => {
+		calls.push(opts ?? {});
+		if (outcome === "pending") return;
+		if (outcome === "complete") {
+			opts?.onComplete?.({ summary: "synthetic compaction result", tokensBefore: 43895 });
+			return;
+		}
+		if (outcome.syncThrow) throw outcome.error;
+		opts?.onError?.(outcome.error);
+	};
+	return calls;
+}
+
+/** The safe settling moment: Pi reports the run settled and idle. */
+function settle(h: Harness, aborted = false) {
+	h.ctx.isIdle = () => true;
+	h.ctx.hasPendingMessages = () => false;
+	return h.fake.emit("agent_settled", { type: "agent_settled", aborted }, h.ctx);
+}
+
+/** Pi's pre-settlement boundary report; `canContinue` is the open-work signal. */
+function beforeSettle(h: Harness, overrides: Record<string, any> = {}) {
+	const { context: contextOverrides, ...rest } = overrides;
+	return h.fake.emit(
+		"agent_before_settle",
+		{
+			type: "agent_before_settle",
+			entries: [],
+			continue: false,
+			outcome: "completed",
+			...rest,
+			context: {
+				contextEntries: [],
+				contextMessages: [],
+				llmMessages: [],
+				pendingMessages: [],
+				canContinue: false,
+				...(contextOverrides ?? {}),
+			},
+		},
+		h.ctx,
+	);
+}
+
 async function turnEnd(h: Harness, summary: string, tokensBefore = 43895) {
 	h.setTokens(tokensBefore);
 	const event = { entries: omTurnEnd([], summary), continue: false, outcome: "completed" };
@@ -209,55 +266,63 @@ function beforeCompact(h: Harness, overrides: Record<string, any> = {}) {
 }
 
 describe("context-loop-guard: opt-in and gating", () => {
-	test("turn_end requests compaction at the max-context threshold, once per cooldown", async () => {
+	test("turn_end arms compaction at the max-context threshold, and the idle settle requests it once per cooldown", async () => {
 		const h = mount({ env: { [ENV_FLAG]: "1", PI_CONTEXT_MAX_TOKENS: "40000" } });
-		let calls = 0;
-		h.ctx.compact = () => { calls += 1; };
+		const calls = stubCompact(h);
 		h.setTokens(43895);
 		const empty = { entries: [], continue: false, outcome: "completed" };
 		await h.fake.emit("turn_end", empty, h.ctx);
-		assert.equal(calls, 1);
+		assert.equal(calls.length, 0, "turn_end only arms: ctx.compact is never called from an active run");
+		await settle(h);
+		assert.equal(calls.length, 1);
+		await settle(h);
+		assert.equal(calls.length, 1, "a second settle without a new threshold crossing does nothing");
 		h.setNow(1000);
 		await h.fake.emit("turn_end", empty, h.ctx);
-		assert.equal(calls, 1);
+		await settle(h);
+		assert.equal(calls.length, 1);
 		h.setNow(59999);
 		await h.fake.emit("turn_end", empty, h.ctx);
-		assert.equal(calls, 1);
+		await settle(h);
+		assert.equal(calls.length, 1);
 		h.setNow(60000);
 		await h.fake.emit("turn_end", empty, h.ctx);
-		assert.equal(calls, 2);
+		await settle(h);
+		assert.equal(calls.length, 2);
 		// Exactly at the threshold triggers; an errored turn and a missing outcome are handled.
 		const hb = mount({ env: { [ENV_FLAG]: "1", PI_CONTEXT_MAX_TOKENS: "40000" } });
-		let callsB = 0;
-		hb.ctx.compact = () => { callsB += 1; };
+		const callsB = stubCompact(hb);
 		hb.setTokens(40000);
 		await hb.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, hb.ctx);
-		assert.equal(callsB, 1);
+		await settle(hb);
+		assert.equal(callsB.length, 1, "40000 is exactly at the threshold");
 		const hc = mount({ env: { [ENV_FLAG]: "1", PI_CONTEXT_MAX_TOKENS: "40000" } });
-		let callsC = 0;
-		hc.ctx.compact = () => { callsC += 1; };
+		const callsC = stubCompact(hc);
 		hc.setTokens(43895);
 		await hc.fake.emit("turn_end", { entries: [], continue: false, outcome: "error" }, hc.ctx);
-		assert.equal(callsC, 0);
+		await settle(hc);
+		assert.equal(callsC.length, 0, "an errored turn never arms compaction");
 		await hc.fake.emit("turn_end", { entries: [], continue: false }, hc.ctx);
-		assert.equal(callsC, 1);
+		await settle(hc);
+		assert.equal(callsC.length, 1, "a turn with no outcome counts as completed");
 		const hd = mount({ env: { [ENV_FLAG]: "1", PI_CONTEXT_MAX_TOKENS: "40000" } });
 		hd.setTokens(43895);
 		delete hd.ctx.compact;
 		await hd.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, hd.ctx);
+		await settle(hd);
 		// Below the configured threshold (43895 < 120000 default) nothing is requested.
 		const h2 = mount();
-		let calls2 = 0;
-		h2.ctx.compact = () => { calls2 += 1; };
+		const calls2 = stubCompact(h2);
 		h2.setTokens(43895);
 		await h2.fake.emit("turn_end", empty, h2.ctx);
-		assert.equal(calls2, 0);
-		// A turn with a compaction draft already proposed is not asked to compact again.
+		await settle(h2);
+		assert.equal(calls2.length, 0);
+		// A turn with a compaction draft already proposed is not armed and asks nothing.
 		const h3 = mount({ env: { [ENV_FLAG]: "1", PI_CONTEXT_MAX_TOKENS: "40000" } });
-		let calls3 = 0;
-		h3.ctx.compact = () => { calls3 += 1; };
+		const calls3 = stubCompact(h3);
 		await turnEnd(h3, OTHER_SUMMARY, 43895);
-		assert.equal(calls3, 0);
+		await settle(h3);
+		assert.equal(calls3.length, 0);
 	});
 
 	test("policyFromEnv reads PI_CONTEXT_MAX_TOKENS, invalid or absent keeps 120k", () => {
@@ -920,27 +985,23 @@ describe("context-loop-guard: the live sixteen-thousand Overleg threshold", () =
 			sessionFile: "/tmp/sessions/overleg.jsonl",
 			cwd: "/tmp/project",
 		});
-		let calls = 0;
-		h.ctx.compact = () => {
-			calls += 1;
-		};
+		const calls = stubCompact(h);
 		// 16400 is above the 16000 settings value and far below the stale 40000 env: it compacts.
 		h.setTokens(16400);
 		await h.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, h.ctx);
-		assert.equal(calls, 1);
+		await settle(h);
+		assert.equal(calls.length, 1);
 		// Just below the 16000 threshold nothing is requested.
 		const below = mount({
 			env: OVERLEG_ENV(root, { [MAX_CONTEXT_ENV]: "40000" }),
 			sessionFile: "/tmp/sessions/overleg.jsonl",
 			cwd: "/tmp/project",
 		});
-		let belowCalls = 0;
-		below.ctx.compact = () => {
-			belowCalls += 1;
-		};
+		const belowCalls = stubCompact(below);
 		below.setTokens(15999);
 		await below.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, below.ctx);
-		assert.equal(belowCalls, 0);
+		await settle(below);
+		assert.equal(belowCalls.length, 0);
 		// A per-space override to 24000 wins: 16400 no longer compacts, 24000 does.
 		const spaceRoot = stateRoot({
 			"context-settings.json": JSON.stringify({ overleg_max_context_tokens: 16000 }),
@@ -952,17 +1013,16 @@ describe("context-loop-guard: the live sixteen-thousand Overleg threshold", () =
 			sessionFile: "/tmp/sessions/overleg.jsonl",
 			cwd: "/tmp/project",
 		});
-		let spaceCalls = 0;
-		hSpace.ctx.compact = () => {
-			spaceCalls += 1;
-		};
+		const spaceCalls = stubCompact(hSpace);
 		hSpace.setTokens(16400);
 		await hSpace.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, hSpace.ctx);
-		assert.equal(spaceCalls, 0);
+		await settle(hSpace);
+		assert.equal(spaceCalls.length, 0);
 		hSpace.setNow(60000);
 		hSpace.setTokens(24000);
 		await hSpace.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, hSpace.ctx);
-		assert.equal(spaceCalls, 1);
+		await settle(hSpace);
+		assert.equal(spaceCalls.length, 1);
 	});
 
 	test("status names the live Overleg threshold, and a settings change reaches a long-lived process", async () => {
@@ -973,18 +1033,17 @@ describe("context-loop-guard: the live sixteen-thousand Overleg threshold", () =
 		// The person sets the global Overleg threshold while the tab is open: the next turn uses it.
 		mkdirSync(join(root, "state"), { recursive: true });
 		writeFileSync(join(root, "state", "context-settings.json"), JSON.stringify({ overleg_max_context_tokens: 21000 }));
-		let calls = 0;
-		h.ctx.compact = () => {
-			calls += 1;
-		};
+		const calls = stubCompact(h);
 		h.setNow(1);
 		h.setTokens(17000);
 		await h.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, h.ctx);
-		assert.equal(calls, 0, "17000 is below the new 21000 threshold");
+		await settle(h);
+		assert.equal(calls.length, 0, "17000 is below the new 21000 threshold");
 		h.setNow(120000);
 		h.setTokens(21000);
 		await h.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, h.ctx);
-		assert.equal(calls, 1);
+		await settle(h);
+		assert.equal(calls.length, 1);
 		await h.fake.commands.get(COMMAND_NAME).handler("status", h.ctx);
 		assert.match(h.notices.at(-1)?.message ?? "", /max-context 21000;/);
 	});
@@ -1006,7 +1065,7 @@ describe("context-loop-guard: the live sixteen-thousand Overleg threshold", () =
 		for (const entry of history) h.branch.push(entry);
 		let before = 0;
 		let after = 0;
-		h.ctx.compact = () => {
+		h.ctx.compact = (opts: any) => {
 			before = h.ctx.getContextUsage().tokens;
 			// What Pi does on a completed compaction: one compaction entry recording tokensBefore,
 			// then the context drops and getContextUsage answers null until the next assistant turn.
@@ -1021,10 +1080,12 @@ describe("context-loop-guard: the live sixteen-thousand Overleg threshold", () =
 			});
 			after = 6200;
 			h.setTokens(after);
+			opts?.onComplete?.({ summary: "synthetic summary of the Overleg conversation", tokensBefore: before });
 		};
 		h.setNow(1000);
 		h.setTokens(16400);
 		await h.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, h.ctx);
+		await settle(h);
 		assert.equal(before, 16400, "measured context before the compaction is the value at the 16000 threshold");
 		assert.equal(after, 6200, "measured context after the compaction is below 16000");
 		assert.ok(before >= 16000 && after < 16000);
@@ -1032,14 +1093,12 @@ describe("context-loop-guard: the live sixteen-thousand Overleg threshold", () =
 		assert.deepEqual(h.branch.slice(0, history.length), history);
 		assert.equal(existsSync(sessionFile), true);
 		// The next completed turn below the threshold does not compact again.
-		let calls = 0;
-		h.ctx.compact = () => {
-			calls += 1;
-		};
+		const calls = stubCompact(h);
 		h.setNow(120000);
 		h.setTokens(after);
 		await h.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, h.ctx);
-		assert.equal(calls, 0);
+		await settle(h);
+		assert.equal(calls.length, 0);
 		// A resumed session (a fresh process over the same saved session, no reset) reads the same
 		// 16000 threshold from the settings and requests compaction again once context grows.
 		const resumed = mount({
@@ -1048,14 +1107,12 @@ describe("context-loop-guard: the live sixteen-thousand Overleg threshold", () =
 			cwd: "/tmp/project",
 		});
 		for (const entry of h.branch) resumed.branch.push(entry);
-		let resumedCalls = 0;
-		resumed.ctx.compact = () => {
-			resumedCalls += 1;
-		};
+		const resumedCalls = stubCompact(resumed);
 		resumed.setNow(200000);
 		resumed.setTokens(16100);
 		await resumed.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, resumed.ctx);
-		assert.equal(resumedCalls, 1);
+		await settle(resumed);
+		assert.equal(resumedCalls.length, 1);
 		assert.deepEqual(resumed.branch.slice(0, history.length), history);
 	});
 });
@@ -1156,5 +1213,240 @@ describe("context-loop-guard: the live-threshold helpers read the right files an
 		await h.fake.emit("turn_end", deferEvent, b.ctx);
 		await h.fake.commands.get(COMMAND_NAME).handler("status", a.ctx);
 		assert.match(a.notices.at(-1)?.message ?? "", /allowed 0, deferred 0$/);
+	});
+});
+
+describe("context-loop-guard: compaction at the safe moment", () => {
+	const env = { [ENV_FLAG]: "1", PI_CONTEXT_MAX_TOKENS: "40000" };
+	const armed = async (h: Harness) => {
+		h.setTokens(43895);
+		await h.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, h.ctx);
+	};
+
+	test("the threshold request waits for an idle, non-aborted settle — never turn_end", async () => {
+		const h = mount({ env });
+		const calls = stubCompact(h);
+		await armed(h);
+		assert.equal(calls.length, 0, "never requests compaction from an active run");
+		// A settle while Pi is busy (another run or a manual compaction in flight) is not safe.
+		h.ctx.isIdle = () => false;
+		await h.fake.emit("agent_settled", { type: "agent_settled", aborted: false }, h.ctx);
+		assert.equal(calls.length, 0, "isIdle false: no compaction requested");
+		// Queued messages are handled by Pi's own next run; do not compact underneath them.
+		h.ctx.isIdle = () => true;
+		h.ctx.hasPendingMessages = () => true;
+		await h.fake.emit("agent_settled", { type: "agent_settled", aborted: false }, h.ctx);
+		assert.equal(calls.length, 0);
+		// A context object without isIdle defaults to idle: the settle still compacts.
+		const bare = mount({ env });
+		const bareCalls = stubCompact(bare);
+		await armed(bare);
+		delete bare.ctx.isIdle;
+		await bare.fake.emit("agent_settled", { type: "agent_settled", aborted: false }, bare.ctx);
+		assert.equal(bareCalls.length, 1, "missing isIdle defaults to idle");
+		// Idle and unqueued: the safe moment.
+		await settle(h);
+		assert.equal(calls.length, 1);
+		// No double request while one is in flight.
+		const pending = mount({ env });
+		const pendingCalls = stubCompact(pending, "pending");
+		await armed(pending);
+		await settle(pending);
+		await settle(pending);
+		assert.equal(pendingCalls.length, 1);
+	});
+
+	test("an unknown token count after arming keeps the request, and a missing ctx never throws", async () => {
+		const h = mount({ env });
+		const calls = stubCompact(h);
+		await armed(h);
+		h.setTokens(null);
+		await h.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, h.ctx);
+		await settle(h);
+		assert.equal(calls.length, 1, "unknown pressure keeps the armed request");
+		// A settle emitted without a context object does not throw: the armed request stays unactioned.
+		const bare = mount({ env });
+		delete bare.ctx.sessionManager;
+		await armed(bare);
+		await bare.fake.emit("agent_settled", { type: "agent_settled", aborted: false });
+	});
+
+	test("a cancel message in any spelling counts as a cancel; an unrelated error does not", async () => {
+		for (const message of ["Compaction cancel", "Compaction cancelled", "Compaction canceled", "CANCELED by user"]) {
+			const h = mount({ env });
+			const calls = stubCompact(h, "pending");
+			await armed(h);
+			await beforeSettle(h, { context: { canContinue: true } });
+			await settle(h);
+			calls[0].onError?.(new Error(message));
+			assert.equal(h.sent.length, 0, `no continuation after '${message}'`);
+			assert.match(h.notices.at(-1)?.message ?? "", /cancelled/i);
+		}
+		const failed = mount({ env });
+		const fCalls = stubCompact(failed, "pending");
+		await armed(failed);
+		await beforeSettle(failed, { context: { canContinue: true } });
+		await settle(failed);
+		fCalls[0].onError?.(new Error("Compaction failed: summary model unavailable"));
+		assert.equal(failed.sent.length, 1, "an unrelated failure still continues open work once");
+		assert.match(failed.notices.at(-1)?.message ?? "", /failed \(Compaction failed: summary model unavailable\)/);
+	});
+
+	test("a completed turn that drops below the threshold clears the armed request", async () => {
+		const h = mount({ env });
+		const calls = stubCompact(h, "pending");
+		await armed(h);
+		h.setTokens(20000);
+		await h.fake.emit("turn_end", { entries: [], continue: false, outcome: "completed" }, h.ctx);
+		await settle(h);
+		assert.equal(calls.length, 0, "below the threshold the armed request is gone");
+		// Back over the threshold re-arms it.
+		await armed(h);
+		await settle(h);
+		assert.equal(calls.length, 1, "re-armed when the context crosses the threshold again");
+	});
+
+	test("a context without a compact function leaves the armed request silent until one exists", async () => {
+		const h = mount({ env });
+		const calls = stubCompact(h, "pending");
+		const compact = h.ctx.compact;
+		await armed(h);
+		delete (h.ctx as any).compact;
+		await settle(h);
+		assert.equal(calls.length, 0, "no compact function: nothing to call and no throw");
+		assert.equal(h.notices.length, 0, "no failure notice for a missing compact function");
+		// Once Pi supplies compact, the still-armed request runs at the next idle settle.
+		h.ctx.compact = compact;
+		await settle(h);
+		assert.equal(calls.length, 1, "the request stayed armed across the silent settle");
+	});
+
+	test("a compaction that committed since the threshold was crossed is not requested again", async () => {
+		const h = mount({ env });
+		const calls = stubCompact(h);
+		await armed(h);
+		h.commit(OTHER_SUMMARY, 43895, 100);
+		await settle(h);
+		assert.equal(calls.length, 0);
+	});
+
+	test("open work left at the boundary gets exactly one continuation after the compaction completes", async () => {
+		const h = mount({ env });
+		const calls = stubCompact(h, "pending");
+		await armed(h);
+		await beforeSettle(h, { context: { canContinue: true } });
+		await settle(h);
+		assert.equal(calls.length, 1, "compaction runs at the safe moment");
+		assert.equal(h.sent.length, 0, "nothing is continued before the compaction completes");
+		calls[0].onComplete?.({ summary: "fresh summary", tokensBefore: 43895 });
+		assert.equal(h.notices.length, 0, "a successful compaction raises no warning");
+		assert.equal(h.sent.length, 1, "exactly one continuation");
+		assert.equal(h.sent[0].opts?.triggerTurn, true);
+		assert.equal(h.sent[0].message?.display, false);
+		assert.equal(h.sent[0].message?.customType, CONTINUE_CUSTOM_TYPE);
+		assert.match(String(h.sent[0].message?.content), /continue the open work/i);
+		// A repeated completion callback does not send a second continuation.
+		calls[0].onComplete?.({ summary: "fresh summary", tokensBefore: 43895 });
+		await settle(h);
+		assert.equal(h.sent.length, 1, "no second continuation");
+	});
+
+	test("no continuation when the run finished or Pi is already continuing on its own", async () => {
+		// Finished run: no open work at the boundary.
+		const done = mount({ env });
+		const doneCalls = stubCompact(done, "pending");
+		await armed(done);
+		await beforeSettle(done, { context: { canContinue: false } });
+		await settle(done);
+		doneCalls[0].onComplete?.({});
+		assert.equal(done.sent.length, 0);
+		// Pi continues on its own (continue requested at the boundary): no double action.
+		const own = mount({ env });
+		const ownCalls = stubCompact(own, "pending");
+		await armed(own);
+		await beforeSettle(own, { continue: true, context: { canContinue: true } });
+		await settle(own);
+		ownCalls[0].onComplete?.({});
+		assert.equal(own.sent.length, 0);
+		// A queued message by the time the compaction completes wins: no guard continuation.
+		const queued = mount({ env });
+		const queuedCalls = stubCompact(queued, "pending");
+		await armed(queued);
+		await beforeSettle(queued, { context: { canContinue: true } });
+		await settle(queued);
+		queued.ctx.hasPendingMessages = () => true;
+		queuedCalls[0].onComplete?.({});
+		assert.equal(queued.sent.length, 0);
+	});
+
+	test("a manual cancel settles without compaction, retry or restart", async () => {
+		const h = mount({ env });
+		const calls = stubCompact(h, "pending");
+		await armed(h);
+		await beforeSettle(h, { context: { canContinue: true } });
+		await settle(h, true);
+		assert.equal(calls.length, 0, "an aborted settle never compacts");
+		assert.equal(h.sent.length, 0, "a manual cancel is never restarted");
+		// The armed request was cleared: the next settle without a new threshold crossing does nothing.
+		await settle(h);
+		assert.equal(calls.length, 0);
+		// A compaction cancelled while in flight (Escape) also never restarts the work.
+		const c = mount({ env });
+		const cCalls = stubCompact(c, "pending");
+		await armed(c);
+		await beforeSettle(c, { context: { canContinue: true } });
+		await settle(c);
+		assert.equal(cCalls.length, 1);
+		cCalls[0].onError?.(new Error("Compaction cancelled"));
+		assert.equal(c.sent.length, 0, "no restart after the person cancelled the compaction");
+		assert.match(c.notices.at(-1)?.message ?? "", /cancelled/i);
+		// An AbortError (the abort signal behind a manual cancel) is treated as a cancel too.
+		const a = mount({ env });
+		const aCalls = stubCompact(a, "pending");
+		await armed(a);
+		await beforeSettle(a, { context: { canContinue: true } });
+		await settle(a);
+		const abortError = new Error("aborted");
+		abortError.name = "AbortError";
+		aCalls[0].onError?.(abortError);
+		assert.equal(a.sent.length, 0, "AbortError never restarts the work");
+		assert.match(a.notices.at(-1)?.message ?? "", /cancelled/i);
+		// Not stuck: the in-flight flag cleared, so a new threshold crossing requests compaction again.
+		c.setNow(60000);
+		await armed(c);
+		await settle(c);
+		assert.equal(cCalls.length, 2);
+	});
+
+	test("the compaction error path keeps the session usable: notice, one continuation, retry later", async () => {
+		const h = mount({ env });
+		const calls = stubCompact(h, { error: new Error("summary model failed") });
+		await armed(h);
+		await beforeSettle(h, { context: { canContinue: true } });
+		await settle(h);
+		assert.equal(calls.length, 1);
+		assert.equal(h.sent.length, 1, "open work continues once even when compaction failed");
+		assert.match(h.notices.at(-1)?.message ?? "", /compaction failed \(summary model failed\)/i);
+		// Not stuck: a later completed turn over the threshold can request compaction again.
+		h.setNow(60000);
+		await armed(h);
+		await settle(h);
+		assert.equal(calls.length, 2);
+		// A synchronous throw from ctx.compact is handled the same way, never escaping the hook.
+		const sync = mount({ env });
+		const syncCalls = stubCompact(sync, { error: new Error("compact unavailable"), syncThrow: true });
+		await armed(sync);
+		await beforeSettle(sync, { context: { canContinue: true } });
+		await settle(sync);
+		assert.equal(syncCalls.length, 1);
+		assert.equal(sync.sent.length, 1);
+		assert.match(sync.notices.at(-1)?.message ?? "", /compact unavailable/);
+		// With no open work, a failure is only reported: nothing is restarted.
+		const none = mount({ env });
+		const noneCalls = stubCompact(none, { error: new Error("nothing to compact") });
+		await armed(none);
+		await settle(none);
+		assert.equal(noneCalls.length, 1);
+		assert.equal(none.sent.length, 0);
 	});
 });
