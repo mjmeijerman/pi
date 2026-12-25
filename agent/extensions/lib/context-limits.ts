@@ -419,7 +419,7 @@ export const ROLE_LIMITS: Readonly<Record<RetentionRole, RoleLimits>> = Object.f
 	}),
 });
 
-export function toolResultChars(role: RetentionRole): number {
+export function toolResultChars(role: RetentionRole | undefined): number {
 	return (ROLE_LIMITS[role] ?? ROLE_LIMITS.boss).toolChars;
 }
 

@@ -59,3 +59,14 @@ test('the PR job’s derived config cannot inherit reuse', () => {
 	assert.equal(derived.htmlReporter.fileName, 'reports/stryker-pr/mutation.html');
 	assert.equal(derived.jsonReporter.fileName, 'reports/stryker-pr/mutation.json');
 });
+
+test('the command runner scopes tests only when STRYKER_TEST_FILES is set, and defaults to the full glob', () => {
+	const base = baseConfig();
+	const command = String(base.commandRunner?.command ?? '');
+	assert.match(
+		command,
+		/\$\{STRYKER_TEST_FILES:-extensions\/__tests__\/\*\.test\.ts\}/,
+		'agent/stryker.conf.json commandRunner.command must default to the full extensions glob and honor STRYKER_TEST_FILES, ' +
+			'so CI and full runs are unchanged while scripts/mutate-changed.sh can scope its mutants to the suites the diff can break',
+	);
+});

@@ -342,3 +342,110 @@ esac
 printf '\n== mutate-changed: %d case(s), %d ok, %d failed\n' \
 	"$CASE_N" "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]
+
+# ---------------------------------------------------- the mutant test scope ---
+# The per-mutant test command runs the suites bin/test-changed selects for the
+# diff, handed to agent/stryker.conf.json as STRYKER_TEST_FILES. Empty means the
+# full glob: nothing is ever silently skipped.
+make_scope_repo() {
+	local repo="$WORK/scope-repo-$1"
+	rm -rf -- "$repo"
+	mkdir -p "$repo/scripts" "$repo/bin" "$repo/agent/extensions"
+	cp "$SCRIPT" "$repo/scripts/mutate-changed.sh"
+	chmod +x "$repo/scripts/mutate-changed.sh"
+	(
+		cd "$repo" || exit 1
+		git init -q
+		git config user.email t@example.test
+		git config user.name test
+		printf 'const a = 1;\n' >agent/extensions/x.ts
+		git add -A
+		git commit -qm base
+		printf 'const a = 1;\nconst b = 2;\n' >agent/extensions/x.ts
+		git add -A
+		git commit -qm next
+	)
+	printf '%s' "$repo"
+}
+
+case_start "the test scope lists only the selected node extension suites"
+REPO="$(make_scope_repo a)"
+cat >"$REPO/bin/test-changed" <<'EOF'
+#!/usr/bin/env bash
+printf '{"ran":["agent/extensions/__tests__/one.test.ts","agent/extensions/__tests__/two.test.ts","scripts/tests/t.sh"],"skipped":[],"unmapped":[],"seconds":0}\n'
+EOF
+chmod +x "$REPO/bin/test-changed"
+OUT="$("$REPO/scripts/mutate-changed.sh" --base HEAD~1 --list-tests 2>/dev/null)"
+if [ "$OUT" = "extensions/__tests__/one.test.ts extensions/__tests__/two.test.ts" ]; then
+	pass "only node extension suites are listed"
+else
+	fail "unexpected scope list" "got: $OUT"
+fi
+
+case_start "an unmapped changed path keeps the full glob (no scope)"
+REPO="$(make_scope_repo b)"
+cat >"$REPO/bin/test-changed" <<'EOF'
+#!/usr/bin/env bash
+printf '{"ran":["agent/extensions/__tests__/one.test.ts"],"skipped":[],"unmapped":["agent/extensions/x.ts"],"seconds":0}\n'
+EOF
+chmod +x "$REPO/bin/test-changed"
+OUT="$("$REPO/scripts/mutate-changed.sh" --base HEAD~1 --list-tests 2>/dev/null)"
+[ -z "$OUT" ] && pass "unmapped paths produce no scope line" || fail "unmapped paths still scoped" "got: $OUT"
+
+case_start "a failing bin/test-changed or a missing one keeps the full glob"
+REPO="$(make_scope_repo c)"
+cat >"$REPO/bin/test-changed" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod +x "$REPO/bin/test-changed"
+OUT="$("$REPO/scripts/mutate-changed.sh" --base HEAD~1 --list-tests 2>/dev/null)"
+[ -z "$OUT" ] && pass "a failing test-changed leaves the scope empty" || fail "scope leaked from a failing tool" "got: $OUT"
+rm -f "$REPO/bin/test-changed"
+OUT="$("$REPO/scripts/mutate-changed.sh" --base HEAD~1 --list-tests 2>/dev/null)"
+[ -z "$OUT" ] && pass "a missing test-changed leaves the scope empty" || fail "scope leaked without the tool" "got: $OUT"
+
+case_start "no extension suite selected keeps the full glob"
+REPO="$(make_scope_repo d)"
+cat >"$REPO/bin/test-changed" <<'EOF'
+#!/usr/bin/env bash
+printf '{"ran":["scripts/tests/t.sh"],"skipped":[],"unmapped":[],"seconds":0}\n'
+EOF
+chmod +x "$REPO/bin/test-changed"
+OUT="$("$REPO/scripts/mutate-changed.sh" --base HEAD~1 --list-tests 2>/dev/null)"
+[ -z "$OUT" ] && pass "shell-only selection produces no STRYKER_TEST_FILES" || fail "shell tests leaked into the node scope" "got: $OUT"
+
+case_start "a patch-file run never scopes from the git tree"
+REPO="$(make_scope_repo e)"
+cat >"$REPO/bin/test-changed" <<'EOF'
+#!/usr/bin/env bash
+printf '{"ran":["agent/extensions/__tests__/one.test.ts"],"skipped":[],"unmapped":[],"seconds":0}\n'
+EOF
+chmod +x "$REPO/bin/test-changed"
+printf 'diff --git a/agent/extensions/x.ts b/agent/extensions/x.ts\n--- a/agent/extensions/x.ts\n+++ b/agent/extensions/x.ts\n@@ -1,0 +2 @@\n+const b = 2;\n' >"$WORK/scope.patch"
+OUT="$("$REPO/scripts/mutate-changed.sh" --patch-file "$WORK/scope.patch" --list-tests 2>/dev/null)"
+[ -z "$OUT" ] && pass "patch-file runs keep the full glob" || fail "patch-file run was scoped" "got: $OUT"
+
+case_start "a real run exports the scope to stryker and prints the files"
+REPO="$(make_scope_repo f)"
+cat >"$REPO/bin/test-changed" <<'EOF'
+#!/usr/bin/env bash
+printf '{"ran":["agent/extensions/__tests__/one.test.ts","agent/extensions/__tests__/two.test.ts"],"skipped":[],"unmapped":[],"seconds":0}\n'
+EOF
+chmod +x "$REPO/bin/test-changed"
+cat >"$WORK/scope-stryker" <<'EOF'
+#!/usr/bin/env bash
+printf 'scope=%s\n' "${STRYKER_TEST_FILES:-unset}"
+printf 'args=%s\n' "$*"
+EOF
+chmod +x "$WORK/scope-stryker"
+OUT="$(STRYKER_BIN="$WORK/scope-stryker" "$REPO/scripts/mutate-changed.sh" --base HEAD~1 2>"$WORK/err")"
+ERR="$(cat "$WORK/err")"
+case "$OUT" in
+*"scope=extensions/__tests__/one.test.ts extensions/__tests__/two.test.ts"*) pass "STRYKER_TEST_FILES is exported to stryker" ;;
+*) fail "stryker did not receive the scope" "got: $OUT" ;;
+esac
+case "$OUT" in
+*"mutant tests scoped to 2 file(s)"*) pass "the scope is printed, not silent" ;;
+*) fail "the run did not print the scope" "stdout: $OUT" ;;
+esac

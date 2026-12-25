@@ -259,10 +259,7 @@ export function boundMessages(messages: any[], budget: Budget): BoundResult {
 			// The per-kind target maximum (git status 500, passing test 500, file list 1,000,
 			// search 2,000, failed test 3,000, terminal 3,000, source code 6,000) and the role
 			// cap are both ceilings; the explicit budget never widens either.
-			const cap =
-				budget.role === undefined
-					? Math.min(budget.maxChars, toolCharTarget(toolName, block.text))
-					: Math.min(budget.maxChars, effectiveToolCharCap(budget.role, toolName, block.text));
+			const cap = Math.min(budget.maxChars, effectiveToolCharCap(budget.role, toolName, block.text));
 			const bounded = boundText(block.text, cap, {
 				toolName,
 				toolCallId: typeof msg.toolCallId === "string" ? msg.toolCallId : undefined,
@@ -284,7 +281,6 @@ export function boundMessages(messages: any[], budget: Budget): BoundResult {
 
 export default function (pi: ExtensionAPI) {
 	pi.on("context", async (event: any, ctx: any) => {
-		if (!isEnabled(process.env)) return undefined;
 		const budget = readBudget(process.env, toolRole(process.env, ctx));
 		const result = boundMessages(event.messages, budget);
 		if (result.truncatedBlocks === 0) return undefined;

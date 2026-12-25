@@ -775,8 +775,7 @@ export async function retrieve(options: RetrieveOptions): Promise<RetrieveOutcom
 	const env = options.env ?? process.env;
 	// The rendered result never exceeds the role's tool cap (Overleg 1,500 · Boss 3,000 ·
 	// worker 6,000 chars), the existing MAX_OUTPUT_CHARS and an explicit maxChars.
-	const role = toolRole(env);
-	const roleCap = role === undefined ? MAX_OUTPUT_CHARS : Math.min(MAX_OUTPUT_CHARS, toolResultChars(role));
+	const roleCap = Math.min(MAX_OUTPUT_CHARS, toolResultChars(toolRole(env)));
 	const outputMax = Math.min(roleCap, options.maxChars ?? MAX_OUTPUT_CHARS);
 	const realProject = source === "memory" ? null : realDirectory(options.cwd);
 	const tasks: Promise<SourceOutcome>[] = [];
