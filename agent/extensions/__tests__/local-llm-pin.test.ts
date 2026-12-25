@@ -1102,6 +1102,9 @@ describe("local-qwen-pin: qwen-local-only extension and probe", () => {
 		// Selecting qwen again while it resolves to openrouter blocks again.
 		ctx.model = OPENROUTER_QWEN;
 		await fake.emit("model_select", { model: OPENROUTER_QWEN, source: "set" }, ctx);
+		// The model_select handler itself must report the block, not wait for the next input.
+		assert.match(statuses.get(pin.STATUS_KEY) ?? "", /Qwen blocked/);
+		assert.match(notices.at(-1)?.message ?? "", /qwen-local-only/);
 		const blockedAgain = (await fake.emit("input", { text: "hi", source: "user" }, ctx))[0];
 		assert.deepEqual(blockedAgain, { action: "handled" });
 		// session_shutdown without reload forgets the deliberate selection.
@@ -1363,6 +1366,74 @@ describe("local-qwen-pin: qwen-local-only extension and probe", () => {
 		const rows = queuedRows(queue);
 		assert.equal(rows.length, 1);
 		assert.equal(rows[0].prompt, "");
+	});
+
+	test("session_shutdown with reason reload keeps a deliberate selection; any other reason forgets it", async () => {
+		const { fake, ctx } = await instantiate([], DEEPSEEK);
+		ctx.sessionManager.getSessionId = () => "session-shutdown-reload";
+		pin.deliberateSelections().add("session-shutdown-reload");
+		try {
+			await fake.emit("session_shutdown", { reason: "reload" }, ctx);
+			assert.equal(pin.deliberateSelections().has("session-shutdown-reload"), true);
+			await fake.emit("session_shutdown", { reason: "quit" }, ctx);
+			assert.equal(pin.deliberateSelections().has("session-shutdown-reload"), false);
+		} finally {
+			pin.deliberateSelections().delete("session-shutdown-reload");
+		}
+	});
+
+	test("learner defer keeps a verified loopback baseUrl and falls back to the default for an empty one", async () => {
+		const altBase = "http://127.0.0.1:11434/v1";
+		for (const [model, expected] of [
+			[{ provider: "ollama", id: "qwen3.8:27b", baseUrl: altBase }, altBase],
+			[{ provider: "ollama", id: "qwen3.8:27b", baseUrl: "" }, pin.OLLAMA_DEFAULT_URL],
+			[undefined, pin.OLLAMA_DEFAULT_URL],
+		] as [any, string][]) {
+			const { env, queue } = envFor({ PI_SELF_LEARN: "1", HTTP_PROXY: "http://proxy.example:8080" });
+			await withEnv(env, () =>
+				withFetch(
+					async () => {
+						throw new Error("must not be called");
+					},
+					async (calls) => {
+						const { fake, ctx } = await instantiate([], model, [], { localModel: null });
+						await fake.emit("session_start", { reason: "startup" }, ctx);
+						const input = await fake.emit("input", { text: "proxied learner task", source: "user" }, ctx);
+						assert.deepEqual(input[0], { action: "handled" });
+						assert.equal(calls.length, 0);
+						return { calls };
+					},
+				),
+			);
+			const rows = queuedRows(queue);
+			assert.equal(rows.length, 1);
+			assert.equal(rows[0].endpoint, expected, `model ${JSON.stringify(model)} must queue ${expected}`);
+		}
+	});
+
+	test("learner defer queues an empty cwd when the context has no cwd string", async () => {
+		for (const cwd of [undefined, 42]) {
+			const { env, queue } = envFor({ PI_SELF_LEARN: "1" });
+			await withEnv(env, () =>
+				withFetch(
+					async () => {
+						throw new Error("must not be called");
+					},
+					async (calls) => {
+						const { fake, ctx } = await instantiate([], DEEPSEEK, [], { localModel: null });
+						(ctx as any).cwd = cwd;
+						await fake.emit("session_start", { reason: "startup" }, ctx);
+						const input = await fake.emit("input", { text: "learner task", source: "user" }, ctx);
+						assert.deepEqual(input[0], { action: "handled" });
+						assert.equal(calls.length, 0);
+						return { calls };
+					},
+				),
+			);
+			const rows = queuedRows(queue);
+			assert.equal(rows.length, 1);
+			assert.equal(rows[0].cwd, "");
+		}
 	});
 
 	test("blocked hooks tolerate a missing context or a non-function abort", async () => {
