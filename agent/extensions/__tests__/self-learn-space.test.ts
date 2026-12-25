@@ -66,6 +66,7 @@ const {
 	proposalStampPath,
 	readProposalStamp,
 	writeProposalStamp,
+	openPrTexts,
 } = mod;
 
 const NOW = 1_800_000_000_000;
@@ -786,6 +787,60 @@ describe("automatic self-learn is off by default (selflearn-off)", () => {
 		const tomorrow = startProposal({ ...base, repeated, lastProposalAt: NOW - 25 * HOUR });
 		assert.equal(tomorrow.surface, true, "the next day may propose again");
 		assert.equal(startProposal({ ...base, repeated: [] }).surface, false, "nothing repeated, nothing to propose");
+	});
+
+	test("no candidate left after lessons and open PRs: the reason names all three rules", () => {
+		const failure = { bash: { count: 5, tool: "bash", sample: "command not found: zizmor" } };
+		const repeated = repeatedErrors(new Map(Object.entries(failure)));
+		for (const excluded of [
+			{ lessons: [`- bash: ${repeated[0][0]}`] },
+			{ openPrs: [`closes ${repeated[0][0]}`] },
+		]) {
+			const result = startProposal({ repeated, lessons: [], openPrs: [], lastProposalAt: null, now: NOW, space: "proj", ...excluded });
+			assert.equal(result.surface, false);
+			assert.equal(
+				result.reason,
+				"no concrete error repeated 3× that is not already a lesson or an open PR",
+				"the reason says the threshold and both exclusions",
+			);
+		}
+	});
+
+	test("openPrTexts joins each open pull's title and body, and reads a broken gh as none", async () => {
+		const binDir = await mkdtemp(join(tmpdir(), "fake-gh-"));
+		const shim = async (name: string, body: string): Promise<string> => {
+			const path = join(binDir, name);
+			await writeFile(path, `#!/usr/bin/env bash\n${body}\n`, { mode: 0o755 });
+			return path;
+		};
+		try {
+			const ok = await shim("gh-ok", `printf '%s' '[{"number":7,"title":"fix the gate","body":"closes abc123"},{"number":8,"title":"docs","body":""}]'`);
+			assert.deepEqual(await openPrTexts(scratch, ok), ["fix the gate\ncloses abc123", "docs\n"]);
+			const broken = await shim("gh-broken", `printf '%s' 'not json'`);
+			assert.deepEqual(await openPrTexts(scratch, broken), []);
+			const red = await shim("gh-red", `exit 1`);
+			assert.deepEqual(await openPrTexts(scratch, red), []);
+		} finally {
+			await rm(binDir, { recursive: true, force: true });
+		}
+	});
+
+	test("learn(\"compact\") returns spawn false with the off reason, and records no space when none owns the cwd", async () => {
+		await autoOff(async () => {
+			const started = setup({ transcriptText: transcript([{ role: "user", text: "hello", at: NOW - 1000 }]) });
+			const decision = await started.api.learn("compact", started.ctx);
+			assert.equal(decision.spawn, false, "the compaction path never spawns");
+			assert.match(decision.reason, /automatic self-learn is off — only \/learn starts a learner/);
+			assert.equal(started.started.length, 0);
+
+			const outside = setup({ transcriptText: null, cwd: join(scratch, "no-space") });
+			const before = (await readRuns()).length;
+			const none = await outside.api.learn("compact", outside.ctx);
+			assert.equal(none.spawn, false, "no space owns the cwd and automatic is off: still no throw, still no start");
+			const row = await waitRow((r) => r.kind === "spawn-skipped" && r.space === null, before);
+			assert.match(row.reason, /automatic self-learn is off/);
+			assert.equal(outside.started.length, 0);
+		});
 	});
 
 	test("the proposal stamp file round-trips and reads a broken file as null", async () => {
