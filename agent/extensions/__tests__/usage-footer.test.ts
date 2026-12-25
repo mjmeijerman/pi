@@ -14,7 +14,15 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { createFakeCtx, createFakePi, tick } from "./helpers/fake-pi.ts";
-import { fmtCost, fmtCostPart, fmtTokens } from "../lib/usage-format.ts";
+import { fmtCost, fmtCostPart, fmtTokens, fmtUsageTokens } from "../lib/usage-format.ts";
+import {
+	latestAssistantTokens,
+	parseContextSettings,
+	resolveSpaceSlug,
+	roleForSession,
+	stateDir,
+	tokenLimitFor,
+} from "../lib/context-limits.ts";
 
 const usageFooter = (await import("../usage-footer.ts")).default;
 const piAi = await import("@earendil-works/pi-ai");
@@ -177,6 +185,19 @@ describe("fmtTokens", () => {
 				assert.ok(!/^10\.0[kMBT]$/.test(out), `${n} -> ${out} should drop the decimal`);
 			}
 		}
+	});
+});
+
+describe("fmtUsageTokens", () => {
+	test("formats compact token usage and switches from k to m at one million", () => {
+		assert.equal(fmtUsageTokens(0), "0");
+		assert.equal(fmtUsageTokens(999), "999");
+		assert.equal(fmtUsageTokens(66500), "66,5k");
+		assert.equal(fmtUsageTokens(120000), "120k");
+		assert.equal(fmtUsageTokens(1_000_000), "1m");
+		assert.equal(fmtUsageTokens(1_500_000), "1,5m");
+		assert.equal(fmtUsageTokens(-5), "0");
+		assert.equal(fmtUsageTokens(Number.NaN), "0");
 	});
 });
 
@@ -518,6 +539,114 @@ describe("calm footer tokens and limits", () => {
 		}
 	});
 
+	test("parseContextSettings reads JSON strings and rejects zero, fractions, negatives and strings", () => {
+		const parsed = parseContextSettings(
+			JSON.stringify({ max_context_tokens: 50000, overleg_max_context_tokens: 12000 }),
+			JSON.stringify({ max_context_tokens: 70000 }),
+		);
+		assert.deepEqual(parsed, { max_context_tokens: 70000, overleg_max_context_tokens: 12000 });
+		const rejected = parseContextSettings(
+			{ max_context_tokens: 0, overleg_max_context_tokens: 1.5 },
+			{ max_context_tokens: -5, overleg_max_context_tokens: "9000" },
+		);
+		assert.deepEqual(rejected, { max_context_tokens: 120000, overleg_max_context_tokens: 16000 });
+		assert.deepEqual(parseContextSettings(null, []), { max_context_tokens: 120000, overleg_max_context_tokens: 16000 });
+		const boxed = new String(JSON.stringify({ max_context_tokens: 50000 }));
+		const fnSetting = Object.assign(() => {}, { max_context_tokens: 50000 });
+		assert.deepEqual(parseContextSettings(boxed, fnSetting), {
+			max_context_tokens: 120000,
+			overleg_max_context_tokens: 16000,
+		});
+	});
+
+	test("tokenLimitFor honours configured overleg limits and role whitespace", () => {
+		const limits = { max_context_tokens: 200000, overleg_max_context_tokens: 40000 };
+		assert.equal(tokenLimitFor(limits, "overleg"), 40000);
+		assert.equal(tokenLimitFor(limits, " OVERLEG "), 40000);
+		assert.equal(tokenLimitFor(limits, "boss"), 200000);
+		assert.equal(tokenLimitFor(null as any, "overleg"), 16000);
+		assert.equal(tokenLimitFor(null as any, "boss"), 120000);
+	});
+
+	test("resolveSpaceSlug trims the env slug, prefers the longest project and ties alphabetically", () => {
+		const root = mkdtempSync(join(tmpdir(), "context-limits-"));
+		try {
+			const state = join(root, "state");
+			const parent = join(root, "parent");
+			const child = join(parent, "child");
+			for (const name of ["zeta", "alpha", "mid"]) {
+				mkdirSync(join(state, "spaces", name), { recursive: true });
+				writeFileSync(join(state, "spaces", name, "space.json"), JSON.stringify({ project: parent }));
+			}
+			mkdirSync(join(state, "spaces", "zzz"), { recursive: true });
+			writeFileSync(join(state, "spaces", "zzz", "space.json"), JSON.stringify({ project: child }));
+			mkdirSync(child, { recursive: true });
+			assert.equal(resolveSpaceSlug(state, parent, {} as any), "alpha");
+			assert.equal(resolveSpaceSlug(state, child, {} as any), "zzz");
+			assert.equal(resolveSpaceSlug(state, child, { PI_SPACE_SLUG: "  demo  " } as any), "demo");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("stateDir prefers SPACE_STATE then PI_SPACE_ROOT then PI_HOME then ~/.pi", () => {
+		assert.equal(stateDir({ SPACE_STATE: "/s", PI_SPACE_ROOT: "/r", PI_HOME: "/h" } as any), "/s");
+		assert.equal(stateDir({ PI_SPACE_ROOT: "/r", PI_HOME: "/h" } as any), "/r/state");
+		assert.equal(stateDir({ PI_HOME: "/h" } as any), "/h/state");
+		assert.equal(stateDir({} as any), join(homedir(), ".pi", "state"));
+	});
+
+	test("roleForSession trims the env role and treats overleg.jsonl as overleg", () => {
+		assert.equal(roleForSession(undefined, { PI_SPACE_ROLE: "  OVERLEG  " } as any), "overleg");
+		assert.equal(roleForSession("/tmp/overleg.jsonl", {} as any), "overleg");
+		assert.equal(roleForSession("/tmp/boss.jsonl", { PI_SPACE_ROLE: "worker" } as any), "boss");
+	});
+
+	test("latestAssistantTokens ignores non-assistant messages and invalid totals", () => {
+		const branch = [
+			{ type: "message", message: { role: "assistant", usage: { totalTokens: 5000 } } },
+			{ type: "message", message: { role: "user", usage: { totalTokens: 99999 } } },
+			{ type: "message", message: { role: "assistant", usage: { totalTokens: -1 } } },
+			{ type: "message", message: { role: "assistant", usage: { totalTokens: Number.POSITIVE_INFINITY } } },
+			{ type: "message", message: { role: "assistant", usage: { totalTokens: "70000" } } },
+			{ type: "message", message: { role: "assistant" } },
+		];
+		assert.equal(latestAssistantTokens(branch), 5000);
+	});
+
+	test("SPACE_STATE, quoted JSON settings and trimmed slug drive footer limits", async () => {
+		const t = tempState();
+		try {
+			const otherHome = join(t.root, "other");
+			mkdirSync(otherHome, { recursive: true });
+			const spaceDir = join(t.state, "spaces", "demo");
+			mkdirSync(spaceDir, { recursive: true });
+			writeFileSync(
+				join(t.state, "context-settings.json"),
+				JSON.stringify(JSON.stringify({ max_context_tokens: 200000, overleg_max_context_tokens: 40000 })),
+			);
+			writeFileSync(
+				join(spaceDir, "context-settings.json"),
+				JSON.stringify(JSON.stringify({ max_context_tokens: 90000, overleg_max_context_tokens: 30000 })),
+			);
+			const lines = await renderFooter({
+				branch: usageBranch(12000),
+				calm: true,
+				cwd: t.project,
+				env: {
+					PI_HOME: otherHome,
+					SPACE_STATE: t.state,
+					PI_SPACE_SLUG: " demo ",
+					PI_SPACE_ROLE: " overleg ",
+				},
+			});
+			assert.match(lines[0], /tokens 12k \/ 30k/);
+			assert.match(lines[0], /limiet 90k · Overleg 30k/);
+		} finally {
+			t.cleanup();
+		}
+	});
+
 	test("missing and invalid settings fall back to the defaults", async () => {
 		const t = tempState();
 		try {
@@ -585,6 +714,22 @@ describe("calm footer tokens and limits", () => {
 				env: { PI_HOME: t.root, PI_SPACE_ROLE: undefined, PI_SPACE_SLUG: undefined },
 			});
 			assert.match(lines[0], /tokens 125k \/ 120k/);
+		} finally {
+			t.cleanup();
+		}
+	});
+
+	test("renders 0 tokens when context usage is unavailable instead of throwing", async () => {
+		const t = tempState();
+		try {
+			const lines = await renderFooter({
+				branch: [],
+				calm: true,
+				cwd: t.project,
+				contextUsage: null,
+				env: { PI_HOME: t.root, PI_SPACE_ROLE: undefined, PI_SPACE_SLUG: undefined },
+			});
+			assert.match(lines[0], /tokens 0 \/ 120k/);
 		} finally {
 			t.cleanup();
 		}

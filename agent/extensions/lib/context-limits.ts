@@ -21,7 +21,7 @@ function settingObject(value: unknown): Record<string, unknown> {
 		try {
 			value = JSON.parse(value);
 		} catch {
-			return {};
+			// Invalid JSON stays a non-object string and is rejected below.
 		}
 	}
 	return value && typeof value === "object" && !Array.isArray(value)
@@ -30,7 +30,7 @@ function settingObject(value: unknown): Record<string, unknown> {
 }
 
 function positiveTokens(value: unknown): number | undefined {
-	return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
+	return Number.isInteger(value) && (value as number) > 0 ? (value as number) : undefined;
 }
 
 export interface ContextLimits {
@@ -65,11 +65,13 @@ export function stateDir(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 function readJsonFile(path: string): unknown {
+	let parsed: unknown;
 	try {
-		return JSON.parse(readFileSync(path, "utf8"));
+		parsed = JSON.parse(readFileSync(path).toString());
 	} catch {
-		return undefined;
+		// Missing or malformed files behave like absent settings.
 	}
+	return parsed;
 }
 
 /** Read global and (when the slug is known) per-space context settings with defaults. */
@@ -109,7 +111,7 @@ export function resolveSpaceSlug(
 	const here = canonical(cwd);
 	let names: string[];
 	try {
-		names = readdirSync(spaces).sort();
+		names = [...readdirSync(spaces)].sort((a, b) => b.localeCompare(a));
 	} catch {
 		return null;
 	}
@@ -120,7 +122,9 @@ export function resolveSpaceSlug(
 		if (!project) continue;
 		const proj = canonical(project);
 		if (!within(here, proj)) continue;
-		if (!best || proj.length > best.len) best = { name, len: proj.length };
+		if (!best || proj.length >= best.len) {
+			best = { name, len: proj.length };
+		}
 	}
 	return best ? best.name : null;
 }
@@ -130,7 +134,8 @@ export function roleForSession(
 	sessionFile: string | undefined,
 	env: NodeJS.ProcessEnv = process.env,
 ): "overleg" | "boss" {
-	if (String(env.PI_SPACE_ROLE ?? "").trim().toLowerCase() === "overleg") return "overleg";
+	const role = env.PI_SPACE_ROLE;
+	if (typeof role === "string" && role.trim().toLowerCase() === "overleg") return "overleg";
 	if (typeof sessionFile === "string" && basename(sessionFile) === "overleg.jsonl") return "overleg";
 	return "boss";
 }
@@ -143,7 +148,7 @@ export function latestAssistantTokens(branch: readonly any[]): number | undefine
 		const m = e.message;
 		if (m?.role !== "assistant") continue;
 		const total = m.usage?.totalTokens;
-		if (typeof total === "number" && Number.isFinite(total) && total >= 0) latest = total;
+		if (Number.isFinite(total) && total >= 0) latest = total;
 	}
 	return latest;
 }
