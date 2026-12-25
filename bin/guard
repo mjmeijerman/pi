@@ -251,6 +251,23 @@ fi
 # This machine, named once: a record that carries a `machine` field is only this guard's to open
 # here, and the rebuild claim says which machine opened a space.
 HOST_NAME=$(node -e 'process.stdout.write(require("os").hostname())' 2>/dev/null) || HOST_NAME=""
+# app_installed — whether HERDR_APP is the installed app, the only one the machine's herdr-core
+# belongs to. `hc server status` / `hc ls --all` speak about the core this machine runs; a stub or
+# a stand-in app (tests, --dry-run over a fixture) talks to a space list no core knows about, and
+# mixing the two would let an unrelated live core decide whether a fixture is rebuilt.
+app_installed() {
+	local real cand
+	[ -n "${HERDR_APP:-}" ] || return 1
+	real=$(readlink -f -- "$HERDR_APP" 2>/dev/null || printf '%s' "$HERDR_APP")
+	for cand in \
+		"${LOCALAPPDATA:-}/Programs/herdr-app/herdr-app.exe" \
+		"${HOME:-}/AppData/Local/Programs/herdr-app/herdr-app.exe" \
+		"${HOME:-}/.local/share/herdr-app/herdr-app" "${HOME:-}/.local/bin/herdr-app"; do
+		[ -n "$cand" ] || continue
+		[ "$real" = "$(readlink -f -- "$cand" 2>/dev/null || printf '%s' "$cand")" ] && return 0
+	done
+	return 1
+}
 # Where the one line per action goes as well as stdout. `state/guard.log` is the file the install's
 # own "the guard log: …" line points at, and the only place a refusal made by a hidden process can
 # be read. SPACE_STATE is space-lib's (`PI_SPACE_ROOT` in a test), so a test writes its own log.
@@ -1771,6 +1788,10 @@ core_terminal_count() {
 # is not in the list is not proof it is gone when the machine is still coming up. Two readings say
 # "recovering, not closed":
 #
+# Both readings come from herdr-core, so they count only while the guard drives the installed app
+# (`app_installed`): a stub app's space list is no core's business, and a live core must not decide
+# whether a fixture's space is rebuilt.
+#
 #   young-core   herdr-core has been up less than PI_GUARD_RECOVERY_SECONDS (120): a boot has not
 #                finished giving its terminals and its space list back yet.
 #   empty-list   the app listed no space at all while herdr-core still holds at least one terminal —
@@ -1782,6 +1803,7 @@ core_terminal_count() {
 recovery_reason() {
 	local uptime secs n
 	[ -n "$HC" ] || return 0
+	app_installed || return 0
 	secs=${PI_GUARD_RECOVERY_SECONDS:-120}
 	case $secs in '' | *[!0-9]*) secs=120 ;; esac
 	uptime=$(core_uptime_ms)

@@ -75,6 +75,16 @@ case "$1 $2" in
 esac
 STUB
 chmod +x "$WORK/stub/"*
+# The two herdr-core readings (uptime, terminal count) count only while the guard drives the
+# installed app: a stub's space list belongs to no core. These switch HERDR_APP between the PATH
+# stub and a copy at the install path for the cases that exercise the core readings.
+use_installed_app() {
+	mkdir -p "$HOME/.local/share/herdr-app"
+	cp "$WORK/stub/herdr-app" "$HOME/.local/share/herdr-app/herdr-app"
+	chmod +x "$HOME/.local/share/herdr-app/herdr-app"
+	mv "$WORK/stub/herdr-app" "$WORK/stub/herdr-app.path"
+}
+use_stub_app() { mv "$WORK/stub/herdr-app.path" "$WORK/stub/herdr-app"; }
 
 PASS_N=0
 FAIL_N=0
@@ -151,6 +161,7 @@ if [ "$(space_news)" = 1 ]; then pass 'the missing space is rebuilt once'; else 
 # ------------------------------------------------- the storm: empty list, core holds terminals --
 new_case 'an app list with no space at all while herdr-core holds terminals rebuilds nothing'
 make_record beta beta "$PROJ" sp-beta
+use_installed_app
 hc_old
 hc_terms '{"terminals":[{"id":"t1"},{"id":"t2"}]}'
 spaces '{"spaces":[]}'
@@ -163,8 +174,10 @@ case $OUT in
 esac
 
 # --------------------------------------------------------- recovery: herdr-core is still young --
+use_stub_app
 new_case 'a young herdr-core holding the only space list open rebuilds nothing'
 make_record gamma gamma "$PROJ" sp-gamma
+use_installed_app
 hc_young
 hc_terms '{"terminals":[{"id":"t9"}]}'
 spaces "$(live_space other sp-other "$WORK/otherproj")"
@@ -177,6 +190,7 @@ case $OUT in
 esac
 
 # ----------------------------------------------------- delayed recovery: the space comes back --
+use_stub_app
 new_case 'a recovery that finishes adopts the space and opens nothing'
 make_record delta delta "$PROJ" sp-delta
 hc_old
@@ -245,6 +259,24 @@ run "$GUARD" --once --space zeta
 if [ "$(space_news)" = 0 ]; then pass 'the repeat pass opened no space'; else fail "expected 0 space.new, got $(space_news)" "$(herdr)"; fi
 run "$GUARD" --once --space zeta
 if [ "$(space_news)" = 0 ]; then pass 'and the pass after that opened none either'; else fail "expected 0 space.new, got $(space_news)" "$(herdr)"; fi
+
+# --------------------------- a stub app is not held by whatever core the machine runs --
+new_case 'a rebuild through a stub app is not held by a young or busy herdr-core'
+make_record theta theta "$PROJ" sp-theta
+hc_young
+hc_terms '{"terminals":[{"id":"t1"}]}'
+spaces '{"spaces":[]}'
+clear_log
+run "$GUARD" --once --space theta
+if [ "$(space_news)" = 1 ]; then
+	pass 'the space is rebuilt from the stub list'
+else
+	fail "expected 1 space.new, got $(space_news)" "$(herdr)" "$OUT"
+fi
+case $OUT in
+*'herdr-core has been up'*) fail 'a herdr-core reading held a stub rebuild' "$OUT" ;;
+*) pass 'no herdr-core reading was consulted for the stub app' ;;
+esac
 
 printf '\n%d passed, %d failed\n' "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]
