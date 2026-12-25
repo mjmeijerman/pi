@@ -2,7 +2,6 @@
 
 - Antwoord altijd in het Nederlands.
 - Use codemode for 2+ tool calls (one script beats separate calls); single calls go direct.
-- ADHD mode is always on (`~/.pi/agent/i-have-adhd.json`); it governs commits, PR bodies, review comments, files; only the user turns it off.
 
 ## Every turn says what to do
 

@@ -521,7 +521,7 @@ function stepAgent() {
 		wrote = copyDirEntries(extSrc, extDst, picked) || wrote;
 	}
 
-	const configFiles = ['models.json', 'i-have-adhd.json', 'keybindings.json', 'package.json'];
+	const configFiles = ['models.json', 'keybindings.json', 'package.json'];
 	for (const name of configFiles) {
 		wrote = copyFile(path.join(SOURCE_DIR, 'agent', name), path.join(AGENT_DIR, name)) || wrote;
 	}

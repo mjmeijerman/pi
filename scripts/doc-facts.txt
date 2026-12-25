@@ -31,16 +31,16 @@
 # jev answers from TypeSafe over HTTPS, with a key, billed per call. The endpoint
 # is bin/jev-model.mjs:21 (`ENDPOINT = ... "https://api.typesafe.ai/v1/systemone"`).
 # It used to be a local ollama model and nothing compared the prose to the code,
-# so agent/skills/jev/SKILL.md and agent/AGENTS.md said the wrong thing for as
+# so and agent/AGENTS.md said the wrong thing for as
 # long as the code disagreed (blip 36, blip 62).
-jev	typesafe	localhost|11434|ollama	agent/AGENTS.md agent/skills/jev/SKILL.md docs/radar-conformance.md docs/agent-playbook.md scripts/README.md	jev-model.mjs
+jev	typesafe	localhost|11434|ollama	agent/AGENTS.md docs/radar-conformance.md docs/agent-playbook.md scripts/README.md	jev-model.mjs
 
 # local-run and the local_llm tool stay on ollama on this host, no network, no
 # key, no cost. The endpoint is bin/local-model.mjs:14
 # (`ENDPOINT = ... "http://localhost:11434/api/chat"`); naming the local model
 # (bin/local-model.mjs:13, qwen3.8:27b) counts as naming the transport, because
 # a doc that says which model runs locally has said the transport is local.
-local-run|local_llm	11434|ollama|qwen3\.8:27b	typesafe	agent/AGENTS.md agent/skills/jev/SKILL.md docs/radar-conformance.md docs/agent-playbook.md README.md sandbox/README.md docs/install.md	local-model.mjs
+local-run|local_llm	11434|ollama|qwen3\.8:27b	typesafe	agent/AGENTS.md docs/radar-conformance.md docs/agent-playbook.md README.md sandbox/README.md docs/install.md	local-model.mjs
 
 # The quick start clones over https, because the first command on a bare machine
 # must not need a GitHub key. The engine does the same for the delegation

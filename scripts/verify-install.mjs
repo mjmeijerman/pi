@@ -94,7 +94,6 @@ mustExist('settings.json', path.join(AGENT_DIR, 'settings.json'));
 mustExist('AGENTS.md', path.join(AGENT_DIR, 'AGENTS.md'));
 mustExist('models.json', path.join(AGENT_DIR, 'models.json'));
 mustExist('keybindings.json', path.join(AGENT_DIR, 'keybindings.json'));
-mustExist('i-have-adhd.json', path.join(AGENT_DIR, 'i-have-adhd.json'));
 mustExist('scripts/agent-pane.sh', path.join(P.piHome, 'scripts', 'agent-pane.sh'));
 mustExist('git-hooks/pre-commit', path.join(P.gitHooksDir, 'pre-commit'));
 if (!samePath(gitConfig('core.hooksPath'), P.gitHooksDir, platform)) fail('core.hooksPath', `is ${gitConfig('core.hooksPath') || 'unset'}, want ${P.gitHooksDir}`);
