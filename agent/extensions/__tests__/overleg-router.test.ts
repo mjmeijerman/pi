@@ -2340,15 +2340,27 @@ describe("per-call measurement trace: estimate vs provider exact", () => {
 		const h = budgetSetup({ entries: [{ type: "message", message: { role: "user", content: "hi" } }] });
 		const command = h.fake.commands.get("overleg-measure");
 		assert.ok(command, "the /overleg-measure command is registered");
+		assert.equal(
+			command.description,
+			"Show the content-free per-call trace: projection estimate vs payload estimate vs provider exact usage/footer",
+		);
 		await command.handler("", h.ctx);
+		assert.equal(h.notices.at(-1)!.level, "info", "the trace notice is informational");
 		assert.match(h.notices.at(-1)!.message, /no Overleg Astra call measured yet/);
 		await h.input("hoi");
 		await h.turnStart();
 		await command.handler("", h.ctx);
 		const text = h.notices.at(-1)!.message;
+		assert.equal(h.notices.at(-1)!.level, "info");
 		assert.match(text, /overleg-measure \(content-free/);
 		assert.match(text, /projection estimate: ~\d+ tokens \(estimate, ceil\(chars\/4\)\)/);
 		assert.match(text, /provider exact\s+: no provider usage recorded/);
+		// Opting out of routing makes the context inactive: /overleg-measure is a no-op, no notice.
+		const off = budgetSetup({ env: { [OPTOUT_ENV]: "0" } });
+		const offCommand = off.fake.commands.get("overleg-measure");
+		assert.ok(offCommand);
+		await offCommand.handler("", off.ctx);
+		assert.equal(off.notices.length, 0, "an inactive context gets no trace notice");
 	});
 
 	test("a deferred manual-Astra call is traced as not sent and gets no provider usage", async () => {
