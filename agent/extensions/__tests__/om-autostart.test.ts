@@ -40,7 +40,7 @@ after(() => {
 });
 
 /** A harness root under $TMP with `agent/settings.json` (and the default when asked). */
-const LOCAL_ROUTE = { provider: "ollama", id: "qwen3.8:27b" };
+const LOCAL_ROUTE = { provider: "deepseek", id: "deepseek-flash", thinking: "low" };
 
 /** The provider registry a local-OM root carries: loopback Ollama, Qwen capped at 16k tokens. */
 const LOCAL_MODELS = {
@@ -233,12 +233,28 @@ describe("om-autostart reasoning", () => {
 	});
 
 	test("a cloud observer/consolidator route withholds /om on, naming the chain", () => {
-		const cloud = { ...WITH_OM, ...{ "observational-memory": { models: { observer: { provider: "deepseek", id: "deepseek-flash" }, consolidator: LOCAL_ROUTE } } } };
+		const cloud = { ...WITH_OM, ...{ "observational-memory": { models: { observer: { provider: "openrouter", id: "z-ai/glm-5.3", thinking: "low" }, consolidator: LOCAL_ROUTE } } } };
 		const root = harnessRootWith(cloud);
 		const verdict = decision(env(root));
 		assert.equal(verdict.run, false);
-		assert.match(verdict.why, /OM memory chain is not local Ollama Qwen/);
-		assert.match(verdict.why, /routes to deepseek\/deepseek-flash, not ollama\/qwen3\.8:27b/);
+		assert.match(verdict.why, /OM memory chain is not the explicit DeepSeek Flash low route/);
+		assert.match(verdict.why, /routes to openrouter\/z-ai\/glm-5\.3 \(thinking low\), not the explicitly approved/);
+	});
+
+	test("a DeepSeek Flash route without explicit low thinking withholds /om on", () => {
+		const noThinking = { ...WITH_OM, ...{ "observational-memory": { models: { observer: { provider: "deepseek", id: "deepseek-flash" }, consolidator: LOCAL_ROUTE } } } };
+		const root = harnessRootWith(noThinking);
+		const verdict = decision(env(root));
+		assert.equal(verdict.run, false);
+		assert.match(verdict.why, /models\.observer has no explicit thinking level/);
+	});
+
+	test("local Qwen for tool-using OM work withholds /om on", () => {
+		const qwen = { ...WITH_OM, ...{ "observational-memory": { models: { observer: { provider: "ollama", id: "qwen3.8:27b" }, consolidator: LOCAL_ROUTE } } } };
+		const root = harnessRootWith(qwen);
+		const verdict = decision(env(root));
+		assert.equal(verdict.run, false);
+		assert.match(verdict.why, /local Qwen is only for short tasks without tools/);
 	});
 
 	test("a settings file with no observational-memory block withholds /om on, because the OM default is cloud", () => {
@@ -248,29 +264,10 @@ describe("om-autostart reasoning", () => {
 		assert.match(verdict.why, /models\.observer is missing/);
 	});
 
-	test("a missing models.json withholds /om on: the local runtime is unconfirmed", () => {
+	test("an explicit approved route needs no local models.json", () => {
 		const root = harnessRootWith(WITH_OM, undefined, null);
 		const verdict = decision(env(root));
-		assert.equal(verdict.run, false);
-		assert.match(verdict.why, /no settings file under .*models\.json/);
-	});
-
-	test("a non-loopback Ollama endpoint withholds /om on", () => {
-		const registry = JSON.parse(JSON.stringify(LOCAL_MODELS));
-		registry.providers.ollama.baseUrl = "http://10.0.0.5:11434/v1";
-		const root = harnessRootWith(WITH_OM, undefined, registry);
-		const verdict = decision(env(root));
-		assert.equal(verdict.run, false);
-		assert.match(verdict.why, /not a verified loopback/);
-	});
-
-	test("a local model without the 16k opdracht cap withholds /om on", () => {
-		const registry = JSON.parse(JSON.stringify(LOCAL_MODELS));
-		registry.providers.ollama.models[0].contextWindow = 131072;
-		const root = harnessRootWith(WITH_OM, undefined, registry);
-		const verdict = decision(env(root));
-		assert.equal(verdict.run, false);
-		assert.match(verdict.why, /contextWindow is 131072.*1\.\.16384-token opdracht cap/);
+		assert.equal(verdict.run, true);
 	});
 
 	test("the local route in settings.default.json is enough to enable /om on", () => {

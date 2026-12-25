@@ -17,12 +17,14 @@
     "maxTailTokens": 12000,
     "models": {
       "observer": {
-        "provider": "ollama",
-        "id": "qwen3.8:27b"
+        "provider": "deepseek",
+        "id": "deepseek-flash",
+        "thinking": "low"
       },
       "consolidator": {
-        "provider": "ollama",
-        "id": "qwen3.8:27b"
+        "provider": "deepseek",
+        "id": "deepseek-flash",
+        "thinking": "low"
       }
     }
   }
