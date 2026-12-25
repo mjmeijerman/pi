@@ -1,14 +1,12 @@
 {
   "theme": "vrolijk",
-  "enableSkillCommands": true,
+  "enableSkillCommands": false,
   "defaultTools": ["+codemode"],
   "defaultProvider": "deepseek",
   "defaultModel": "deepseek-flash",
   "packages": [
-    "https://github.com/ayghri/i-have-adhd",
     "npm:pi-web-access",
-    "git:https://github.com/michielpapenhove/pi-observational-memory.git",
-    "git:github.com/michielpapenhove/pi-prompt-snippets"
+    "git:https://github.com/michielpapenhove/pi-observational-memory.git"
   ],
   "hideThinkingBlock": true,
   "observational-memory": {

@@ -49,7 +49,9 @@ function fixtureRoot() {
 	for (const rel of ["AGENTS.md", "agent/AGENTS.md", "agent/space-rules.md"]) {
 		cpSync(join(ROOT, rel), join(root, rel));
 	}
-	cpSync(join(ROOT, "agent/skills"), join(root, "agent/skills"), { recursive: true });
+	const skills = join(ROOT, "agent/skills");
+	if (existsSync(skills)) cpSync(skills, join(root, "agent/skills"), { recursive: true });
+	else mkdirSync(join(root, "agent/skills"), { recursive: true });
 	return root;
 }
 

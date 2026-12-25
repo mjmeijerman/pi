@@ -57,17 +57,17 @@ const GATE = join(REPO_ROOT, "scripts/context-budget-gate.sh");
 const GATE_TOOL = "context-budget-gate";
 
 // Deterministic measurement, not an estimate: exact UTF-8 bytes from
-// `node bin/context-prompt-audit.mjs --json` on commit ce541c2 of this checkout.
+// `node bin/context-prompt-audit.mjs --json` on branch skills-packages-off (skills and two packages removed).
 // Raise a number here only in the change that grows the footprint, with its measurement.
 const BASELINE = {
-	commit: "ce541c2",
-	measuredOn: "2026-12-24",
+	commit: "skills-packages-off",
+	measuredOn: "2026-12-25",
 	command: "node bin/context-prompt-audit.mjs --json",
 	components: {
-		instructions: 14224,
-		skillAdvertisements: 4523,
-		injectedPerTurn: 18747,
-		skillBodies: 59286,
+		instructions: 14310,
+		skillAdvertisements: 0,
+		injectedPerTurn: 14310,
+		skillBodies: 0,
 	},
 };
 
