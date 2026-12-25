@@ -104,13 +104,13 @@ export interface Condensed {
 }
 
 /** End of a head slice, stepped back one unit when the cut would land inside a surrogate pair. */
-function safeEnd(text: string, end: number): number {
+export function safeEnd(text: string, end: number): number {
 	const code = text.charCodeAt(end);
 	return code >= 0xdc00 && code <= 0xdfff ? end - 1 : end;
 }
 
 /** Start of a tail slice, stepped forward one unit when the cut would land inside a pair. */
-function safeStart(text: string, start: number): number {
+export function safeStart(text: string, start: number): number {
 	const code = text.charCodeAt(start);
 	return code >= 0xdc00 && code <= 0xdfff ? start + 1 : start;
 }

@@ -1280,6 +1280,8 @@ const {
 	omMarker,
 	omSummaryOf,
 	planAstraBudget,
+	safeEnd,
+	safeStart,
 	tokenLimit,
 } = budget;
 const { budgetNoticeText, projectedParts } = mod;
@@ -1461,6 +1463,20 @@ describe("overleg-budget lib", () => {
 		assert.ok(ascii);
 		assert.equal(ascii.text.startsWith("a"), true);
 		assert.equal(ascii.text.endsWith("a"), true);
+	});
+
+	test("safeEnd and safeStart move only for code units in the low-surrogate range, boundaries included", () => {
+		// The cut lands on the unit at `end` / `start`; only 0xDC00..0xDFFF inside a pair moves it.
+		const at = (code: number) => `abc${String.fromCharCode(code)}def`;
+		for (const code of [0xdc00, 0xdc01, 0xddff, 0xde00, 0xdfff]) {
+			assert.equal(safeEnd(at(code), 3), 2, `0x${code.toString(16)} steps the head cut back`);
+			assert.equal(safeStart(at(code), 3), 4, `0x${code.toString(16)} steps the tail cut forward`);
+		}
+		// Just outside the range on either side: the high-surrogate top (0xDBFF) and 0xE000.
+		for (const code of [0x0000, 0x0041, 0x4e00, 0xdbff, 0xe000, 0xffff]) {
+			assert.equal(safeEnd(at(code), 3), 3, `0x${code.toString(16)} leaves the head cut alone`);
+			assert.equal(safeStart(at(code), 3), 3, `0x${code.toString(16)} leaves the tail cut alone`);
+		}
 	});
 
 	test("condenseOm refuses: not a string, already short, target too small", () => {
@@ -1825,6 +1841,35 @@ describe("the router enforces the 16,000-token limit before every Astra call", (
 		await h.payload(big);
 		assert.equal(h.ctx.model.provider, "deepseek");
 		assert.equal(h.notices.length, 2);
+	});
+
+	test("the payload gate lets exactly 16,000 tokens through and defers one token over", async () => {
+		const h = budgetSetup();
+		await h.input("hoi");
+		await h.turnStart();
+		assert.equal(h.ctx.model.provider, "openai");
+		const payloadOfChars = (chars: number) => {
+			const base = { model: "gpt-6.3-astra", messages: [{ role: "user", content: "" }] };
+			const pad = chars - JSON.stringify(base).length;
+			return { model: base.model, messages: [{ role: "user", content: "z".repeat(pad) }] };
+		};
+		const atLimit = payloadOfChars(64_000);
+		assert.equal(JSON.stringify(atLimit).length, 64_000);
+		assert.equal(measurePayload(atLimit), 16_000);
+		await h.payload(atLimit);
+		assert.equal(h.router.state.payloadTokens, 16_000);
+		assert.equal(h.ctx.model.provider, "openai", "exactly 16,000 tokens stays on Astra");
+		assert.equal(h.notices.length, 0);
+
+		// One more character is 16,001 tokens, over the limit: deferred, visibly.
+		const oneOver = payloadOfChars(64_001);
+		assert.equal(JSON.stringify(oneOver).length, 64_001);
+		assert.equal(measurePayload(oneOver), 16_001);
+		await h.payload(oneOver);
+		assert.equal(h.router.state.payloadTokens, 16_001);
+		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.notices.length, 1);
+		assert.ok(h.notices[0].message.includes("Astra deferred"));
 	});
 
 	test("a payload measured over the limit after an override defers the rest of the turn to DeepSeek", async () => {
