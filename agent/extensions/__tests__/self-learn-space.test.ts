@@ -37,7 +37,18 @@ await writeFile(
 	"utf8",
 );
 
+// `openPrTexts()` defaults to `$HOME/.pi`; make that default a scratch repo so the
+// case is hermetic (CI's HOME has no `.pi`), then put HOME back for runtime cases.
+const defaultRepo = join(scratch, "home", ".pi");
+await mkdir(defaultRepo, { recursive: true });
+const savedHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+process.env.HOME = join(scratch, "home");
+process.env.USERPROFILE = join(scratch, "home");
 const mod = await import("../self-learn.ts");
+if (savedHome.HOME === undefined) delete process.env.HOME;
+else process.env.HOME = savedHome.HOME;
+if (savedHome.USERPROFILE === undefined) delete process.env.USERPROFILE;
+else process.env.USERPROFILE = savedHome.USERPROFILE;
 const selfLearn = mod.default;
 const {
 	SPACE_LEARN_GAP_MS,
@@ -948,6 +959,7 @@ describe("mutation killers on the default-off path", () => {
 
 	test("openPrTexts hands gh the exact argv, joins title and body, and treats a red gh with JSON as none", async () => {
 		const binDir = await mkdtemp(join(tmpdir(), "fake-gh2-"));
+		const defaultBin = await mkdtemp(join(tmpdir(), "fake-gh-default-"));
 		try {
 			const ok = join(binDir, "gh");
 			await writeFile(
@@ -956,7 +968,13 @@ describe("mutation killers on the default-off path", () => {
 				{ mode: 0o755 },
 			);
 			assert.deepEqual(await openPrTexts(scratch, ok), ["fix the gate\ncloses abc123", "\n"], "a missing title/body is empty, not invented");
-			await withPath(binDir, async () => {
+			const defaultGh = join(defaultBin, "gh");
+			await writeFile(
+				defaultGh,
+				`#!/usr/bin/env bash\n[ "$*" = "pr list --state open --limit 30 --json number,title,body" ] || exit 3\n[ "$PWD" = ${JSON.stringify(defaultRepo)} ] || exit 4\nprintf '%s' '[{"number":7,"title":"fix the gate","body":"closes abc123"},{"number":8}]'\n`,
+				{ mode: 0o755 },
+			);
+			await withPath(defaultBin, async () => {
 				assert.deepEqual(await openPrTexts(), ["fix the gate\ncloses abc123", "\n"], "the defaults are gh and the repo");
 			});
 			const red = join(binDir, "gh-red");
@@ -964,6 +982,7 @@ describe("mutation killers on the default-off path", () => {
 			assert.deepEqual(await openPrTexts(scratch, red), [], "a non-zero exit is none, even with JSON on stdout");
 		} finally {
 			await rm(binDir, { recursive: true, force: true });
+			await rm(defaultBin, { recursive: true, force: true });
 		}
 	});
 
