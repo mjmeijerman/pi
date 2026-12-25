@@ -1903,7 +1903,7 @@ landed_by_patch() {
 check_learn_branch_published() {
 	local check=learn-branch-published
 	local log="$ROOT/agent/proposals/publish-log.jsonl"
-	local now branch ts age proposal line compact attempted published seen=0 missing=0
+	local now branch ts sha remote age proposal line compact attempted published seen=0 missing=0
 	local common main
 	git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 || {
 		verdict "$check" . 1 "not a git checkout — no branches to publish"
@@ -1931,6 +1931,15 @@ check_learn_branch_published() {
 		age=$(((now - ts) / 60))
 		# A learner still working on its own branch is not an unfinished run.
 		[ "$age" -lt "$LEARN_BRANCH_GRACE_MIN" ] && continue
+		# A harness learner publishes itself (`git push -u origin learn/<slug>`), so
+		# the sandbox broker's publish-log has no row for it: a tip that sits on
+		# origin under the same sha is published. A learner that died before its
+		# push leaves no remote ref and still fails below.
+		sha=$(git -C "$ROOT" rev-parse "refs/heads/$branch" 2>/dev/null) || sha=""
+		if [ -n "$sha" ]; then
+			remote=$(git -C "$ROOT" ls-remote --heads origin "refs/heads/$branch" 2>/dev/null | awk '{print $1}' | head -1)
+			[ -n "$remote" ] && [ "$remote" = "$sha" ] && continue
+		fi
 		proposal=$(git -C "$ROOT" log -1 --format=%B "refs/heads/$branch" 2>/dev/null \
 			| grep -o 'agent/proposals/[A-Za-z0-9._/-]*\.md' | head -1)
 		attempted=0
