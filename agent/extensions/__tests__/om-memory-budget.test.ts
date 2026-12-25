@@ -2,7 +2,7 @@
  * om-memory-budget — the 10,000-token cleanup of the rendered OM memory map.
  *
  * Paths this suite pins: agent/extensions/om-memory-budget.ts (the mechanism and the command),
- * bin/om-memory-budget.mjs (the CLI), bin/om-memory-budget (its launcher), and this test file.
+ * bin/context/om-memory-budget.mjs (the CLI), bin/context-audit om-memory-budget (its launcher), and this test file.
  *
  * Every case runs on a temp `.memory/<session-id>/` fixture with a mocked model call — no live
  * .memory tree, no real Pi session, no network. What is pinned:
@@ -43,16 +43,16 @@ import { after, describe, test } from "node:test";
 import { createFakeCtx, createFakePi } from "./helpers/fake-pi.ts";
 
 /**
- * The checkout root that holds bin/om-memory-budget. Mutation testing copies only agent/ into
+ * The checkout root that holds bin/context-audit. Mutation testing copies only agent/ into
  * a sandbox, so the test file's own ../../.. is the sandbox there; walking up until the launcher
  * exists finds the real checkout in the tree and the worktree, and never guesses.
  */
 function findRepoRoot(start: string): string {
 	let dir = start;
 	for (;;) {
-		if (existsSync(join(dir, "bin", "om-memory-budget"))) return dir;
+		if (existsSync(join(dir, "bin", "context-audit"))) return dir;
 		const parent = dirname(dir);
-		if (parent === dir) throw new Error(`bin/om-memory-budget not found above ${start}`);
+		if (parent === dir) throw new Error(`bin/context-audit not found above ${start}`);
 		dir = parent;
 	}
 }
@@ -1892,12 +1892,12 @@ function armsDelay(calls: { ms: number; cleared: boolean; fired: boolean }[]): n
 	return calls.filter((call) => !call.cleared && !call.fired)[0]?.ms ?? -1;
 }
 
-describe("bin/om-memory-budget CLI", () => {
-	const launcher = join(REPO_ROOT, "bin", "om-memory-budget");
-	const script = join(REPO_ROOT, "bin", "om-memory-budget.mjs");
+describe("bin/context-audit om-memory-budget CLI", () => {
+	const launcher = join(REPO_ROOT, "bin", "context-audit");
+	const script = join(REPO_ROOT, "bin", "context", "om-memory-budget.mjs");
 
 	function run(argv: string[], env: NodeJS.ProcessEnv = process.env) {
-		return spawnSync(launcher, argv, { encoding: "utf8", env, timeout: 30_000 });
+		return spawnSync(launcher, ["om-memory-budget", ...argv], { encoding: "utf8", env, timeout: 30_000 });
 	}
 
 	test("the launcher's --dry-run reports below-threshold and would-clean without writing", () => {

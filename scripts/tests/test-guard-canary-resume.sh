@@ -2,7 +2,7 @@
 # Tests for the one-session canary handoff in bin/guard (`arm`, `status`, `cancel`).
 #
 # Why these exist: an existing Boss may hand its exact session over to one canary launch
-# (`bin/context-canary`, DeepSeek Flash high, 120k unchanged) only when the guard is the sole
+# (`bin/context-audit canary`, DeepSeek Flash high, 120k unchanged) only when the guard is the sole
 # launcher. The arm is explicitly per-space, expires, and is bound to the exact live space id, Boss
 # tab, terminal and session; the guard consumes it under the record lock and writes the claim before
 # sending, never holding the lock across the send. These cases use stubs only: no live record,
@@ -11,7 +11,7 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 GUARD="$ROOT/bin/guard"
-CANARY="$ROOT/bin/context-canary"
+CANARY="$ROOT/bin/context-audit"
 BARE="$ROOT/bin/pi-bare"
 BOSS_PROVIDER="deepseek"
 BOSS_MODEL="deepseek-flash"
@@ -192,7 +192,7 @@ reset_case_env() {
 	clear_log
 	unset HC_SEND_STARTS HC_SEND_SLEEP HC_SEND_FAIL || true
 }
-canary_sends() { grep -cE '^send [^ ]+ .*context-canary' "$HC_LOG" 2>/dev/null || true; }
+canary_sends() { grep -cE '^send [^ ]+ .*context-audit canary' "$HC_LOG" 2>/dev/null || true; }
 any_sends() { grep -cE '^send ' "$HC_LOG" 2>/dev/null || true; }
 
 PROJ="$WORK/proj"
@@ -204,7 +204,7 @@ export PROJ
 new_case 'usage names arm/status/cancel, reload and canary; arbitrary CLI argv is refused'
 run "$GUARD" --help
 if [ "$RC" -eq 0 ]; then pass '--help exits 0'; else fail '--help failed' "$OUT"; fi
-for want in 'arm --space' 'status --space' 'cancel --space' 'systemctl --user restart pi-guard.service' 'context-canary' 'deepseek-flash' 'quit the Boss yourself'; do
+for want in 'arm --space' 'status --space' 'cancel --space' 'systemctl --user restart pi-guard.service' 'context-audit canary' 'deepseek-flash' 'quit the Boss yourself'; do
 	case $OUT in
 	*"$want"*) pass "usage names '$want'" ;;
 	*) fail "usage is missing '$want'" "$OUT" ;;
@@ -231,7 +231,7 @@ spaces "$(one_space_json armedemo s-armedemo tb-armedemo t-armedemo)"
 hc_facts t-armedemo pi
 run "$GUARD" arm --space armedemo
 if [ "$RC" -eq 0 ]; then pass 'arm exits 0'; else fail 'arm failed' "$OUT"; fi
-for want in "space_id s-armedemo" "terminal t-armedemo" "session $SESSION" 'expires ' 'context-canary' "--provider $CANARY_PROVIDER" "--model $CANARY_MODEL" "--thinking $CANARY_THINKING" 'quit the Boss yourself' "bin/guard cancel --space armedemo" 'restart pi-guard.service'; do
+for want in "space_id s-armedemo" "terminal t-armedemo" "session $SESSION" 'expires ' 'context-audit canary' "--provider $CANARY_PROVIDER" "--model $CANARY_MODEL" "--thinking $CANARY_THINKING" 'quit the Boss yourself' "bin/guard cancel --space armedemo" 'restart pi-guard.service'; do
 	case $OUT in
 	*"$want"*) pass "arm output names '$want'" ;;
 	*) fail "arm output is missing '$want'" "$OUT" ;;
@@ -281,7 +281,7 @@ if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$
 N=$(canary_sends)
 if [ "${N:-0}" -eq 1 ]; then pass 'exactly one canary line was typed'; else fail "expected one canary send, got ${N:-0}" "$(cat "$HC_LOG")"; fi
 SEND_LINE=$(grep -E '^send t-c1 ' "$HC_LOG" 2>/dev/null | head -n 1)
-if grep -qF "exec $CANARY --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $SESSION" <<<"$SEND_LINE"; then
+if grep -qF "exec $CANARY canary --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $SESSION" <<<"$SEND_LINE"; then
 	pass 'the typed line is the canary launcher, DeepSeek Flash high, on the exact session'
 else
 	fail 'the typed line is not the fixed canary command' "$SEND_LINE"
@@ -291,7 +291,7 @@ if grep -qE '120k|PI_|--compaction|40k|32k' <<<"$SEND_LINE"; then
 else
 	pass 'the canary line changes no threshold or budget flag (120k unchanged)'
 fi
-if grep -qE '^send ' "$HC_LOG" | grep -qv context-canary; then fail 'a second non-canary line was typed' "$(cat "$HC_LOG")"; else pass 'no ordinary fill line raced the canary'; fi
+if grep -qE '^send ' "$HC_LOG" | grep -qv 'context-audit canary'; then fail 'a second non-canary line was typed' "$(cat "$HC_LOG")"; else pass 'no ordinary fill line raced the canary'; fi
 if grep -F 'do tab.new' "$HERDR_LOG" 2>/dev/null | grep -qvE 'do tab.new --name (Overleg|Chat) '; then fail 'a new tab was opened for the trial' "$(herdr)"; else pass 'no new tab was opened for the trial'; fi
 if [ "$(rec_field canary1 'j.canary_resume.status')" = consumed ] && [ "$(rec_field canary1 'j.canary_resume.outcome')" = filled ]; then
 	pass 'the arm is consumed with outcome filled'
@@ -385,7 +385,7 @@ N=$(canary_sends)
 if [ "${N:-0}" -eq 1 ]; then pass 'the armed space got exactly one canary launch'; else fail "expected 1 canary launch, got ${N:-0}" "$(cat "$HC_LOG")"; fi
 MIXA=$(grep -E '^send t-mixa ' "$HC_LOG" 2>/dev/null | head -n 1)
 MIXB=$(grep -E '^send t-mixb ' "$HC_LOG" 2>/dev/null | head -n 1)
-if grep -qF "context-canary --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $SESSION_A" <<<"$MIXA"; then
+if grep -qF "context-audit canary --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $SESSION_A" <<<"$MIXA"; then
 	pass 'the armed terminal got the canary command on its session'
 else
 	fail 'the armed terminal did not get the canary command' "$MIXA"
@@ -507,7 +507,7 @@ run "$GUARD" arm --space nocan
 if [ "$RC" -eq 0 ]; then pass 'arm exits 0'; else fail 'arm failed' "$OUT"; fi
 clear_log
 export HC_SEND_STARTS=1
-run env PI_GUARD_CANARY="$WORK/nope/context-canary" "$GUARD" --once --space nocan
+run env PI_GUARD_CANARY="$WORK/nope/context-audit" "$GUARD" --once --space nocan
 if [ "$(any_sends)" -eq 0 ]; then pass 'no line was typed when the canary was missing'; else fail 'a missing canary still typed a line' "$(cat "$HC_LOG")"; fi
 case $OUT in
 *'missing executable canary launcher'*) pass 'the refusal names the missing canary' ;;
@@ -548,7 +548,7 @@ node -e '
 clear_log
 run "$GUARD" --once --space hostrec
 LINE=$(grep -E '^send t-hr ' "$HC_LOG" 2>/dev/null | head -n 1)
-if grep -qF "exec $CANARY --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $SESSION" <<<"$LINE"; then
+if grep -qF "exec $CANARY canary --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $SESSION" <<<"$LINE"; then
 	pass 'the fixed canary command ignores hostile record argv'
 else
 	fail 'hostile record argv reached the launch line' "$LINE"

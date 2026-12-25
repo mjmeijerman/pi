@@ -1,4 +1,4 @@
-// Tests for bin/context-loop-replay.mjs — offline deterministic replay of the compaction guard
+// Tests for bin/context-audit loop-replay — offline deterministic replay of the compaction guard
 // policy on synthetic metadata.
 //
 // Radar Vol. 35 blip 29 (harness quality evaluation, Assess): a policy described only in prose
@@ -31,10 +31,10 @@ import {
 	simulateYears,
 	snapshotStore,
 	syntheticSummaryHash,
-} from "../bin/context-loop-replay.mjs";
+} from "../bin/context/loop-replay.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const BIN = join(ROOT, "bin/context-loop-replay.mjs");
+const BIN = join(ROOT, "bin/context-audit");
 
 test("reproduces four same-summary events in 37s at the recorded token counts", () => {
 	const reproduced = reproduceIncident(THRESHOLD_POLICIES["40k"]);
@@ -265,7 +265,7 @@ test("the policy toggles are deterministic and input validation refuses bad meta
 });
 
 test("CLI prints simulation-labelled JSON and refuses bad usage", () => {
-	const run = spawnSync(process.execPath, [BIN, "--json"], { encoding: "utf8" });
+	const run = spawnSync(BIN, ["loop-replay", "--json"], { encoding: "utf8" });
 	assert.equal(run.status, 0, run.stderr);
 	const parsed = JSON.parse(run.stdout);
 	assert.equal(parsed.simulation, true);
@@ -275,11 +275,11 @@ test("CLI prints simulation-labelled JSON and refuses bad usage", () => {
 	assert.equal(parsed.compare.results.length, 3);
 	assert.equal(parsed.years5.bounded, true);
 
-	const text = spawnSync(process.execPath, [BIN], { encoding: "utf8" });
+	const text = spawnSync(BIN, ["loop-replay"], { encoding: "utf8" });
 	assert.equal(text.status, 0, text.stderr);
 	assert.ok(text.stdout.includes("NOTICE: Simulation"));
 	assert.ok(text.stdout.includes("43895,42763,40391,40268"));
 
-	const bad = spawnSync(process.execPath, [BIN, "--scenario", "nope"], { encoding: "utf8" });
+	const bad = spawnSync(BIN, ["loop-replay", "--scenario", "nope"], { encoding: "utf8" });
 	assert.equal(bad.status, 2);
 });

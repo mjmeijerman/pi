@@ -2,14 +2,14 @@
 
 Owner: Mark Meijerman (`mjmeijerman`)
 Review: 2027-06-23 — half-yearly, of eerder wanneer de contextbudget-instellingen of
-`bin/context-baseline.mjs` wijzigen.
+`bin/context-audit baseline` wijzigen.
 
 **Wat dit bestand is.** De blijvende Nederlandse projectbeslissing over het contextbudget van de
 Boss en workers: welke grenzen vaststaan, wat als eerste gemeten wordt, en in welke kleine PRs de
 30 goedgekeurde eisen landen (Radar blips 29 Harness quality evaluation en 26 Context profiling).
 Een wijziging hierin is een delta in `specs/changes/`; de tekst hier is de basislijn. De eerste PR
 levert alleen deze spec plus de meet-CLI
-(`bin/context-baseline.mjs`, `scripts/context-baseline.test.mjs`); er verandert niets aan runtime,
+(`bin/context-audit baseline`, `scripts/context-baseline.test.mjs`); er verandert niets aan runtime,
 sessies, live logs, credentials of instellingen.
 
 ## Status: metingen versus hypotheses
@@ -66,7 +66,7 @@ repository. De nieuwste gearchiveerde spawn-spec in de space,
 Aanroep:
 
 ```sh
-node bin/context-baseline.mjs [--json] [--help] <pad/naar/sessie.jsonl> [nog-een.jsonl ...]
+bin/context-audit baseline [--json] [--help] <pad/naar/sessie.jsonl> [nog-een.jsonl ...]
 ```
 
 - Leest **alleen** de expliciet opgegeven Pi-sessie-JSONL-bestanden; scant nooit mappen of
@@ -90,7 +90,18 @@ node bin/context-baseline.mjs [--json] [--help] <pad/naar/sessie.jsonl> [nog-een
 - **Compactions**: aantal en tekengtes; gelijke samenvattingen worden via SHA-256 gegroepeerd en
   verschijnen alleen als herhaling (aantal, tekengte, tijdsbereik in seconden). De summary-tekst
   wordt niet uitgevoerd. `tokensBefore` is door Pi geschat en wordt apart als `reported` geteld,
-  nooit bij echte tokens opgeteld.
+  nooit bij echte tokens opgeteld. De contextgrootte na een compactie (`compactions.contextAfter`)
+  is de promptgrootte (`input + cacheRead + cacheWrite`) van de eerste usage-entry erna, met
+  `samples`, gemiddelde, maximum en laatste waarde; zonder volgende usage telt het in `missing`.
+- **Cachegebruik**: `cache.readTokens`, `cache.writeTokens`, `cache.promptTokens` en de aandelen
+  `cache.readShare`/`cache.writeShare` van de prompttokens; cache blijft gescheiden van nieuwe input.
+- **Opnieuw ophalen**: `retrieval.toolCalls`, `retrieval.duplicateCalls` en
+  `retrieval.reRetrievedAfterCompaction` tellen toolcalls met dezelfde toolnaam en SHA-256 van de
+  argumenten, en herhalingen na een compactie van een vóór die compactie al gebruikte signature;
+  alleen aantallen en hashes, nooit argumenttekst.
+- **Kosten en calls per geslaagde taak**: `context-audit compare` en `context-audit trial control`
+  rapporteren per arm `perSuccessfulTask` (taken met kwaliteit 1.0): gelogde USD en toolcalls per
+  taak, plus cache, context na compactie en opnieuw ophalen.
 - **Robuustheid**: ongeldige JSON-regels en niet-object-records worden geteld en overgeslagen;
   ontbrekende velden leveren nullen plus een `missing`-teller, nooit `NaN` of een crash. Kapotte
   bestanden falen met een benoemde fout, niet met een half rapport.
@@ -140,7 +151,7 @@ hieronder noemt zijn PR, afhankelijkheid, concreet acceptatiecriterium en risico
 
 ## Volgorde en afhankelijkheden in één oogopslag
 
-1. **PR-0 (nu)**: deze spec, `bin/context-baseline.mjs`, `scripts/context-baseline.test.mjs` — alleen
+1. **PR-0 (nu)**: deze spec, `bin/context-audit baseline`, `scripts/context-baseline.test.mjs` — alleen
    meten op expliciet opgegeven sessies; geen runtime- of instellingenwijziging.
 2. **PR-1a/1b**: eisen 1–6 (instructies, skills, toolcaps, gerichte reads, deterministische scripts,
    begrensde injectie).
@@ -155,5 +166,5 @@ hieronder noemt zijn PR, afhankelijkheid, concreet acceptatiecriterium en risico
    terugval 40k).
 
 Elke PR houdt de vaste grenzen hierboven intact en levert eigen tests plus een meetbare
-voor/na-uitkomst via `bin/context-baseline.mjs` of een latere meting. Een latere PR die
+voor/na-uitkomst via `bin/context-audit baseline` of een latere meting. Een latere PR die
 `specs/areas/context-budget.md` wijzigt, doet dat via een delta in `specs/changes/`.

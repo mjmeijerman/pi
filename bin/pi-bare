@@ -59,7 +59,7 @@ export PI_BARE=1 PI_WORKER=1
 # One central default for the seven context savings and the max-context threshold: the effective
 # global/per-space values from bin/context-settings become environment for this child only.
 # PI_CONTEXT_SAVINGS=0 opts out completely (tests, canary comparisons); an explicit
-# PI_CONTEXT_MAX_TOKENS already in the environment wins per run (bin/context-compare).
+# PI_CONTEXT_MAX_TOKENS already in the environment wins per run (bin/context-audit compare).
 # Role: the Overleg tab is recognised by its own saved session file, and PI_CONTEXT_ROLE can
 # name the role directly. Space: found from this process's project folder in the space records.
 if [ -x "$here/context-settings" ]; then

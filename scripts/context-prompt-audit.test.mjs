@@ -1,4 +1,4 @@
-// Tests for bin/context-prompt-audit.mjs — the offline, read-only prompt and skills audit.
+// Tests for bin/context-audit prompt-audit — the offline, read-only prompt and skills audit.
 //
 // Radar basis: blip 29 (Harness quality evaluation) and blip 36 (Agent instruction bloat).
 // The CLI serves requirements 1, 2 and 5 of specs/areas/context-budget.md: exact instruction
@@ -15,7 +15,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const CLI = join(ROOT, "bin/context-prompt-audit.mjs");
+const CLI = join(ROOT, "bin/context-audit");
 const tmp = mkdtempSync(join(tmpdir(), "context-prompt-audit-"));
 
 let n = 0;
@@ -55,7 +55,7 @@ function makeRoot(files) {
 }
 
 function run(args, opts = {}) {
-	return spawnSync(process.execPath, [CLI, ...args], {
+	return spawnSync(CLI, ["prompt-audit", ...args], {
 		encoding: "utf8",
 		env: { ...process.env, ...(opts.env ?? {}) },
 	});
@@ -539,7 +539,7 @@ description: >
 		const root = makeRoot({});
 		const help = run(["--help"]);
 		assert.equal(help.status, 0);
-		assert.match(help.stdout, /Usage: node bin\/context-prompt-audit\.mjs/);
+		assert.match(help.stdout, /Usage: bin\/context-audit prompt-audit/);
 		assert.match(run(["--bogus"]).stderr, /unknown flag/);
 		assert.equal(run(["--bogus"]).status, 2);
 		assert.equal(run(["--root"]).status, 2);

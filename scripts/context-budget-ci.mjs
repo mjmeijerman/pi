@@ -12,7 +12,7 @@
  *
  * Two things it enforces:
  *
- *   enforce        runs bin/context-prompt-audit.mjs --json over the tracked default
+ *   enforce        runs bin/context-audit prompt-audit --json over the tracked default
  *                  instruction and skill footprint (AGENTS.md sources, space rules, every
  *                  agent/skills/[...]/SKILL.md) and compares the measured bytes against the
  *                  baseline measured on the same tree. Exact bytes, never a token estimate:
@@ -52,17 +52,17 @@ import process from "node:process";
 
 const TOOL = "context-budget-ci";
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const AUDIT = join(REPO_ROOT, "bin/context-prompt-audit.mjs");
+const AUDIT = join(REPO_ROOT, "bin/context-audit");
 const GATE = join(REPO_ROOT, "scripts/context-budget-gate.sh");
 const GATE_TOOL = "context-budget-gate";
 
 // Deterministic measurement, not an estimate: exact UTF-8 bytes from
-// `node bin/context-prompt-audit.mjs --json` on branch skills-packages-off (skills and two packages removed).
+// `bin/context-audit prompt-audit --json` on branch skills-packages-off (skills and two packages removed).
 // Raise a number here only in the change that grows the footprint, with its measurement.
 const BASELINE = {
 	commit: "skills-packages-off",
 	measuredOn: "2026-12-25",
-	command: "node bin/context-prompt-audit.mjs --json",
+	command: "bin/context-audit prompt-audit --json",
 	components: {
 		instructions: 14310,
 		skillAdvertisements: 0,
@@ -91,7 +91,7 @@ const HELP = `Usage: node scripts/context-budget-ci.mjs [enforce] [--root DIR] [
 
 Commands:
   enforce        measure the tracked default instruction/skill footprint with
-                 bin/context-prompt-audit.mjs --json and fail on a meaningful regression
+                 bin/context-audit prompt-audit --json and fail on a meaningful regression
                  above the measured baseline (tolerance: ${TOLERANCE_PERCENT}% of the baseline bytes)
   gate-profiles  exercise scripts/context-budget-gate.sh at deterministic boundaries for
                  boss-32k, canary-40k and worker-120k
@@ -149,7 +149,7 @@ function evaluateFootprint(report) {
 }
 
 function runAudit(root) {
-	const run = spawnSync(process.execPath, [AUDIT, "--json", "--root", root], {
+	const run = spawnSync(AUDIT, ["prompt-audit", "--json", "--root", root], {
 		encoding: "utf8",
 		env: { ...process.env, LC_ALL: "C" },
 	});

@@ -1,12 +1,12 @@
-// Tests for bin/context-trial.mjs — the practical paired trial kit for requirement 29 of
+// Tests for bin/context-audit trial — the practical paired trial kit for requirement 29 of
 // specs/areas/context-budget.md.
 //
 // Radar basis: blip 29 (Harness quality evaluation). The kit turns explicitly supplied real
 // session paths plus an independent observer's checklist/recall/drift scores into one
-// context-compare.v1 document through bin/context-baseline.mjs, keeps the paired 120k baseline
+// context-compare.v1 document through bin/context-audit baseline, keeps the paired 120k baseline
 // vs opt-in 120k canary control separate, and fails closed on unmatched providers, unknown
 // settings and simulated data presented as real. Every case runs the real CLI over synthetic
-// fixtures; the comparison cases also run the real bin/context-compare.mjs on the produced
+// fixtures; the comparison cases also run the real bin/context-audit compare on the produced
 // document, so the whole chain is proven end to end.
 
 import { test, describe } from "node:test";
@@ -18,19 +18,19 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const CLI = join(ROOT, "bin/context-trial.mjs");
-const COMPARE = join(ROOT, "bin/context-compare.mjs");
+const CLI = join(ROOT, "bin/context-audit");
+const COMPARE = join(ROOT, "bin/context-audit");
 const tmp = mkdtempSync(join(tmpdir(), "context-trial-"));
 const MARKER = "PRIVATE-TRANSCRIPT-MARKER";
 
 let n = 0;
 
 function run(args) {
-	return spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8" });
+	return spawnSync(CLI, ["trial", ...args], { encoding: "utf8" });
 }
 
 function runCompare(args) {
-	return spawnSync(process.execPath, [COMPARE, ...args], { encoding: "utf8" });
+	return spawnSync(COMPARE, ["compare", ...args], { encoding: "utf8" });
 }
 
 function assertNoNaN(value, where = "report") {
@@ -268,6 +268,10 @@ describe("context-trial: compare builds a real context-compare.v1 document", () 
 				assert.equal(task.baseline.tokens.actual.cacheWrite, 10);
 				assert.equal(task.baseline.tokens.actual.output, 5);
 				assert.equal(task.baseline.cost.loggedUsd, 0.002);
+				assert.equal(task.baseline.cache.readTokens, 200);
+				assert.equal(task.baseline.cache.writeTokens, 10);
+				assert.equal(task.baseline.compactions.contextAfter.samples, 0);
+				assert.equal(task.baseline.retrieval.toolCalls, 0);
 			}
 		}
 
@@ -361,6 +365,9 @@ describe("context-trial: paired 120k baseline vs opt-in 120k canary control is s
 		assert.equal(out.checks.quota.status, "ok");
 		assert.equal(out.arms["120k"].tasks, 5);
 		assert.equal(out.arms["120k-canary"].tasks, 5);
+		assert.equal(out.arms["120k"].perSuccessfulTask.tasks, 5);
+		assert.equal(out.arms["120k"].perSuccessfulTask.costLoggedUsd, 0.01);
+		assert.equal(out.arms["120k"].perSuccessfulTask.calls, 0);
 		assert.equal(out.quota.byArm["120k"].loggedUsd, 0.01);
 	});
 
@@ -679,7 +686,7 @@ describe("context-trial: output is metadata only and usage errors are named", ()
 	test("--help, missing commands and unknown flags exit with named usage errors", () => {
 		const help = run(["--help"]);
 		assert.equal(help.status, 0, help.stderr);
-		assert.match(help.stdout, /Usage: node bin\/context-trial\.mjs/);
+		assert.match(help.stdout, /Usage: bin\/context-audit trial/);
 		assert.match(help.stdout, /never exports session prompts/);
 
 		for (const [args, pattern] of [

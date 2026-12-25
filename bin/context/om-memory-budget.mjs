@@ -19,7 +19,7 @@
  */
 import path from "node:path";
 import process from "node:process";
-import { THRESHOLD_TOKENS, listSessionRoots, measureMemoryMap, runCleanup } from "../agent/extensions/om-memory-budget.ts";
+import { THRESHOLD_TOKENS, listSessionRoots, measureMemoryMap, runCleanup } from "../../agent/extensions/om-memory-budget.ts";
 
 const USAGE =
 	"usage: om-memory-budget [--cwd DIR] [--root DIR] [--dry-run] [--json]\n" +

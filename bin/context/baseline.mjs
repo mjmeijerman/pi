@@ -8,7 +8,7 @@
  * model or touching the network.
  *
  * Usage:
- *   node bin/context-baseline.mjs [--json] [--help] <session.jsonl> [more.jsonl ...]
+ *   bin/context-audit baseline [--json] [--help] <session.jsonl> [more.jsonl ...]
  *
  * What it reports (metadata only — never message text, summaries, tool output or credentials):
  *   - actual tokens per usage source: assistant messages, nested toolResult usage, `usage`
@@ -22,8 +22,15 @@
  *     characters, the first result size, the largest result size and totals per tool name.
  *     `bashExecution` output is not a toolResult and is not counted as one.
  *   - compactions: count, summary characters, Pi's reported `tokensBefore` (labelled as reported,
- *     not added to actual tokens), and repeated identical summaries grouped by SHA-256 with
- *     count, character length and time span in seconds. Summary text is never printed.
+ *     not added to actual tokens), repeated identical summaries grouped by SHA-256 with count,
+ *     character length and time span in seconds, and the context size after each compaction
+ *     (the first prompt-side usage after it: input + cacheRead + cacheWrite). Summary text is
+ *     never printed.
+ *   - cache use: cacheRead and cacheWrite tokens, prompt tokens and their shares (never added to
+ *     new input); unknown values stay zero with the named missing counters.
+ *   - retrieval: tool calls, duplicate tool calls (same tool name and argument hash) and calls
+ *     after a compaction that repeat an argument signature seen before it (re-retrieval). Only
+ *     counts and SHA-256 signatures are kept; argument text is never printed.
  *   - missing/malformed data: invalid JSON and non-object records are counted and skipped; absent
  *     fields become zero plus a named counter, never NaN or a crash.
  *
@@ -42,7 +49,7 @@ const TOOL = "context-baseline";
 const VERSION = 1;
 const SOURCES = ["assistant", "toolResult", "usage", "compaction", "branchSummary"];
 
-const HELP = `Usage: node bin/context-baseline.mjs [--json] [--help] <session.jsonl> [more.jsonl ...]
+const HELP = `Usage: bin/context-audit baseline [--json] [--help] <session.jsonl> [more.jsonl ...]
 
   Offline, read-only, streaming metadata report for explicitly supplied Pi session JSONL.
   It never scans directories, reads ~/.pi/agent/sessions implicitly, writes files, uses the
@@ -95,6 +102,11 @@ function finiteNumber(value) {
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+function round6(value) {
+	const rounded = Math.round(value * 1e6) / 1e6;
+	return Object.is(rounded, -0) ? 0 : rounded;
+}
+
 function emptyTokens() {
 	return { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0 };
 }
@@ -131,6 +143,19 @@ function newAccumulator() {
 			reportedTokensBeforeEntries: 0,
 			reportedTokensBeforeTotal: 0,
 			groups: new Map(),
+			afterContextSamples: 0,
+			afterContextTotal: 0,
+			afterContextMax: null,
+			afterContextLast: null,
+			pendingAfterContext: 0,
+		},
+		retrieval: {
+			toolCalls: 0,
+			duplicateCalls: 0,
+			reRetrievedAfterCompaction: 0,
+			compactionsSeen: 0,
+			seenAll: new Set(),
+			seenBeforeCompaction: new Set(),
 		},
 		missing: {
 			malformedLines: 0,
@@ -146,6 +171,7 @@ function newAccumulator() {
 			compactionWithoutSummary: 0,
 			compactionWithoutTokensBefore: 0,
 			compactionWithoutTimestamp: 0,
+			compactionWithoutAfterContext: 0,
 			missingSessionHeaderFiles: 0,
 		},
 		records: 0,
@@ -252,6 +278,50 @@ function contentChars(content) {
 	return { text, image, other };
 }
 
+/** argumentSignature — SHA-256 of a tool call's name + JSON arguments; never the text itself. */
+function argumentSignature(name, args) {
+	let text = "";
+	try {
+		text = JSON.stringify(args ?? null) ?? "";
+	} catch {
+		text = "";
+	}
+	return `${name}:${createHash("sha256").update(text).digest("hex")}`;
+}
+
+/** noteToolCall — counts calls, duplicates and post-compaction repeats; never argument text. */
+function noteToolCall(acc, name, args) {
+	const r = acc.retrieval;
+	r.toolCalls++;
+	const signature = argumentSignature(name, args);
+	if (r.seenAll.has(signature)) r.duplicateCalls++;
+	if (r.compactionsSeen > 0 && r.seenBeforeCompaction.has(signature)) r.reRetrievedAfterCompaction++;
+	r.seenAll.add(signature);
+}
+
+/** promptTokens — prompt-side context size of one usage object: input + cacheRead + cacheWrite. */
+function promptTokens(usage) {
+	if (!usage || typeof usage !== "object" || Array.isArray(usage)) return null;
+	const input = finiteNumber(usage.input);
+	const cacheRead = finiteNumber(usage.cacheRead);
+	const cacheWrite = finiteNumber(usage.cacheWrite);
+	if (input === null && cacheRead === null && cacheWrite === null) return null;
+	return (input || 0) + (cacheRead || 0) + (cacheWrite || 0);
+}
+
+/** noteContextAfter — attribute the first prompt-side usage after a compaction to it. */
+function noteContextAfter(acc, usage) {
+	const comp = acc.compaction;
+	if (comp.pendingAfterContext === 0) return;
+	const tokens = promptTokens(usage);
+	if (tokens === null) return;
+	comp.afterContextSamples += comp.pendingAfterContext;
+	comp.afterContextTotal += tokens * comp.pendingAfterContext;
+	comp.afterContextMax = comp.afterContextMax === null ? tokens : Math.max(comp.afterContextMax, tokens);
+	comp.afterContextLast = tokens;
+	comp.pendingAfterContext = 0;
+}
+
 function processMessage(acc, entry) {
 	const message = entry.message;
 	const missing = acc.missing;
@@ -267,6 +337,7 @@ function processMessage(acc, entry) {
 			missing.assistantWithoutUsage++;
 		} else {
 			addUsage(acc, "assistant", message.usage);
+			noteContextAfter(acc, message.usage);
 		}
 		const blocks = Array.isArray(message.content) ? message.content : [];
 		for (const block of blocks) {
@@ -278,6 +349,7 @@ function processMessage(acc, entry) {
 			const bucket = toolBucket(acc, name);
 			bucket.calls++;
 			bucket.callArgChars += chars;
+			noteToolCall(acc, name, block.arguments);
 		}
 		return;
 	}
@@ -303,7 +375,10 @@ function processMessage(acc, entry) {
 			bucket.otherChars += sizes.other;
 			bucket.totalChars += total;
 		}
-		if (message.usage !== undefined && message.usage !== null) addUsage(acc, "toolResult", message.usage);
+		if (message.usage !== undefined && message.usage !== null) {
+			addUsage(acc, "toolResult", message.usage);
+			noteContextAfter(acc, message.usage);
+		}
 	}
 }
 
@@ -311,6 +386,13 @@ function processCompaction(acc, entry) {
 	const comp = acc.compaction;
 	const missing = acc.missing;
 	comp.count++;
+	if (comp.pendingAfterContext > 0) {
+		missing.compactionWithoutAfterContext += comp.pendingAfterContext;
+		comp.pendingAfterContext = 0;
+	}
+	comp.pendingAfterContext = 1;
+	acc.retrieval.compactionsSeen++;
+	acc.retrieval.seenBeforeCompaction = new Set(acc.retrieval.seenAll);
 	const summary = typeof entry.summary === "string" ? entry.summary : null;
 	if (summary === null) {
 		missing.compactionWithoutSummary++;
@@ -398,6 +480,10 @@ async function processFile(acc, filePath) {
 	acc.files.push(record);
 	const seenIds = new Set();
 	let firstLine = true;
+	acc.retrieval.compactionsSeen = 0;
+	acc.retrieval.seenAll = new Set();
+	acc.retrieval.seenBeforeCompaction = new Set();
+	acc.compaction.pendingAfterContext = 0;
 
 	const stream = createReadStream(filePath, { encoding: "utf8" });
 	const rl = createInterface({ input: stream, crlfDelay: Infinity });
@@ -448,6 +534,10 @@ async function processFile(acc, filePath) {
 	}
 
 	if (!record.sessionHeader) acc.missing.missingSessionHeaderFiles++;
+	if (acc.compaction.pendingAfterContext > 0) {
+		acc.missing.compactionWithoutAfterContext += acc.compaction.pendingAfterContext;
+		acc.compaction.pendingAfterContext = 0;
+	}
 }
 
 function finalize(acc) {
@@ -495,6 +585,8 @@ function finalize(acc) {
 		byName[name] = bucket;
 	}
 
+	const promptTotal = actual.input + actual.cacheRead + actual.cacheWrite;
+	const retrieval = acc.retrieval;
 	return {
 		tool: TOOL,
 		version: VERSION,
@@ -507,6 +599,13 @@ function finalize(acc) {
 			duplicatesSkipped: acc.duplicatesSkipped,
 		},
 		tokens: { actual, bySource: sources },
+		cache: {
+			readTokens: actual.cacheRead,
+			writeTokens: actual.cacheWrite,
+			promptTokens: promptTotal,
+			readShare: promptTotal > 0 ? round6(actual.cacheRead / promptTotal) : null,
+			writeShare: promptTotal > 0 ? round6(actual.cacheWrite / promptTotal) : null,
+		},
 		cost: {
 			loggedUsd,
 			loggedEntries,
@@ -532,6 +631,23 @@ function finalize(acc) {
 			reportedTokensBeforeEntries: acc.compaction.reportedTokensBeforeEntries,
 			reportedTokensBeforeTotal: acc.compaction.reportedTokensBeforeTotal,
 			repeated,
+			contextAfter: {
+				samples: acc.compaction.afterContextSamples,
+				totalTokens: acc.compaction.afterContextTotal,
+				maxTokens: acc.compaction.afterContextMax,
+				lastTokens: acc.compaction.afterContextLast,
+				meanTokens:
+					acc.compaction.afterContextSamples > 0
+						? round6(acc.compaction.afterContextTotal / acc.compaction.afterContextSamples)
+						: null,
+			},
+		},
+		retrieval: {
+			toolCalls: retrieval.toolCalls,
+			duplicateCalls: retrieval.duplicateCalls,
+			reRetrievedAfterCompaction: retrieval.reRetrievedAfterCompaction,
+			reRetrievedShare:
+				retrieval.toolCalls > 0 ? round6(retrieval.reRetrievedAfterCompaction / retrieval.toolCalls) : null,
 		},
 		missing: { ...acc.missing },
 	};
@@ -553,6 +669,11 @@ function formatText(report) {
 		return `${name}=${bucket.total}/${bucket.entries}`;
 	}).join(" ");
 	lines.push(`tokens by source (total/entries): ${sourceLine}`);
+	const cacheLine = report.cache;
+	lines.push(
+		`cache: readTokens=${cacheLine.readTokens} writeTokens=${cacheLine.writeTokens} ` +
+			`promptTokens=${cacheLine.promptTokens} readShare=${cacheLine.readShare ?? "n/a"} writeShare=${cacheLine.writeShare ?? "n/a"}`,
+	);
 	lines.push(
 		`cost: logged USD ${report.cost.loggedUsd.toFixed(6)} (${report.cost.loggedEntries} entries), ` +
 			`unknown ${report.cost.unknownEntries} entries, estimates not computed`,
@@ -580,6 +701,16 @@ function formatText(report) {
 			`  repeated: ${group.count}x ${group.summaryChars} chars, span=${group.spanSeconds === null ? "unknown" : `${group.spanSeconds}s`}`,
 		);
 	}
+	const afterCompaction = comp.contextAfter;
+	lines.push(
+		`compaction context after: samples=${afterCompaction.samples} meanTokens=${afterCompaction.meanTokens ?? "n/a"} ` +
+			`maxTokens=${afterCompaction.maxTokens ?? "n/a"} lastTokens=${afterCompaction.lastTokens ?? "n/a"}`,
+	);
+	const retrieval = report.retrieval;
+	lines.push(
+		`retrieval: toolCalls=${retrieval.toolCalls} duplicateCalls=${retrieval.duplicateCalls} ` +
+			`reRetrievedAfterCompaction=${retrieval.reRetrievedAfterCompaction} reRetrievedShare=${retrieval.reRetrievedShare ?? "n/a"}`,
+	);
 	const missing = report.missing;
 	const missingLine = Object.entries(missing)
 		.filter(([, value]) => value > 0)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for bin/context-canary — the one-session, opt-in canary launcher for the merged
+# Tests for bin/context-audit canary — the one-session, opt-in canary launcher for the merged
 # context-budget requirements (specs/areas/context-budget.md).
 #
 # What is pinned here:
@@ -22,7 +22,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-CANARY="$ROOT/bin/context-canary"
+CANARY="$ROOT/bin/context-audit"
 BARE="$ROOT/bin/pi-bare"
 TOOL_EXT="$ROOT/agent/extensions/tool-context-budget.ts"
 METER_EXT="$ROOT/agent/extensions/context-usage-meter.ts"
@@ -133,9 +133,9 @@ run_canary() {
 # ------------------------------------------------------------------ 1. explicit opt-in --
 new_case '--help starts nothing and names all seven opt-in flags'
 : >"$AUTH_LOG"
-run_canary "$CANARY" --help
+run_canary "$CANARY" canary --help
 expect_rc 0
-expect_out 'usage: context-canary'
+expect_out 'usage: context-audit canary'
 expect_out 'PI_TOOL_CONTEXT_BUDGET=1'
 expect_out 'PI_CONTEXT_USAGE_METER=1'
 expect_out 'PI_CONTEXT_READ_WINDOW=1'
@@ -150,7 +150,7 @@ expect_clean
 
 new_case 'the launcher exports nothing into the caller shell'
 LEAK=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD -u PI_CONTEXT_SKILL_ROUTING bash -c '
-	"$1" --help >/dev/null
+	"$1" canary --help >/dev/null
 	printf "%s|%s\n" "${PI_TOOL_CONTEXT_BUDGET-unset}" "${PI_CONTEXT_USAGE_METER-unset}"
 ' _ "$CANARY" 2>/dev/null)
 if [ "$LEAK" = 'unset|unset' ]; then
@@ -162,7 +162,7 @@ fi
 # ------------------------------------------------- 2. pass-through without recording --
 new_case 'arguments reach pi verbatim and nothing is recorded'
 SENTINEL='prompt-with-sentinel-9f3a'
-run_canary "$CANARY" --model deepseek/deepseek-flash --thinking low --session /nonexistent/s.jsonl "$SENTINEL"
+run_canary "$CANARY" canary --model deepseek/deepseek-flash --thinking low --session /nonexistent/s.jsonl "$SENTINEL"
 expect_rc 0
 expect_out 'ARGV_COUNT=7'
 expect_out 'ARG=--model'
@@ -186,14 +186,14 @@ else
 fi
 
 new_case '-- ends the canary options and passes --help to pi'
-run_canary "$CANARY" -- --help
+run_canary "$CANARY" canary -- --help
 expect_rc 0
 expect_out 'ARGV_COUNT=1'
 expect_out 'ARG=--help'
 
 # ------------------------------------------------ 3. both extensions, child only --
 new_case 'all seven enabling flags are set in the child, the ones the extensions read'
-run_canary "$CANARY" --thinking low
+run_canary "$CANARY" canary --thinking low
 expect_rc 0
 expect_out 'ENV PI_TOOL_CONTEXT_BUDGET=1'
 expect_out 'ENV PI_CONTEXT_USAGE_METER=1'
@@ -211,7 +211,7 @@ else
 fi
 
 new_case 'PI_CONTEXT_SAVINGS=0 makes the launcher a baseline run with none of the seven flags'
-OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD -u PI_CONTEXT_SKILL_ROUTING PI_CONTEXT_SAVINGS=0 "$CANARY" --thinking low 2>"$WORK/err")
+OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD -u PI_CONTEXT_SKILL_ROUTING PI_CONTEXT_SAVINGS=0 "$CANARY" canary --thinking low 2>"$WORK/err")
 RC=$?
 ERR=$(cat "$WORK/err")
 expect_rc 0
@@ -282,7 +282,7 @@ fi
 new_case 'an existing threshold env passes through unchanged'
 OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD -u PI_CONTEXT_SKILL_ROUTING \
 	PI_TOOL_CONTEXT_BUDGET_CHARS=1234 PI_CONTEXT_USAGE_METER_LIMIT_INPUT=50000 PI_CONTEXT_USAGE_METER_ALERTS=0 \
-	"$CANARY" --thinking low 2>"$WORK/err")
+	"$CANARY" canary --thinking low 2>"$WORK/err")
 RC=$?
 ERR=$(cat "$WORK/err")
 expect_rc 0
@@ -303,7 +303,7 @@ new_case 'the Boss auth gate refuses an API-key credential before pi starts'
 : >"$AUTH_LOG"
 OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD -u PI_CONTEXT_SKILL_ROUTING \
 	STUB_AUTH_OUT='{"status":"ready","authType":"api_key"}' \
-	"$CANARY" --model openai/gpt-6.3-astra --thinking medium 2>"$WORK/err")
+	"$CANARY" canary --model openai/gpt-6.3-astra --thinking medium 2>"$WORK/err")
 RC=$?
 ERR=$(cat "$WORK/err")
 expect_rc 1
@@ -321,7 +321,7 @@ new_case 'the Boss auth gate lets an OAuth credential through, canary flags inta
 : >"$AUTH_LOG"
 OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD -u PI_CONTEXT_SKILL_ROUTING \
 	STUB_AUTH_OUT='{"status":"ready","authType":"oauth"}' \
-	"$CANARY" --model openai/gpt-6.3-astra --thinking medium 2>"$WORK/err")
+	"$CANARY" canary --model openai/gpt-6.3-astra --thinking medium 2>"$WORK/err")
 RC=$?
 ERR=$(cat "$WORK/err")
 expect_rc 0
@@ -341,7 +341,7 @@ expect_out 'ENV PI_CONTEXT_SKILL_ROUTING=1'
 # --------------------------------------------------------- 6. failure behaviour --
 new_case 'a non-zero child status passes through and leaves no state'
 OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD -u PI_CONTEXT_SKILL_ROUTING STUB_EXIT=7 \
-	"$CANARY" --thinking low 2>"$WORK/err")
+	"$CANARY" canary --thinking low 2>"$WORK/err")
 RC=$?
 ERR=$(cat "$WORK/err")
 expect_rc 7
@@ -351,10 +351,10 @@ expect_clean
 
 new_case 'a missing pi-bare is a named exit 127'
 mkdir -p "$WORK/lonely"
-cp "$CANARY" "$WORK/lonely/context-canary"
-chmod +x "$WORK/lonely/context-canary"
+cp "$CANARY" "$WORK/lonely/context-audit"
+chmod +x "$WORK/lonely/context-audit"
 : >"$AUTH_LOG"
-OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD -u PI_CONTEXT_SKILL_ROUTING "$WORK/lonely/context-canary" --thinking low 2>"$WORK/err")
+OUT=$(cd "$WORK/cwd" && env -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD -u PI_CONTEXT_SKILL_ROUTING "$WORK/lonely/context-audit" canary --thinking low 2>"$WORK/err")
 RC=$?
 ERR=$(cat "$WORK/err")
 expect_rc 127
@@ -370,7 +370,7 @@ for tool in bash env dirname readlink basename; do
 	p="$(command -v "$tool")" && ln -sf "$p" "$WORK/minbin/$tool"
 done
 OUT=$(cd "$WORK/cwd" && env -u PI_BIN -u PI_TOOL_CONTEXT_BUDGET -u PI_CONTEXT_USAGE_METER -u PI_CONTEXT_READ_WINDOW -u PI_CONTEXT_MEMORY_WINDOW -u PI_CONTEXT_RETRIEVAL -u PI_CONTEXT_LOOP_GUARD -u PI_CONTEXT_SKILL_ROUTING \
-	PATH="$WORK/minbin" HOME="$WORK/minhome" "$BASH_BIN" "$CANARY" --thinking low 2>"$WORK/err")
+	PATH="$WORK/minbin" HOME="$WORK/minhome" "$BASH_BIN" "$CANARY" canary --thinking low 2>"$WORK/err")
 RC=$?
 ERR=$(cat "$WORK/err")
 expect_rc 127

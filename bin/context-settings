@@ -26,7 +26,7 @@
 #
 # PI_CONTEXT_SAVINGS=0 is the explicit opt-out: `env` prints nothing, so tests and canary
 # comparisons run without any default. An explicit PI_CONTEXT_MAX_TOKENS in the caller's
-# environment is kept, so bin/context-compare and one-off runs override per run without a write.
+# environment is kept, so bin/context-audit compare and one-off runs override per run without a write.
 #
 # Live resolution: the effective value is always read from these files, never from a process's
 # launch snapshot. `context-loop-guard` re-reads the per-space and global files on every turn

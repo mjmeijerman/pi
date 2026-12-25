@@ -7,7 +7,7 @@
 #
 # It reads a JSON measurement — either a flat fixture
 #   {"contextTokens": 12345, "costUsd": 0.42}
-# or the JSON report from `node bin/context-baseline.mjs --json` — or measures
+# or the JSON report from `bin/context-audit baseline --json` — or measures
 # explicitly named session JSONL files read-only through that CLI. Nothing is
 # written, no network or model is used, and the same input prints the same bytes.
 #
@@ -102,14 +102,14 @@ if [ -n "$INPUT" ]; then
 	[ -f "$INPUT" ] && [ -r "$INPUT" ] || die "cannot read input file: $INPUT"
 	MEASUREMENT=$INPUT
 else
-	BASELINE="$ROOT/bin/context-baseline.mjs"
+	BASELINE="$ROOT/bin/context-audit"
 	[ -f "$BASELINE" ] || die "missing measurement CLI: $BASELINE"
 	for f in "${SESSIONS[@]}"; do
 		[ -f "$f" ] && [ -r "$f" ] || die "cannot read session file: $f"
 	done
 	TMP=$(mktemp "${TMPDIR:-/tmp}/context-budget-gate.XXXXXX") || die "cannot create temp file"
 	trap 'rm -f -- "$TMP"' EXIT
-	if ! node "$BASELINE" --json "${SESSIONS[@]}" >"$TMP" 2>"$TMP.err"; then
+	if ! "$BASELINE" baseline --json "${SESSIONS[@]}" >"$TMP" 2>"$TMP.err"; then
 		err=$(tr '\n' ' ' <"$TMP.err")
 		rm -f -- "$TMP.err"
 		die "measurement failed: ${err:-context-baseline exited non-zero}"
