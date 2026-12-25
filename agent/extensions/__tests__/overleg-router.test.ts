@@ -1380,6 +1380,8 @@ describe("overleg-budget lib", () => {
 		assert.equal(tokenLimit({ [MAX_TOKENS_ENV]: "-5" }), 16_000);
 		assert.equal(tokenLimit({ [MAX_TOKENS_ENV]: "many" }), 16_000);
 		assert.equal(tokenLimit({ [MAX_TOKENS_ENV]: "Infinity" }), 16_000);
+		// A host that hands over no env at all still gets the 16,000 default instead of throwing.
+		assert.equal(tokenLimit(null as any), 16_000);
 	});
 
 	test("estimateTokens is ceil(chars / 4)", () => {
@@ -1418,6 +1420,8 @@ describe("overleg-budget lib", () => {
 		assert.equal(omSummaryOf(null), undefined);
 		assert.equal(omSummaryOf([null, 5, { type: "compaction" }, { type: "message", summary: "x" }]), undefined);
 		assert.equal(omSummaryOf([{ type: "message" }, { type: "compaction", summary: "late" }]), "late");
+		// A summary on a non-compaction entry is not the Observational Memory summary.
+		assert.equal(omSummaryOf([{ type: "message", summary: "not OM" }]), undefined);
 	});
 
 	test("omMarker states the omitted characters and that the full summary stays in the session", () => {
@@ -1786,6 +1790,12 @@ describe("the router enforces the 16,000-token limit before every Astra call", (
 		// A non-object payload and a DeepSeek payload are ignored by the deferral.
 		await h.payload(undefined);
 		await h.payload({ model: "deepseek-flash", messages: [] });
+		assert.equal(h.notices.length, 1);
+
+		// Back on Astra with the same oversized payload: the turn already reported, so no repeat.
+		h.ctx.model = ASTRA_MODEL;
+		await h.payload(big);
+		assert.equal(h.ctx.model.provider, "deepseek");
 		assert.equal(h.notices.length, 1);
 	});
 
