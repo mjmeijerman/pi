@@ -603,6 +603,9 @@ describe("calm footer tokens and limits", () => {
 			}
 			mkdirSync(join(state, "spaces", "zzz"), { recursive: true });
 			writeFileSync(join(state, "spaces", "zzz", "space.json"), JSON.stringify({ project: child }));
+			mkdirSync(join(state, "spaces", "empty"), { recursive: true });
+			mkdirSync(join(state, "spaces", "bad"), { recursive: true });
+			writeFileSync(join(state, "spaces", "bad", "space.json"), JSON.stringify({ project: 123 }));
 			mkdirSync(child, { recursive: true });
 			const sibling = join(root, "parent-other");
 			mkdirSync(sibling, { recursive: true });

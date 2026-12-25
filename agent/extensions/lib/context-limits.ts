@@ -118,7 +118,8 @@ export function resolveSpaceSlug(
 	let best: { name: string; len: number } | null = null;
 	for (const name of names) {
 		const record = readJsonFile(join(spaces, name, "space.json")) as { project?: unknown } | undefined;
-		const project = typeof record?.project === "string" ? record.project : "";
+		if (typeof record?.project !== "string") continue;
+		const project = record.project;
 		if (!project) continue;
 		const proj = canonical(project);
 		if (!within(here, proj)) continue;
