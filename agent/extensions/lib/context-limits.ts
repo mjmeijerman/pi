@@ -51,7 +51,7 @@ export function parseContextSettings(globalSettings?: unknown, spaceSettings?: u
 
 /** The effective limit for a role: Overleg uses overleg_max_context_tokens. */
 export function tokenLimitFor(limits: ContextLimits, role?: string): number {
-	const overleg = String(role ?? "").trim().toLowerCase() === "overleg";
+	const overleg = String(role).trim().toLowerCase() === "overleg";
 	return overleg
 		? positiveTokens(limits?.overleg_max_context_tokens) ?? DEFAULT_OVERLEG_MAX_CONTEXT_TOKENS
 		: positiveTokens(limits?.max_context_tokens) ?? DEFAULT_MAX_CONTEXT_TOKENS;

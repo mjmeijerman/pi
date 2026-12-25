@@ -18,6 +18,7 @@ import { fmtCost, fmtCostPart, fmtTokens, fmtUsageTokens } from "../lib/usage-fo
 import {
 	latestAssistantTokens,
 	parseContextSettings,
+	readContextSettings,
 	resolveSpaceSlug,
 	roleForSession,
 	stateDir,
@@ -564,8 +565,25 @@ describe("calm footer tokens and limits", () => {
 		assert.equal(tokenLimitFor(limits, "overleg"), 40000);
 		assert.equal(tokenLimitFor(limits, " OVERLEG "), 40000);
 		assert.equal(tokenLimitFor(limits, "boss"), 200000);
+		assert.equal(tokenLimitFor(limits), 200000);
 		assert.equal(tokenLimitFor(null as any, "overleg"), 16000);
 		assert.equal(tokenLimitFor(null as any, "boss"), 120000);
+	});
+
+	test("readContextSettings reads the global file when no space overrides it", () => {
+		const root = mkdtempSync(join(tmpdir(), "context-limits-global-"));
+		try {
+			writeFileSync(
+				join(root, "context-settings.json"),
+				JSON.stringify({ max_context_tokens: 200000, overleg_max_context_tokens: 20000 }),
+			);
+			assert.deepEqual(readContextSettings(root, null, {} as any), {
+				max_context_tokens: 200000,
+				overleg_max_context_tokens: 20000,
+			});
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 
 	test("resolveSpaceSlug trims the env slug, prefers the longest project and ties alphabetically", () => {
@@ -581,8 +599,11 @@ describe("calm footer tokens and limits", () => {
 			mkdirSync(join(state, "spaces", "zzz"), { recursive: true });
 			writeFileSync(join(state, "spaces", "zzz", "space.json"), JSON.stringify({ project: child }));
 			mkdirSync(child, { recursive: true });
+			const sibling = join(root, "parent-other");
+			mkdirSync(sibling, { recursive: true });
 			assert.equal(resolveSpaceSlug(state, parent, {} as any), "alpha");
 			assert.equal(resolveSpaceSlug(state, child, {} as any), "zzz");
+			assert.equal(resolveSpaceSlug(state, sibling, {} as any), null);
 			assert.equal(resolveSpaceSlug(state, child, { PI_SPACE_SLUG: "  demo  " } as any), "demo");
 		} finally {
 			rmSync(root, { recursive: true, force: true });
@@ -604,6 +625,7 @@ describe("calm footer tokens and limits", () => {
 
 	test("latestAssistantTokens ignores non-assistant messages and invalid totals", () => {
 		const branch = [
+			null,
 			{ type: "message", message: { role: "assistant", usage: { totalTokens: 5000 } } },
 			{ type: "message", message: { role: "user", usage: { totalTokens: 99999 } } },
 			{ type: "message", message: { role: "assistant", usage: { totalTokens: -1 } } },
