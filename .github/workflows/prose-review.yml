@@ -29,6 +29,11 @@
 # "the review did not run", its own step-summary heading, and the script's
 # status/model/body/diagnosis — never the same annotation as prose that was
 # read and could not be parsed, which keeps the `prose-review` title.
+#
+# Fallback: when the primary reviewer's answer is a proven budget-exhausted
+# refusal, an independent DeepSeek reviewer takes the official review over, and
+# the PR comment and step summary name the acting model and the reason. A
+# content FAIL or any ordinary provider error never falls back.
 name: prose-review
 
 on:
@@ -101,6 +106,15 @@ jobs:
           # the script's default. A reasoning model spends these tokens thinking
           # before it writes, and all of them are billed — the cap is money.
           PROSE_REVIEW_MAX_TOKENS: ${{ vars.PROSE_REVIEW_MAX_TOKENS }}
+          # The independent reviewer that takes over ONLY when the primary's own
+          # answer proves its budget is exhausted (402, or a body saying quota /
+          # balance / credit is gone). Its own key, endpoint and model: a content
+          # FAIL, a bad key, a rate limit, a 5xx or a token cap never falls back
+          # and keeps its exit code. The comment names the reviewer that acted
+          # and the reason.
+          PROSE_REVIEW_FALLBACK_API_KEY: ${{ secrets.PROSE_REVIEW_FALLBACK_API_KEY }}
+          PROSE_REVIEW_FALLBACK_ENDPOINT: ${{ vars.PROSE_REVIEW_FALLBACK_ENDPOINT }}
+          PROSE_REVIEW_FALLBACK_MODEL: ${{ vars.PROSE_REVIEW_FALLBACK_MODEL }}
         run: |
           set -euo pipefail
           diff="$RUNNER_TEMP/prose.diff"

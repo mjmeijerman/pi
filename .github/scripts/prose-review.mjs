@@ -45,12 +45,25 @@
 // connection or an empty answer. A 4xx that names the request (bad model, bad
 // key, bad parameter) is not retried: repeating a config error buys nothing.
 //
+// Fallback: when the primary reviewer's answer is a proven budget-exhausted
+// refusal (402, or a body that says quota/balance/credit is gone), an
+// independent DeepSeek reviewer takes over the official review, and the
+// comment names both the acting model and the reason. Nothing else falls back:
+// not a content FAIL (exit 1), not a bad key, not a model-not-found, not a
+// plain rate limit, not a 5xx, not a token cap. Those keep exit 5, because a
+// second model there would hide a broken configuration behind a green comment.
+//
 // Usage: prose-review.mjs [--dry-run] [--root DIR] [--diff FILE]
 //
 // Environment (live mode only):
 //   PROSE_REVIEW_API_KEY        required; absent means "not configured" (exit 4)
 //   PROSE_REVIEW_ENDPOINT       default https://api.openai.com/v1/chat/completions
 //   PROSE_REVIEW_MODEL          default gpt-4.1-mini
+//   PROSE_REVIEW_FALLBACK_API_KEY    independent reviewer's key; unset means a
+//                               budget-exhausted primary still exits 5, naming
+//                               this variable
+//   PROSE_REVIEW_FALLBACK_ENDPOINT   default https://api.deepseek.com/chat/completions
+//   PROSE_REVIEW_FALLBACK_MODEL      default deepseek-v4-flash
 //   PROSE_REVIEW_MAX_TOKENS     default 700, the output-token cap; a reasoning
 //                               model spends these tokens thinking before it
 //                               writes, so it needs a bigger cap than a plain
@@ -74,6 +87,27 @@ const MAX_CONTEXT_CHARS = 24000;
 
 export const ENDPOINT_DEFAULT = "https://api.openai.com/v1/chat/completions";
 export const MODEL_DEFAULT = "gpt-4.1-mini";
+
+// The fallback reviewer. The primary stays the reviewer whenever its budget is
+// available; only a proven budget-exhausted answer switches models. It is
+// independent in the three things that make a second reviewer an independent
+// one: its own model, its own key and its own endpoint, so a quota at one
+// provider can never be why the other one answers.
+export const FALLBACK_MODEL_DEFAULT = "deepseek-v4-flash";
+export const FALLBACK_ENDPOINT_DEFAULT = "https://api.deepseek.com/chat/completions";
+
+// What "the budget is demonstrably exhausted" means, and nothing softer: the
+// endpoint itself refused because there is no money left. OpenAI answers a dead
+// quota with 429 plus `insufficient_quota`; DeepSeek answers an empty balance
+// with 402. A plain 429 rate limit, a 401 bad key, a 404 model, a 5xx and a
+// token cap are ordinary provider errors and keep exit 5 — they are not a
+// budget, and falling back on them would turn a misconfiguration green.
+const BUDGET_EXHAUSTED =
+	/insufficient[_ ]?(?:quota|balance|credits?|funds)|exceeded your current quota|quota exceeded|budget (?:is )?(?:exhausted|exceeded)|billing (?:hard )?limit|credit balance is too low|out of credits?|payment required/i;
+
+export function isBudgetExhausted({ status = 0, body = "" } = {}) {
+	return status === 402 || BUDGET_EXHAUSTED.test(String(body ?? ""));
+}
 
 // The files this job owns. Kept in one place so the workflow's path filter and
 // the script's own filter cannot drift apart.
@@ -378,11 +412,21 @@ export function parseAnswer(text) {
  * The PR comment. One line per question, a citation or "no finding", and no
  * overall verdict anywhere in it.
  */
-export function renderComment(answers, { model = MODEL_DEFAULT, warnings = [] } = {}) {
+/**
+ * One sentence naming the reviewer that acted and why it is not the primary
+ * one. Written in the comment and in the step summary: a fallback review that
+ * does not say it is one reads as the primary reviewer's verdict.
+ */
+export function fallbackNote({ model = FALLBACK_MODEL_DEFAULT, from = MODEL_DEFAULT, reason = "" } = {}) {
+	return `reviewer: \`${model}\` — the official reviewer \`${from}\` was out of budget (${reason}); this is the independent fallback.`;
+}
+
+export function renderComment(answers, { model = MODEL_DEFAULT, warnings = [], fallback = null } = {}) {
 	const lines = [
 		"<!-- prose-review -->",
 		`**prose-review** — five questions about the instruction prose in this diff (\`${model}\`).`,
 		"",
+		...(fallback ? [`_${fallbackNote({ ...fallback, model })}_`, ""] : []),
 		...answers.map(
 			(a) => `${a.question}. **${a.label}** — ${/^no finding/i.test(a.finding) ? "no finding" : a.finding}`,
 		),
@@ -678,12 +722,15 @@ export const RETRY_DELAY_MS = 2000;
 
 /** A failure of the endpoint or the configuration, not of the prose. Exit 5. */
 export class InfraError extends Error {
-	constructor(message, { status = 0, diagnosis = "" } = {}) {
+	constructor(message, { status = 0, diagnosis = "", budget = false } = {}) {
 		super(message);
 		this.name = "InfraError";
 		this.exitCode = 5;
 		this.status = status;
 		this.diagnosis = diagnosis;
+		// True only when the endpoint refused for money: the one condition that
+		// may hand the official review to the independent reviewer.
+		this.budget = budget;
 	}
 }
 
@@ -711,7 +758,7 @@ export function diagnose({ status, body = "", payload = null, text = null, maxTo
 		if (/model_not_found|model not found|no such model|unknown model|invalid model|does not exist/.test(lower)) {
 			return "model not found: the endpoint has no model by that name";
 		}
-		if (status === 402 || /insufficient (balance|quota)|exceeded your current quota|payment required/.test(lower)) {
+		if (isBudgetExhausted({ status, body })) {
 			return "quota: the account has no credit left";
 		}
 		if (status === 429) return "rate limit: the endpoint asked for a slower rate";
@@ -780,12 +827,14 @@ export async function askEndpoint({
 		if (status >= 200 && status < 300 && !empty) return { text, model: payload?.model ?? request.model, attempts: used };
 
 		const diagnosis = diagnose({ status, body: raw, payload, text, maxTokens: request.max_tokens });
-		failure = { status, diagnosis, body: redact(raw, apiKey).slice(0, MAX_BODY_CHARS) };
+		const budget = isBudgetExhausted({ status, body: raw });
+		failure = { status, diagnosis, body: redact(raw, apiKey).slice(0, MAX_BODY_CHARS), budget };
 
 		// A 429, a 5xx, a dead connection or a 2xx with an empty answer can change
 		// on a second try. A 400/401/403/404 that names the request cannot, and
-		// an empty 4xx body is that 4xx talking, not an empty answer.
-		const retryable = status === 0 || status === 429 || status >= 500 || (status >= 200 && status < 300 && empty);
+		// an empty 4xx body is that 4xx talking, not an empty answer. A refused
+		// budget changes on no retry either: the money is gone.
+		const retryable = !budget && (status === 0 || status === 429 || status >= 500 || (status >= 200 && status < 300 && empty));
 		if (!retryable || attempt === attempts) break;
 		log(`prose-review: attempt ${attempt}/${attempts}: ${diagnosis} — retrying once in ${delayMs} ms`);
 		await sleep(delayMs);
@@ -799,7 +848,7 @@ export async function askEndpoint({
 			`attempts: ${used}/${attempts}`,
 			`response: ${failure.body || "(empty body)"}`,
 		].join("\n"),
-		{ status: failure.status, diagnosis: failure.diagnosis },
+		{ status: failure.status, diagnosis: failure.diagnosis, budget: failure.budget },
 	);
 }
 
@@ -821,6 +870,19 @@ function parseArgs(argv) {
 		else throw new Error(`unknown argument: ${arg}`);
 	}
 	return opts;
+}
+
+/**
+ * The independent reviewer, from the environment. Its own key, endpoint and
+ * model, never the primary's: a fallback that borrows the credential is not
+ * independent, and a quota at one provider must not be why the other answers.
+ */
+export function fallbackConfig(env = process.env) {
+	return {
+		model: env.PROSE_REVIEW_FALLBACK_MODEL || FALLBACK_MODEL_DEFAULT,
+		endpoint: env.PROSE_REVIEW_FALLBACK_ENDPOINT || FALLBACK_ENDPOINT_DEFAULT,
+		apiKey: env.PROSE_REVIEW_FALLBACK_API_KEY || "",
+	};
 }
 
 /** Everything the request needs, from a diff and a tree. No network. */
@@ -875,7 +937,49 @@ async function main() {
 	}
 
 	const endpoint = process.env.PROSE_REVIEW_ENDPOINT || ENDPOINT_DEFAULT;
-	const answer = await askEndpoint({ endpoint, apiKey, request });
+	let answer;
+	let reviewer = { model, fallback: null };
+	try {
+		answer = await askEndpoint({ endpoint, apiKey, request });
+	} catch (err) {
+		// Only a proven budget-exhausted refusal hands the official review to the
+		// independent reviewer. Every other failure keeps its own exit code.
+		if (!(err instanceof InfraError) || !err.budget) throw err;
+		const fb = fallbackConfig();
+		if (!fb.apiKey) {
+			throw new InfraError(
+				[
+					err.message,
+					`fallback: the budget for \`${model}\` is exhausted and PROSE_REVIEW_FALLBACK_API_KEY is unset, so no independent reviewer could take over — nothing was reviewed`,
+				].join("\n"),
+				{ status: err.status, diagnosis: err.diagnosis, budget: true },
+			);
+		}
+		const reason = err.diagnosis;
+		console.error(`prose-review: \`${model}\` budget exhausted (${reason}) — falling back to the independent reviewer \`${fb.model}\``);
+		const fallbackRequest = prepare({ diff, root: opts.root, model: fb.model, maxTokens });
+		try {
+			answer = await askEndpoint({ endpoint: fb.endpoint, apiKey: fb.apiKey, request: fallbackRequest });
+		} catch (fbErr) {
+			if (!(fbErr instanceof InfraError)) throw fbErr;
+			throw new InfraError(
+				[
+					fbErr.message,
+					`fallback: the review fell back from \`${model}\` (${reason}) to \`${fb.model}\`, and that reviewer failed too — nothing was reviewed`,
+				].join("\n"),
+				{ status: fbErr.status, diagnosis: fbErr.diagnosis, budget: fbErr.budget },
+			);
+		}
+		reviewer = { model: fb.model, fallback: { from: model, model: fb.model, reason } };
+		const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+		if (summaryPath) {
+			try {
+				appendFileSync(summaryPath, `### prose-review: fallback reviewer\n\n${fallbackNote(reviewer.fallback)}\n\n`);
+			} catch {
+				/* a summary that cannot be written is not a reason to fail a review */
+			}
+		}
+	}
 	const parsed = parseAnswer(answer.text);
 	// Every finding a reader is shown has been checked against the tree: a
 	// citation that does not resolve, an absence the tree contradicts, and a
@@ -888,7 +992,7 @@ async function main() {
 		diff,
 	});
 	announceWarnings(warnings);
-	process.stdout.write(renderComment(answers, { model, warnings }));
+	process.stdout.write(renderComment(answers, { model: reviewer.model, warnings, fallback: reviewer.fallback }));
 }
 
 const invokedDirectly = process.argv[1] && import.meta.url === `file://${process.argv[1]}`;
