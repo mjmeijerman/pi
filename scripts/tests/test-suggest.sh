@@ -183,8 +183,9 @@ if [ "$KIND" = worker-suggest ]; then
 else
 	fail 'no cluster came back with kind worker-suggest' "$OUT"
 fi
-# The signature the log holds, read back through the same `aggregate()` retro imports: that is what
-# "returns the row under its signature" means, and a signature-less row is invisible to it.
+# The signature the log holds, read back through the same `aggregate()` in scripts/retro-lib.mjs
+# that retro imports: that is what "returns the row under its signature" means, and a
+# signature-less row is invisible to it.
 AGG=$(node --input-type=module -e '
 	const fs = await import("node:fs");
 	const { aggregate } = await import(process.argv[1]);
@@ -194,7 +195,7 @@ AGG=$(node --input-type=module -e '
 		.filter(Boolean)
 		.map((line) => JSON.parse(line));
 	process.stdout.write(aggregate(rows).map((group) => group.signature).join(","));
-' "file://$ROOT/agent/extensions/feedback-flywheel.ts" "$LOG" 2>"$WORK/err-agg")
+' "file://$ROOT/scripts/retro-lib.mjs" "$LOG" 2>"$WORK/err-agg")
 RC=$?
 if [ "$RC" -eq 0 ]; then pass 'the aggregation runs over the log'; else fail "the aggregation did not run (exit $RC)" "$(cat "$WORK/err-agg")"; fi
 if carries "$AGG" "$SIG"; then

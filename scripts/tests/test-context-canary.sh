@@ -7,9 +7,9 @@
 #      prints all seven flags and exports nothing into the caller's shell;
 #   2. arguments reach pi verbatim, unchanged and unrecorded — no file in HOME or the cwd is
 #      created or changed, and the two enabling flags are set only in the child;
-#   3. the flags are exactly the ones the seven merged extensions read (ENABLE_ENV/ENV_FLAG),
-#      including the real skill-routing extension constant; plain pi-bare turns all seven on by
-#      default through bin/context-settings and PI_CONTEXT_SAVINGS=0 leaves them unset;
+#   3. the flags are exactly the ones the six remaining merged extensions read (ENABLE_ENV/ENV_FLAG);
+#      plain pi-bare turns all seven launcher flags on by default through bin/context-settings and
+#      PI_CONTEXT_SAVINGS=0 leaves them unset;
 #   4. no provider, model, thinking, budget or threshold flag is added or changed, and an
 #      existing threshold in the caller's environment passes through untouched;
 #   5. the Boss OAuth gate in bin/pi-bare still refuses an OpenAI API-key credential before pi
@@ -30,8 +30,7 @@ READ_EXT="$ROOT/agent/extensions/context-read-window.ts"
 MEMORY_EXT="$ROOT/agent/extensions/context-memory-window.ts"
 RETRIEVAL_EXT="$ROOT/agent/extensions/context-retrieval.ts"
 LOOP_EXT="$ROOT/agent/extensions/context-loop-guard.ts"
-SKILL_EXT="$ROOT/agent/extensions/context-skill-routing.ts"
-for prog in "$CANARY" "$BARE" "$TOOL_EXT" "$METER_EXT" "$READ_EXT" "$MEMORY_EXT" "$RETRIEVAL_EXT" "$LOOP_EXT" "$SKILL_EXT"; do
+for prog in "$CANARY" "$BARE" "$TOOL_EXT" "$METER_EXT" "$READ_EXT" "$MEMORY_EXT" "$RETRIEVAL_EXT" "$LOOP_EXT"; do
 	[ -e "$prog" ] || {
 		printf 'FATAL: %s is missing\n' "$prog" >&2
 		exit 1
@@ -209,11 +208,6 @@ if grep -qF 'export const ENABLE_ENV = "PI_CONTEXT_USAGE_METER"' "$METER_EXT"; t
 	pass 'context-usage-meter reads PI_CONTEXT_USAGE_METER'
 else
 	fail 'context-usage-meter ENABLE_ENV is not PI_CONTEXT_USAGE_METER' "$(grep -n ENABLE_ENV "$METER_EXT" | head -2)"
-fi
-if grep -qF 'export const ENABLE_ENV = "PI_CONTEXT_SKILL_ROUTING"' "$SKILL_EXT"; then
-	pass 'context-skill-routing reads PI_CONTEXT_SKILL_ROUTING'
-else
-	fail 'context-skill-routing ENABLE_ENV is not PI_CONTEXT_SKILL_ROUTING' "$(grep -n ENABLE_ENV "$SKILL_EXT" | head -2)"
 fi
 
 new_case 'PI_CONTEXT_SAVINGS=0 makes the launcher a baseline run with none of the seven flags'

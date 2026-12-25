@@ -161,7 +161,7 @@ each line says so.
 | 5 | extensions | one question per `agent/extensions/*.ts`, description read from the file's first comment | **keep** |
 | 6 | agent rules | one question per bullet rule in `agent/AGENTS.md`, shown as `rule 4 of 17 — <first line>`, walked through the 7 sections in file order | **keep** |
 | 7 | keys | the DeepSeek key, then `TYPESAFE_API_KEY` for jev | empty **skips** |
-| 8 | optional extras | pull the local model `qwen3.8:27b` (~17 GB) with ollama; build the faster-whisper venv (~2.5 GB) and install `dictation/requirements.lock` into it — skipped on Windows, where `dictation.ts` records with `arecord` | **no**, both |
+| 8 | optional extras | pull the local model `qwen3.8:27b` (~17 GB) with ollama; build the faster-whisper venv (~2.5 GB) and install `dictation/requirements.lock` into it — skipped on Windows, where recording uses `arecord` | **no**, both |
 
 A 17-rule answer set has 17 answers, and the installed `AGENTS.md` is written from
 them: drop a rule and its paragraph goes with it, and a section whose rules are
@@ -286,8 +286,7 @@ space with no record, so the guard does not keep it and a reboot takes it.
 
 ## Notifications
 
-`agent/extensions/discord-notify.ts` posts one line to a Discord webhook when a run settles
-(`π klaar`) and when pi is waiting for you (`π wacht op input`). The desktop notification
+`bin/notify` posts one line to a Discord webhook when you call it. The desktop notification
 already covers the machine you are sitting at; this is the one that reaches a phone.
 
 The webhook is a secret, so it lives outside git and outside the transcript:

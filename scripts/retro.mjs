@@ -7,17 +7,14 @@
 // (Radar Vol. 35 blips 25 and 11, harness quality evaluation blip 29). What runs this
 // is a person: `make retro`, or `systemd/pi-retro.timer` where that unit is installed
 // — this host has no user systemd bus, so no timer here. scripts/harness-check.sh warns
-// when last-run.txt is more than RETRO_MAX_AGE_DAYS old (14), and
-// agent/extensions/session-nudge.ts reads that same line to say at session start when
-// the window has passed, because a machine that is not always on cannot be trusted to
-// fire a schedule.
+// when last-run.txt is more than RETRO_MAX_AGE_DAYS old (14), because a machine that is
+// not always on cannot be trusted to fire a schedule.
 //
 // Rules it keeps: it only reads the suggestion log (never deletes or rewrites an
 // entry), it never touches the network, and when there is nothing to aggregate it says
 // so in the run record instead of writing an empty digest.
 //
-// The per-signature table is still rendered by the extension that owns `/retro`, so the
-// scheduled digest and the `/retro` digest cannot drift apart. What this file adds on
+// The per-signature table comes from scripts/retro-lib.mjs. What this file adds on
 // top is the clustering: a signature is a hash of the whole message, so 2408 rows came
 // out as 2013 signatures and the top rows were the least informative ones. Rows are
 // normalised (paths, shas, durations, pids, sizes, quoted blobs, trailing exit codes)
@@ -73,12 +70,12 @@ if (!Number.isInteger(topN) || topN < 1) {
   process.exit(2);
 }
 
-// The extension reads PI_CODING_AGENT_DIR at import time for the digest's "Source log"
+// retro-lib.mjs reads PI_CODING_AGENT_DIR at import time for the digest's "Source log"
 // line, so point it at the directory this run actually read before importing it.
 process.env.PI_CODING_AGENT_DIR = agentDir;
 
 const { aggregate, renderReport } = await import(
-  new URL("../agent/extensions/feedback-flywheel.ts", import.meta.url).href
+  new URL("./retro-lib.mjs", import.meta.url).href
 );
 
 // The learner queue is swept by the same weekly timer, from the extension that owns

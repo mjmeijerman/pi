@@ -60,9 +60,9 @@ Status values:
 | 8. Agent-maintained knowledge bases | partial | `agent/extensions/om-autostart.ts` + `pi-observational-memory` | Memory is per-session transcript compaction; nothing survives as a curated, cross-project base the agent maintains. |
 | 9. Anchoring coding agents to a reference application | n/a | — | No reference application exists — the harness is the only codebase, and its conventions live in `AGENTS.md` and the skills. |
 | 10. Coding harness for general-purpose agents | partial | `agent/skills/achterhoek-agenda/` runs research, not code | No non-coding workflow: research and writing inherit branch/PR/test rules that do not apply to them. |
-| 11. Feedback flywheel | done | `agent/extensions/feedback-flywheel.ts` (`/suggest`, `/retro`, headless by `make retro`) and `agent/extensions/self-learn.ts`: every compaction is judged by a separate pi session, which writes a proposal to `~/.pi/agent/proposals/`. Re-measured 2026-11-15: the gate also reads the repetition the session cannot see — failing CI checks (`gh run list`, grouped by check name and branch), the same failure or override in two worker reports, learners that died without a proposal, and up to five of the user's own "again" lines — and on that day it fired on real evidence (`2 learners died without a proposal (learn-20-15, learn-21-02)` plus 9 failure lines repeated across worker reports), where the session-only gate had said "nothing" | The remove half still needs a human: the learner can propose a deletion, but the review is what lands it. Grouping worker prose is exact-string, so two tellings of one failure are two signals; the learner, not the gate, has to notice that. `make retro` itself is run by a person, or by `systemd/pi-retro.timer` where that unit is installed — this host has no user systemd bus (re-checked 2026-11-18: `systemctl --user list-timers` → "Failed to connect to user scope bus", and `loginctl` → "System has not been booted with systemd as init system"), so nothing runs it on a schedule here and `agent/extensions/session-nudge.ts` says at session start when the record is past its window |
+| 11. Feedback flywheel | done | `scripts/retro.mjs` + `scripts/retro-lib.mjs` (headless `make retro` over `agent/suggestions.jsonl`, written by `bin/suggest`) and `agent/extensions/self-learn.ts`: every compaction is judged by a separate pi session, which writes a proposal to `~/.pi/agent/proposals/`. Re-measured 2026-11-15: the gate also reads the repetition the session cannot see — failing CI checks (`gh run list`, grouped by check name and branch), the same failure or override in two worker reports, learners that died without a proposal, and up to five of the user's own "again" lines — and on that day it fired on real evidence (`2 learners died without a proposal (learn-20-15, learn-21-02)` plus 9 failure lines repeated across worker reports), where the session-only gate had said "nothing" | The remove half still needs a human: the learner can propose a deletion, but the review is what lands it. Grouping worker prose is exact-string, so two tellings of one failure are two signals; the learner, not the gate, has to notice that. `make retro` itself is run by a person, or by `systemd/pi-retro.timer` where that unit is installed — this host has no user systemd bus (re-checked 2026-11-18: `systemctl --user list-timers` → "Failed to connect to user scope bus", and `loginctl` → "System has not been booted with systemd as init system"), so nothing runs it on a schedule here |
 | 12. Graph-grounded codebase reasoning | missing | — | Navigation is `rg` and whole-file reads; no code graph or AST index. |
-| 13. Grilling | done | `/grill` → `agent/prompts/grill.md`; `agent/extensions/session-nudge.ts` nudges once per session after 4 distinct edited files with no `/grill` | The nudge is advice, not a gate: a session that ignores it still edits. |
+| 13. Grilling | done | `/grill` → `agent/prompts/grill.md` | The session-start nudge after 4 un-grilled edits was retired with the extension prune; `/grill` remains opt-in. |
 | 14. Interactive visual plans with agents | n/a | — | Single-user, small changes; text plans suffice. |
 | 15. Managed agents runtime | n/a | — | Local workstation is the runtime; nothing long-running. |
 | 16. Open-weight models | partial | DeepSeek V4 Flash API, `qwen3.8:27b` local | No GLM-class open-weight model in the default route. |
@@ -96,7 +96,7 @@ Status values:
 | Blip | Status | Evidence | Gap |
 | --- | --- | --- | --- |
 | 24. Agent pipeline responsibility | partial | `agent/extensions/merge-guard.ts` forces an explicit human yes per landing | Owner, reviewer and approver are the same person; nothing records who accepted an agent-built change beyond that yes. |
-| 25. Agent suggestion box | done | `/suggest` → `agent/suggestions.jsonl` (976 lines from `wc -l` on the host copy, counted 2026-11-18; a gitignored file that only grows, so this is a floor), `/retro` dedupes by signature, and `make retro` aggregates headless: digest to `agent/retro/<date>.md`, record in `agent/retro/last-run.txt`, and `scripts/harness-check.sh` warns (`retro-freshness`) when that record is older than 14 days. `agent/extensions/session-nudge.ts` raises `retro-due` at session start when the record is missing or older than that window, reading the same `RETRO_MAX_AGE_DAYS` line the checker assigns | No schedule runs `make retro` on this host: the units shipped (pi#76) but there is no user systemd bus here, so the run is a person's, and the session-start nudge — not a timer — is what makes a missed window visible. The digest is still read by a person: nothing acts on the top signatures automatically. |
+| 25. Agent suggestion box | done | `bin/suggest` → `agent/suggestions.jsonl` (976 lines from `wc -l` on the host copy, counted 2026-11-18; a gitignored file that only grows, so this is a floor), `scripts/retro.mjs` clusters by signature, and `make retro` aggregates headless: digest to `agent/retro/<date>.md`, record in `agent/retro/last-run.txt`, and `scripts/harness-check.sh` warns (`retro-freshness`) when that record is older than 14 days (`RETRO_MAX_AGE_DAYS`) | No schedule runs `make retro` on this host: the units shipped (pi#76) but there is no user systemd bus here, so the run is a person's. The digest is still read by a person: nothing acts on the top signatures automatically. |
 | 26. Context profiling | done | `scripts/session-report.mjs` (cost, cache hit, context fill per project) | Profiling is after-the-fact; no per-turn attribution. |
 | 27. Enterprise harness | n/a | — | One user; the "harness" is this repo. |
 | 28. Foundation models for structured data | n/a | — | No tabular or warehouse workload; `local_llm` `extract` pulls fields out of prose, which is not the modelling this blip describes. |
@@ -133,7 +133,7 @@ Status values:
 
 | Blip | Status | Evidence | Gap |
 | --- | --- | --- | --- |
-| 36. Agent instruction bloat | respected | `AGENTS.md` 3067 bytes under the 3072-byte budget (2026-11-22) in `scripts/harness-check.sh`; all 10 skills are under the 150-line limit, the longest `achterhoek-agenda` at 137 lines (2026-11-22: `valentina-grading` was 352 and is 102 now, so no skill needs a `scripts/harness-baseline.txt` entry); `/retro` deletes rules | Watch: `cost-optimizer` and `secret-guard` inject always-on prompt text from extensions, the accumulation path this blip describes. |
+| 36. Agent instruction bloat | respected | `AGENTS.md` 3067 bytes under the 3072-byte budget (2026-11-22) in `scripts/harness-check.sh`; all 10 skills are under the 150-line limit, the longest `achterhoek-agenda` at 137 lines (2026-11-22: `valentina-grading` was 352 and is 102 now, so no skill needs a `scripts/harness-baseline.txt` entry); `/retro` deletes rules | Watch: `secret-guard` injects always-on prompt text from an extension, the accumulation path this blip describes. |
 | 37. Agent skill cognitive surrender | respected | All 10 skills in `agent/skills/` are hand-written here | `i-have-adhd` and `pi-web-access` come from packages — the only two not authored locally. |
 | 38. AI-accelerated shadow IT | respected | Every change lands through CI and a PR (`.github/workflows/`, `merge-guard.ts`) | — |
 | 39. AI-driven documentation sprawl | partial | `scripts/harness-check.sh` fails any `docs/*.md` without `Owner:` and `Review:`, and its `review-freshness` check fails a doc whose `Review:` date has passed (5 docs, all dated 2027, PASS on 2026-11-18) | The check makes an overdue doc loud, not gone: the deletion is still a human step. |
@@ -193,7 +193,7 @@ Closed since the previous audit: the threat model (blips 6 and 31,
 `docs/threat-model.md` — assets, attacker paths by ATLAS tactic, the real binds and masks,
 and the explicit "does not cover bare mode, including the bare big-boss-pi boss"), decision
 models (blip 62, `/home/mark/big-boss-pi/bin/jev` plus `agent/skills/jev`), grilling (blip 13,
-`agent/prompts/grill.md` plus the `session-nudge` grill rule), risk tiers (blips 17/42,
+`agent/prompts/grill.md`), risk tiers (blips 17/42,
 `agent/AGENTS.md:14` plus the `pr-tier` CI job), sandbox enforcement (blip 1, the `install.sh`
 shell wrapper), the mutation score (blip 2, 79.15% from a reproducible `make mutate-full`),
 prompt evals (blip 110, `agent/evals/` plus `make evals`) and workflow linting (blip 103,
@@ -225,6 +225,11 @@ Then, in order: Hunk or a `gh pr diff` review habit for agent-authored PRs (blip
 unattended overnight builds (blip 23) stay blocked until the gaps listed above are closed.
 
 ## 6. Re-running this audit
+
+The retired `audit-due` extension announced at session start when `state/audit/last.json` was
+   older than 30 days; that reminder now lives here: read `state/audit/last.json` before
+   starting a pass, and run `bin/harness-audit` when the file is missing or `ts` is older than
+   30 days.
 
 0. Re-measure before editing a row: `cd agent && npm test` (the `# tests` / `# suites`
    lines), `bash scripts/harness-check.sh` (the `N passed, M warn, K failed` line), `make
