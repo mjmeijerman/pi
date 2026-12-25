@@ -33,6 +33,7 @@
  * network, no filesystem, no timers.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { retentionEnabled, retentionRole, toolResultChars } from "./lib/context-limits.ts";
 
 /** Env flag: absent or "0" leaves every message exactly as it was. */
 export const ENABLE_ENV = "PI_TOOL_CONTEXT_BUDGET";
@@ -85,8 +86,13 @@ export function parseMaxChars(raw: string | undefined, fallback = DEFAULT_MAX_CH
 	return Math.min(n, MAX_ALLOWED_CHARS);
 }
 
+/**
+ * The default cap when `PI_TOOL_CONTEXT_BUDGET_CHARS` is unset: 4,000 characters as before, and
+ * with compaction retention on the role's cap (Overleg 1,500 · Boss 3,000 · worker 6,000).
+ */
 export function readBudget(env: NodeJS.ProcessEnv = process.env): Budget {
-	return { enabled: isEnabled(env), maxChars: parseMaxChars(env[MAX_CHARS_ENV]) };
+	const fallback = retentionEnabled(env) ? toolResultChars(retentionRole(env)) : DEFAULT_MAX_CHARS;
+	return { enabled: isEnabled(env), maxChars: parseMaxChars(env[MAX_CHARS_ENV], fallback) };
 }
 
 /** True when `index` sits between the two halves of a surrogate pair. */

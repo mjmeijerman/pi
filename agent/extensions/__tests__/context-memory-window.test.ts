@@ -1219,3 +1219,450 @@ describe("non-destructive guarantees", () => {
 		assert.equal(/120_?000|120k/.test(source), false);
 	});
 });
+
+/* -------------------------------------------------------------------------- *
+ * Compaction retention (PI_CONTEXT_RETENTION=1): same session and worker, a
+ * short relevant retained tail. Pure policy in lib/context-limits.ts, wired on
+ * the same `context` hook; the measured payload is the exact messages array Pi
+ * serializes for the provider (prompt/tools are Pi's own head).
+ * -------------------------------------------------------------------------- */
+const retention = await import("../lib/context-limits.ts");
+const {
+	AFTER_COMPACTION_BUDGETS,
+	RETENTION_ENV,
+	RETENTION_LADDER,
+	RETENTION_MARKER_PREFIX,
+	ROLE_LIMITS,
+	payloadComponents,
+	payloadTokens,
+	readRetentionOptions,
+	retainTail,
+	retentionEnabled,
+	retentionLevel,
+	retentionRole,
+	toolResultChars,
+	toolStubText,
+	verifyRetention,
+	clipText,
+	messageText,
+} = retention;
+
+const RETENTION_ON = { [ENABLE_ENV]: "1", [RETENTION_ENV]: "1" };
+
+/** An OM summary that already fits the Overleg OM component budget (<= 6,000 chars). */
+function smallSummary() {
+	const observations = [`2026-01-01T00:00:01  ${"o".repeat(1200)}`, "2026-01-01T00:00:02  Decision: keep the 120k context budget until measured non-regression."];
+	return renderOm("Agreement: the Boss never pushes to main without approval.", [PROTECTED_MAP], observations);
+}
+
+/** A realistic post-compaction payload: OM summary + retained tail of tool turns. */
+function postCompactionPayload(turns = 7, summary: string = BIG.summary) {
+	const sizes = [46_593, 12_000, 8_000, 6_000, 30_000, 4_000, 9_000, 50_000, 20_000];
+	const tail: any[] = [];
+	for (let i = 0; i < turns; i += 1) {
+		tail.push({
+			role: "user",
+			content: `turn ${i}: continue the retention work on agent/extensions/context-memory-window.ts; run \`bin/test-changed --base main\` when done`,
+			timestamp: 10 + i * 3,
+		});
+		tail.push({
+			role: "assistant",
+			content: [
+				{
+					type: "text",
+					text: `Hard rule: never merge without a yes from Mark. Decision: keep the same session and worker after compaction. Open task: verify the ladder. Do: run \`bin/preflight --slug compaction-retention --cwd /home/mark/.pi\``,
+				},
+				{ type: "toolCall", id: `call_${i}`, name: "read", arguments: { path: "agent/extensions/context-memory-window.ts" } },
+			],
+			timestamp: 11 + i * 3,
+		});
+		const size = sizes[i % sizes.length];
+		tail.push({
+			role: "toolResult",
+			toolCallId: `call_${i}`,
+			toolName: "read",
+			isError: false,
+			content: [{ type: "text", text: `agent/extensions/context-memory-window.ts:1: ${"line ".repeat(size / 5)}` }],
+			timestamp: 12 + i * 3,
+		});
+	}
+	return [{ role: "system", content: "prompt", timestamp: 1 }, summaryMessage(summary), ...tail];
+}
+
+describe("compaction retention policy (lib/context-limits)", () => {
+	test("opt-in flag is the literal 1 and the role comes from the launcher env", () => {
+		assert.equal(retentionEnabled({}), false);
+		assert.equal(retentionEnabled({ [RETENTION_ENV]: "true" }), false);
+		assert.equal(retentionEnabled({ [RETENTION_ENV]: "1" }), true);
+		assert.equal(retentionRole({ PI_SPACE_ROLE: "overleg" }), "overleg");
+		assert.equal(retentionRole({ PI_CONTEXT_ROLE: "worker" }), "worker");
+		assert.equal(retentionRole({ PI_SPACE_ROLE: "boss" }), "boss");
+		assert.equal(retentionRole({ AGENT_SLUG: "compaction-retention" }), "worker");
+		assert.equal(retentionRole({}), "boss");
+	});
+
+	test("the ladder is 8k / 12k / 16k and fails open on a non-number", () => {
+		assert.equal(retentionLevel(8000), "normal");
+		assert.equal(retentionLevel(8001), "replace-tools");
+		assert.equal(retentionLevel(12000), "replace-tools");
+		assert.equal(retentionLevel(12001), "compact");
+		assert.equal(retentionLevel(16000), "compact");
+		assert.equal(retentionLevel(16001), "block");
+		assert.equal(retentionLevel(Number.NaN), "normal");
+		assert.equal(RETENTION_LADDER.normalMaxTokens, 8000);
+		assert.equal(RETENTION_LADDER.replaceToolsMaxTokens, 12000);
+		assert.equal(RETENTION_LADDER.compactMaxTokens, 16000);
+	});
+
+	test("post-compaction budgets sum to 7,500 (Overleg) and 12,500 (Boss/worker) in band", () => {
+		const o = AFTER_COMPACTION_BUDGETS.overleg;
+		assert.deepEqual(
+			[o.lines, o.tools, o.om, o.recent, o.status],
+			[1500, 1500, 1500, 2000, 1000],
+		);
+		assert.equal(o.lines + o.tools + o.om + o.recent + o.status, o.total);
+		assert.equal(o.total, 7500);
+		for (const role of ["boss", "worker"] as const) {
+			const b = AFTER_COMPACTION_BUDGETS[role];
+			assert.equal(b.lines + b.tools + b.om + b.recent + b.status, b.total);
+			assert.equal(b.total, 12500);
+			assert.ok(b.total >= ROLE_LIMITS[role].afterCompactionMinTokens);
+			assert.ok(b.total <= ROLE_LIMITS[role].afterCompactionMaxTokens);
+		}
+		assert.ok(o.total >= ROLE_LIMITS.overleg.afterCompactionMinTokens);
+		assert.ok(o.total <= ROLE_LIMITS.overleg.afterCompactionMaxTokens);
+	});
+
+	test("role tool caps are 1,500 / 3,000 / 6,000 chars and the trial triggers 32/48/64k", () => {
+		assert.equal(toolResultChars("overleg"), 1500);
+		assert.equal(toolResultChars("boss"), 3000);
+		assert.equal(toolResultChars("worker"), 6000);
+		assert.equal(ROLE_LIMITS.overleg.trialMaxTokens, 32000);
+		assert.equal(ROLE_LIMITS.boss.trialMaxTokens, 48000);
+		assert.equal(ROLE_LIMITS.worker.trialMaxTokens, 64000);
+		assert.deepEqual(readRetentionOptions({ [RETENTION_ENV]: "1", PI_SPACE_ROLE: "worker" }), {
+			enabled: true,
+			role: "worker",
+			budget: AFTER_COMPACTION_BUDGETS.worker,
+			toolChars: 6000,
+		});
+	});
+
+	test("verifyRetention names every lost category and passes when all survive", () => {
+		const before = [
+			"Mission: ship the retention change in agent/extensions/lib/context-limits.ts",
+			"Agreement: keep the same session after compaction",
+			"Hard rule: never merge without a yes",
+			"- [ ] open task: run `bin/preflight --slug compaction-retention --cwd /home/mark/.pi`",
+			"Do: run `bin/test-changed --base main`",
+		].join("\n");
+		assert.deepEqual(verifyRetention(before, before), { ok: true, missing: [] });
+		const after = "Mission: ship the retention change in agent/extensions/lib/context-limits.ts";
+		const verdict = verifyRetention(before, after);
+		assert.equal(verdict.ok, false);
+		const categories = new Set(verdict.missing.map((m) => m.category));
+		for (const expected of ["agreements", "constraints", "open-work", "commands", "follow-up"]) {
+			assert.ok(categories.has(expected as any), `expected ${expected} to be reported missing`);
+		}
+		const noPath = verifyRetention(before, before.replaceAll("agent/extensions/lib/context-limits.ts", "x"));
+		assert.ok(noPath.missing.some((m) => m.category === "paths" && m.value === "/context-limits.ts".replace("/", "agent/extensions/lib/")));
+		// Deterministic and deduplicated: the same verdict twice, a repeated line reported once.
+		assert.deepEqual(verifyRetention(before, after), verifyRetention(before, after));
+		const twice = verifyRetention("Do: run `make test`\nDo: run `make test`", "nothing");
+		assert.equal(twice.missing.filter((m) => m.category === "follow-up" && m.value === "Do: run `make test`").length, 1);
+	});
+});
+
+describe("retainTail: same session, short relevant tail", () => {
+	test("disabled returns the same array by reference and changes nothing", () => {
+		const messages = postCompactionPayload(2);
+		const result = retainTail(messages, { ...readRetentionOptions({ [RETENTION_ENV]: "1" }), enabled: false });
+		assert.equal(result.messages, messages);
+		assert.equal(result.changed, false);
+		assert.equal(result.level, "block");
+	});
+
+	test("a pre-compaction normal payload (no summary, <= 8k) is returned untouched", () => {
+		const messages = [
+			{ role: "system", content: "prompt", timestamp: 1 },
+			{ role: "user", content: "hello", timestamp: 2 },
+			{ role: "assistant", content: "working", timestamp: 3 },
+		];
+		const result = retainTail(messages, readRetentionOptions({ [RETENTION_ENV]: "1" }));
+		assert.equal(result.messages, messages);
+		assert.equal(result.changed, false);
+		assert.equal(result.level, "normal");
+	});
+
+	test("after compaction the retained tail fits the 7.5k Overleg budget and keeps the state", () => {
+		const messages = postCompactionPayload(7, smallSummary());
+		const options = readRetentionOptions({ [RETENTION_ENV]: "1", PI_SPACE_ROLE: "overleg" });
+		const result = retainTail(messages, options);
+		assert.equal(result.changed, true);
+		assert.equal(result.role, "overleg");
+		assert.equal(result.blocked, false);
+		assert.equal(result.verification.ok, true);
+		assert.equal(result.tokensAfter, result.after.total);
+		assert.ok(result.tokensAfter <= 7500 + 100, `after ${result.tokensAfter} tokens`);
+		assert.ok(result.after.summary <= 1500, `summary ${result.after.summary}`);
+		assert.ok(result.after.tools <= 1500, `tools ${result.after.tools}`);
+		assert.ok(result.after.recent <= 2000, `recent ${result.after.recent}`);
+		assert.ok(result.after.lines <= 1500, `lines ${result.after.lines}`);
+		assert.ok(result.after.status <= 1000, `status ${result.after.status}`);
+		// The state message carries intent, agreements, constraints, open work, paths and commands.
+		const state = result.messages.find((m) => messageText(m).startsWith(`${RETENTION_MARKER_PREFIX} retained state`));
+		assert.ok(state, "a retained-state message was appended");
+		const stateText = messageText(state);
+		assert.ok(stateText.includes("Hard rule: never merge without a yes from Mark"));
+		assert.ok(stateText.includes("Decision: keep the same session and worker after compaction"));
+		assert.ok(stateText.includes("Paths:"));
+		assert.ok(stateText.includes("Commands:"));
+		// The dynamic status sits at the very bottom and names the ladder and the new numbers.
+		const status = messageText(result.messages[result.messages.length - 1]);
+		assert.ok(status.startsWith(`${RETENTION_MARKER_PREFIX} status: level=block role=overleg session=same`));
+		assert.ok(status.includes("target<=7500"));
+		assert.ok(status.includes("8k/12k/16k") === false, "the ladder prints as numbers");
+		assert.ok(status.includes("ladder 8000/12000/16000"));
+		assert.equal(result.droppedUnits, 12);
+		assert.equal(result.keptUnits, 2, "the current turn (newest user message and its tool turn) is kept");
+	});
+
+	test("the cache prefix up to the compaction summary is kept byte-identical and by reference", () => {
+		const messages = postCompactionPayload(3, smallSummary());
+		const result = retainTail(messages, readRetentionOptions({ [RETENTION_ENV]: "1", PI_SPACE_ROLE: "overleg" }));
+		assert.equal(result.messages[0], messages[0], "system message passes through by reference");
+		assert.equal(result.messages[1], messages[1], "the compaction summary passes through by reference");
+		assert.equal(messageText(result.messages[1]), messageText(messages[1]));
+	});
+
+	test("repeated runs are deterministic and never duplicate the state/status messages", () => {
+		const messages = postCompactionPayload(3, smallSummary());
+		const options = readRetentionOptions({ [RETENTION_ENV]: "1", PI_SPACE_ROLE: "boss" });
+		const first = retainTail(messages, options);
+		const second = retainTail(messages, options);
+		assert.deepEqual(first.messages, second.messages);
+		const again = retainTail(first.messages, options);
+		assert.equal(again.messages.filter((m) => messageText(m).startsWith(`${RETENTION_MARKER_PREFIX} status`)).length, 1);
+		assert.equal(again.messages.filter((m) => messageText(m).startsWith(`${RETENTION_MARKER_PREFIX} retained state`)).length, 1);
+		assert.equal(again.messages.length, first.messages.length);
+		assert.equal(again.changed, true);
+	});
+
+	test("Boss and worker use their 12.5k budget and their own tool cap", () => {
+		for (const role of ["boss", "worker"] as const) {
+			const messages = postCompactionPayload(7, smallSummary());
+			const result = retainTail(messages, readRetentionOptions({ [RETENTION_ENV]: "1", PI_SPACE_ROLE: role }));
+			assert.equal(result.role, role);
+			assert.equal(result.blocked, false);
+			assert.ok(result.tokensAfter <= 12500 + 100, `${role} after ${result.tokensAfter}`);
+			assert.ok(result.after.tools <= 2500, `${role} tools ${result.after.tools}`);
+		}
+		// Overleg caps a 4,000-char tool result at 1,500 chars; worker keeps up to 6,000.
+		const one = [
+			{ role: "system", content: "prompt" },
+			summaryMessage(smallSummary()),
+			{ role: "user", content: "run it" },
+			{ role: "assistant", content: [{ type: "text", text: "running" }, { type: "toolCall", id: "c1", name: "bash", arguments: {} }] },
+			{ role: "toolResult", toolCallId: "c1", toolName: "bash", isError: false, content: [{ type: "text", text: "y".repeat(4000) }] },
+		];
+		const overleg = retainTail(one, readRetentionOptions({ [RETENTION_ENV]: "1", PI_SPACE_ROLE: "overleg" }));
+		const worker = retainTail(one, readRetentionOptions({ [RETENTION_ENV]: "1", PI_SPACE_ROLE: "worker" }));
+		const keptText = (r: any) => messageText(r.messages.find((m: any) => m.role === "toolResult"));
+		assert.ok(keptText(overleg).length <= 1500, `overleg tool result ${keptText(overleg).length}`);
+		assert.equal(keptText(worker), "y".repeat(4000), "worker cap 6,000 keeps 4,000 chars");
+	});
+
+	test("replace-tools (8-12k, no summary) keeps messages and stubs old tool results instead of dropping", () => {
+		const tail: any[] = [{ role: "user", content: "run the checks" }];
+		const sizes = [7000, 7000, 7000, 7000, 5000];
+		for (let i = 0; i < sizes.length; i += 1) {
+			tail.push({
+				role: "assistant",
+				content: [
+					{ type: "text", text: `step ${i}` },
+					{ type: "toolCall", id: `c${i + 1}`, name: "bash", arguments: {} },
+				],
+			});
+			tail.push({
+				role: "toolResult",
+				toolCallId: `c${i + 1}`,
+				toolName: "read",
+				isError: false,
+				content: [{ type: "text", text: `${i === 0 ? "agent/extensions/x.ts " : ""}${"abcde"[i].repeat(sizes[i])}` }],
+			});
+		}
+		const messages = [{ role: "system", content: "prompt" }, ...tail];
+		const result = retainTail(messages, readRetentionOptions({ [RETENTION_ENV]: "1", PI_SPACE_ROLE: "overleg" }));
+		assert.equal(result.level, "replace-tools");
+		assert.equal(result.droppedUnits, 0, "no message group was dropped at replace-tools");
+		// tools budget 1,500 tokens = 6,000 chars: five results bounded to 1,500 chars each, the
+		// oldest one no longer fits and is replaced by a stub.
+		assert.equal(result.stubbedToolResults, 1, "the oldest result no longer fits and is stubbed");
+		assert.equal(result.messages.length, messages.length + 1, "plus the dynamic status message at the bottom");
+		const stubs = result.messages.filter(
+			(m) => m.role === "toolResult" && messageText(m).startsWith("[pi context-retention] old tool result replaced"),
+		);
+		assert.equal(stubs.length, 1);
+		assert.equal(stubs[0].toolCallId, "c1", "pairing fields stay on the stub");
+		assert.ok(messageText(stubs[0]).includes("path=agent/extensions/x.ts"), "the stub names the path");
+		const kept = result.messages.filter((m) => m.role === "toolResult" && !messageText(m).startsWith("[pi context-retention] old"));
+		assert.equal(kept.length, 4);
+		for (const msg of kept) assert.ok(messageText(msg).length <= 1500, `bounded to the Overleg cap, got ${messageText(msg).length}`);
+		assert.equal(result.verification.ok, true);
+		assert.equal(result.blocked, false);
+	});
+
+	test("error tool results are never truncated or replaced", () => {
+		const messages = [
+			{ role: "user", content: "run" },
+			{ role: "assistant", content: [{ type: "toolCall", id: "e1", name: "bash", arguments: {} }] },
+			{ role: "toolResult", toolCallId: "e1", toolName: "bash", isError: true, content: [{ type: "text", text: `Error: ${"e".repeat(3000)}` }] },
+		];
+		const result = retainTail(messages, readRetentionOptions({ [RETENTION_ENV]: "1", PI_SPACE_ROLE: "overleg" }));
+		const kept = result.messages.find((m) => m.toolCallId === "e1");
+		assert.equal(kept, messages[2], "the error result passes through by reference");
+		assert.equal(result.stubbedToolResults, 0);
+	});
+
+	test("unicode-safe clipping never leaves a lone surrogate", () => {
+		const emoji = "\u{1F600}".repeat(500);
+		const clipped = clipText(emoji, 1001);
+		assert.ok(clipped.length <= 1001);
+		for (let i = 0; i < clipped.length; i += 1) {
+			const code = clipped.charCodeAt(i);
+			if (code >= 0xd800 && code <= 0xdbff) {
+				const next = clipped.charCodeAt(i + 1);
+				assert.ok(next >= 0xdc00 && next <= 0xdfff, `lone high surrogate at ${i}`);
+				i += 1;
+			} else assert.ok(code < 0xdc00 || code > 0xdfff, `lone low surrogate at ${i}`);
+		}
+	});
+
+	test("toolStubText names tool, call, path and where the original lives", () => {
+		const stub = toolStubText(
+			{ toolName: "read", toolCallId: "call_9", content: [{ type: "text", text: "agent/extensions/lib/context-limits.ts:12: x" }] },
+			50_000,
+		);
+		assert.ok(stub.includes("tool=read"));
+		assert.ok(stub.includes("call=call_9"));
+		assert.ok(stub.includes("path=agent/extensions/lib/context-limits.ts"));
+		assert.ok(stub.includes("original=50000 chars"));
+		assert.ok(stub.includes("session history"));
+		assert.ok(stub.includes("offset/limit"));
+	});
+});
+
+describe("retainTail upper bound and error path", () => {
+	test("state lines over the lines budget fail open: the tail is unchanged and the loss is named", () => {
+		const tail: any[] = [];
+		for (let i = 0; i < 60; i += 1) {
+			tail.push({ role: "assistant", content: `Agreement ${i}: must never drop agreement ${i} ${"z".repeat(260)}` });
+			tail.push({ role: "user", content: `continue step ${i} on agent/extensions/lib/context-limits.ts` });
+		}
+		const messages = [{ role: "system", content: "prompt" }, summaryMessage(BIG.summary), ...tail];
+		const result = retainTail(messages, readRetentionOptions({ [RETENTION_ENV]: "1", PI_SPACE_ROLE: "overleg" }));
+		assert.equal(result.verification.ok, false);
+		assert.ok(result.verification.missing.length > 0);
+		assert.equal(result.changed, false, "fail open: the tail is left as it was");
+		assert.equal(result.messages, messages);
+		assert.match(result.reason ?? "", /would drop \d+ retained state item\(s\)/);
+		assert.equal(result.blocked, true, "over 16k and not shortened: blocked/deferred");
+	});
+
+	test("a non-OM summary that cannot be bounded is blocked/deferred with an explicit reason", () => {
+		const options = readRetentionOptions({ [RETENTION_ENV]: "1", PI_SPACE_ROLE: "overleg" });
+		const messages = transcript(`## Goal\n${"w".repeat(80_000)}`);
+		const result = retainTail(messages, options);
+		assert.equal(result.blocked, true);
+		assert.match(result.reason ?? "", /still \d+ est\. tokens > 16000/);
+		const status = messageText(result.messages[result.messages.length - 1]);
+		assert.ok(status.includes("BLOCKED/DEFERRED:"));
+		assert.ok(status.includes("same session and worker"));
+	});
+
+	test("a single newest message larger than the recent budget is clipped with an explicit marker", () => {
+		const messages = [
+			{ role: "system", content: "prompt" },
+			summaryMessage(renderOm(PROTECTED_JOURNEY, [], [PROTECTED_OBS])),
+			{ role: "user", content: `Mission: keep this. ${"u".repeat(40_000)}` },
+		];
+		const result = retainTail(messages, readRetentionOptions({ [RETENTION_ENV]: "1", PI_SPACE_ROLE: "overleg" }));
+		assert.equal(result.changed, true);
+		assert.equal(result.blocked, false);
+		const newest = result.messages.find((m) => m.role === "user" && messageText(m).startsWith("Mission: keep this."));
+		assert.ok(newest, "newest user message is kept");
+		const text = messageText(newest);
+		assert.ok(text.length <= 8000 + 200, `clipped to the recent budget, got ${text.length}`);
+		assert.ok(text.includes("[clipped by context-retention: original="));
+		assert.ok(result.after.recent <= 2000);
+	});
+});
+
+describe("compaction retention wiring and provider-payload measurement", () => {
+	test("with retention on, the context hook bounds the summary to 1500 tokens and appends the status", async () => {
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi, { env: { ...RETENTION_ON, PI_SPACE_ROLE: "overleg" } });
+		const messages = postCompactionPayload(3);
+		const snapshot = structuredClone(messages);
+		const results = await fake.emit("context", { messages }, createFakeCtx().ctx);
+		const out = results[0]?.messages;
+		assert.ok(Array.isArray(out));
+		assert.deepEqual(messages, snapshot, "the input transcript is never mutated");
+		assert.equal(out[0], messages[0], "system message by reference");
+		assert.ok(messageText(out[1]).startsWith("[pi context-memory-window] bounded OM summary"), "summary bounded");
+		assert.ok(messageText(out[1]).length <= 6000, `summary chars ${messageText(out[1]).length}`);
+		assert.ok(messageText(out[out.length - 1]).startsWith(`${RETENTION_MARKER_PREFIX} status`));
+		assert.ok(payloadTokens(out) <= 7500 + 100, `payload ${payloadTokens(out)} tokens`);
+	});
+
+	test("with retention off the hook keeps the old behaviour (bounded summary, tail untouched)", async () => {
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi, { env: { [ENABLE_ENV]: "1" } });
+		const messages = postCompactionPayload(3);
+		const results = await fake.emit("context", { messages }, createFakeCtx().ctx);
+		const out = results[0]?.messages;
+		assert.equal(out.length, messages.length);
+		assert.equal(out[2], messages[2], "retained tail messages pass through by reference");
+		assert.equal(out.some((m: any) => messageText(m).startsWith(RETENTION_MARKER_PREFIX)), false);
+	});
+
+	test("blocked payloads warn once with an explicit level and never throw without a ctx", async () => {
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi, { env: { ...RETENTION_ON, PI_SPACE_ROLE: "overleg" } });
+		const context = createFakeCtx();
+		const messages = transcript(`## Goal\n${"w".repeat(80_000)}`);
+		await fake.emit("context", { messages }, context.ctx);
+		await fake.emit("context", { messages }, context.ctx);
+		assert.equal(context.notices.filter((n) => n.message.includes("blocked/deferred")).length, 1);
+		const noCtx = await fake.emit("context", { messages }, undefined);
+		assert.ok(noCtx[0]?.messages);
+	});
+
+	test("provider-payload before/after: ~50k retained after compaction -> 7.5k Overleg budget", async () => {
+		const messages = postCompactionPayload(9);
+		// Before: what the provider receives today (memory window on, no retention).
+		const beforeFake = createFakePi();
+		contextMemoryWindow(beforeFake.pi, { env: { [ENABLE_ENV]: "1", PI_SPACE_ROLE: "overleg" } });
+		const beforeOut = (await beforeFake.emit("context", { messages }, createFakeCtx().ctx))[0].messages;
+		const before = payloadComponents(beforeOut);
+		// The measured shape: ~50k retained tokens, dominated by tool output + the OM summary.
+		assert.ok(before.total >= 40_000 && before.total <= 60_000, `expected roughly 50k before, got ${before.total}`);
+		assert.ok(before.tools > 10_000, `tool output dominates: ${before.tools}`);
+		assert.ok(before.summary > 4_000, `OM summary is the second component: ${before.summary}`);
+		assert.ok(before.lines === 0 && before.status === 0, "nothing distilled or status before retention");
+		// After: same session, same input, retention on.
+		const afterFake = createFakePi();
+		contextMemoryWindow(afterFake.pi, { env: { ...RETENTION_ON, PI_SPACE_ROLE: "overleg" } });
+		const afterOut = (await afterFake.emit("context", { messages }, createFakeCtx().ctx))[0].messages;
+		const after = payloadComponents(afterOut);
+		assert.ok(after.total <= 7600, `expected <= 7.6k after (7500 budget + system), got ${after.total}`);
+		assert.ok(after.summary <= 1500, `summary ${after.summary}`);
+		assert.ok(after.tools <= 1500, `tools ${after.tools}`);
+		assert.ok(after.recent <= 2000, `recent ${after.recent}`);
+		assert.ok(after.lines <= 1500, `lines ${after.lines}`);
+		assert.ok(after.status <= 1000, `status ${after.status}`);
+		assert.ok(after.total * 5 < before.total, `${before.total} -> ${after.total} is at least a 5x cut`);
+		assert.equal(afterOut[0], messages[0], "system prompt untouched");
+		assert.equal(afterOut.filter((m: any) => m.role === "user" && messageText(m).includes("turn 8:")).length, 1, "newest user turn kept once");
+	});
+});

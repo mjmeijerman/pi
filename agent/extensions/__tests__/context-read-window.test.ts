@@ -1126,3 +1126,21 @@ describe("real Pi read integration (synthetic temp fixtures)", () => {
 		assert.ok(after * 2 < before, `expected at least half saved: before=${before} after=${after}`);
 	});
 });
+
+describe("role-aware read window with compaction retention on", () => {
+	test("the role tool cap is a ceiling on the read page: overleg 1,500 · boss 3,000 · worker keeps 4,000", () => {
+		assert.equal(readConfig({ [ENABLE_ENV]: "1", PI_CONTEXT_RETENTION: "1", PI_SPACE_ROLE: "overleg" }).maxChars, 1500);
+		assert.equal(readConfig({ [ENABLE_ENV]: "1", PI_CONTEXT_RETENTION: "1", PI_SPACE_ROLE: "boss" }).maxChars, 3000);
+		// The worker cap (6,000) is above the read-window default, so the default of 4,000 stands.
+		assert.equal(readConfig({ [ENABLE_ENV]: "1", PI_CONTEXT_RETENTION: "1", PI_SPACE_ROLE: "worker" }).maxChars, 4000);
+		assert.equal(readConfig({ [ENABLE_ENV]: "1", PI_CONTEXT_RETENTION: "1" }).maxChars, 3000);
+	});
+
+	test("retention off keeps the 4,000 default, and a lower explicit char cap still wins", () => {
+		assert.equal(readConfig({ [ENABLE_ENV]: "1" }).maxChars, DEFAULT_WINDOW_CHARS);
+		assert.equal(
+			readConfig({ [ENABLE_ENV]: "1", PI_CONTEXT_RETENTION: "1", PI_SPACE_ROLE: "worker", [CHARS_ENV]: "800" }).maxChars,
+			800,
+		);
+	});
+});

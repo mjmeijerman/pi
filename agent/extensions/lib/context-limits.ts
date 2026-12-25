@@ -163,3 +163,848 @@ export function usageLine(usage: number, limit: number): string {
 export function limitsLine(limits: ContextLimits): string {
 	return `limiet ${fmtUsageTokens(limits.max_context_tokens)} · Overleg ${fmtUsageTokens(limits.overleg_max_context_tokens)}`;
 }
+
+/* -------------------------------------------------------------------------- *
+ * Compaction retention: same session and worker, a short relevant tail.
+ *
+ * Radar blip 29 (harness quality evaluation) — the measured 238-char query that
+ * grew usage from 12,748 to 32,107 tokens (first tool output 46,593 chars) and
+ * the four compactions in 37 s on an identical 93,895-char summary. After a
+ * compaction the session CONTINUES in the same session and worker; only the
+ * model-facing tail is shortened to the current task state (intent, agreements,
+ * constraints, open work, exact paths/commands, follow-up) and older detail
+ * stays in the session ledger / on disk to be fetched on demand.
+ *
+ * Everything here is pure and deterministic: no disk, no clock, no model call,
+ * no randomness. Token figures are OM's ceil(chars/4) heuristic — estimates,
+ * not measured model tokens (the character counts are exact).
+ * -------------------------------------------------------------------------- */
+
+/** Opt-in flag for the retention ladder and its role-aware tool caps (literal "1"). */
+export const RETENTION_ENV = "PI_CONTEXT_RETENTION";
+
+/** The three roles the ladder distinguishes. */
+export type RetentionRole = "overleg" | "boss" | "worker";
+
+export function retentionEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+	return env[RETENTION_ENV] === "1";
+}
+
+/**
+ * Role from the launcher environment: `PI_SPACE_ROLE` / `PI_CONTEXT_ROLE` name it
+ * explicitly; a worker carries `AGENT_SLUG` (bin/delegate); everything else is the Boss.
+ */
+export function retentionRole(env: NodeJS.ProcessEnv = process.env): RetentionRole {
+	const named = String(env.PI_SPACE_ROLE ?? env.PI_CONTEXT_ROLE ?? "").trim().toLowerCase();
+	if (named === "overleg") return "overleg";
+	if (named === "worker") return "worker";
+	if (named === "boss") return "boss";
+	return typeof env.AGENT_SLUG === "string" && env.AGENT_SLUG.trim() !== "" ? "worker" : "boss";
+}
+
+/**
+ * The working-context ladder, in estimated tokens. Up to 8k is a normal working
+ * context; 8-12k replaces old tool results; 12-16k compacts the retained tail;
+ * above 16k the payload is blocked/deferred.
+ */
+export const RETENTION_LADDER = Object.freeze({
+	normalMaxTokens: 8000,
+	replaceToolsMaxTokens: 12000,
+	compactMaxTokens: 16000,
+});
+
+export type RetentionLevel = "normal" | "replace-tools" | "compact" | "block";
+
+export function retentionLevel(estimatedTokens: number): RetentionLevel {
+	if (!Number.isFinite(estimatedTokens) || estimatedTokens <= RETENTION_LADDER.normalMaxTokens) return "normal";
+	if (estimatedTokens <= RETENTION_LADDER.replaceToolsMaxTokens) return "replace-tools";
+	if (estimatedTokens <= RETENTION_LADDER.compactMaxTokens) return "compact";
+	return "block";
+}
+
+export interface AfterCompactionBudget {
+	/** Distilled state lines from older retained messages, in estimated tokens. */
+	lines: number;
+	/** Tool-result text kept in the tail, in estimated tokens. */
+	tools: number;
+	/** The OM compaction summary, in estimated tokens. */
+	om: number;
+	/** The newest messages kept verbatim, in estimated tokens. */
+	recent: number;
+	/** The dynamic status block at the bottom, in estimated tokens. */
+	status: number;
+	/** lines + tools + om + recent + status. */
+	total: number;
+}
+
+/**
+ * Post-compaction component budgets in estimated tokens: 7,500 for Overleg (band
+ * 6-8k) and 12,500 for Boss/worker (band 10-15k), same shape for all three.
+ */
+export const AFTER_COMPACTION_BUDGETS: Readonly<Record<RetentionRole, AfterCompactionBudget>> = Object.freeze({
+	overleg: Object.freeze({ lines: 1500, tools: 1500, om: 1500, recent: 2000, status: 1000, total: 7500 }),
+	boss: Object.freeze({ lines: 2500, tools: 2500, om: 2500, recent: 3500, status: 1500, total: 12500 }),
+	worker: Object.freeze({ lines: 2500, tools: 2500, om: 2500, recent: 3500, status: 1500, total: 12500 }),
+});
+
+export function afterCompactionBudget(role: RetentionRole): AfterCompactionBudget {
+	return AFTER_COMPACTION_BUDGETS[role] ?? AFTER_COMPACTION_BUDGETS.boss;
+}
+
+export interface RoleLimits {
+	/** Tool-output cap in characters: Overleg 1,500 · Boss 3,000 · worker 6,000. */
+	toolChars: number;
+	/** Trial context trigger; applied only after the cost/cache measurement (32/48/64k). */
+	trialMaxTokens: number;
+	/** Post-compaction band in estimated tokens. */
+	afterCompactionMinTokens: number;
+	afterCompactionMaxTokens: number;
+}
+
+export const ROLE_LIMITS: Readonly<Record<RetentionRole, RoleLimits>> = Object.freeze({
+	overleg: Object.freeze({
+		toolChars: 1500,
+		trialMaxTokens: 32000,
+		afterCompactionMinTokens: 6000,
+		afterCompactionMaxTokens: 8000,
+	}),
+	boss: Object.freeze({
+		toolChars: 3000,
+		trialMaxTokens: 48000,
+		afterCompactionMinTokens: 10000,
+		afterCompactionMaxTokens: 15000,
+	}),
+	worker: Object.freeze({
+		toolChars: 6000,
+		trialMaxTokens: 64000,
+		afterCompactionMinTokens: 10000,
+		afterCompactionMaxTokens: 15000,
+	}),
+});
+
+export function toolResultChars(role: RetentionRole): number {
+	return (ROLE_LIMITS[role] ?? ROLE_LIMITS.boss).toolChars;
+}
+
+/** The categories the retained tail must still carry; verified deterministically. */
+export const RETENTION_CATEGORIES = Object.freeze([
+	"intent",
+	"agreements",
+	"constraints",
+	"open-work",
+	"paths",
+	"commands",
+	"follow-up",
+] as const);
+
+export type RetentionCategory = (typeof RETENTION_CATEGORIES)[number];
+
+const INTENT_RE = /^(?:\*\*|__)?(?:mission|intent|doel|opdracht|task|goal|decision needed|beslissing nodig)\b/i;
+const AGREEMENT_RE =
+	/\b(?:agreements?|afspraken?|decisions?|beslissing(?:en)?|besluit|we decided|we chose|besloten|goedgekeurd|approved)\b/i;
+const CONSTRAINT_RE =
+	/\b(?:hard[- ]rules?|must never|must not|mustn't|shall not|do not|don't|never|always|nooit|altijd|mag niet|verboden|forbidden|prohibited|required|non[- ]negotiable)\b/i;
+const OPEN_WORK_RE =
+	/^(?:\*\*|__)?(?:open|active|remaining)\s+(?:work|tasks?|points?)\b|^(?:\*\*|__)?(?:tasks?|todos?|next steps?|actiepunten?|vervolgstappen?)\b\s*[:\-–—]|^[-*]\s*\[ \]/i;
+const FOLLOW_UP_RE = /^(?:\*\*|__)?(?:do|next action|volgende stap|volgende|vervolg|next step)\b\s*[:\-–—]/i;
+/** A path-like token: at least one slash, so `bin/delegate` and `/home/mark/.pi/state` both match. */
+const PATH_RE = /(?:\/)?(?:[\w.@+-]+\/)+[\w.@+-]+/g;
+const COMMAND_SPAN_RE = /`([^`\n]{3,200})`/g;
+const COMMAND_HEAD_RE =
+	/^(?:\.\/)?(?:bin\/[\w.-]+|node |make |git |bash |sh |gw |gh |npm |pnpm |npx |python3? |cargo |go |delegate |space |preflight|test-changed|merge-guard|local-run|jev )/;
+
+/** Exact paths mentioned in a text, in order, deduplicated. */
+export function extractPaths(text: string): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const match of String(text ?? "").matchAll(PATH_RE)) {
+		const value = match[0];
+		if (value.length < 4 || value.startsWith("//") || seen.has(value)) continue;
+		seen.add(value);
+		out.push(value);
+	}
+	return out;
+}
+
+/** Exact commands (backticked invocations) mentioned in a text, in order, deduplicated. */
+export function extractCommands(text: string): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const match of String(text ?? "").matchAll(COMMAND_SPAN_RE)) {
+		const span = match[1].trim();
+		if (!COMMAND_HEAD_RE.test(span) || seen.has(span)) continue;
+		seen.add(span);
+		out.push(span);
+	}
+	return out;
+}
+
+export interface RetentionState {
+	intent: string[];
+	agreements: string[];
+	constraints: string[];
+	"open-work": string[];
+	"follow-up": string[];
+	paths: string[];
+	commands: string[];
+}
+
+/** Lines/values a text carries for each retained category; no disk, no guess. */
+export function findRetentionState(text: string): RetentionState {
+	const state: RetentionState = {
+		intent: [],
+		agreements: [],
+		constraints: [],
+		"open-work": [],
+		"follow-up": [],
+		paths: [],
+		commands: [],
+	};
+	for (const raw of String(text ?? "").split("\n")) {
+		const line = raw.trim();
+		if (!line) continue;
+		if (INTENT_RE.test(line)) state.intent.push(line);
+		if (AGREEMENT_RE.test(line)) state.agreements.push(line);
+		if (CONSTRAINT_RE.test(line)) state.constraints.push(line);
+		if (OPEN_WORK_RE.test(line)) state["open-work"].push(line);
+		if (FOLLOW_UP_RE.test(line)) state["follow-up"].push(line);
+	}
+	state.paths = extractPaths(text);
+	state.commands = extractCommands(text);
+	return state;
+}
+
+export interface MissingRetention {
+	category: RetentionCategory;
+	value: string;
+}
+
+/**
+ * Deterministic retention check: every intent/agreement/constraint/open-work/follow-up line
+ * (compared on its first 80 characters, so a clipped line still counts) and every path or
+ * command the retained narrative had must still be present after retention.
+ */
+export function verifyRetention(before: string, after: string): { ok: boolean; missing: MissingRetention[] } {
+	const had = findRetentionState(before);
+	const kept = String(after ?? "");
+	const missing: MissingRetention[] = [];
+	const seen = new Set<string>();
+	const check = (category: RetentionCategory, value: string): void => {
+		const key = `${category}\u0000${value}`;
+		if (seen.has(key)) return;
+		seen.add(key);
+		if (!kept.includes(value)) missing.push({ category, value });
+	};
+	for (const category of ["intent", "agreements", "constraints", "open-work", "follow-up"] as const) {
+		for (const line of had[category]) check(category, line.slice(0, 80));
+	}
+	for (const path of had.paths.slice(0, 40)) check("paths", path);
+	for (const command of had.commands.slice(0, 40)) check("commands", command);
+	return { ok: missing.length === 0, missing };
+}
+
+/* -------------------------------------------------------------------------- *
+ * The retention transform: pure, deterministic, model-facing only.
+ *
+ * The session ledger, `event.messages` and every unchanged message object keep
+ * their identity; older detail stays in the ledger/on disk and is fetched on
+ * demand. Everything before the last compaction summary stays byte-identical
+ * (the cache prefix that hit keeps hitting); the distilled state and the dynamic
+ * status are appended at the bottom; a state/status message from an earlier pass
+ * is stripped so history is never duplicated. Tool call/result pairing stays
+ * valid (old results are replaced in place; an assistant tool-call message is
+ * only dropped together with its own results) and errors are never truncated.
+ * -------------------------------------------------------------------------- */
+
+export const RETENTION_MARKER_PREFIX = "[pi context-retention]";
+
+/** OM's own token estimate: ceil(chars / 4). Character counts are exact. */
+export function retentionTokens(chars: number): number {
+	return Math.ceil(chars / 4);
+}
+
+export interface RetentionOptions {
+	enabled: boolean;
+	role: RetentionRole;
+	budget: AfterCompactionBudget;
+	/** Per-tool-result character cap for the role (Overleg 1,500 · Boss 3,000 · worker 6,000). */
+	toolChars: number;
+}
+
+export function readRetentionOptions(env: NodeJS.ProcessEnv = process.env): RetentionOptions {
+	const role = retentionRole(env);
+	return {
+		enabled: retentionEnabled(env),
+		role,
+		budget: afterCompactionBudget(role),
+		toolChars: toolResultChars(role),
+	};
+}
+
+function safeJson(value: unknown): string {
+	try {
+		return JSON.stringify(value) ?? "";
+	} catch {
+		return "";
+	}
+}
+
+/** Model-facing text of one transcript message: content text, thinking, tool-call arguments and summary. */
+export function messageText(msg: any): string {
+	if (!msg || typeof msg !== "object") return "";
+	if (typeof msg.summary === "string") return msg.summary;
+	const parts: string[] = [];
+	const content = msg.content;
+	if (typeof content === "string") parts.push(content);
+	else if (Array.isArray(content)) {
+		for (const block of content) {
+			if (!block || typeof block !== "object") continue;
+			if (block.type === "text" && typeof block.text === "string") parts.push(block.text);
+			else if (block.type === "thinking" && typeof block.thinking === "string") parts.push(block.thinking);
+			else if (block.type === "toolCall") {
+				if (typeof block.name === "string") parts.push(block.name);
+				if (block.arguments !== undefined) parts.push(safeJson(block.arguments));
+			}
+		}
+	}
+	if (Array.isArray(msg.toolCalls)) parts.push(safeJson(msg.toolCalls));
+	return parts.join("\n");
+}
+
+/** Not-mid-surrogate-pair index, so a clip never leaves a lone half of an emoji. */
+function safeCut(text: string, index: number): number {
+	if (index <= 0 || index >= text.length) return index;
+	const prev = text.charCodeAt(index - 1);
+	const next = text.charCodeAt(index);
+	return prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff ? index - 1 : index;
+}
+
+/** Clip one string to maxChars with an explicit marker; the result never exceeds maxChars. */
+export function clipText(text: string, maxChars: number): string {
+	if (text.length <= maxChars) return text;
+	const marker = ` …[clipped by context-retention: original=${text.length} chars]`;
+	const room = Math.max(0, maxChars - marker.length);
+	return `${text.slice(0, safeCut(text, room))}${marker}`;
+}
+
+function clipToolText(text: string, maxChars: number, path?: string): string {
+	if (text.length <= maxChars) return text;
+	const at = path === undefined ? "" : ` path=${path}`;
+	const marker = ` …[clipped by context-retention: original=${text.length} chars${at}; full original in session history, re-read with offset/limit or context_retrieval]`;
+	const room = Math.max(0, maxChars - marker.length);
+	return `${text.slice(0, safeCut(text, room))}${marker}`;
+}
+
+function isRetentionStateMessage(msg: any): boolean {
+	return typeof msg?.content === "string" && msg.content.startsWith(`${RETENTION_MARKER_PREFIX} retained state`);
+}
+
+/** The lines/paths/commands an earlier pass already distilled (carried, never duplicated or lost). */
+function parseStateMessage(text: string): { lines: string[]; paths: string[]; commands: string[] } {
+	const lines: string[] = [];
+	const paths: string[] = [];
+	const commands: string[] = [];
+	for (const raw of String(text ?? "").split("\n")) {
+		const line = raw.trim();
+		if (line.startsWith("- ")) lines.push(line.slice(2));
+		else if (line.startsWith("Paths:")) {
+			for (const part of line.slice(6).split(",")) {
+				const value = part.trim();
+				if (value) paths.push(value);
+			}
+		} else if (line.startsWith("Commands:")) {
+			for (const match of line.slice(9).matchAll(/`([^`]+)`/g)) commands.push(match[1]);
+		}
+	}
+	return { lines, paths, commands };
+}
+
+function isRetentionStatusMessage(msg: any): boolean {
+	return typeof msg?.content === "string" && msg.content.startsWith(`${RETENTION_MARKER_PREFIX} status`);
+}
+
+/** A synthetic state/status message from an earlier pass (stripped, never duplicated). */
+export function isRetentionMessage(msg: any): boolean {
+	return isRetentionStateMessage(msg) || isRetentionStatusMessage(msg);
+}
+
+/** Exact model-facing character count of a payload (what the provider receives, minus prompt/tools). */
+export function payloadChars(messages: readonly any[]): number {
+	let total = 0;
+	for (const msg of messages ?? []) total += messageText(msg).length;
+	return total;
+}
+
+export function payloadTokens(messages: readonly any[]): number {
+	return retentionTokens(payloadChars(messages));
+}
+
+export interface PayloadComponents {
+	/** Estimated tokens per component (exact character counts in `chars`). */
+	summary: number;
+	tools: number;
+	recent: number;
+	lines: number;
+	status: number;
+	other: number;
+	total: number;
+	chars: { summary: number; tools: number; recent: number; lines: number; status: number; other: number; total: number };
+}
+
+/** Exact character counts and estimated tokens per payload component. */
+export function payloadComponents(messages: readonly any[]): PayloadComponents {
+	const chars = { summary: 0, tools: 0, recent: 0, lines: 0, status: 0, other: 0, total: 0 };
+	for (const msg of messages ?? []) {
+		const n = messageText(msg).length;
+		chars.total += n;
+		if (msg?.role === "compactionSummary" || msg?.role === "branchSummary") chars.summary += n;
+		else if (msg?.role === "toolResult") chars.tools += n;
+		else if (isRetentionStateMessage(msg)) chars.lines += n;
+		else if (isRetentionStatusMessage(msg)) chars.status += n;
+		else if (msg?.role === "user" || msg?.role === "assistant" || msg?.role === "bashExecution" || msg?.role === "custom") {
+			chars.recent += n;
+		} else chars.other += n;
+	}
+	return {
+		summary: retentionTokens(chars.summary),
+		tools: retentionTokens(chars.tools),
+		recent: retentionTokens(chars.recent),
+		lines: retentionTokens(chars.lines),
+		status: retentionTokens(chars.status),
+		other: retentionTokens(chars.other),
+		total: retentionTokens(chars.total),
+		chars,
+	};
+}
+
+function hasToolCalls(msg: any): boolean {
+	if (Array.isArray(msg?.content) && msg.content.some((block: any) => block?.type === "toolCall")) return true;
+	return Array.isArray(msg?.toolCalls) && msg.toolCalls.length > 0;
+}
+
+function lineCharsOf(msg: any): number {
+	if (!msg || msg.role === "toolResult") return 0;
+	if (Array.isArray(msg.content)) {
+		let total = 0;
+		for (const block of msg.content) {
+			if (block?.type === "text" && typeof block.text === "string") total += block.text.length;
+			else if (block?.type === "thinking" && typeof block.thinking === "string") total += block.thinking.length;
+			else if (block?.type === "toolCall") {
+				total += typeof block.name === "string" ? block.name.length : 0;
+				if (block.arguments !== undefined) total += safeJson(block.arguments).length;
+			}
+		}
+		if (Array.isArray(msg.toolCalls)) total += safeJson(msg.toolCalls).length;
+		return total;
+	}
+	if (typeof msg.content === "string") return msg.content.length;
+	return messageText(msg).length;
+}
+
+type UnitKind = "system" | "tool" | "lines";
+
+interface RetentionUnit {
+	kind: UnitKind;
+	start: number;
+	end: number;
+	lineChars: number;
+	toolChars: number;
+}
+
+/** Group the retained tail into units: a plain message, or an assistant tool-call message plus its results. */
+function buildUnits(messages: readonly any[]): RetentionUnit[] {
+	const units: RetentionUnit[] = [];
+	let i = 0;
+	while (i < messages.length) {
+		const msg = messages[i];
+		const role = msg?.role;
+		if (role !== "user" && role !== "assistant" && role !== "toolResult") {
+			units.push({ kind: "system", start: i, end: i + 1, lineChars: 0, toolChars: 0 });
+			i += 1;
+			continue;
+		}
+		if (role === "toolResult") {
+			units.push({ kind: "tool", start: i, end: i + 1, lineChars: 0, toolChars: messageText(msg).length });
+			i += 1;
+			continue;
+		}
+		if (role === "assistant" && hasToolCalls(msg)) {
+			let j = i + 1;
+			let toolChars = 0;
+			while (j < messages.length && messages[j]?.role === "toolResult") {
+				toolChars += messageText(messages[j]).length;
+				j += 1;
+			}
+			units.push({ kind: "tool", start: i, end: j, lineChars: lineCharsOf(msg), toolChars });
+			i = j;
+			continue;
+		}
+		units.push({ kind: "lines", start: i, end: i + 1, lineChars: lineCharsOf(msg), toolChars: 0 });
+		i += 1;
+	}
+	return units;
+}
+
+/** The compact stub that replaces an old tool result; names the path when there is one. */
+export function toolStubText(msg: any, originalChars: number): string {
+	const who = typeof msg?.toolName === "string" ? ` tool=${msg.toolName}` : "";
+	const call = typeof msg?.toolCallId === "string" ? ` call=${msg.toolCallId}` : "";
+	const path = extractPaths(messageText(msg))[0];
+	const at = path === undefined ? "" : ` path=${path}`;
+	return (
+		`${RETENTION_MARKER_PREFIX} old tool result replaced:${who}${call}${at} original=${originalChars} chars. ` +
+		"Full original in session history (same session); re-read with offset/limit or context_retrieval."
+	);
+}
+
+function boundToolMessage(msg: any, maxChars: number): any {
+	if (!Array.isArray(msg.content)) return msg;
+	const path = extractPaths(messageText(msg))[0];
+	let touched = false;
+	const content = msg.content.map((block: any) => {
+		if (!block || block.type !== "text" || typeof block.text !== "string") return block;
+		if (block.text.length <= maxChars) return block;
+		touched = true;
+		return { ...block, text: clipToolText(block.text, maxChars, path) };
+	});
+	return touched ? { ...msg, content } : msg;
+}
+
+function clipMessage(msg: any, maxChars: number): any {
+	if (!msg) return msg;
+	if (typeof msg.content === "string") {
+		const text = clipText(msg.content, maxChars);
+		return text === msg.content ? msg : { ...msg, content: text };
+	}
+	if (!Array.isArray(msg.content)) return msg;
+	let remaining = maxChars;
+	let touched = false;
+	const blocks = msg.content.map((block: any) => {
+		if (!block || block.type !== "text" || typeof block.text !== "string") return block;
+		if (block.text.length <= remaining) {
+			remaining -= block.text.length;
+			return block;
+		}
+		const text = clipText(block.text, Math.max(200, remaining));
+		remaining = 0;
+		touched = true;
+		return { ...block, text };
+	});
+	return touched ? { ...msg, content: blocks } : msg;
+}
+
+export interface RetentionResult {
+	messages: any[];
+	changed: boolean;
+	level: RetentionLevel;
+	role: RetentionRole;
+	/** Estimated tokens before and after (OM ceil(chars/4)); chars are exact. */
+	tokensBefore: number;
+	tokensAfter: number;
+	after: PayloadComponents;
+	keptUnits: number;
+	droppedUnits: number;
+	stubbedToolResults: number;
+	verification: { ok: boolean; missing: MissingRetention[] };
+	blocked: boolean;
+	reason?: string;
+}
+
+/**
+ * Shorten the model-facing retained tail to the current task state. Pure and deterministic: the
+ * same input always yields byte-identical output. Returns the original array unchanged when
+ * retention is off, when there is nothing to do, or when the deterministic retention check would
+ * lose intent/agreement/constraint/open-work/path/command/follow-up (fail open, named reason).
+ */
+export function retainTail(messages: any[], options: RetentionOptions): RetentionResult {
+	const input = Array.isArray(messages) ? messages : [];
+	const carried = input.filter(isRetentionStateMessage).map((msg) => String(msg.content)).join("\n");
+	const source = input.filter((msg) => !isRetentionMessage(msg));
+	const stripped = source.length !== input.length;
+	const tokensBefore = payloadTokens(source);
+	const level = retentionLevel(tokensBefore);
+	let lastSummary = -1;
+	source.forEach((msg, i) => {
+		if (msg?.role === "compactionSummary") lastSummary = i;
+	});
+	const hasSummary = lastSummary >= 0;
+	const full = hasSummary || level === "compact" || level === "block";
+
+	const plain = (changedStripped: boolean, reason?: string): RetentionResult => {
+		const out = changedStripped ? source : input;
+		const after = payloadComponents(out);
+		return {
+			messages: out,
+			changed: changedStripped,
+			level,
+			role: options.role,
+			tokensBefore,
+			tokensAfter: after.total,
+			after,
+			keptUnits: 0,
+			droppedUnits: 0,
+			stubbedToolResults: 0,
+			verification: { ok: true, missing: [] },
+			blocked: after.total > RETENTION_LADDER.compactMaxTokens,
+			...(reason === undefined ? {} : { reason }),
+		};
+	};
+
+	if (!options.enabled) return plain(stripped);
+	if (!full && level === "normal") return plain(stripped);
+
+	// Everything up to and including the last compaction summary stays byte-identical: the cache
+	// prefix that already hit keeps hitting.
+	const prefix = source.slice(0, lastSummary + 1);
+	const tail = source.slice(lastSummary + 1);
+	const units = buildUnits(tail);
+
+	const recentMax = options.budget.recent * 4;
+	const toolsMax = options.budget.tools * 4;
+	const linesMax = options.budget.lines * 4;
+	const statusMax = options.budget.status * 4;
+
+	// 1. Select units newest-first. The current turn is never dropped: the newest user message and
+	//    everything after it stay (clipped to the recent budget when they alone exceed it). Older
+	//    units follow the budgets: with full budgets they are dropped and distilled into the state
+	//    lines; at replace-tools they stay and only old tool results are stubbed.
+	let newestUserUnit = -1;
+	for (let u = units.length - 1; u >= 0; u -= 1) {
+		if (units[u].kind !== "system" && tail[units[u].start]?.role === "user") {
+			newestUserUnit = u;
+			break;
+		}
+	}
+	const forced = (u: number): boolean => {
+		if (units[u].kind === "system") return true;
+		if (newestUserUnit >= 0) return u >= newestUserUnit;
+		return u === units.length - 1;
+	};
+	const keep = new Set<number>();
+	let droppedUnits = 0;
+	const droppedText: string[] = [];
+	let linesUsed = 0;
+	let toolsUsed = 0;
+	for (let u = units.length - 1; u >= 0; u -= 1) {
+		const unit = units[u];
+		if (forced(u)) {
+			keep.add(u);
+			if (!full) continue;
+			linesUsed += unit.lineChars;
+			toolsUsed += unit.toolChars;
+			continue;
+		}
+		if (!full) {
+			keep.add(u);
+			continue;
+		}
+		const fits = linesUsed + unit.lineChars <= recentMax && toolsUsed + unit.toolChars <= toolsMax;
+		if (!fits) {
+			droppedUnits += 1;
+			for (let k = unit.start; k < unit.end; k += 1) {
+				if (tail[k]?.role !== "toolResult") droppedText.push(messageText(tail[k]));
+			}
+			continue;
+		}
+		keep.add(u);
+		linesUsed += unit.lineChars;
+		toolsUsed += unit.toolChars;
+	}
+	const keptOrder = [...keep].sort((a, b) => a - b);
+
+	// 2. Kept tool results: the newest ones stay (bounded to the role cap); older ones are replaced
+	//    in place by a compact stub so the tool call/result pairing stays valid.
+	const keptToolIndexes: number[] = [];
+	for (const u of keptOrder) {
+		const unit = units[u];
+		for (let k = unit.start; k < unit.end; k += 1) {
+			if (tail[k]?.role === "toolResult") keptToolIndexes.push(k);
+		}
+	}
+	const toolKeep = new Map<number, boolean>();
+	let toolCharsUsed = 0;
+	for (let t = keptToolIndexes.length - 1; t >= 0; t -= 1) {
+		const idx = keptToolIndexes[t];
+		const msg = tail[idx];
+		const original = messageText(msg).length;
+		const bounded = msg?.isError === true ? original : Math.min(original, options.toolChars);
+		if (t === keptToolIndexes.length - 1 || toolCharsUsed + bounded <= toolsMax) {
+			toolKeep.set(idx, true);
+			toolCharsUsed += bounded;
+		} else {
+			toolKeep.set(idx, false);
+		}
+	}
+
+	// 3. Emit the kept messages, in order; the recent (lines) budget is allocated newest-first so
+	//    the newest turn is what survives when a single message alone is over budget.
+	const realKept = keptOrder.filter((u) => units[u].kind !== "system");
+	const entries: { msg: any }[] = [];
+	let stubbedToolResults = 0;
+	for (const u of keptOrder) {
+		const unit = units[u];
+		for (let k = unit.start; k < unit.end; k += 1) {
+			const msg = tail[k];
+			if (!msg) continue;
+			if (msg.role === "toolResult") {
+				if (msg.isError === true) {
+					entries.push({ msg });
+					continue;
+				}
+				if (toolKeep.get(k) === true) {
+					entries.push({ msg: boundToolMessage(msg, options.toolChars) });
+				} else {
+					stubbedToolResults += 1;
+					entries.push({
+						msg: { ...msg, content: [{ type: "text", text: toolStubText(msg, messageText(msg).length) }] },
+					});
+				}
+				continue;
+			}
+			entries.push({ msg });
+		}
+	}
+	let remainingRecent = recentMax;
+	const clippedEntries = new Map<number, any>();
+	for (let i = entries.length - 1; i >= 0; i -= 1) {
+		const msg = entries[i].msg;
+		if (msg?.role === "toolResult" || msg?.role === "system") continue;
+		if (msg?.role !== "user" && msg?.role !== "assistant") continue;
+		const len = lineCharsOf(msg);
+		if (len <= remainingRecent) {
+			remainingRecent -= len;
+			continue;
+		}
+		clippedEntries.set(i, clipMessage(msg, Math.max(200, remainingRecent)));
+		remainingRecent = 0;
+	}
+	const keptMessages: any[] = entries.map((entry, i) => clippedEntries.get(i) ?? entry.msg);
+
+	// 4. Distil the dropped messages into the retained-state lines (intent, agreements, constraints,
+	//    open work, exact paths/commands, follow-up) — never a silent drop.
+	const narrativeBefore = tail
+		.filter((m) => m?.role !== "toolResult" && m?.role !== "system")
+		.map(messageText)
+		.join("\n");
+	let stateText = "";
+	if (droppedUnits > 0 || droppedText.length > 0 || carried !== "") {
+		const droppedNarrative = droppedText.join("\n");
+		const droppedState = findRetentionState(droppedNarrative);
+		const before = parseStateMessage(carried);
+		const matched = new Set<string>();
+		for (const category of ["intent", "agreements", "constraints", "open-work", "follow-up"] as const) {
+			for (const line of droppedState[category]) matched.add(line);
+		}
+		const stateLines: string[] = [];
+		const seenState = new Set<string>();
+		const addStateLine = (line: string, clip: boolean): void => {
+			const key = line.slice(0, 80);
+			if (seenState.has(key)) return;
+			seenState.add(key);
+			stateLines.push(clip ? clipText(line, 400) : line);
+		};
+		for (const line of before.lines) addStateLine(line, false);
+		for (const raw of droppedNarrative.split("\n")) {
+			const line = raw.trim();
+			if (!line || !matched.has(line)) continue;
+			addStateLine(line, true);
+		}
+		const paths: string[] = [];
+		const commands: string[] = [];
+		for (const value of [...droppedState.paths, ...before.paths]) if (!paths.includes(value)) paths.push(value);
+		for (const value of [...droppedState.commands, ...before.commands]) {
+			if (!commands.includes(value)) commands.push(value);
+		}
+		const header =
+			`${RETENTION_MARKER_PREFIX} retained state: distilled from ${droppedUnits} dropped message(s) of this same ` +
+			"session; full text stays in the session history (fetch on demand with read offset/limit or context_retrieval).";
+		const footerParts: string[] = [];
+		if (paths.length > 0) footerParts.push(`Paths: ${paths.join(", ")}`);
+		if (commands.length > 0) {
+			footerParts.push(`Commands: ${commands.map((c) => `\`${c}\``).join(", ")}`);
+		}
+		const footer = footerParts.join("\n");
+		const reserve = footer.length > 0 ? footer.length + 1 : 0;
+		const lines: string[] = [header];
+		let used = header.length + 1;
+		let included = 0;
+		for (const line of stateLines) {
+			const cost = 2 + line.length + 1;
+			if (used + cost + reserve > linesMax) break;
+			lines.push(`- ${line}`);
+			used += cost;
+			included += 1;
+		}
+		if (stateLines.length > included) {
+			lines.push(
+				`[... ${stateLines.length - included} state line(s) omitted by context-retention; the session history keeps them]`,
+			);
+		}
+		if (footer.length > 0) {
+			const room = Math.max(0, linesMax - used - 1);
+			lines.push(clipText(footer, room));
+		}
+		stateText = clipText(lines.join("\n"), linesMax);
+	}
+
+	// 5. Deterministic retention check: when a category would be lost, leave the tail as it was.
+	const provisional = [...prefix, ...keptMessages];
+	if (stateText !== "") provisional.push({ role: "user", content: stateText });
+	const verification = verifyRetention(narrativeBefore, provisional.map(messageText).join("\n"));
+	if (!verification.ok) {
+		const sample = verification.missing
+			.slice(0, 3)
+			.map((m) => `${m.category}: ${m.value}`)
+			.join("; ");
+		return {
+			...plain(stripped, `context-retention would drop ${verification.missing.length} retained state item(s): ${sample}`),
+			verification,
+		};
+	}
+
+	// 6. The dynamic status goes at the very bottom, so the prefix above stays cache-stable.
+	const keptUnits = realKept.length;
+	const buildStatus = (tokensAfterValue: number, blocked: boolean, reasonText?: string): string => {
+		const lines = [
+			`${RETENTION_MARKER_PREFIX} status: level=${level} role=${options.role} session=same ` +
+				`est.tokens=${tokensBefore}->${tokensAfterValue} target<=${options.budget.total} after compaction ` +
+				`(ladder ${RETENTION_LADDER.normalMaxTokens}/${RETENTION_LADDER.replaceToolsMaxTokens}/${RETENTION_LADDER.compactMaxTokens})`,
+			`kept units=${keptUnits} messages=${keptMessages.length} dropped=${droppedUnits} tool results stubbed=${stubbedToolResults} ` +
+				`verification=${verification.ok ? "ok" : "failed"}`,
+		];
+		if (blocked) {
+			lines.push(
+				`BLOCKED/DEFERRED: ${reasonText ?? "payload is over the 16k ceiling"} — same session and worker; ` +
+					"continue after compaction or a smaller step; originals stay in the session history.",
+			);
+		}
+		return clipText(lines.join("\n"), statusMax);
+	};
+	let statusText = buildStatus(retentionTokens(payloadChars(provisional)), false);
+	let out = [...provisional, { role: "user", content: statusText }];
+	let tokensAfter = payloadTokens(out);
+	let blocked = tokensAfter > RETENTION_LADDER.compactMaxTokens;
+	let reason: string | undefined;
+	if (blocked) {
+		reason = `payload is still ${tokensAfter} est. tokens > ${RETENTION_LADDER.compactMaxTokens} after retention`;
+		statusText = buildStatus(tokensAfter, true, reason);
+		out = [...provisional, { role: "user", content: statusText }];
+		tokensAfter = payloadTokens(out);
+	}
+
+	return {
+		messages: out,
+		changed: true,
+		level,
+		role: options.role,
+		tokensBefore,
+		tokensAfter,
+		after: payloadComponents(out),
+		keptUnits,
+		droppedUnits,
+		stubbedToolResults,
+		verification,
+		blocked,
+		...(reason === undefined ? {} : { reason }),
+	};
+}

@@ -1199,3 +1199,60 @@ describe("real CLIs on synthetic indexes", () => {
 		}
 	});
 });
+
+describe("role-aware output cap with compaction retention on", () => {
+	test("overleg caps the rendered result at 1,500 chars; off keeps MAX_OUTPUT_CHARS", async () => {
+		const hits = Array.from({ length: 40 }, (_, i) => ({
+			session: "s1",
+			citation: `memory:s1/${"sub".repeat(40)}/file-${i}.md:${i + 1}`,
+			path: `s1/${"sub".repeat(40)}/file-${i}.md`,
+			line_start: i + 1,
+			line_end: i + 1,
+			title: `note ${i} ${"t".repeat(240)}`,
+			score: 1 - i / 100,
+		}));
+		const scope = scopeForSession("s1");
+		const { run } = fakeRunner(() => ok({ scope, hits }));
+		const on = await retrieve({
+			query: "note",
+			limit: MAX_LIMIT,
+			source: "memory",
+			sessionId: "s1",
+			run,
+			env: { PI_CONTEXT_RETENTION: "1", PI_SPACE_ROLE: "overleg" },
+		});
+		assert.equal(on.isError, false);
+		assert.ok(on.content.length <= 1500, `overleg output ${on.content.length}`);
+		assert.equal(on.details.truncated, true);
+		const off = await retrieve({ query: "note", limit: MAX_LIMIT, source: "memory", sessionId: "s1", run, env: {} });
+		assert.ok(off.content.length <= MAX_OUTPUT_CHARS);
+		assert.ok(off.content.length > 1500, `off output ${off.content.length}`);
+		const boss = await retrieve({
+			query: "note",
+			limit: MAX_LIMIT,
+			source: "memory",
+			sessionId: "s1",
+			run,
+			env: { PI_CONTEXT_RETENTION: "1", PI_SPACE_ROLE: "boss" },
+		});
+		assert.ok(boss.content.length <= MAX_OUTPUT_CHARS);
+	});
+
+	test("an explicit maxChars request is honoured and never exceeds MAX_OUTPUT_CHARS", async () => {
+		const hits = Array.from({ length: 30 }, (_, i) => ({
+			session: "s1",
+			citation: `memory:s1/${"seg".repeat(40)}/f-${i}.md:${i + 1}`,
+			path: `s1/${"seg".repeat(40)}/f-${i}.md`,
+			line_start: i + 1,
+			line_end: i + 1,
+			title: `note ${i} ${"t".repeat(240)}`,
+			score: 1,
+		}));
+		const scope = scopeForSession("s1");
+		const { run } = fakeRunner(() => ok({ scope, hits }));
+		const tight = await retrieve({ query: "note", limit: MAX_LIMIT, source: "memory", sessionId: "s1", run, env: {}, maxChars: 900 });
+		assert.ok(tight.content.length <= 900, `got ${tight.content.length}`);
+		const wide = await retrieve({ query: "note", limit: MAX_LIMIT, source: "memory", sessionId: "s1", run, env: {}, maxChars: 99_999 });
+		assert.ok(wide.content.length <= MAX_OUTPUT_CHARS);
+	});
+});

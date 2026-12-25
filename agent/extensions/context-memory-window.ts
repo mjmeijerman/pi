@@ -58,6 +58,7 @@
  *     fed back in.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { readRetentionOptions, retainTail, RETENTION_MARKER_PREFIX } from "./lib/context-limits.ts";
 
 /** Env flag: absent or anything other than "1" leaves every message exactly as it was. */
 export const ENABLE_ENV = "PI_CONTEXT_MEMORY_WINDOW";
@@ -614,7 +615,19 @@ export default function contextMemoryWindow(pi: ExtensionAPI, options: Extension
 		if (typeof ctx?.ui?.notify === "function") ctx.ui.notify(text, "warning");
 	}
 	pi.on("context", async (event: any, ctx: any) => {
-		const budget = readBudget(options.env ?? process.env);
+		const env = options.env ?? process.env;
+		const retention = readRetentionOptions(env);
+		const base = readBudget(env);
+		// With retention on, the OM summary is bounded to its own component budget (Overleg 1,500
+		// est. tokens, Boss/worker 2,500); an explicit, lower budget still wins.
+		const omTokens = retention.enabled
+			? Math.min(retention.budget.om, base.enabled ? base.maxTokens : retention.budget.om)
+			: base.maxTokens;
+		const budget: WindowBudget = {
+			enabled: base.enabled || retention.enabled,
+			maxTokens: omTokens,
+			maxChars: omTokens * 4,
+		};
 		const result = boundMessages(event.messages, budget);
 		for (const fallback of result.fallbacks) {
 			warnOnce(
@@ -622,7 +635,25 @@ export default function contextMemoryWindow(pi: ExtensionAPI, options: Extension
 				`${MARKER_PREFIX} left OM summary unchanged (${fallback.originalChars} chars): ${fallback.reason}`,
 			);
 		}
-		if (!result.changed) return undefined;
-		return { messages: result.messages };
+		let messages = result.changed ? result.messages : event.messages;
+		let changed = result.changed;
+		// Compaction retention (PI_CONTEXT_RETENTION=1): same session and worker, a short relevant
+		// retained tail with the distilled state and dynamic status at the bottom; the transform
+		// itself lives in lib/context-limits.ts so this extension keeps touching only the summary.
+		if (retention.enabled) {
+			const kept = retainTail(messages, retention);
+			if (!kept.verification.ok) {
+				warnOnce(ctx, `${RETENTION_MARKER_PREFIX} left the retained tail unchanged: ${kept.reason ?? "retention check failed"}`);
+			}
+			if (kept.blocked) {
+				warnOnce(ctx, `${RETENTION_MARKER_PREFIX} blocked/deferred: ${kept.reason ?? "payload is over the 16k ceiling"}`);
+			}
+			if (kept.changed) {
+				messages = kept.messages;
+				changed = true;
+			}
+		}
+		if (!changed) return undefined;
+		return { messages };
 	});
 }

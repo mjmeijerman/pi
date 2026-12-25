@@ -336,3 +336,46 @@ describe("extension wiring", () => {
 		}
 	});
 });
+
+describe("role-aware cap with compaction retention on", () => {
+	const RETENTION_ON = { PI_CONTEXT_RETENTION: "1" };
+
+	test("overleg 1,500 · boss 3,000 · worker 6,000 chars; off keeps the 4,000 default", () => {
+		assert.deepEqual(readBudget({}), { enabled: false, maxChars: DEFAULT_MAX_CHARS });
+		assert.equal(readBudget({ [ENABLE_ENV]: "1" }).maxChars, DEFAULT_MAX_CHARS);
+		assert.equal(readBudget({ [ENABLE_ENV]: "1", ...RETENTION_ON, PI_SPACE_ROLE: "overleg" }).maxChars, 1500);
+		assert.equal(readBudget({ [ENABLE_ENV]: "1", ...RETENTION_ON, PI_SPACE_ROLE: "boss" }).maxChars, 3000);
+		assert.equal(readBudget({ [ENABLE_ENV]: "1", ...RETENTION_ON, PI_SPACE_ROLE: "worker" }).maxChars, 6000);
+		assert.equal(readBudget({ [ENABLE_ENV]: "1", ...RETENTION_ON, AGENT_SLUG: "w" }).maxChars, 6000);
+		assert.equal(readBudget({ [ENABLE_ENV]: "1", ...RETENTION_ON }).maxChars, 3000, "default role is the Boss");
+	});
+
+	test("an explicit PI_TOOL_CONTEXT_BUDGET_CHARS still wins over the role cap", () => {
+		assert.equal(
+			readBudget({ [ENABLE_ENV]: "1", ...RETENTION_ON, PI_SPACE_ROLE: "overleg", [MAX_CHARS_ENV]: "2000" }).maxChars,
+			2000,
+		);
+		assert.equal(
+			readBudget({ [ENABLE_ENV]: "1", ...RETENTION_ON, PI_SPACE_ROLE: "worker", [MAX_CHARS_ENV]: "1200" }).maxChars,
+			1200,
+		);
+	});
+
+	test("with retention on the context hook bounds a 46,593-char grep to the Overleg cap", async () => {
+		const fake = createFakePi();
+		toolContextBudget(fake.pi);
+		const prev = { ...process.env };
+		Object.assign(process.env, { [ENABLE_ENV]: "1", PI_CONTEXT_RETENTION: "1", PI_SPACE_ROLE: "overleg" });
+		try {
+			const messages = [toolResult({ content: [{ type: "text", text: oneLongLine(HUGE) }] })];
+			const results = await fake.emit("context", { messages }, createFakeCtx().ctx);
+			const text = results[0].messages[0].content[0].text;
+			assert.ok(text.length <= 1500, `got ${text.length} chars`);
+			assert.ok(text.includes("original=46593 chars"));
+			assert.ok(text.includes("offset/limit"));
+		} finally {
+			for (const key of Object.keys(process.env)) if (!(key in prev)) delete process.env[key];
+			Object.assign(process.env, prev);
+		}
+	});
+});

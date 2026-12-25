@@ -46,6 +46,7 @@ import {
 	MAX_CHARS_ENV as BUDGET_CHARS_ENV,
 	parseMaxChars,
 } from "./tool-context-budget.ts";
+import { retentionEnabled, retentionRole, toolResultChars } from "./lib/context-limits.ts";
 
 /** Opt-in flag: only the literal "1" turns the window on. */
 export const ENABLE_ENV = "PI_CONTEXT_READ_WINDOW";
@@ -142,6 +143,11 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): ReadWindowConf
 	if (env[BUDGET_ENABLE_ENV] === "1") {
 		const budgetMax = parseMaxChars(env[BUDGET_CHARS_ENV], BUDGET_DEFAULT_MAX_CHARS);
 		maxChars = Math.min(maxChars, budgetMax);
+	}
+	// With compaction retention on, a read page is never larger than the role's tool cap
+	// (Overleg 1,500 · Boss 3,000 · worker 6,000 chars); the marker gives the next offset.
+	if (retentionEnabled(env)) {
+		maxChars = Math.min(maxChars, toolResultChars(retentionRole(env)));
 	}
 	return { enabled: isEnabled(env), lines, maxChars };
 }
