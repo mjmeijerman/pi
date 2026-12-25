@@ -67,7 +67,10 @@
 #             scripts/semgrep-rules.yml; semgrep missing is a FAIL, and so is a config that cannot be
 #             resolved — a scan narrower than CI is never a pass
 #   scrub     the changed test files under `env -i PATH=<empty stub>:/usr/bin:/bin HOME=<tmp>` —
-#             the runner does not have your PATH, and this is the check that catches it (pi#66)
+#             the runner does not have your PATH, and this is the check that catches it (pi#66).
+#             Each file runs under its own interpreter — bash for shell, node --test for JS — and a
+#             test language with no runner here (PHP, Python, …) is named and counted as skipped,
+#             never fed to bash
 #   body      the AGENTS.md docs budget and the target repo's own body gate, run on the body
 #             `bin/publish` would actually send, so a wrong tier cannot reach GitHub. The gate runs
 #             in the checkout that holds the branch being gated, never the one the caller stands in:
@@ -1620,8 +1623,8 @@ pf_check_semgrep() {
 # throwaway HOME. Any test that needs one of the user's own tools fails here, which is what CI
 # would have said ten minutes later.
 pf_check_scrub() {
-	local tmp stub f rc=0 n=0 out path dir=
-	local missing=()
+	local tmp stub f rc=0 n=0 nskip=0 out path dir= runner=""
+	local missing=() unsupported=()
 	printf 'tree: %s\n' "$PF_READ"
 	tmp=$PREFLIGHT_TMP/scrub
 	mkdir -p "$tmp/stub" "$tmp/home"
@@ -1633,10 +1636,35 @@ pf_check_scrub() {
 			missing+=("$f")
 			continue
 		}
+		# The interpreter comes from the file, never from "it is a test, so bash": a PHP test
+		# under tests/ was handed to bash and its `<?php` came back as "syntax error near
+		# unexpected token `('", a red gate on a green diff. Shell goes to bash, JavaScript to
+		# node, and a language with no runner here is named and counted as skipped — never
+		# silently dropped and never handed to the wrong interpreter.
+		case $f in
+		*.mjs | *.js) runner=node ;;
+		*.sh | *.bash) runner=bash ;;
+		*.*) runner=unsupported ;;
+		*)
+			# No extension: the first line decides, and no shebang at all reads as shell, the
+			# same rule the syntax check follows.
+			pf_shebang_read "$path"
+			case $PF_INTERP in
+			node) runner=node ;;
+			bash | "") runner=bash ;;
+			*) runner=unsupported ;;
+			esac
+			;;
+		esac
+		if [ "$runner" = unsupported ]; then
+			nskip=$((nskip + 1))
+			unsupported+=("$f")
+			continue
+		fi
 		n=$((n + 1))
 		dir=${path%/*}
-		case $f in
-		*.mjs | *.js) out=$(cd "$dir" && env -i PATH="$stub:/usr/bin:/bin" HOME="$tmp/home" TMPDIR="$tmp" node --test "$path" 2>&1) ;;
+		case $runner in
+		node) out=$(cd "$dir" && env -i PATH="$stub:/usr/bin:/bin" HOME="$tmp/home" TMPDIR="$tmp" node --test "$path" 2>&1) ;;
 		*) out=$(cd "$dir" && env -i PATH="$stub:/usr/bin:/bin" HOME="$tmp/home" TMPDIR="$tmp" bash "$path" 2>&1) ;;
 		esac
 		if [ $? -ne 0 ]; then
@@ -1645,7 +1673,12 @@ pf_check_scrub() {
 				"$(printf '%s\n' "$out" | tail -n 20 | sed 's/^/  /')"
 		fi
 	done
-	printf 'the runner does not have your PATH: %d changed test file(s) under env -i\n' "$n"
+	for f in "${unsupported[@]}"; do
+		printf 'scrub in %s: no test runner for this language here — skipped, not fed to bash or node\n' "$f"
+	done
+	printf 'the runner does not have your PATH: %d changed test file(s) under env -i' "$n"
+	[ "$nskip" -eq 0 ] || printf ', %d skipped (no test runner here)' "$nskip"
+	printf '\n'
 	if [ "${#missing[@]}" -gt 0 ]; then
 		rc=1
 		pf_read_missing "${missing[@]}"
