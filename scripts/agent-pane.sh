@@ -159,6 +159,97 @@ runner_line() {
 	printf '%s' "$line"
 }
 
+# pane_task_probe <terminal> — ok | draft | idle | not-pi | dead | unknown, from herdr's own facts.
+pane_task_probe() {
+	local terminal=${1:-} raw
+	[ -n "$terminal" ] || { printf 'unknown'; return 0; }
+	command -v hc >/dev/null 2>&1 || { printf 'unknown'; return 0; }
+	raw=$(hc get "$terminal" --json 2>/dev/null) || { printf 'unknown'; return 0; }
+	printf '%s' "$raw" | node -e '
+		let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{
+			let t;try{t=JSON.parse(s)}catch{console.log("unknown");return}
+			if(!t||typeof t!=="object"||!t.state){console.log("unknown");return}
+			if(t.state==="finished"){console.log("dead");return}
+			if(t.state!=="live"){console.log("unknown");return}
+			const fm=t.first_message;
+			const status=String(t.status||"").toLowerCase();
+			const turn=Number(t.turn||0);
+			if(status==="working"||turn>0||(fm&&fm.started===true)){console.log("ok");return}
+			if(fm&&(fm.sent===false||(fm.sent===true&&fm.started!==true))){console.log("draft");return}
+			const fg=(t.foreground&&t.foreground.argv)||[];
+			const pgm=Array.isArray(fg)?fg.join(" ").toLowerCase():"";
+			if(pgm.includes("pi")){console.log("idle");return}
+			console.log("not-pi");
+		})'
+}
+
+pane_record_delivery() {
+	local slug=${1:-} state=${2:-}
+	state_write "$(node -e '
+		const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}
+		if(j[process.argv[2]]){j[process.argv[2]].taskDelivery=process.argv[3];j[process.argv[2]].taskDelivered=process.argv[3]==="delivered";
+			if(process.argv[3]==="delivered")j[process.argv[2]].taskDeliveredAt=new Date().toISOString();}
+		process.stdout.write(JSON.stringify(j,null,2));' "$STATE" "$slug" "$state")"
+}
+
+# pane_deliver_task <slug> <terminal> <text> — send with draft-Enter and one retry, verify.
+pane_deliver_task() {
+	local slug=${1:-} terminal=${2:-} text=${3:-} probe tries pause i
+	tries=${PI_TASK_VERIFY_TRIES:-3}
+	pause=${PI_TASK_VERIFY_PAUSE:-1}
+	case $tries in '' | *[!0-9]*) tries=3 ;; esac
+	case $pause in '' | *[!0-9.]*) pause=1 ;; esac
+	probe=$(pane_task_probe "$terminal")
+	case $probe in
+	ok) pane_record_delivery "$slug" delivered; return 0 ;;
+	dead | not-pi) pane_record_delivery "$slug" failed; return 1 ;;
+	draft)
+		hc keys "$terminal" enter >/dev/null 2>&1 || true
+		for i in $(seq 1 "$tries"); do
+			sleep "$pause" 2>/dev/null || true
+			case $(pane_task_probe "$terminal") in
+			ok) pane_record_delivery "$slug" delivered; return 0 ;;
+			draft) hc keys "$terminal" enter >/dev/null 2>&1 || true ;;
+			esac
+		done
+		;;
+	esac
+	if ! hc send "$terminal" "$text" >/dev/null 2>&1; then
+		sleep "$pause" 2>/dev/null || true
+		if ! hc send "$terminal" "$text" >/dev/null 2>&1; then
+			pane_record_delivery "$slug" failed
+			return 1
+		fi
+	fi
+	probe=$(pane_task_probe "$terminal")
+	[ "$probe" = unknown ] && { pane_record_delivery "$slug" delivered; return 0; }
+	for i in $(seq 1 "$tries"); do
+		case $probe in
+		ok) pane_record_delivery "$slug" delivered; return 0 ;;
+		draft) hc keys "$terminal" enter >/dev/null 2>&1 || true ;;
+		not-pi | dead) pane_record_delivery "$slug" failed; return 1 ;;
+		esac
+		sleep "$pause" 2>/dev/null || true
+		probe=$(pane_task_probe "$terminal")
+	done
+	[ "$probe" = unknown ] && { pane_record_delivery "$slug" delivered; return 0; }
+	[ "$probe" = ok ] && { pane_record_delivery "$slug" delivered; return 0; }
+	pane_record_delivery "$slug" failed
+	return 1
+}
+
+# pane_recover <slug> — re-deliver an undelivered task in the entry's existing terminal.
+pane_recover() {
+	local slug=${1:-} delivery terminal spec
+	[ -f "$STATE" ] || return 2
+	delivery=$(node -e 'const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}const e=j[process.argv[2]]||{};process.stdout.write(String(e.taskDelivery||""))' "$STATE" "$slug" 2>/dev/null || true)
+	case $delivery in pending | failed | draft) ;; *) return 2 ;; esac
+	terminal=$(node -e 'const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}const e=j[process.argv[2]]||{};process.stdout.write(String(e.terminal||""))' "$STATE" "$slug" 2>/dev/null || true)
+	spec=$(node -e 'const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}const e=j[process.argv[2]]||{};process.stdout.write(String(e.spec||""))' "$STATE" "$slug" 2>/dev/null || true)
+	[ -n "$terminal" ] || return 1
+	pane_deliver_task "$slug" "$terminal" "Read $spec and do it"
+}
+
 cmd_spawn() {
 	mkdir -p "$(dirname "$STATE")"
 	local slug=${1:?usage: spawn <slug> <spec.md>}; local spec=${2:?usage: spawn <slug> <spec.md>}
@@ -289,14 +380,21 @@ cmd_spawn() {
 		hc rm "$terminal" >/dev/null 2>&1 || true
 		die "pi did not start in $terminal: $why"
 	fi
-	hc send "$terminal" "Read $spec and do it" >/dev/null || die "send failed for $terminal"
-
+	# The record is written before the task is handed over, with taskDelivery=pending, so a spawn
+	# that dies during the banner wait is recoverable (`list` re-delivers into this same tab) and
+	# never looks like a running worker with no task.
 	state_write "$(node -e '
 		const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}
 		j[process.argv[2]]={terminal:process.argv[3],space:process.argv[4]||null,tab:process.argv[8]||null,
 			spaceSlug:process.argv[9]||null,spec:process.argv[5],
-			hidden:process.argv[6]!=="1",sandboxed:process.argv[7]==="1",ts:new Date().toISOString()};
+			hidden:process.argv[6]!=="1",sandboxed:process.argv[7]==="1",ts:new Date().toISOString(),
+			taskDelivery:"pending",taskDelivered:false};
 		process.stdout.write(JSON.stringify(j,null,2));' "$STATE" "$slug" "$terminal" "$space" "$spec" "$visible" "$sandboxed" "$tab" "$space_slug")"
+	local delivery_rc=0
+	pane_deliver_task "$slug" "$terminal" "Read $spec and do it" || delivery_rc=$?
+	if [ "$delivery_rc" = 1 ]; then
+		die "could not deliver the task to $slug in $terminal; its entry says taskDelivery=failed — run '$0 list' to retry in the same tab"
+	fi
 
 	# One JSON line, read by callers as the proof a worker exists: the terminal and the
 	# space are named, and `hidden` says which of the paths made it.
@@ -435,6 +533,13 @@ cmd_close() {
 }
 
 cmd_list() {
+	if [ -f "$STATE" ]; then
+		local slug
+		while IFS= read -r slug; do
+			[ -n "$slug" ] || continue
+			pane_recover "$slug" >/dev/null 2>&1 || true
+		done <<<"$(node -e 'const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}Object.keys(j).forEach(k=>console.log(k))' "$STATE" 2>/dev/null || true)"
+	fi
 	node -e '
 		const {execFileSync}=require("child_process");
 		const fs=require("fs");
