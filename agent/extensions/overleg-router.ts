@@ -26,6 +26,20 @@
  *   - `PI_OVERLEG_ROUTER=0` (also `false`, `off`, `no`) is the explicit opt-out: the extension
  *     does nothing at all.
  *
+ * The person's own model choice:
+ *   - Picking DeepSeek (`/model` or model cycling) pins this session to DeepSeek Flash high: every
+ *     later human turn stays there instead of being switched back to Astra.
+ *   - Picking Astra, or running `/overleg-astra`, pins the session to Astra and closes the breaker:
+ *     the next human turn tries Astra again and the Astra budget never switches it back — an
+ *     over-budget Astra request goes out and the budget is reported as a warning instead.
+ *   - The router's own programmatic switch (`pi.setModel` inside `applyModel`) and a session
+ *     restore are not the person's choice and never change the pin.
+ *
+ * Astra exhaustion:
+ *   - A usage limit (the 5-hour subscription window), quota, 402/429, auth failure or
+ *     unavailability - as an HTTP status, a response header or the assistant's error message -
+ *     opens the breaker for the window and keeps every human turn on DeepSeek until it ends or the
+ *     person retries explicitly. A failed Astra attempt is never left in place: the turn falls back. *
  * Per-turn Astra call cap:
  *   - One human-typed Overleg turn spends at most `MAX_ASTRA_CALLS` (2) Astra model calls,
  *     tool-continuation calls included: `turn_start` fires once per provider request, so the
@@ -116,6 +130,9 @@ export const DEEPSEEK = { provider: "deepseek", id: "deepseek-flash", thinking: 
 
 export type FailureReason = "rate_limit" | "quota" | "auth" | "unavailable";
 
+/** The person's own model choice for a session; `null` means the router still decides. */
+export type ManualChoice = "astra" | "deepseek";
+
 export interface Failure {
 	reason: FailureReason;
 	retryAfterMs?: number;
@@ -145,6 +162,14 @@ export interface RouterState {
 	payloadTokens: number;
 	/** Condensed Observational Memory summary for this human turn, model-facing only. */
 	omOverride: string | null;
+	/** Is the router itself inside `pi.setModel`? A self-switch is not the person's model choice. */
+	applying: number;
+	/**
+	 * The person's explicit model choice for this session: `"astra"` or `"deepseek"` once they pick
+	 * one (`/model`, model cycling or `/overleg-astra`), `null` while the router decides. An explicit
+	 * choice is honored by the router and by the Astra budget; it is never silently overridden.
+	 */
+	manual: ManualChoice | null;
 	/** Has the budget notice shown for this human turn? One notice per turn. */
 	budgetNotified: boolean;
 }
@@ -163,6 +188,8 @@ export function createRouterState(): RouterState {
 		payloadTokens: 0,
 		omOverride: null,
 		budgetNotified: false,
+		applying: 0,
+		manual: null,
 	};
 }
 
@@ -289,7 +316,11 @@ export function retryAfterMs(headers: any, now: number = Date.now()): number | u
 	return undefined;
 }
 
-/** Map an HTTP status to a fallback reason: 401/403 auth, 402 quota, 429 rate limit, 404/5xx down. */
+/**
+ * Map an HTTP status to a fallback reason: 401/403 auth, 402 quota, 429 rate limit, 404/5xx down.
+ * A subscription usage limit (the 5-hour window) arrives as 429 with the limit in the body; the
+ * body is classified by classifyErrorMessage, which reads `usage limit` and `5 hour` as a limit.
+ */
 export function classifyStatus(status: unknown, headers?: any, now: number = Date.now()): Failure | null {
 	const code = Number(status);
 	let reason: FailureReason | null = null;
@@ -301,8 +332,11 @@ export function classifyStatus(status: unknown, headers?: any, now: number = Dat
 }
 
 const FAILURE_PATTERNS: readonly (readonly [RegExp, FailureReason])[] = [
-	[/rate.?limit|too many requests|429/i, "rate_limit"],
-	[/quota|insufficient|billing|credit balance|payment required|402/i, "quota"],
+	[
+		/rate.?limit|too many requests|429|usage.?limit|5.?hour|hourly.?limit|session.?limit|limit reached|limit exhausted|out of usage/i,
+		"rate_limit",
+	],
+	[/quota|insufficient|billing|credit balance|payment required|402|exhausted|out of credits?/i, "quota"],
 	[/unauthori[sz]ed|forbidden|invalid.?api.?key|authentication|auth.?fail|401|403/i, "auth"],
 	[/unavailable|overloaded|model.?not.?found|not found|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|fetch failed|network|5\d\d/i, "unavailable"],
 ];
@@ -420,10 +454,14 @@ export async function applyModel(
 	const model = findModel(ctx, target);
 	if (!model) return false;
 	if (!sameModel(currentModel(ctx, state), target)) {
+		state.applying += 1;
 		try {
 			if ((await pi.setModel(model)) === false) return false;
 		} catch {
 			return false;
+		} finally {
+			// pi fires `model_select` inside setModel: the router's own switch is not a user choice.
+			state.applying -= 1;
 		}
 	}
 	if (currentThinking(pi, ctx) !== target.thinking) {
@@ -502,6 +540,11 @@ function safeCall(read: () => any, fallback: any): any {
 	}
 }
 
+/** One notice when an explicitly chosen Astra request is over the budget: kept, never switched. */
+export function manualBudgetNoticeText(plan: BudgetPlan, limitTokens: number = ASTRA_MAX_TOKENS): string {
+	return `${BUDGET_MARKER} request is ${plan.projectedTokens} tokens, limit ${limitTokens} — over the Astra budget, keeping Astra because you chose it; nothing dropped.`;
+}
+
 /** One short notice for the turn: what happened to the Astra call and that nothing was dropped. */
 export function budgetNoticeText(plan: BudgetPlan, limitTokens: number = ASTRA_MAX_TOKENS): string {
 	if (plan.reason === "summarized") {
@@ -548,6 +591,43 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 		}
 	}
 
+	/** Close the breaker: the window is over or the person retried, so a failure may notify again. */
+	function clearBreaker(): void {
+		state.openUntil = 0;
+		state.reason = null;
+		state.notified = false;
+	}
+
+	/** Record an explicit choice and close the breaker: the choice is the retry. */
+	function pickManual(choice: ManualChoice): void {
+		state.manual = choice;
+		clearBreaker();
+	}
+
+	/**
+	 * The person's own model choice (`/model`, Ctrl+P cycling): picking DeepSeek keeps this session
+	 * on DeepSeek for every later human turn; picking Astra keeps it on Astra and closes the breaker.
+	 * The router's own `setModel` (`state.applying`) and a session restore are not choices.
+	 */
+	pi.on("model_select", async (event: any, ctx: any) => {
+		if (!active(ctx)) return;
+		if (state.applying > 0) return;
+		if (event?.source === "restore") return;
+		const model = event?.model ?? currentModel(ctx, state);
+		if (sameModel(model, DEEPSEEK)) pickManual("deepseek");
+		else if (isAstra(model)) pickManual("astra");
+	});
+
+	pi.registerCommand("overleg-astra", {
+		description: "Honor Astra again: drop the DeepSeek pin and the Astra breaker, try Astra next turn",
+		handler: async (_args: string, ctx: any) => {
+			if (!active(ctx)) return;
+			pickManual("astra");
+			await applyModel(pi, ctx, state, ASTRA);
+			notify(ctx, "overleg-router: Astra selected again — the next human turn tries Astra.", "info");
+		},
+	});
+
 	pi.on("input", async (event: any, ctx: any) => {
 		if (!active(ctx)) return;
 		// A verified internal status envelope is handled locally before any model call or context
@@ -566,6 +646,11 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 		state.humanTurn = true;
 		const at = now();
 		expireBreaker(state, at);
+		if (state.manual === "deepseek") {
+			// The person chose DeepSeek for this session: keep it, never switch back to Astra.
+			await applyModel(pi, ctx, state, DEEPSEEK);
+			return;
+		}
 		if (breakerOpen(state, at)) {
 			await applyModel(pi, ctx, state, DEEPSEEK);
 			return;
@@ -582,7 +667,8 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 	 * Measure the coming request and decide whether it may go to Astra. Fits: allowed. Over the
 	 * limit: condense the Observational Memory summary, keep it model-facing for the `context`
 	 * hook, and measure again. Everything else defers to DeepSeek with one visible notice, and
-	 * nothing is ever dropped from the transcript.
+	 * nothing is ever dropped from the transcript — except when the person chose Astra themselves:
+	 * that choice is honored, the request goes out on Astra and the budget is reported as a warning.
 	 */
 	async function gateAstraPayload(ctx: any): Promise<boolean> {
 		const limit = tokenLimit(env);
@@ -602,6 +688,14 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 			}
 			return true;
 		}
+		if (state.manual === "astra") {
+			// The person chose Astra: keep it, report the budget, never switch the model back.
+			if (!state.budgetNotified) {
+				state.budgetNotified = true;
+				notify(ctx, manualBudgetNoticeText(plan, limit));
+			}
+			return true;
+		}
 		if (await applyModel(pi, ctx, state, DEEPSEEK)) {
 			state.omOverride = null;
 			if (!state.budgetNotified) {
@@ -618,7 +712,7 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 		if (!state.humanTurn) return;
 		if (!isAstra(currentModel(ctx, state))) return;
 		if (!(await gateAstraPayload(ctx))) return;
-		if (state.astraCalls >= MAX_ASTRA_CALLS) {
+		if (state.astraCalls >= MAX_ASTRA_CALLS && state.manual !== "astra") {
 			// The cap is reached: every further continuation of this turn runs on DeepSeek.
 			if (await applyModel(pi, ctx, state, DEEPSEEK)) {
 				if (!state.capNotified) {
@@ -652,6 +746,14 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 		if (state.payloadTokens <= limit) return;
 		state.projectedTokens = state.payloadTokens;
 		const plan = deferredPlan(state.omOverride ? "still-over" : "no-om", state.payloadTokens);
+		if (state.manual === "astra") {
+			// The person chose Astra: send it, report the budget, never switch the model back.
+			if (!state.budgetNotified) {
+				state.budgetNotified = true;
+				notify(ctx, manualBudgetNoticeText(plan, limit));
+			}
+			return;
+		}
 		if (await applyModel(pi, ctx, state, DEEPSEEK)) {
 			state.omOverride = null;
 			notify(ctx, budgetNoticeText(plan, limit));
