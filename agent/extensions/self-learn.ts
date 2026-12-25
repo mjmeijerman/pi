@@ -536,7 +536,7 @@ export type StartProposal =
 /**
  * Should a repeated concrete error surface a local proposal to start a learner? Pure, and
  * the whole answer lives here: never a start, only a line a person reads. The text is a
- * local template, so no model call — no cloud, and no Qwen wait — is on this path.
+ * local template, so no model call — no cloud, and no local Qwen wait — is on this path.
  */
 export function startProposal(input: StartProposalInput): StartProposal {
 	const { repeated, lessons, openPrs, lastProposalAt, now, space } = input;
@@ -3408,6 +3408,9 @@ export function sandboxRefusesProject(project: string, home: string): string | n
 }
 
 /**
+ * Learners run on the explicit `deepseek/deepseek-flash` route at `thinking: "low"`; the
+ * qwen-local-only extension pins any learner session there and never auto-selects local Qwen.
+ *
  * The learner's launch, or a named reason why this machine cannot start one.
  *
  * A tab, not a space: `agent-pane.sh spawn … --space <slug>` calls `tab.new` inside the

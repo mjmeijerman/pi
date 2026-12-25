@@ -1078,6 +1078,10 @@ describe("extension command", () => {
 		omMemoryBudget(fake.pi, options);
 		const command = fake.commands.get("om-memory-budget");
 		assert.ok(command, "command registered");
+		assert.equal(
+			command.description,
+			"Measure the rendered OM memory map (OM's ceil(chars/4) estimate) and compress it explicitly with DeepSeek Flash at thinking low above 10,000 estimated tokens",
+		);
 		return { fake, command };
 	}
 
@@ -1523,6 +1527,50 @@ describe("automatic Boss-only idle scheduler", () => {
 		assert.match(notices[0].message, /compressed 10001 → .* \(OM estimate\)/);
 		assert.equal(notices[0].level, "info");
 		assert.equal(calls.length, 1);
+	});
+
+	test("automatic idle pass uses options.env credential, not process.env", async () => {
+		const { root, project } = makeProject("sched-env");
+		fixtureWithMapLength(root, 40_001);
+		const { api, armed } = fakeTimers();
+		const keyName = DEEPSEEK_KEY_ENV;
+		const savedKey = process.env[keyName];
+		const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const realFetch = globalThis.fetch;
+		const requests: { url: string; init: any }[] = [];
+		delete process.env[keyName];
+		process.env.PI_CODING_AGENT_DIR = tempDir("om-empty-agent-");
+		globalThis.fetch = (async (url: any, init: any) => {
+			requests.push({ url: String(url), init });
+			return new Response(JSON.stringify({ choices: [{ message: { content: cleanJson() } }] }), {
+				status: 200,
+				headers: { "Content-Type": "application/json" },
+			});
+		}) as typeof fetch;
+		try {
+			const scheduler = createIdleScheduler({
+				env: {
+					[keyName]: SAMPLE,
+					PI_LOCAL_QUEUE: join(tempDir("om-queue-"), "queue.jsonl"),
+				} as NodeJS.ProcessEnv,
+				timers: api,
+				idleDelayMs: 5,
+				retryDelaysMs: [11],
+				lockRoot: tempDir("om-lock-"),
+			});
+			scheduler.onSessionStart(schedulerCtx(project, "sched-env").ctx);
+			await fireNext(armed);
+			assert.equal(requests.length, 1);
+			assert.equal(requests[0].url, DEEPSEEK_ENDPOINT);
+			assert.equal(requests[0].init.headers.Authorization, `Bearer ${SAMPLE}`);
+			assert.equal(requests[0].init.method, "POST");
+		} finally {
+			globalThis.fetch = realFetch;
+			if (savedKey === undefined) delete process.env[keyName];
+			else process.env[keyName] = savedKey;
+			if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		}
 	});
 
 	test("below threshold schedules no model call and no retry", async () => {

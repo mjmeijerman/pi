@@ -1,32 +1,31 @@
 /**
- * om-local-chain — the Observational Memory chain runs on local Ollama Qwen with at most 16k
- * tokens per opdracht, or it does not run at all.
+ * om-local-chain — the Observational Memory observer and consolidator must use the explicitly
+ * chosen route, or OM stays off.
+ *
+ * Temporary human-approved exception: OM observer and consolidator are set explicitly to
+ * `deepseek/deepseek-flash` with `thinking: "low"`. A missing block or a missing/cloud/other
+ * route is refused: the OM package default is openrouter, so nothing may fall back silently.
+ * Local Qwen stays exclusively local for short tasks without tools; OM workers use tools and
+ * long inputs, so the gate refuses `ollama/qwen3.8:27b` for the OM roles.
  *
  * Radar basis: #44 naive context compression (Caution) — the observer/consolidator subprocesses
  * are the compaction this repository turns on by default; #26 context profiling — the injected
  * summary and the verbatim tail are measured separately; #30 local coding models and #19 small
- * language models — the memory work is local; #40 blanket frontier model usage (Caution) — the
- * incident this gate stops: `agent/settings.json` (or the OM package default) routed observer and
- * consolidator to `deepseek/deepseek-flash` and `openrouter/z-ai/glm-5.3`, so every compaction
- * spent cloud calls the person never asked for.
+ * language models — Qwen is local-only for short tasks without tools; #40 blanket frontier model
+ * usage (Caution) — the incident this gate stops: an absent or unapproved route would silently
+ * spend cloud calls the person never asked for.
  *
- * The chain is three routes that must all be local Qwen: the observer worker, the consolidator
- * worker and the memory-map maintenance call. Their workers are `pi --model <provider>/<id>`
- * subprocesses built from `observational-memory.models` in the agent's settings, so the gate
- * reads exactly that file (live `settings.json`, then `settings.default.json`) and the provider
- * registry `models.json`, and fails closed when anything is off:
- *   - a route that is not `ollama`/`qwen3.8:27b` (including a missing block, because the OM
- *     package default is openrouter — an absent route is a cloud route);
- *   - a provider endpoint that is not verified loopback, carries userinfo, or sits behind a
- *     proxy environment variable;
- *   - a `models.json` entry whose `contextWindow` or `maxTokens` is above the 16k opdracht cap,
- *     so no observer or consolidator request can exceed it;
- *   - `PI_OLLAMA_URL`/`PI_LOCAL_MODEL` overriding the local runtime away from loopback Qwen.
+ * Workers are `pi --model <provider>/<id> --thinking <level>` subprocesses built from
+ * `observational-memory.models` in the agent's settings, so the gate reads exactly that file
+ * (live `settings.json`, then `settings.default.json`) and fails closed when anything is off:
+ *   - observer or consolidator missing its provider, id or explicit thinking level;
+ *   - either role not exactly `deepseek`/`deepseek-flash` with `thinking: "low"` (including the
+ *     package's cloud default and local Qwen for tool-using OM work);
+ *   - a settings file that is absent, unreadable, not JSON or not an object.
  *
  * When the verdict fails, `om-autostart` withholds `/om on` and this extension sends `/om off`
  * for a session whose ledger already has the gate on, and tells the person what to run
- * (`/om-local-chain apply`, then `/reload`). Offline, timeout and an oversized payload are
- * deferrals on the local side (durable queue row plus a visible notice) — never a cloud call.
+ * (`/om-local-chain apply`, then `/reload`).
  */
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -34,14 +33,17 @@ import { join } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import {
-	LOCAL_TOKEN_CAP,
-	OLLAMA_PROVIDER,
-	QWEN_MODEL_ID,
-	endpointBlockReason,
-	localEndpoint,
-	localModel,
-} from "./lib/local-qwen-pin.ts";
+import { OLLAMA_PROVIDER, QWEN_MODEL_ID } from "./lib/local-qwen-pin.ts";
+
+/** The human-approved temporary OM route: explicit DeepSeek Flash at low thinking. */
+export const APPROVED_PROVIDER = "deepseek";
+export const APPROVED_MODEL_ID = "deepseek-flash";
+export const APPROVED_THINKING = "low";
+export const APPROVED_ROUTE = Object.freeze({
+	provider: APPROVED_PROVIDER,
+	id: APPROVED_MODEL_ID,
+	thinking: APPROVED_THINKING,
+} as const);
 
 /** Status key the footer carries while the chain is blocked. */
 export const STATUS_KEY = "om-local-chain";
@@ -104,16 +106,12 @@ export type ChainVerdict =
 			ok: true;
 			/** The settings file the routes were read from. */
 			used: string;
-			/** The provider registry that proves loopback and the ≤16k caps. */
-			models: string;
-			/** Verified loopback Ollama base URL. */
-			baseUrl: string;
-			/** The endpoint this process will actually call. */
-			endpoint: string;
-			/** The one local model every role resolves to. */
+			/** The explicit provider both OM roles resolve to. */
+			provider: string;
+			/** The explicit model id both OM roles resolve to. */
 			model: string;
-			/** The per-opdracht token ceiling. */
-			cap: number;
+			/** The explicit thinking level; never inherited from a package default. */
+			thinking: string;
 	  }
 	| { ok: false; reason: string };
 
@@ -125,9 +123,9 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 
 /**
  * The whole chain check, pure over injected files: observer and consolidator must both be
- * `ollama`/`qwen3.8:27b`, the ollama provider must be verified loopback with no proxy/userinfo,
- * `models.json` must carry the model at no more than the 16k opdracht cap, and no environment
- * override may move the runtime away from that.
+ * explicitly `deepseek`/`deepseek-flash` at thinking `low`. A missing block, a missing thinking
+ * level, any other cloud route or local Qwen for tool-using OM work is refused; no silent cloud
+ * fallback is allowed.
  */
 export function omChainVerdict(options: { paths?: ChainPaths; env?: NodeJS.ProcessEnv; read?: Reader } = {}): ChainVerdict {
 	const env = options.env ?? process.env;
@@ -148,75 +146,50 @@ export function omChainVerdict(options: { paths?: ChainPaths; env?: NodeJS.Proce
 		const route = asRecord(routes?.[role]);
 		const provider = typeof route?.provider === "string" ? route.provider.trim().toLowerCase() : "";
 		const id = typeof route?.id === "string" ? route.id.trim() : "";
+		const thinking = typeof route?.thinking === "string" ? route.thinking.trim().toLowerCase() : "";
 		if (provider === "" || id === "") {
 			return {
 				ok: false,
-				reason: `observational-memory.models.${role} is missing from ${settings.used}, so OM would use its cloud default instead of ${OLLAMA_PROVIDER}/${QWEN_MODEL_ID}`,
+				reason: `observational-memory.models.${role} is missing from ${settings.used}, so OM would use its cloud default instead of the explicit ${APPROVED_PROVIDER}/${APPROVED_MODEL_ID} (thinking ${APPROVED_THINKING})`,
 			};
 		}
-		if (provider !== OLLAMA_PROVIDER || id !== QWEN_MODEL_ID) {
+		if (provider === OLLAMA_PROVIDER && id === QWEN_MODEL_ID) {
 			return {
 				ok: false,
-				reason: `observational-memory.models.${role} routes to ${provider}/${id}, not ${OLLAMA_PROVIDER}/${QWEN_MODEL_ID}`,
+				reason: `observational-memory.models.${role} routes to ${provider}/${id}, but local Qwen is only for short tasks without tools; set the explicit ${APPROVED_PROVIDER}/${APPROVED_MODEL_ID} with thinking ${APPROVED_THINKING}`,
+			};
+		}
+		if (thinking === "") {
+			return {
+				ok: false,
+				reason: `observational-memory.models.${role} has no explicit thinking level in ${settings.used}, so it could silently inherit a package default instead of ${APPROVED_PROVIDER}/${APPROVED_MODEL_ID} with thinking ${APPROVED_THINKING}`,
+			};
+		}
+		if (provider !== APPROVED_PROVIDER || id !== APPROVED_MODEL_ID || thinking !== APPROVED_THINKING) {
+			return {
+				ok: false,
+				reason: `observational-memory.models.${role} routes to ${provider}/${id} (thinking ${thinking}), not the explicitly approved ${APPROVED_PROVIDER}/${APPROVED_MODEL_ID} with thinking ${APPROVED_THINKING}`,
 			};
 		}
 	}
-	const registryFile = readFirstFile([paths.models], read);
-	if ("why" in registryFile) return { ok: false, reason: registryFile.why };
-	let registry: Record<string, unknown> | undefined;
-	try {
-		registry = asRecord(JSON.parse(registryFile.text));
-	} catch {
-		return { ok: false, reason: `${paths.models} is not JSON, so the local runtime cannot be confirmed` };
-	}
-	const ollama = asRecord(asRecord(registry?.providers)?.[OLLAMA_PROVIDER]);
-	if (!ollama) {
-		return {
-			ok: false,
-			reason: `${paths.models} declares no ${OLLAMA_PROVIDER} provider, so ${QWEN_MODEL_ID} has no verified local runtime`,
-		};
-	}
-	const baseUrl = typeof ollama.baseUrl === "string" ? ollama.baseUrl : "";
-	const endpointBad = endpointBlockReason(baseUrl, env);
-	if (endpointBad) return { ok: false, reason: `the ${OLLAMA_PROVIDER} provider is not a verified loopback runtime: ${endpointBad}` };
-	const entries = Array.isArray(ollama.models) ? ollama.models : [];
-	const entry = asRecord(entries.find((candidate) => asRecord(candidate)?.id === QWEN_MODEL_ID));
-	if (!entry) {
-		return { ok: false, reason: `${paths.models} lists no ${OLLAMA_PROVIDER}/${QWEN_MODEL_ID} model` };
-	}
-	const contextWindow = Number(entry.contextWindow);
-	if (!Number.isFinite(contextWindow) || contextWindow <= 0 || contextWindow > LOCAL_TOKEN_CAP) {
-		return {
-			ok: false,
-			reason: `${OLLAMA_PROVIDER}/${QWEN_MODEL_ID} contextWindow is ${String(entry.contextWindow)} in ${paths.models}, outside the 1..${LOCAL_TOKEN_CAP}-token opdracht cap`,
-		};
-	}
-	const maxTokens = Number(entry.maxTokens);
-	if (!Number.isFinite(maxTokens) || maxTokens <= 0 || maxTokens > LOCAL_TOKEN_CAP) {
-		return {
-			ok: false,
-			reason: `${OLLAMA_PROVIDER}/${QWEN_MODEL_ID} maxTokens is ${String(entry.maxTokens)} in ${paths.models}, outside the 1..${LOCAL_TOKEN_CAP}-token opdracht cap`,
-		};
-	}
-	const endpoint = localEndpoint(env);
-	const overrideBad = endpointBlockReason(endpoint, env);
-	if (overrideBad) return { ok: false, reason: `PI_OLLAMA_URL is not a verified loopback runtime: ${overrideBad}` };
-	const model = localModel(env);
-	if (model !== QWEN_MODEL_ID) {
-		return { ok: false, reason: `PI_LOCAL_MODEL names ${model}, not ${QWEN_MODEL_ID}` };
-	}
-	return { ok: true, used: settings.used, models: paths.models, baseUrl, endpoint, model, cap: LOCAL_TOKEN_CAP };
+	return {
+		ok: true,
+		used: settings.used,
+		provider: APPROVED_PROVIDER,
+		model: APPROVED_MODEL_ID,
+		thinking: APPROVED_THINKING,
+	};
 }
 
 /** The visible line a person sees when the chain is blocked; it names the fix and the reload. */
 export function chainBlockNotice(reason: string): string {
-	return `om-local-chain: OM memory is off — ${reason}. No memory call went to a cloud provider; run /om-local-chain apply (sets observer and consolidator to ${OLLAMA_PROVIDER}/${QWEN_MODEL_ID}), then /reload.`;
+	return `om-local-chain: OM memory is off — ${reason}. No memory call was sent and no silent cloud fallback was used; run /om-local-chain apply (sets observer and consolidator explicitly to ${APPROVED_PROVIDER}/${APPROVED_MODEL_ID} with thinking ${APPROVED_THINKING}), then /reload.`;
 }
 
 /**
- * Write the local Qwen route for observer and consolidator into the live settings file, keeping
- * every other key (theme, packages, thresholds) byte-for-byte equivalent in meaning. Atomic:
- * temp file then rename, so a crash never leaves half a settings document.
+ * Write the explicit approved DeepSeek Flash low route for observer and consolidator into the
+ * live settings file, keeping every other key (theme, packages, thresholds) equivalent in
+ * meaning. Atomic: temp file then rename, so a crash never leaves half a settings document.
  */
 export function applyLocalRoute(options: { paths?: ChainPaths; env?: NodeJS.ProcessEnv; read?: Reader } = {}): {
 	path: string;
@@ -231,10 +204,13 @@ export function applyLocalRoute(options: { paths?: ChainPaths; env?: NodeJS.Proc
 	if (!doc) throw new Error(`${source.used} is not a JSON object, so the route cannot be written`);
 	const om = asRecord(doc["observational-memory"]) ?? {};
 	const models = asRecord(om.models) ?? {};
-	const route = { provider: OLLAMA_PROVIDER, id: QWEN_MODEL_ID };
+	const route = { provider: APPROVED_PROVIDER, id: APPROVED_MODEL_ID, thinking: APPROVED_THINKING };
 	const same = OM_ROLES.every((role) => {
 		const current = asRecord(asRecord(models[role]));
-		return current?.provider === route.provider && current?.id === route.id;
+		const provider = current?.provider;
+		const id = current?.id;
+		const thinking = current?.thinking;
+		return provider === route.provider && id === route.id && thinking === route.thinking;
 	});
 	const next = { ...doc, "observational-memory": { ...om, models: { ...models, observer: route, consolidator: route } } };
 	const target = paths.files[0];
@@ -274,7 +250,7 @@ export default function omLocalChain(pi: ExtensionAPI, options: OmLocalChainOpti
 		const verdict = omChainVerdict({ env, read });
 		if (verdict.ok) return;
 		notifyVisible(ctx, chainBlockNotice(verdict.reason));
-		setChainStatus(ctx, "OM memory off — chain not local Qwen");
+		setChainStatus(ctx, "OM memory off — chain not explicit DeepSeek Flash low");
 		try {
 			// Fail closed for a session whose ledger already holds the gate on: an enabled gate
 			// would spawn observer and consolidator workers on the unchanged cloud route.
@@ -285,7 +261,7 @@ export default function omLocalChain(pi: ExtensionAPI, options: OmLocalChainOpti
 	});
 
 	pi.registerCommand("om-local-chain", {
-		description: "Check the OM memory chain (local Ollama Qwen, ≤16k tokens per opdracht); apply writes the local route",
+		description: "Check the OM memory chain (explicit deepseek/deepseek-flash at low thinking); apply writes that route",
 		handler: async (args: unknown, ctx: any) => {
 			const action = typeof args === "string" ? args.trim().toLowerCase() : "";
 			if (action === "apply") {
@@ -297,8 +273,8 @@ export default function omLocalChain(pi: ExtensionAPI, options: OmLocalChainOpti
 						return;
 					}
 					const wrote = changed
-						? `wrote ${OLLAMA_PROVIDER}/${QWEN_MODEL_ID} for observer and consolidator into ${path}`
-						: `${path} already routes observer and consolidator to ${OLLAMA_PROVIDER}/${QWEN_MODEL_ID}`;
+						? `wrote ${APPROVED_PROVIDER}/${APPROVED_MODEL_ID} with thinking ${APPROVED_THINKING} for observer and consolidator into ${path}`
+						: `${path} already routes observer and consolidator to ${APPROVED_PROVIDER}/${APPROVED_MODEL_ID} with thinking ${APPROVED_THINKING}`;
 					ctx.ui.notify(`om-local-chain: ${wrote} — reload required (/reload) before OM runs on it.`, "info");
 				} catch (error) {
 					notifyVisible(ctx, `om-local-chain: apply failed: ${message(error)}`);
@@ -308,7 +284,7 @@ export default function omLocalChain(pi: ExtensionAPI, options: OmLocalChainOpti
 			const verdict = omChainVerdict({ env, read });
 			if (verdict.ok) {
 				ctx.ui.notify(
-					`om-local-chain: observer and consolidator run on ${verdict.model} at ${verdict.endpoint}, at most ${verdict.cap} tokens per opdracht (route from ${verdict.used})`,
+					`om-local-chain: observer and consolidator run explicitly on ${verdict.provider}/${verdict.model} with thinking ${verdict.thinking} (route from ${verdict.used})`,
 					"info",
 				);
 				return;

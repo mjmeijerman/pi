@@ -135,6 +135,7 @@ function envFor(overrides: Record<string, string | undefined> = {}) {
 	return {
 		queue,
 		env: {
+			PI_LOCAL_LLM: "1",
 			PI_OLLAMA_URL: "http://localhost:11434",
 			PI_LOCAL_MODEL: "qwen3.8:27b",
 			PI_LOCAL_QUEUE: queue,
@@ -615,6 +616,89 @@ describe("local-qwen-pin: durable queue and context facts", () => {
 });
 
 describe("local-qwen-pin: local_llm extension", () => {
+	test("local_llm declares the manual opt-in in its tool description", () => {
+		const { tool } = localTool();
+		assert.equal(tool.label, "Local LLM");
+		assert.equal(
+			tool.description,
+			"Manual opt-in local Qwen task (requires PI_LOCAL_LLM=1; default off): summarize, classify, extract, tidy or translate. Never runs automatically and stays loopback-only.",
+		);
+	});
+
+	test("local_llm runs for every explicit truthy opt-in value, including trimmed mixed case", async () => {
+		for (const raw of ["1", "true", "TRUE", " true ", "yes", "YES", " Yes ", "on", "ON", " On "]) {
+			const { env, queue } = envFor({ PI_LOCAL_LLM: raw });
+			const { tool } = localTool();
+			const { ctx } = localCtxOptions();
+			const run = await withEnv(env, () =>
+				withFetch(
+					async () => response(200, { choices: [{ message: { content: "ok" } }] }),
+					(calls) =>
+						tool.execute("t1", { task: "tidy", text: "hello" }, undefined, undefined, ctx).then((result: any) => ({
+							result,
+							calls,
+						})),
+				),
+			);
+			assert.equal(run.calls.length, 1, `PI_LOCAL_LLM=${JSON.stringify(raw)} must opt in`);
+			assert.equal(run.calls[0].url, "http://localhost:11434/v1/chat/completions");
+			assert.equal(run.result.isError, undefined);
+			assert.equal(run.result.content[0].text, "ok");
+			assert.equal(existsSync(queue), false);
+		}
+	});
+
+	test("local_llm refuses invalid opt-in values: no request and no queue", async () => {
+		for (const raw of ["0", "false", "no", "off", "enabled", "1x", "", "   "]) {
+			const { env, queue } = envFor({ PI_LOCAL_LLM: raw });
+			const { tool } = localTool();
+			const { ctx, notices } = localCtxOptions();
+			const run = await withEnv(env, () =>
+				withFetch(
+					async () => {
+						throw new Error("must not be called");
+					},
+					(calls) =>
+						tool.execute("t1", { task: "tidy", text: "hello" }, undefined, undefined, ctx).then((result: any) => ({
+							result,
+							calls,
+						})),
+				),
+			);
+			assert.equal(run.calls.length, 0, `PI_LOCAL_LLM=${JSON.stringify(raw)} must stay disabled`);
+			assert.equal(run.result.isError, true);
+			assert.equal(run.result.details.disabled, true);
+			assert.equal(run.result.details.deferred, false);
+			assert.equal(existsSync(queue), false);
+			assert.equal(notices.length, 1);
+		}
+	});
+
+	test("local_llm is disabled by default: no request, no queue, clear opt-in message", async () => {
+		const { env, queue } = envFor({ PI_LOCAL_LLM: undefined });
+		const { tool } = localTool();
+		const { ctx, notices } = localCtxOptions();
+		const run = await withEnv(env, () =>
+			withFetch(
+				async () => {
+					throw new Error("must not be called");
+				},
+				(calls) =>
+					tool.execute("t1", { task: "summarize", text: "hello" }, undefined, undefined, ctx).then((result: any) => ({
+						result,
+						calls,
+					})),
+			),
+		);
+		assert.equal(run.calls.length, 0, "default-off local_llm must not call the local runtime");
+		assert.equal(run.result.isError, true);
+		assert.equal(run.result.details.disabled, true);
+		assert.equal(run.result.details.deferred, false);
+		assert.match(run.result.content[0].text, /disabled by default/);
+		assert.match(run.result.content[0].text, /PI_LOCAL_LLM=1/);
+		assert.equal(existsSync(queue), false);
+		assert.equal(notices.length, 1);
+	});
 	test("normal local call is allowed and hits only loopback without following redirects", async () => {
 		const { env, queue } = envFor();
 		const { tool } = localTool();
@@ -943,9 +1027,11 @@ describe("local-qwen-pin: qwen-local-only extension and probe", () => {
 			getError: () => undefined,
 			getProvider: (name: string) => (name === "ollama" ? { baseUrl: "http://localhost:11434/v1" } : undefined),
 			find: (provider: string, modelId: string) =>
-				provider === "ollama" && modelId === "qwen3.8:27b" && opts.localModel !== null
-					? (opts.localModel ?? { provider: "ollama", id: "qwen3.8:27b", baseUrl: "http://localhost:11434/v1" })
-					: undefined,
+				provider === "deepseek" && modelId === "deepseek-flash"
+					? { provider: "deepseek", id: "deepseek-flash", baseUrl: "https://api.deepseek.com/v1" }
+					: provider === "ollama" && modelId === "qwen3.8:27b" && opts.localModel !== null
+						? (opts.localModel ?? { provider: "ollama", id: "qwen3.8:27b", baseUrl: "http://localhost:11434/v1" })
+						: undefined,
 		};
 		ctx.aborted = 0;
 		ctx.abort = () => {
@@ -968,6 +1054,7 @@ describe("local-qwen-pin: qwen-local-only extension and probe", () => {
 		process.argv = ["node", "pi", ...argv];
 		const { ctx, notices, statuses } = sessionCtx(model, branch, { localModel: opts.localModel });
 		const setModelCalls: any[] = [];
+		const setThinkingCalls: any[] = [];
 		const fake = createFakePi({
 			setModel: async (next: any) => {
 				setModelCalls.push(next);
@@ -975,13 +1062,17 @@ describe("local-qwen-pin: qwen-local-only extension and probe", () => {
 				if (result !== false) ctx.model = next;
 				return result !== false;
 			},
+			setThinkingLevel: async (level: string) => {
+				setThinkingCalls.push(level);
+				ctx.thinkingLevel = level;
+			},
 		});
 		try {
 			qwenLocalOnly(fake.pi);
 		} finally {
 			process.argv = savedArgv;
 		}
-		return { fake, ctx, notices, statuses, setModelCalls };
+		return { fake, ctx, notices, statuses, setModelCalls, setThinkingCalls };
 	}
 
 	const LOCAL = { provider: "ollama", id: "qwen3.8:27b", baseUrl: "http://localhost:11434/v1" };
@@ -1142,176 +1233,32 @@ describe("local-qwen-pin: qwen-local-only extension and probe", () => {
 		pin.deliberateSelections().delete("session-reload");
 	});
 
-	test("learner sandbox pins the session to local qwen and allows a valid proposal", async () => {
-		const { env, queue } = envFor({ PI_SELF_LEARN: "1" });
-		const run = await withEnv(env, () =>
-			withFetch(
-				async (url) => {
-					assert.equal(url, "http://localhost:11434/api/tags");
-					return response(200, { models: [{ name: "qwen3.8:27b" }] });
-				},
-				async (calls) => {
-					const { fake, ctx, notices, statuses, setModelCalls } = await instantiate(
-						[],
-						DEEPSEEK,
-						[],
-						{ localModel: LOCAL },
-					);
-					await fake.emit("session_start", { reason: "startup" }, ctx);
-					const input = await fake.emit("input", { text: "write a rule", source: "user" }, ctx);
-					await fake.emit("before_agent_start", {}, ctx);
-					await fake.emit("before_provider_request", { payload: { model: "qwen3.8:27b" } }, ctx);
-					return { input, calls, notices, statuses, setModelCalls, ctx };
-				},
-			),
-		);
-		assert.equal(run.setModelCalls.length, 1);
-		assert.equal(run.setModelCalls[0].provider, "ollama");
-		assert.equal(run.setModelCalls[0].id, "qwen3.8:27b");
-		assert.equal(run.ctx.model, LOCAL);
-		assert.deepEqual(run.input[0], { action: "continue" });
-		assert.equal(run.ctx.aborted, 0);
-		assert.equal(run.notices.length, 0);
-		assert.equal(run.statuses.get(pin.STATUS_KEY), undefined);
-		assert.equal(existsSync(queue), false);
-		assert.equal(run.calls.length, 1);
-		assert.match(run.calls[0].url, /^http:\/\/localhost:11434\/api\/tags$/);
-
-		// Proposal application stays host-side and gated: a valid proposal still merges, and the
-		// learner sandbox's files are applied only by applySpaceProposal.
-		const proposalRoot = join(tmp, "learner-proposal-root");
-		mkdirSync(proposalRoot, { recursive: true });
-		const proposal = join(tmp, "learner-proposal.md");
-		writeFileSync(
-			proposal,
-			'## How this project works\n\n- tests are node --test\n\n## How this person reacts\n\n- no preamble\n',
-		);
-		const selfLearn: any = await import("../self-learn.ts");
-		const applied = await selfLearn.applySpaceProposal({
-			proposal,
-			slug: "proj",
-			now: 1_800_000_000_000,
-			root: proposalRoot,
-		});
-		assert.equal(applied.outcome, "applied");
-		const rules = readFileSync(join(proposalRoot, "proj", "space-rules.md"), "utf8");
-		assert.match(rules, /tests are node --test \(learned 2027-01-15\)/);
-	});
-
-	test("learner offline route defers locally with a visible notice and zero external requests", async () => {
+	test("learner session is pinned to explicit deepseek/deepseek-flash at thinking low, never local Qwen", async () => {
 		const { env, queue } = envFor({ PI_SELF_LEARN: "1" });
 		const run = await withEnv(env, () =>
 			withFetch(
 				async () => {
-					throw new Error("connect ECONNREFUSED 127.0.0.1:11434");
+					throw new Error("must not be called");
 				},
 				async (calls) => {
-					const { fake, ctx, notices, statuses, setModelCalls } = await instantiate(
-						[],
-						DEEPSEEK,
-						[],
-						{ localModel: LOCAL },
-					);
+					const { fake, ctx, notices, statuses, setModelCalls, setThinkingCalls } = await instantiate([], DEEPSEEK);
+					ctx.thinkingLevel = "high";
 					await fake.emit("session_start", { reason: "startup" }, ctx);
 					const input = await fake.emit("input", { text: "propose a rule", source: "user" }, ctx);
-					const statusAfterInput = statuses.get(pin.STATUS_KEY);
-					await fake.emit("before_provider_request", { payload: { model: "deepseek-flash" } }, ctx);
-					await fake.emit("before_provider_request", { payload: { model: "qwen3.8:27b" } }, ctx);
-					return { input, calls, notices, statuses, setModelCalls, ctx, statusAfterInput };
+					return { input, calls, notices, statuses, setModelCalls, setThinkingCalls, ctx };
 				},
 			),
 		);
-		assert.equal(run.setModelCalls.length, 1);
-		assert.deepEqual(run.input[0], { action: "handled" });
-		assert.equal(run.calls.length, 1);
-		assert.match(run.calls[0].url, /^http:\/\/localhost:11434\/api\/tags$/);
-		const warning = deferredWarning(run.notices);
-		assert.equal(warning.level, "warning");
-		assert.match(warning.message, /ECONNREFUSED/);
-		assert.match(run.statusAfterInput ?? "", /deferred/);
-		assert.match(run.statuses.get(pin.STATUS_KEY) ?? "", /blocked|deferred/);
-		// A cloud payload is aborted even when the selected model is local qwen; Qwen payload is not.
-		assert.equal(run.ctx.aborted, 1);
-		const rows = queuedRows(queue);
-		assert.equal(rows.length, 1);
-		assert.equal(rows[0].kind, "model-request");
-		assert.equal(rows[0].prompt, "propose a rule");
-		assert.equal(rows[0].model, "qwen3.8:27b");
-		assert.equal(rows[0].endpoint, "http://localhost:11434/v1");
-		assert.match(rows[0].reason, /ECONNREFUSED/);
+		assert.equal(run.calls.length, 0, "a learner never calls the local Qwen runtime");
+		assert.equal(run.setModelCalls.length, 0, "DEEPSEEK is already the active model");
+		assert.deepEqual(run.setThinkingCalls, ["low"]);
+		assert.equal(run.ctx.thinkingLevel, "low");
+		assert.deepEqual(run.input[0], { action: "continue" });
+		assert.equal(run.notices.length, 0);
+		assert.equal(existsSync(queue), false);
 	});
 
-	test("learner without a usable local qwen model defers and never calls a provider", async () => {
-		for (const localModel of [null, { provider: "openrouter", id: "qwen3.8:27b", baseUrl: "https://openrouter.ai" }]) {
-			const { env, queue } = envFor({ PI_SELF_LEARN: "1" });
-			const run = await withEnv(env, () =>
-				withFetch(
-					async () => {
-						throw new Error("must not be called");
-					},
-					async (calls) => {
-						const { fake, ctx, notices, statuses, setModelCalls } = await instantiate([], DEEPSEEK, [], {
-							localModel,
-						});
-						await fake.emit("session_start", { reason: "startup" }, ctx);
-						const input = await fake.emit("input", { text: "learner task", source: "user" }, ctx);
-						const statusAfterInput = statuses.get(pin.STATUS_KEY);
-						await fake.emit("before_agent_start", {}, ctx);
-						const decision = await fake.emit("cache_warming_decision", {}, ctx);
-						await fake.emit("context", {}, ctx);
-						await fake.emit("before_provider_request", { payload: { model: "deepseek-flash" } }, ctx);
-						return { input, calls, notices, statuses, setModelCalls, ctx, decision, statusAfterInput };
-					},
-				),
-			);
-			assert.equal(run.setModelCalls.length, 0);
-			assert.equal(run.calls.length, 0, "no fetch for an unusable local model");
-			assert.deepEqual(run.input[0], { action: "handled" });
-			const warning = deferredWarning(run.notices);
-			assert.match(warning.message, /qwen3\.8:27b/);
-			assert.match(run.statusAfterInput ?? "", /deferred/);
-			assert.match(run.statuses.get(pin.STATUS_KEY) ?? "", /blocked|deferred/);
-			assert.equal(run.ctx.aborted, 3);
-			assert.deepEqual(run.decision[0], { action: "stop" });
-			const rows = queuedRows(queue);
-			assert.equal(rows.length, 1);
-			assert.equal(rows[0].kind, "model-request");
-			assert.equal(rows[0].prompt, "learner task");
-			assert.equal(rows[0].endpoint, "http://localhost:11434");
-		}
-	});
-
-	test("learner setModel failure or throw fails closed and defers locally", async () => {
-		for (const setModel of [
-			async () => false,
-			async () => {
-				throw new Error("No API key for ollama");
-			},
-		]) {
-			const { env, queue } = envFor({ PI_SELF_LEARN: "1" });
-			const run = await withEnv(env, () =>
-				withFetch(
-					async () => {
-						throw new Error("must not be called");
-					},
-					async (calls) => {
-						const { fake, ctx, notices } = await instantiate([], DEEPSEEK, [], { localModel: LOCAL, setModel });
-						await fake.emit("session_start", { reason: "startup" }, ctx);
-						const input = await fake.emit("input", { text: "still local", source: "user" }, ctx);
-						return { input, calls, notices, ctx };
-					},
-				),
-			);
-			assert.equal(run.calls.length, 0);
-			assert.deepEqual(run.input[0], { action: "handled" });
-			deferredWarning(run.notices);
-			const rows = queuedRows(queue);
-			assert.equal(rows.length, 1);
-			assert.equal(rows[0].prompt, "still local");
-		}
-	});
-
-	test("learner model_select to a cloud model is re-pinned to local qwen", async () => {
+	test("learner model_select to another model is re-pinned to deepseek/deepseek-flash at thinking low", async () => {
 		const { env } = envFor({ PI_SELF_LEARN: "1" });
 		await withEnv(env, () =>
 			withFetch(
@@ -1319,15 +1266,17 @@ describe("local-qwen-pin: qwen-local-only extension and probe", () => {
 					throw new Error("must not be called");
 				},
 				async (calls) => {
-					const { fake, ctx, notices, statuses, setModelCalls } = await instantiate([], DEEPSEEK, [], {
-						localModel: LOCAL,
-					});
+					const { fake, ctx, notices, statuses, setModelCalls, setThinkingCalls } = await instantiate([], DEEPSEEK);
 					await fake.emit("session_start", { reason: "startup" }, ctx);
-					assert.equal(setModelCalls.length, 1);
-					ctx.model = DEEPSEEK;
-					await fake.emit("model_select", { model: DEEPSEEK, source: "set" }, ctx);
-					assert.equal(setModelCalls.length, 2);
-					assert.equal(ctx.model, LOCAL);
+					const beforeModel = setModelCalls.length;
+					ctx.model = { provider: "openrouter", id: "other/model", baseUrl: "https://openrouter.ai/api/v1" };
+					await fake.emit("model_select", { model: ctx.model, source: "set" }, ctx);
+					assert.ok(setModelCalls.length > beforeModel, "learner is re-pinned away from a cloud model");
+					assert.equal(setModelCalls.at(-1).provider, "deepseek");
+					assert.equal(setModelCalls.at(-1).id, "deepseek-flash");
+					assert.ok(setThinkingCalls.includes("low"));
+					assert.equal(ctx.model.provider, "deepseek");
+					assert.equal(ctx.model.id, "deepseek-flash");
 					assert.equal(notices.length, 0);
 					assert.equal(statuses.get(pin.STATUS_KEY), undefined);
 					assert.equal(calls.length, 0);
@@ -1336,7 +1285,7 @@ describe("local-qwen-pin: qwen-local-only extension and probe", () => {
 		);
 	});
 
-	test("learner without pi.setModel fails closed and defers the prompt", async () => {
+	test("learner without a usable deepseek model never falls back to local Qwen", async () => {
 		const { env, queue } = envFor({ PI_SELF_LEARN: "1" });
 		const run = await withEnv(env, () =>
 			withFetch(
@@ -1346,130 +1295,175 @@ describe("local-qwen-pin: qwen-local-only extension and probe", () => {
 				async (calls) => {
 					const savedArgv = process.argv;
 					process.argv = ["node", "pi"];
-					const { ctx, notices, statuses } = sessionCtx(DEEPSEEK, [], { localModel: LOCAL });
+					const { ctx, notices } = sessionCtx(DEEPSEEK);
+					ctx.modelRegistry.find = () => undefined;
 					const fake = createFakePi();
-					delete (fake.pi as any).setModel;
 					try {
 						qwenLocalOnly(fake.pi);
 					} finally {
 						process.argv = savedArgv;
 					}
 					await fake.emit("session_start", { reason: "startup" }, ctx);
-					const input = await fake.emit("input", { text: "", source: "user" }, ctx);
-					return { input, calls, notices, statuses };
+					const input = await fake.emit("input", { text: "learner task", source: "user" }, ctx);
+					return { input, calls, notices };
 				},
 			),
 		);
 		assert.equal(run.calls.length, 0);
-		assert.deepEqual(run.input[0], { action: "handled" });
-		deferredWarning(run.notices);
-		const rows = queuedRows(queue);
-		assert.equal(rows.length, 1);
-		assert.equal(rows[0].prompt, "");
+		assert.deepEqual(run.input[0], { action: "continue" });
+		assert.equal(run.notices.length, 0);
+		assert.equal(existsSync(queue), false);
 	});
 
-	test("session_shutdown with reason reload keeps a deliberate selection; any other reason forgets it", async () => {
-		const { fake, ctx } = await instantiate([], DEEPSEEK);
-		ctx.sessionManager.getSessionId = () => "session-shutdown-reload";
-		pin.deliberateSelections().add("session-shutdown-reload");
-		try {
-			await fake.emit("session_shutdown", { reason: "reload" }, ctx);
-			assert.equal(pin.deliberateSelections().has("session-shutdown-reload"), true);
-			await fake.emit("session_shutdown", { reason: "quit" }, ctx);
-			assert.equal(pin.deliberateSelections().has("session-shutdown-reload"), false);
-		} finally {
-			pin.deliberateSelections().delete("session-shutdown-reload");
+	test("non-learner sessions never pin or change model or thinking", async () => {
+		const { env } = envFor({ PI_SELF_LEARN: undefined });
+		await withEnv(env, async () => {
+			const savedArgv = process.argv;
+			process.argv = ["node", "pi"];
+			const { ctx } = sessionCtx(OPENROUTER_QWEN);
+			ctx.thinkingLevel = "high";
+			const setModelCalls: any[] = [];
+			const setThinkingCalls: string[] = [];
+			const fake = createFakePi({
+				setModel: async (next: any) => {
+					setModelCalls.push(next);
+					ctx.model = next;
+					return true;
+				},
+				setThinkingLevel: async (level: string) => {
+					setThinkingCalls.push(level);
+					ctx.thinkingLevel = level;
+				},
+			});
+			try {
+				qwenLocalOnly(fake.pi);
+			} finally {
+				process.argv = savedArgv;
+			}
+			await fake.emit("session_start", { reason: "startup" }, ctx);
+			await fake.emit("model_select", { model: OPENROUTER_QWEN, source: "set" }, ctx);
+			await fake.emit("input", { text: "hi", source: "user" }, ctx);
+			assert.equal(setModelCalls.length, 0);
+			assert.equal(setThinkingCalls.length, 0);
+			assert.equal(ctx.model, OPENROUTER_QWEN);
+			assert.equal(ctx.thinkingLevel, "high");
+		});
+	});
+
+	test("a transcript model_change to Qwen is not recorded as a deliberate non-Qwen selection", async () => {
+		const { env } = envFor({ PI_SELF_LEARN: undefined });
+		await withEnv(env, async () => {
+			pin.deliberateSelections().delete("session-1");
+			const branch: any[] = [];
+			const { fake, ctx } = await instantiate([], DEEPSEEK, branch);
+			await fake.emit("session_start", { reason: "startup" }, ctx);
+			branch.push({ type: "model_change", provider: "openrouter", modelId: "qwen/qwen3.8:27b" });
+			const input = await fake.emit("input", { text: "hi", source: "user" }, ctx);
+			assert.deepEqual(input[0], { action: "continue" });
+			assert.equal(pin.deliberateSelections().has("session-1"), false);
+			pin.deliberateSelections().delete("session-1");
+		});
+	});
+
+	test("learner re-pins when only the provider or only the model id differs", async () => {
+		for (const current of [
+			{ provider: "openrouter", id: "deepseek-flash", baseUrl: "https://openrouter.ai/api/v1" },
+			{ provider: "deepseek", id: "deepseek-v4-flash", baseUrl: "https://api.deepseek.com/v1" },
+		]) {
+			const { env } = envFor({ PI_SELF_LEARN: "1" });
+			await withEnv(env, async () => {
+				const { fake, ctx, setModelCalls } = await instantiate([], DEEPSEEK);
+				ctx.model = current;
+				await fake.emit("model_select", { model: current, source: "set" }, ctx);
+				assert.equal(setModelCalls.length, 1, JSON.stringify(current));
+				assert.equal(setModelCalls[0].provider, "deepseek");
+				assert.equal(setModelCalls[0].id, "deepseek-flash");
+				assert.equal(ctx.model.provider, "deepseek");
+				assert.equal(ctx.model.id, "deepseek-flash");
+			});
 		}
 	});
 
-	test("learner defer keeps a verified loopback baseUrl and falls back to the default for an empty one", async () => {
-		const altBase = "http://127.0.0.1:11434/v1";
-		for (const [model, expected] of [
-			[{ provider: "ollama", id: "qwen3.8:27b", baseUrl: altBase }, altBase],
-			[{ provider: "ollama", id: "qwen3.8:27b", baseUrl: "" }, pin.OLLAMA_DEFAULT_URL],
-			[undefined, pin.OLLAMA_DEFAULT_URL],
-		] as [any, string][]) {
-			const { env, queue } = envFor({ PI_SELF_LEARN: "1", HTTP_PROXY: "http://proxy.example:8080" });
-			await withEnv(env, () =>
-				withFetch(
-					async () => {
-						throw new Error("must not be called");
-					},
-					async (calls) => {
-						const { fake, ctx } = await instantiate([], model, [], { localModel: null });
-						await fake.emit("session_start", { reason: "startup" }, ctx);
-						const input = await fake.emit("input", { text: "proxied learner task", source: "user" }, ctx);
-						assert.deepEqual(input[0], { action: "handled" });
-						assert.equal(calls.length, 0);
-						return { calls };
-					},
-				),
-			);
-			const rows = queuedRows(queue);
-			assert.equal(rows.length, 1);
-			assert.equal(rows[0].endpoint, expected, `model ${JSON.stringify(model)} must queue ${expected}`);
-		}
-	});
-
-	test("learner defer queues an empty cwd when the context has no cwd string", async () => {
-		for (const cwd of [undefined, 42]) {
-			const { env, queue } = envFor({ PI_SELF_LEARN: "1" });
-			await withEnv(env, () =>
-				withFetch(
-					async () => {
-						throw new Error("must not be called");
-					},
-					async (calls) => {
-						const { fake, ctx } = await instantiate([], DEEPSEEK, [], { localModel: null });
-						(ctx as any).cwd = cwd;
-						await fake.emit("session_start", { reason: "startup" }, ctx);
-						const input = await fake.emit("input", { text: "learner task", source: "user" }, ctx);
-						assert.deepEqual(input[0], { action: "handled" });
-						assert.equal(calls.length, 0);
-						return { calls };
-					},
-				),
-			);
-			const rows = queuedRows(queue);
-			assert.equal(rows.length, 1);
-			assert.equal(rows[0].cwd, "");
-		}
-	});
-
-	test("learner never invokes a pi.setModel that is not a function", async () => {
+	test("learner re-pins when the current model is missing", async () => {
 		const { env } = envFor({ PI_SELF_LEARN: "1" });
-		const run = await withEnv(env, () =>
-			withFetch(
-				async () => {
-					throw new Error("must not be called");
+		await withEnv(env, async () => {
+			const { fake, ctx, setModelCalls } = await instantiate([], DEEPSEEK);
+			ctx.model = undefined;
+			await fake.emit("session_start", { reason: "startup" }, ctx);
+			assert.equal(setModelCalls.length, 1);
+			assert.equal(setModelCalls[0].id, "deepseek-flash");
+		});
+	});
+
+	test("learner pinning tolerates an undefined context and a missing model registry", async () => {
+		const { env } = envFor({ PI_SELF_LEARN: "1" });
+		await withEnv(env, async () => {
+			const { fake } = await instantiate([], DEEPSEEK);
+			await assert.doesNotReject(() => fake.emit("session_start", { reason: "startup" }, undefined));
+			const noRegistry = {
+				model: DEEPSEEK,
+				thinkingLevel: "low",
+				ui: { notify() {}, setStatus() {} },
+			};
+			await assert.doesNotReject(() => fake.emit("session_start", { reason: "startup" }, noRegistry));
+		});
+	});
+
+	test("learner pinning is quiet on surfaces without model or thinking setters", async () => {
+		const { env } = envFor({ PI_SELF_LEARN: "1" });
+		await withEnv(env, async () => {
+			const savedArgv = process.argv;
+			process.argv = ["node", "pi"];
+			const { ctx } = sessionCtx(OPENROUTER_QWEN);
+			ctx.thinkingLevel = "high";
+			const fake = createFakePi();
+			try {
+				qwenLocalOnly(fake.pi);
+			} finally {
+				process.argv = savedArgv;
+			}
+			await assert.doesNotReject(() => fake.emit("session_start", { reason: "startup" }, ctx));
+			assert.equal(ctx.model, OPENROUTER_QWEN);
+			assert.equal(ctx.thinkingLevel, "high");
+		});
+	});
+
+	test("learner already pinned with low thinking makes no setter calls", async () => {
+		const { env } = envFor({ PI_SELF_LEARN: "1" });
+		await withEnv(env, async () => {
+			const { fake, ctx, setModelCalls, setThinkingCalls } = await instantiate([], DEEPSEEK);
+			ctx.thinkingLevel = "low";
+			await fake.emit("session_start", { reason: "startup" }, ctx);
+			assert.equal(setModelCalls.length, 0);
+			assert.equal(setThinkingCalls.length, 0);
+			assert.equal(ctx.thinkingLevel, "low");
+		});
+	});
+
+	test("learner pinning tolerates rejected setters instead of throwing", async () => {
+		const { env } = envFor({ PI_SELF_LEARN: "1" });
+		await withEnv(env, async () => {
+			const savedArgv = process.argv;
+			process.argv = ["node", "pi"];
+			const { ctx } = sessionCtx(OPENROUTER_QWEN);
+			ctx.thinkingLevel = "high";
+			const fake = createFakePi({
+				setModel: async () => {
+					throw new Error("model denied");
 				},
-				async () => {
-					const savedArgv = process.argv;
-					process.argv = ["node", "pi"];
-					const { ctx } = sessionCtx(DEEPSEEK, [], { localModel: LOCAL });
-					const fake = createFakePi();
-					let reads = 0;
-					const invoked: any[] = [];
-					Object.defineProperty(fake.pi, "setModel", {
-						configurable: true,
-						get() {
-							reads += 1;
-							// A host accessor: the first probe looks like a function, a later read does not.
-							return reads === 1 ? (model: any) => invoked.push(model) : undefined;
-						},
-					});
-					try {
-						qwenLocalOnly(fake.pi);
-					} finally {
-						process.argv = savedArgv;
-					}
-					await fake.emit("session_start", { reason: "startup" }, ctx);
-					return { invoked, reads };
+				setThinkingLevel: async () => {
+					throw new Error("thinking denied");
 				},
-			),
-		);
-		assert.equal(run.invoked.length, 0, "a non-function setModel must never be invoked");
-		assert.equal(run.reads, 2, "the guard probes setModel before the call site reads it");
+			});
+			try {
+				qwenLocalOnly(fake.pi);
+			} finally {
+				process.argv = savedArgv;
+			}
+			await assert.doesNotReject(() => fake.emit("session_start", { reason: "startup" }, ctx));
+			assert.equal(ctx.model, OPENROUTER_QWEN);
+			assert.equal(ctx.thinkingLevel, "high");
+		});
 	});
 
 	test("blocked hooks tolerate a missing context or a non-function abort", async () => {

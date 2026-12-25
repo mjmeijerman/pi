@@ -98,7 +98,7 @@ const budget = await import(`${ROOT}/agent/extensions/om-memory-budget.ts`);
 const autostart = await import(`${ROOT}/agent/extensions/om-autostart.ts`);
 const pin = await import(`${ROOT}/agent/extensions/lib/local-qwen-pin.ts`);
 
-const ROUTE = { provider: "ollama", id: "qwen3.8:27b" };
+const ROUTE = { provider: "deepseek", id: "deepseek-flash", thinking: "low" };
 const LOCAL_SETTINGS = {
 	packages: ["git:https://github.com/michielpapenhove/pi-observational-memory.git"],
 	"observational-memory": { models: { observer: ROUTE, consolidator: ROUTE } },
@@ -168,8 +168,8 @@ if (scenario === "shipped-default") {
 	};
 } else if (scenario === "cloud-route") {
 	const settings = JSON.parse(JSON.stringify(LOCAL_SETTINGS));
-	settings["observational-memory"].models.observer = { provider: "deepseek", id: "deepseek-flash" };
-	settings["observational-memory"].models.consolidator = { provider: "openrouter", id: "z-ai/glm-5.3" };
+	settings["observational-memory"].models.observer = { provider: "openrouter", id: "z-ai/glm-5.3", thinking: "low" };
+	settings["observational-memory"].models.consolidator = { provider: "ollama", id: "qwen3.8:27b" };
 	const root = makeRoot(settings, JSON.parse(readFileSync(`${ROOT}/agent/models.json`, "utf8")));
 	const env = { PI_HOME: root };
 	out = {
@@ -179,7 +179,8 @@ if (scenario === "shipped-default") {
 } else if (scenario === "apply") {
 	const settings = JSON.parse(JSON.stringify(LOCAL_SETTINGS));
 	settings.theme = "rustig";
-	settings["observational-memory"].models.observer = { provider: "deepseek", id: "deepseek-flash" };
+	settings["observational-memory"].models.observer = { provider: "ollama", id: "qwen3.8:27b" };
+	settings["observational-memory"].models.consolidator = { provider: "openrouter", id: "z-ai/glm-5.3" };
 	const root = makeRoot(settings, JSON.parse(readFileSync(`${ROOT}/agent/models.json`, "utf8")));
 	const env = { PI_HOME: root };
 	const first = chain.applyLocalRoute({ env });
@@ -263,31 +264,32 @@ run_driver() { # run_driver <scenario> <stub-mode>
 	return 0
 }
 
-# --- the shipped config: the default route and models.json pass the verdict -------------------
-new_case "shipped agent/settings.default.json and agent/models.json route the OM chain locally"
+# --- the shipped config: the default route is the explicit approved route --------------------
+new_case "shipped agent/settings.default.json routes the OM chain explicitly to DeepSeek Flash low"
 run_driver shipped-default offline
-expect_match "$OUT_FILE" '"ok":true' "the shipped default route is a verified local Qwen chain"
-expect_match "$OUT_FILE" '"cap":16384' "the verdict reports the 16k opdracht cap"
-expect_match "$OUT_FILE" '"endpoint":"http://localhost:11434"' "the verified endpoint is loopback Ollama"
-expect_match "$OUT_FILE" '"model":"qwen3\.8:27b"' "the one model is local Qwen"
-expect_match "$OUT_FILE" '"maxTokens":4096' "models.json carries the 4k output cap"
-expect_match "$OUT_FILE" '"contextWindow":16384' "models.json carries the 16k opdracht window"
+expect_match "$OUT_FILE" '"ok":true' "the shipped default route is the explicit DeepSeek Flash low route"
+expect_match "$OUT_FILE" '"provider":"deepseek"' "the verdict reports the explicit provider"
+expect_match "$OUT_FILE" '"model":"deepseek-flash"' "the one model is the approved DeepSeek Flash"
+expect_match "$OUT_FILE" '"thinking":"low"' "the explicit thinking level is low"
+expect_match "$OUT_FILE" '"maxTokens":4096' "models.json still carries the local 4k output cap"
+expect_match "$OUT_FILE" '"contextWindow":16384' "models.json still carries the local 16k window"
 
-# --- a cloud route is refused, and /om on is withheld ----------------------------------------
-new_case "a cloud observer/consolidator route is refused and om-autostart withholds /om on"
+# --- an unapproved cloud or local-Qwen route is refused, and /om on is withheld ---------------
+new_case "an unapproved observer/consolidator route is refused and om-autostart withholds /om on"
 run_driver cloud-route offline
-expect_match "$OUT_FILE" '"ok":false' "the cloud route fails the chain verdict"
-expect_match "$OUT_FILE" 'routes to deepseek/deepseek-flash, not ollama/qwen3\.8:27b' "the reason names the cloud route"
+expect_match "$OUT_FILE" '"ok":false' "the unapproved route fails the chain verdict"
+expect_match "$OUT_FILE" 'observer routes to openrouter/z-ai/glm-5\.3 \(thinking low\), not the explicitly approved' "the reason names the cloud route"
 expect_match "$OUT_FILE" '"run":false' "om-autostart does not send /om on"
-expect_match "$OUT_FILE" 'OM memory chain is not local Ollama Qwen' "the refusal says why memory stays off"
+expect_match "$OUT_FILE" 'OM memory chain is not the explicit DeepSeek Flash low route' "the refusal says why memory stays off"
 
 # --- apply rewrites only the route, and the chain passes afterwards --------------------------
-new_case "/om-local-chain apply writes the local route and keeps every other key"
+new_case "/om-local-chain apply writes the explicit DeepSeek Flash low route and keeps every other key"
 run_driver apply offline
 expect_match "$OUT_FILE" '"changed":true' "the first apply reports a change"
 expect_match "$OUT_FILE" '"changed":false' "the second apply is a no-op"
 expect_match "$OUT_FILE" '"theme":"rustig"' "unrelated settings survive"
 expect_match "$OUT_FILE" '"ok":true' "the chain verdict passes after apply"
+expect_match "$OUT_FILE" '"thinking":"low"' "apply writes the explicit low thinking level"
 
 # --- offline: deferred, durable queue row, topics untouched, zero requests -------------------
 new_case "offline maintenance defers locally with a durable queue row and no data loss"

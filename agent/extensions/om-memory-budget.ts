@@ -64,6 +64,8 @@ export const PINNED_MODEL = Object.freeze({ provider: "deepseek", id: "deepseek-
 export const DEEPSEEK_ENDPOINT = "https://api.deepseek.com/chat/completions";
 export const DEEPSEEK_KEY_ENV = "DEEPSEEK_API_KEY";
 export const DEEPSEEK_TIMEOUT_MS = 120_000;
+/** Temporary approved thinking level for DeepSeek Flash maintenance. */
+export const PINNED_THINKING = "low";
 /** `.runs/` untouched for this long means no worker or orchestrator commit can be racing us. */
 export const QUIET_WINDOW_MS = 120_000;
 /** Fail closed above this many characters of topic content sent in one request. */
@@ -479,6 +481,8 @@ export function deepSeekCaller(options: DeepSeekCallerOptions = {}): (input: Mai
 			body: JSON.stringify({
 				model: PINNED_MODEL.id,
 				stream: false,
+				thinking: { type: "enabled" },
+				reasoning_effort: PINNED_THINKING,
 				messages: [
 					{ role: "system", content: MAINTENANCE_SYSTEM_PROMPT },
 					{ role: "user", content: buildMaintenancePrompt(input) },
@@ -956,14 +960,13 @@ export function createIdleScheduler(options: ExtensionOptions = {}): IdleSchedul
 }
 
 /**
- * The automatic maintenance call: the local Ollama Qwen runtime, one opdracht of at most 16k
- * tokens, unless a caller injected its own `callModel`. Every automatic pass (the idle
- * scheduler and `/om-memory-budget`) resolves through here, so no automatic memory maintenance
- * goes to a cloud provider; the bare `runCleanup` default stays the legacy DeepSeek caller for
- * the manual CLI, whose contract is pinned elsewhere.
+ * The automatic maintenance call: explicit DeepSeek Flash at thinking low, unless a caller
+ * injected its own `callModel`. Every automatic pass (the idle scheduler and
+ * `/om-memory-budget`) resolves through here; local Qwen is manual opt-in only and is never
+ * an automatic memory-maintenance route.
  */
 function automaticCallModel(options: ExtensionOptions): (input: MaintenanceInput) => Promise<string> {
-	return options.callModel ?? localQwenCaller({ env: options.env ?? process.env });
+	return options.callModel ?? deepSeekCaller({ env: options.env ?? process.env });
 }
 
 /**
@@ -984,7 +987,7 @@ export default function omMemoryBudget(pi: ExtensionAPI, options: ExtensionOptio
 		scheduler.cancel();
 	});
 	pi.registerCommand("om-memory-budget", {
-		description: "Measure the rendered OM memory map (OM's ceil(chars/4) estimate) and compress it locally with Ollama Qwen above 10,000 estimated tokens",
+		description: "Measure the rendered OM memory map (OM's ceil(chars/4) estimate) and compress it explicitly with DeepSeek Flash at thinking low above 10,000 estimated tokens",
 		handler: async (_args, ctx) => {
 			let root: string;
 			let sessionId: string;

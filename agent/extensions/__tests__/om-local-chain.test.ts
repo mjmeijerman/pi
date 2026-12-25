@@ -1,20 +1,18 @@
 /**
- * om-local-chain — the OM memory chain on local Ollama Qwen, ≤16k tokens per opdracht, or off.
+ * om-local-chain — the OM memory chain requires an explicit DeepSeek Flash low route, or off.
  *
- * What these cases pin, and why each one is a cloud call the person never asked for:
- *   - the verdict fails closed on every escape from the local Qwen route: a cloud provider, a
- *     missing `observational-memory` block (the OM package default is openrouter), a
- *     non-loopback or userinfo endpoint, a proxy environment, a `models.json` entry above the
- *     16k opdracht cap, a registry without the model, and PI_OLLAMA_URL / PI_LOCAL_MODEL
- *     pointing the runtime elsewhere;
+ * What these cases pin:
+ *   - observer and consolidator must both name `deepseek`/`deepseek-flash` with an explicit
+ *     `thinking: "low"`; a missing block (the OM package default is openrouter), a missing
+ *     thinking level, any other cloud route or local Qwen for tool-using OM work is refused;
  *   - the session gate withholds `/om on` (via `om-autostart`) and sends `/om off` for a session
  *     whose ledger already had memory enabled, with a visible notice naming the fix;
- *   - `/om-local-chain apply` writes only the local route into the live settings file and says a
- *     reload is required;
- *   - the maintenance call talks to loopback only, sends `max_tokens = cap - promptTokens`, and
- *     an offline runtime, a timeout, a redirect, a missing model or an oversized payload becomes
- *     a durable deferral row plus a visible notice with the topics untouched — never a cloud
- *     fallback and never a data loss.
+ *   - `/om-local-chain apply` writes only the explicit approved route into the live settings
+ *     file and says a reload is required;
+ *   - the local maintenance call (short task without tools) talks to loopback only, sends
+ *     `max_tokens = cap - promptTokens`, and an offline runtime, a timeout, a redirect, a missing
+ *     model or an oversized payload becomes a durable deferral row plus a visible notice with
+ *     the topics untouched — never a cloud fallback and never a data loss.
  *
  * No network: every case injects `fetchImpl` or reads temp files under $TMP.
  */
@@ -63,7 +61,7 @@ function tempDir(prefix = "om-chain-"): string {
 	return dir;
 }
 
-const ROUTE = { provider: "ollama", id: "qwen3.8:27b" };
+const ROUTE = { provider: "deepseek", id: "deepseek-flash", thinking: "low" };
 const LOCAL_MODELS = {
 	providers: {
 		ollama: {
@@ -169,23 +167,20 @@ describe("chain paths and reading", () => {
 	});
 });
 
-describe("the chain verdict fails closed on every escape", () => {
-	test("a local Ollama Qwen route under the 16k cap is the only ok answer", () => {
+describe("the chain verdict requires the explicit approved route", () => {
+	test("explicit deepseek-flash with thinking low for both roles is the only ok answer", () => {
 		const { root, env } = makeRoot();
 		const verdict = omChainVerdict({ env });
 		assert.deepEqual(verdict, {
 			ok: true,
 			used: join(root, "agent", "settings.json"),
-			models: join(root, "agent", "models.json"),
-			baseUrl: "http://localhost:11434/v1",
-			endpoint: "http://localhost:11434",
-			model: "qwen3.8:27b",
-			cap: LOCAL_TOKEN_CAP,
+			provider: "deepseek",
+			model: "deepseek-flash",
+			thinking: "low",
 		});
-		assert.equal(LOCAL_TOKEN_CAP, 16384);
 	});
 
-	test("settings.default.json carries the local route when the live file is absent", () => {
+	test("settings.default.json carries the explicit route when the live file is absent", () => {
 		const { root, env } = makeRoot({ settings: null, default: LOCAL_SETTINGS });
 		const verdict = omChainVerdict({ env });
 		assert.equal(verdict.ok, true);
@@ -199,58 +194,35 @@ describe("the chain verdict fails closed on every escape", () => {
 		assert.match((verdict as { reason: string }).reason, /no settings file under .*settings\.json/);
 	});
 
-	test("a cloud route for either role is refused, naming the route", () => {
-		for (const role of ["observer", "consolidator"]) {
-			const settings = clone(LOCAL_SETTINGS) as any;
-			settings["observational-memory"].models[role] = { provider: "deepseek", id: "deepseek-flash" };
-			const { env } = makeRoot({ settings });
-			const verdict = omChainVerdict({ env });
-			assert.equal(verdict.ok, false);
-			assert.match((verdict as { reason: string }).reason, new RegExp(`models\\.${role} routes to deepseek/deepseek-flash`));
-		}
-	});
-
-	test("a non-Qwen model on ollama is refused too", () => {
-		const settings = clone(LOCAL_SETTINGS) as any;
-		settings["observational-memory"].models.observer = { provider: "ollama", id: "llama3:8b" };
-		const { env } = makeRoot({ settings });
-		const verdict = omChainVerdict({ env });
-		assert.equal(verdict.ok, false);
-		assert.match((verdict as { reason: string }).reason, /routes to ollama\/llama3:8b, not ollama\/qwen3\.8:27b/);
-	});
-
-	test("a route with the right Qwen id but a non-ollama provider is refused for the provider", () => {
-		for (const role of ["observer", "consolidator"]) {
-			for (const provider of ["deepseek", "openrouter", "ollama2", "OLlama mirror"]) {
-				const settings = clone(LOCAL_SETTINGS) as any;
-				settings["observational-memory"].models[role] = { provider, id: "qwen3.8:27b" };
-				const verdict = omChainVerdict({ env: makeRoot({ settings }).env });
-				assert.equal(verdict.ok, false, `${role} ${provider}/qwen3.8:27b must be refused`);
-				assert.match(
-					(verdict as { reason: string }).reason,
-					new RegExp(`models\\.${role} routes to ${provider.toLowerCase()}/qwen3\\.8:27b, not ollama/qwen3\\.8:27b`),
-				);
-			}
-		}
-	});
-
 	test("a missing route, a missing provider and a missing id are each refused", () => {
 		const cases: [unknown, RegExp][] = [
-			[{ ...LOCAL_SETTINGS, "observational-memory": undefined }, /models\.observer is missing/],
+			[
+				{ ...LOCAL_SETTINGS, "observational-memory": undefined },
+				/models\.observer is missing/,
+			],
 			[
 				{ ...LOCAL_SETTINGS, "observational-memory": { models: { consolidator: ROUTE } } },
 				/models\.observer is missing/,
 			],
 			[
-				{ ...LOCAL_SETTINGS, "observational-memory": { models: { observer: { id: "qwen3.8:27b" }, consolidator: ROUTE } } },
+				{
+					...LOCAL_SETTINGS,
+					"observational-memory": { models: { observer: { id: "deepseek-flash", thinking: "low" }, consolidator: ROUTE } },
+				},
 				/models\.observer is missing/,
 			],
 			[
-				{ ...LOCAL_SETTINGS, "observational-memory": { models: { observer: { provider: "ollama" }, consolidator: ROUTE } } },
+				{
+					...LOCAL_SETTINGS,
+					"observational-memory": { models: { observer: { provider: "deepseek", thinking: "low" }, consolidator: ROUTE } },
+				},
 				/models\.observer is missing/,
 			],
 			[
-				{ ...LOCAL_SETTINGS, "observational-memory": { models: { observer: ROUTE, consolidator: { provider: "ollama", id: "" } } } },
+				{
+					...LOCAL_SETTINGS,
+					"observational-memory": { models: { observer: ROUTE, consolidator: { provider: "deepseek", id: "", thinking: "low" } } },
+				},
 				/models\.consolidator is missing/,
 			],
 		];
@@ -259,6 +231,91 @@ describe("the chain verdict fails closed on every escape", () => {
 			const verdict = omChainVerdict({ env });
 			assert.equal(verdict.ok, false);
 			assert.match((verdict as { reason: string }).reason, pattern);
+		}
+	});
+
+	test("an explicit thinking level is required for both roles (never inherit a package default)", () => {
+		for (const role of ["observer", "consolidator"]) {
+			const settings = clone(LOCAL_SETTINGS) as any;
+			settings["observational-memory"].models[role] = { provider: "deepseek", id: "deepseek-flash" };
+			const verdict = omChainVerdict({ env: makeRoot({ settings }).env });
+			assert.equal(verdict.ok, false);
+			assert.match((verdict as { reason: string }).reason, new RegExp(`models\\.${role} has no explicit thinking level`));
+		}
+	});
+
+	test("local Qwen is refused for tool-using OM work", () => {
+		for (const role of ["observer", "consolidator"]) {
+			const settings = clone(LOCAL_SETTINGS) as any;
+			settings["observational-memory"].models[role] = { provider: "ollama", id: "qwen3.8:27b" };
+			const verdict = omChainVerdict({ env: makeRoot({ settings }).env });
+			assert.equal(verdict.ok, false);
+			assert.match(
+				(verdict as { reason: string }).reason,
+				new RegExp(`models\\.${role} routes to ollama/qwen3\\.8:27b, but local Qwen is only for short tasks without tools`),
+			);
+		}
+	});
+
+	test("only provider ollama plus id qwen3.8:27b is classified as local Qwen", () => {
+		const cases: [any, RegExp][] = [
+			[
+				{ provider: "ollama", id: "deepseek-flash", thinking: "low" },
+				/observer routes to ollama\/deepseek-flash \(thinking low\)/,
+			],
+			[
+				{ provider: "openrouter", id: "qwen3.8:27b", thinking: "low" },
+				/observer routes to openrouter\/qwen3\.8:27b \(thinking low\)/,
+			],
+		];
+		for (const [route, pattern] of cases) {
+			const settings = clone(LOCAL_SETTINGS) as any;
+			settings["observational-memory"].models.observer = route;
+			const verdict = omChainVerdict({ env: makeRoot({ settings }).env });
+			assert.equal(verdict.ok, false, JSON.stringify(route));
+			assert.match((verdict as { reason: string }).reason, pattern);
+			assert.doesNotMatch((verdict as { reason: string }).reason, /local Qwen is only for short tasks/);
+		}
+	});
+
+	test("the provider must be deepseek even with the approved model id and thinking", () => {
+		const settings = clone(LOCAL_SETTINGS) as any;
+		settings["observational-memory"].models.observer = {
+			provider: "openrouter",
+			id: "deepseek-flash",
+			thinking: "low",
+		};
+		const verdict = omChainVerdict({ env: makeRoot({ settings }).env });
+		assert.equal(verdict.ok, false);
+		assert.match(
+			(verdict as { reason: string }).reason,
+			/observer routes to openrouter\/deepseek-flash \(thinking low\), not the explicitly approved/,
+		);
+	});
+
+	test("thinking is normalized: outer whitespace and uppercase are accepted", () => {
+		const settings = clone(LOCAL_SETTINGS) as any;
+		settings["observational-memory"].models.observer = { ...ROUTE, thinking: " LOW " };
+		settings["observational-memory"].models.consolidator = { ...ROUTE, thinking: " Low " };
+		const verdict = omChainVerdict({ env: makeRoot({ settings }).env });
+		assert.equal(verdict.ok, true);
+	});
+
+	test("any other cloud route or wrong model/thinking is refused, naming the route", () => {
+		const badRoutes: [any, RegExp][] = [
+			[{ provider: "openrouter", id: "z-ai/glm-5.3", thinking: "low" }, /routes to openrouter\/z-ai\/glm-5\.3 \(thinking low\)/],
+			[{ provider: "deepseek", id: "deepseek-flash", thinking: "medium" }, /routes to deepseek\/deepseek-flash \(thinking medium\)/],
+			[{ provider: "deepseek", id: "deepseek-v4-flash", thinking: "low" }, /routes to deepseek\/deepseek-v4-flash/],
+			[{ provider: "deepseek", id: "deepseek-flash", thinking: "high" }, /\(thinking high\), not the explicitly approved deepseek\/deepseek-flash with thinking low/],
+		];
+		for (const role of ["observer", "consolidator"]) {
+			for (const [route, pattern] of badRoutes) {
+				const settings = clone(LOCAL_SETTINGS) as any;
+				settings["observational-memory"].models[role] = route;
+				const verdict = omChainVerdict({ env: makeRoot({ settings }).env });
+				assert.equal(verdict.ok, false, `${role} ${JSON.stringify(route)} must be refused`);
+				assert.match((verdict as { reason: string }).reason, pattern);
+			}
 		}
 	});
 
@@ -275,110 +332,20 @@ describe("the chain verdict fails closed on every escape", () => {
 		assert.match((b as { reason: string }).reason, /is not a JSON object/);
 	});
 
-	test("a missing or non-JSON models.json is refused", () => {
-		const missing = makeRoot({ models: null });
-		const a = omChainVerdict({ env: missing.env });
-		assert.equal(a.ok, false);
-		assert.match((a as { reason: string }).reason, /no settings file under .*models\.json/);
-
-		const broken = makeRoot();
-		writeFileSync(join(broken.root, "agent", "models.json"), "not json");
-		const b = omChainVerdict({ env: broken.env });
-		assert.equal(b.ok, false);
-		assert.match((b as { reason: string }).reason, /models\.json is not JSON/);
-	});
-
-	test("a registry without the ollama provider or the Qwen entry is refused", () => {
-		const noProvider = makeRoot({ models: { providers: { deepseek: { baseUrl: "https://api.deepseek.com/v1" } } } });
-		const a = omChainVerdict({ env: noProvider.env });
-		assert.equal(a.ok, false);
-		assert.match((a as { reason: string }).reason, /declares no ollama provider/);
-
-		const noModel = clone(LOCAL_MODELS) as any;
-		noModel.providers.ollama.models = [{ id: "llama3:8b", contextWindow: 8192, maxTokens: 1024 }];
-		const b = makeRoot({ models: noModel });
-		const verdict = omChainVerdict({ env: b.env });
-		assert.equal(verdict.ok, false);
-		assert.match((verdict as { reason: string }).reason, /lists no ollama\/qwen3\.8:27b model/);
-	});
-
-	test("a non-loopback, userinfo or proxied endpoint is refused", () => {
-		const remote = clone(LOCAL_MODELS) as any;
-		remote.providers.ollama.baseUrl = "https://openrouter.ai/api/v1";
-		const a = omChainVerdict({ env: makeRoot({ models: remote }).env });
-		assert.equal(a.ok, false);
-		assert.match((a as { reason: string }).reason, /not a verified loopback runtime: endpoint https:\/\/openrouter\.ai\/api\/v1/);
-
-		const userinfo = clone(LOCAL_MODELS) as any;
-		userinfo.providers.ollama.baseUrl = "http://user:pw@localhost:11434/v1";
-		const b = omChainVerdict({ env: makeRoot({ models: userinfo }).env });
-		assert.equal(b.ok, false);
-		assert.match((b as { reason: string }).reason, /no userinfo/);
-
-		const { env } = makeRoot();
-		const c = omChainVerdict({ env: { ...env, HTTP_PROXY: "http://proxy:3128" } as NodeJS.ProcessEnv });
-		assert.equal(c.ok, false);
-		assert.match((c as { reason: string }).reason, /proxy environment variable/);
-	});
-
-	test("an ollama baseUrl that is missing or not a string falls back to the empty endpoint and is refused", () => {
-		for (const baseUrl of [undefined, null, 12345, { host: "localhost" }, ["http://localhost:11434/v1"]]) {
-			const registry = clone(LOCAL_MODELS) as any;
-			if (baseUrl === undefined) delete registry.providers.ollama.baseUrl;
-			else registry.providers.ollama.baseUrl = baseUrl;
-			const verdict = omChainVerdict({ env: makeRoot({ models: registry }).env });
-			assert.equal(verdict.ok, false, `baseUrl ${JSON.stringify(baseUrl)} must be refused`);
-			const reason = (verdict as { reason: string }).reason;
-			// only a string baseUrl is used; anything else falls back to "", so the reason renders
-			// `endpoint  is not` and never the raw value that was in models.json
-			assert.match(reason, /not a verified loopback runtime: endpoint {2}is not a verified loopback/);
-			assert.doesNotMatch(reason, /Stryker|12345|localhost"|object Object/);
-		}
-	});
-
-	test("a model cap above 16k, or a missing or zero cap, is refused per field", () => {
-		const cases: [unknown, RegExp][] = [
-			[{ contextWindow: 131072, maxTokens: 4096 }, /contextWindow is 131072.*1\.\.16384-token opdracht cap/],
-			[{ contextWindow: 16384, maxTokens: 20000 }, /maxTokens is 20000.*1\.\.16384-token opdracht cap/],
-			[{ maxTokens: 4096 }, /contextWindow is undefined/],
-			[{ contextWindow: 0, maxTokens: 4096 }, /contextWindow is 0/],
-			[{ contextWindow: 16384 }, /maxTokens is undefined/],
-			[{ contextWindow: 16384, maxTokens: 0 }, /maxTokens is 0/],
-		];
-		for (const [entry, pattern] of cases) {
-			const registry = clone(LOCAL_MODELS) as any;
-			registry.providers.ollama.models = [{ id: "qwen3.8:27b", ...entry }];
-			const verdict = omChainVerdict({ env: makeRoot({ models: registry }).env });
-			assert.equal(verdict.ok, false);
-			assert.match((verdict as { reason: string }).reason, pattern);
-		}
-	});
-
-	test("PI_OLLAMA_URL off loopback and PI_LOCAL_MODEL off Qwen are both refused", () => {
-		const { env } = makeRoot();
-		const a = omChainVerdict({ env: { ...env, PI_OLLAMA_URL: "http://10.0.0.9:11434" } as NodeJS.ProcessEnv });
-		assert.equal(a.ok, false);
-		assert.match((a as { reason: string }).reason, /PI_OLLAMA_URL is not a verified loopback runtime/);
-
-		const b = omChainVerdict({ env: { ...env, PI_LOCAL_MODEL: "llama3:8b" } as NodeJS.ProcessEnv });
-		assert.equal(b.ok, false);
-		assert.match((b as { reason: string }).reason, /PI_LOCAL_MODEL names llama3:8b, not qwen3\.8:27b/);
-	});
-
-	test("the block notice names the reason, the fix and the reload", () => {
-		const notice = chainBlockNotice("observational-memory.models.observer routes to deepseek/deepseek-flash");
-		assert.match(notice, /OM memory is off — observational-memory\.models\.observer routes to deepseek\/deepseek-flash/);
-		assert.match(notice, /No memory call went to a cloud provider/);
+	test("the block notice names the reason, the explicit fix and the reload", () => {
+		const notice = chainBlockNotice("observational-memory.models.observer routes to openrouter/z-ai/glm-5.3 (thinking low)");
+		assert.match(notice, /OM memory is off — observational-memory\.models\.observer routes to openrouter\/z-ai\/glm-5\.3/);
+		assert.match(notice, /no silent cloud fallback was used/);
 		assert.match(notice, /\/om-local-chain apply/);
-		assert.match(notice, /ollama\/qwen3\.8:27b/);
+		assert.match(notice, /deepseek\/deepseek-flash with thinking low/);
 		assert.match(notice, /\/reload/);
 	});
 });
 
-describe("apply writes only the local route", () => {
+describe("apply writes only the explicit approved route", () => {
 	test("it keeps every other key, rewrites both roles, and reports changed once", () => {
 		const settings = clone(LOCAL_SETTINGS) as any;
-		settings["observational-memory"].models.observer = { provider: "deepseek", id: "deepseek-flash" };
+		settings["observational-memory"].models.observer = { provider: "ollama", id: "qwen3.8:27b" };
 		settings["observational-memory"].models.consolidator = { provider: "openrouter", id: "z-ai/glm-5.3" };
 		const { root, env } = makeRoot({ settings });
 		const first = applyLocalRoute({ env });
@@ -392,6 +359,34 @@ describe("apply writes only the local route", () => {
 		assert.equal(omChainVerdict({ env }).ok, true);
 		const second = applyLocalRoute({ env });
 		assert.deepEqual(second, { path: join(root, "agent", "settings.json"), changed: false });
+	});
+
+	test("apply reports changed for every partial route mismatch (provider, id, thinking)", () => {
+		const partialRoutes = [
+			{ provider: "openrouter", id: "deepseek-flash", thinking: "low" },
+			{ provider: "deepseek", id: "deepseek-v4-flash", thinking: "low" },
+			{ provider: "deepseek", id: "deepseek-flash", thinking: "medium" },
+		];
+		for (const observer of partialRoutes) {
+			const settings = clone(LOCAL_SETTINGS) as any;
+			settings["observational-memory"].models.observer = observer;
+			const { root, env } = makeRoot({ settings });
+			const result = applyLocalRoute({ env });
+			assert.equal(result.changed, true, JSON.stringify(observer));
+			const written = JSON.parse(readFileSync(join(root, "agent", "settings.json"), "utf8"));
+			assert.deepEqual(written["observational-memory"].models, { observer: ROUTE, consolidator: ROUTE });
+		}
+	});
+
+	test("apply writes the route when the models block or a role is missing", () => {
+		const settings = clone(LOCAL_SETTINGS) as any;
+		settings["observational-memory"] = { compactAtContextTokens: 40000 };
+		const { root, env } = makeRoot({ settings });
+		const result = applyLocalRoute({ env });
+		assert.equal(result.changed, true);
+		const written = JSON.parse(readFileSync(join(root, "agent", "settings.json"), "utf8"));
+		assert.deepEqual(written["observational-memory"].models, { observer: ROUTE, consolidator: ROUTE });
+		assert.equal(written["observational-memory"].compactAtContextTokens, 40000);
 	});
 
 	test("a root with only settings.default.json writes a live settings.json beside it", () => {
@@ -410,25 +405,25 @@ describe("apply writes only the local route", () => {
 
 describe("the session gate and the /om-local-chain command", () => {
 	test("a blocked chain at session_start notifies, sets the footer and sends /om off", async () => {
-		const cloud = clone(LOCAL_SETTINGS) as any;
-		cloud["observational-memory"].models.observer = { provider: "deepseek", id: "deepseek-flash" };
-		const { env } = makeRoot({ settings: cloud });
+		const blocked = clone(LOCAL_SETTINGS) as any;
+		blocked["observational-memory"].models.observer = { provider: "openrouter", id: "z-ai/glm-5.3", thinking: "low" };
+		const { env } = makeRoot({ settings: blocked });
 		const fake = createFakePi();
 		omLocalChain(fake.pi, { env });
 		const { ctx, notices, statuses } = createFakeCtx();
 		await fake.emit("session_start", {}, ctx);
 		assert.equal(notices.length, 1);
 		assert.equal(notices[0].level, "warning");
-		assert.match(notices[0].message, /OM memory is off — observational-memory\.models\.observer routes to deepseek\/deepseek-flash/);
+		assert.match(notices[0].message, /OM memory is off — observational-memory\.models\.observer routes to openrouter\/z-ai\/glm-5\.3/);
 		assert.match(notices[0].message, /\/om-local-chain apply/);
-		assert.equal(statuses.get("om-local-chain"), "OM memory off — chain not local Qwen");
+		assert.equal(statuses.get("om-local-chain"), "OM memory off — chain not explicit DeepSeek Flash low");
 		assert.deepEqual(fake.sentMessages, [{ text: "/om off", opts: { expandPromptTemplates: true } }]);
 	});
 
 	test("a session context without a status writer still gets the notice and /om off", async () => {
-		const cloud = clone(LOCAL_SETTINGS) as any;
-		cloud["observational-memory"].models.consolidator = { provider: "openrouter", id: "z-ai/glm-5.3" };
-		const { env } = makeRoot({ settings: cloud });
+		const blocked = clone(LOCAL_SETTINGS) as any;
+		blocked["observational-memory"].models.consolidator = { provider: "deepseek", id: "deepseek-flash" };
+		const { env } = makeRoot({ settings: blocked });
 		const fake = createFakePi();
 		omLocalChain(fake.pi, { env });
 		const notices: { message: string; level: string }[] = [];
@@ -442,7 +437,7 @@ describe("the session gate and the /om-local-chain command", () => {
 		assert.deepEqual(bare.notices, [], "a context with no ui.notify at all is also fine");
 	});
 
-	test("a local chain at session_start is silent and sends nothing", async () => {
+	test("an approved chain at session_start is silent and sends nothing", async () => {
 		const { env } = makeRoot();
 		const fake = createFakePi();
 		omLocalChain(fake.pi, { env });
@@ -458,13 +453,17 @@ describe("the session gate and the /om-local-chain command", () => {
 		const fake = createFakePi();
 		omLocalChain(fake.pi, { env: ok.env });
 		assert.deepEqual([...fake.commands.keys()], ["om-local-chain"]);
+		assert.equal(
+			fake.commands.get("om-local-chain").description,
+			"Check the OM memory chain (explicit deepseek/deepseek-flash at low thinking); apply writes that route",
+		);
 		const { ctx, notices } = createFakeCtx();
 		await fake.commands.get("om-local-chain").handler("", ctx);
 		assert.equal(notices.length, 1);
 		assert.equal(notices[0].level, "info");
-		assert.match(notices[0].message, /qwen3\.8:27b at http:\/\/localhost:11434, at most 16384 tokens per opdracht/);
+		assert.match(notices[0].message, /deepseek\/deepseek-flash with thinking low/);
 
-		const blocked = makeRoot({ models: null });
+		const blocked = makeRoot({ settings: null });
 		const fake2 = createFakePi();
 		omLocalChain(fake2.pi, { env: blocked.env });
 		const view = createFakeCtx();
@@ -475,20 +474,20 @@ describe("the session gate and the /om-local-chain command", () => {
 	});
 
 	test("apply writes the route, says reload is required, and the next session_start is silent", async () => {
-		const cloud = clone(LOCAL_SETTINGS) as any;
-		cloud["observational-memory"].models.consolidator = { provider: "openrouter", id: "z-ai/glm-5.3" };
-		const { env } = makeRoot({ settings: cloud });
+		const blocked = clone(LOCAL_SETTINGS) as any;
+		blocked["observational-memory"].models.consolidator = { provider: "openrouter", id: "z-ai/glm-5.3", thinking: "low" };
+		const { env } = makeRoot({ settings: blocked });
 		const fake = createFakePi();
 		omLocalChain(fake.pi, { env });
-		const { ctx, notices, statuses } = createFakeCtx();
+		const { ctx, notices } = createFakeCtx();
 		await fake.commands.get("om-local-chain").handler(" APPLY ", ctx);
 		assert.equal(notices.length, 1);
 		assert.equal(notices[0].level, "info");
-		assert.match(notices[0].message, /wrote ollama\/qwen3\.8:27b for observer and consolidator/);
+		assert.match(notices[0].message, /wrote deepseek\/deepseek-flash with thinking low for observer and consolidator/);
 		assert.match(notices[0].message, /reload required \(\/reload\)/);
 		const again = createFakeCtx();
 		await fake.commands.get("om-local-chain").handler("apply", again.ctx);
-		assert.match(again.notices[0].message, /already routes observer and consolidator to ollama\/qwen3\.8:27b/);
+		assert.match(again.notices[0].message, /already routes observer and consolidator to deepseek\/deepseek-flash with thinking low/);
 		const session = createFakeCtx();
 		await fake.emit("session_start", {}, session.ctx);
 		assert.deepEqual(session.notices, []);
@@ -765,7 +764,7 @@ describe("the maintenance pass on the local chain", () => {
 		assert.match(String(calls[0].url), /localhost:11434/);
 	});
 
-	test("an automatic pass with no injected caller goes to loopback Qwen, never DeepSeek", async () => {
+	test("an automatic pass with no injected caller goes explicitly to DeepSeek Flash low, never local Qwen", async () => {
 		const { project, root } = makeProject("chain-default");
 		fixtureOverThreshold(root);
 		const realFetch = globalThis.fetch;
@@ -788,7 +787,10 @@ describe("the maintenance pass on the local chain", () => {
 		};
 		try {
 			const scheduler = createIdleScheduler({
-				env: { PI_LOCAL_QUEUE: join(tempDir("om-chain-queue-"), "queue.jsonl") } as NodeJS.ProcessEnv,
+				env: {
+					PI_LOCAL_QUEUE: join(tempDir("om-chain-queue-"), "queue.jsonl"),
+					[["DEEPSEEK","API","KEY"].join("_")]: "test-key",
+				} as NodeJS.ProcessEnv,
 				timers: api,
 				idleDelayMs: 5,
 				retryDelaysMs: [11],
@@ -810,9 +812,10 @@ describe("the maintenance pass on the local chain", () => {
 			globalThis.fetch = realFetch;
 		}
 		assert.equal(calls.length, 1);
-		assert.equal(calls[0].url, "http://localhost:11434/v1/chat/completions");
-		assert.equal(calls[0].body.model, "qwen3.8:27b");
-		assert.ok(calls[0].body.max_tokens > 0 && calls[0].body.max_tokens < 16384);
+		assert.equal(calls[0].url, "https://api.deepseek.com/chat/completions");
+		assert.equal(calls[0].body.model, "deepseek-flash");
+		assert.equal(calls[0].body.reasoning_effort, "low");
+		assert.deepEqual(calls[0].body.thinking, { type: "enabled" });
 	});
 
 	test("the /om-memory-budget command reports a deferral visibly and leaves topics alone", async () => {

@@ -27,12 +27,12 @@
  * checkout whose settings still name the package. Two ways to know that, both
  * read here rather than hoped for.
  *
- * A third read joins them: the OM memory chain itself. Observer, consolidator and
- * memory-map maintenance must resolve to the verified local Ollama Qwen runtime at
- * no more than 16k tokens per opdracht (`om-local-chain.ts`). A missing
- * `observational-memory.models` block is the OM package default — openrouter — so
- * an absent route is a cloud route, and `/om on` is withheld with the reason
- * instead of turning memory on to spend cloud calls.
+ * A third read joins them: the OM memory chain itself. Observer and consolidator
+ * must explicitly name the temporary human-approved route — `deepseek/deepseek-flash`
+ * with `thinking: "low"` (`om-local-chain.ts`). A missing block, a missing thinking
+ * level or any other route is refused: the OM package default is openrouter, so
+ * nothing may fall back silently. Local Qwen stays local-only for short tasks
+ * without tools, so it is not accepted for tool-using OM workers.
  */
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -157,7 +157,7 @@ export function decision(env: NodeJS.ProcessEnv = process.env, read: Reader = re
 	if (!chain.ok) {
 		return {
 			run: false,
-			why: `the OM memory chain is not local Ollama Qwen at ≤16k tokens per opdracht (${chain.reason}) — /om stays off, so no memory call leaves the machine`,
+			why: `the OM memory chain is not the explicit DeepSeek Flash low route (${chain.reason}) — /om stays off, so no memory call leaves the machine without an explicit approved route`,
 		};
 	}
 	return { run: true, why: `${used} names ${OM_PACKAGE}` };
