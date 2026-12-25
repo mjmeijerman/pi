@@ -1636,6 +1636,10 @@ describe("budget notices", () => {
 		const still = budgetNoticeText({ ...base, reason: "still-over" }, 16_000);
 		assert.ok(still.includes("still 18000 tokens after condensing Observational Memory"));
 
+		// An unknown reason is said out loud instead of being read as "still over".
+		const odd = budgetNoticeText({ ...base, reason: "wat" as any }, 16_000);
+		assert.ok(odd.includes("unexpected budget state wat"));
+
 		const condensed = budgetNoticeText(
 			{ allowed: true, reason: "summarized", projectedTokens: 20_000, finalTokens: 15_000, condensed: { text: "t", omittedChars: 4321 } },
 			16_000,

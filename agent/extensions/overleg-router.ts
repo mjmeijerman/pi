@@ -514,7 +514,9 @@ export function budgetNoticeText(plan: BudgetPlan, limitTokens: number = ASTRA_M
 				? "not enough room to condense Observational Memory"
 				: plan.reason === "summarize-failed"
 					? "Observational Memory could not be condensed"
-					: `still ${plan.finalTokens} tokens after condensing Observational Memory`;
+					: plan.reason === "still-over"
+						? `still ${plan.finalTokens} tokens after condensing Observational Memory`
+						: `unexpected budget state ${plan.reason}`;
 	return `${BUDGET_MARKER} request is ${plan.projectedTokens} tokens, limit ${limitTokens}: ${why} — Astra deferred, this turn on DeepSeek Flash high; nothing dropped.`;
 }
 
