@@ -376,12 +376,15 @@ export interface AfterCompactionBudget {
 
 /**
  * Post-compaction component budgets in estimated tokens: 7,500 for Overleg (band
- * 6-8k) and 12,500 for Boss/worker (band 10-15k), same shape for all three.
+ * 6-8k) and 11,000/11,500 for worker/Boss (band 10-15k), same shape for all three.
+ * The distilled state (`lines`) is short/structured: ~1-2k tokens for Overleg/Boss
+ * (1,500 each) and ~1k for a worker (1,000), so old research detail and finished
+ * work leave the model-facing tail while the session history keeps the full text.
  */
 export const AFTER_COMPACTION_BUDGETS: Readonly<Record<RetentionRole, AfterCompactionBudget>> = Object.freeze({
 	overleg: Object.freeze({ lines: 1500, tools: 1500, om: 1500, recent: 2000, status: 1000, total: 7500 }),
-	boss: Object.freeze({ lines: 2500, tools: 2500, om: 2500, recent: 3500, status: 1500, total: 12500 }),
-	worker: Object.freeze({ lines: 2500, tools: 2500, om: 2500, recent: 3500, status: 1500, total: 12500 }),
+	boss: Object.freeze({ lines: 1500, tools: 2500, om: 2500, recent: 3500, status: 1500, total: 11500 }),
+	worker: Object.freeze({ lines: 1000, tools: 2500, om: 2500, recent: 3500, status: 1500, total: 11000 }),
 });
 
 export function afterCompactionBudget(role: RetentionRole): AfterCompactionBudget {
@@ -437,12 +440,36 @@ export const RETENTION_CATEGORIES = Object.freeze([
 export type RetentionCategory = (typeof RETENTION_CATEGORIES)[number];
 
 const INTENT_RE = /^(?:\*\*|__)?(?:mission|intent|doel|opdracht|task|goal|decision needed|beslissing nodig)\b/i;
+/**
+ * Structural prefix before an explicit state label: an ISO timestamp (OM summary lines), a
+ * list/quote marker, or bold/underline emphasis (`- **Decision:** …`).
+ */
+const STATE_DECL_PREFIX_RE =
+	/(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+)?(?:(?:[-*+]|\d+[.)]|>)\s+)?(?:\*\*|__|\*|_)?/;
+
+/** The declaration head: what remains once the structural prefix is stripped. */
+function stateDeclaration(line: string): string {
+	const match = STATE_DECL_PREFIX_RE.exec(line)!;
+	return line.slice(match.index + match[0].length);
+}
+
+/**
+ * Explicit agreements/decisions only, anchored at the start of the declaration: prose that
+ * merely mentions "agreement", "decision" or "approved" (`Wait, the injected instruction
+ * says …`, `Let me gather the key evidence …`) is assistant thinking, not retained state.
+ * `Decision needed:`/`Beslissing nodig:` are escalations (intent), not agreements.
+ */
 const AGREEMENT_RE =
-	/\b(?:agreements?|afspra(?:ak|ken)|decisions?|beslissing(?:en)?|besluit|we decided|we chose|besloten|goedgekeurd|approved)\b/i;
+	/^(?:agreements?|afspra(?:ak|ken)|decisions?(?!\s+needed\b)|beslissing(?:en)?(?!\s+nodig\b)|besluit(?:en)?|goedgekeurd|approved|akkoord|conclusies?|we decided|we agreed|we chose|besloten)\b/i;
+/**
+ * Explicit constraints only, anchored at the start of the declaration: a rule sentence or a
+ * labeled hard rule (`Hard rule: …`). Words like never/always/do not inside a prose line no
+ * longer turn thinking into a constraint; `never mind`/`don't worry` are conversational, not rules.
+ */
 const CONSTRAINT_RE =
-	/\b(?:hard[- ]rules?|must never|must not|mustn't|shall not|do not|don't|never|always|nooit|altijd|mag niet|verboden|forbidden|prohibited|required|non[- ]negotiable)\b/i;
+	/^(?:hard[- ]rules?|hard[- ]constraints?|constraints?|beperking(?:en)?|regels?|non[- ]negotiable|(?:must|shall|should)\s+not|mustn't|must never|do not(?!\s+worry\b)|don't(?!\s+worry\b)|never(?!\s+mind\b)|always|nooit|altijd|mag niet|verboden|forbidden|prohibited|required)\b/i;
 const OPEN_WORK_RE =
-	/^(?:\*\*|__)?(?:open|active|remaining)\s+(?:work|tasks?|points?)\b|^(?:\*\*|__)?(?:tasks?|todos?|next steps?|actiepunt(?:en)?|vervolgstap(?:pen)?)\b\s*[:\-–—]|^[-*]\s*\[ \]/i;
+	/^(?:\*\*|__)?(?:open|active|remaining)\s+(?:work|tasks?|points?)\b|^(?:\*\*|__)?(?:tasks?|todos?|next steps?|actiepunt(?:en)?|vervolgstap(?:pen)?|spec|specification|acceptance(?:\s*criteria)?|acceptatie(?:\s*criteria)?|meet|definition of done)\b\s*[:\-–—]|^[-*]\s*\[ \]/i;
 const FOLLOW_UP_RE = /^(?:\*\*|__)?(?:do|next action|volgende stap|volgende|vervolg|next step)\b\s*[:\-–—]/i;
 /** A path-like token: at least one slash, so `bin/delegate` and `/home/mark/.pi/state` both match. */
 const PATH_TOKEN_SPLIT_RE = /[\s"'`()[\]{}<>,;:|]/;
@@ -482,6 +509,62 @@ export function extractCommands(text: string): string[] {
 	return out;
 }
 
+/** Current branch named in text: git status `On branch X` or an explicit `Branch: X` line. */
+const BRANCH_LINE_RE = /^\s*(?:On branch\s+([\w./-]+)|(?:current\s+)?branch\s*[:=]\s*([\w./-]+))/im;
+
+export function extractBranch(text: string): string | undefined {
+	const match = BRANCH_LINE_RE.exec(text);
+	if (!match) return undefined;
+	return match[1] === undefined ? match[2] : match[1];
+}
+
+/** One git status long-form line (`modified: x`), a porcelain line, or a diff file header. */
+const STATUS_LINE_RE = /^\s*(?:modified|new file|deleted|renamed|copied):(.*)/;
+const PORCELAIN_LINE_RE = /^[ MADRCU?!]{2}\s+(\S+)\s*$/;
+const DIFF_FILE_RE = /^(?:\+\+\+ b\/|--- a\/)(\S+)\s*$/;
+const CHANGED_FILES_LABEL_RE = /^(?:changed|modified) files?\s*:\s*(.*)/i;
+
+/**
+ * Files a git status/diff-shaped text reports as changed, or an explicit `Changed files: …`
+ * line, in order and deduplicated. `renamed: a -> b` yields both paths; `/dev/null` is skipped.
+ */
+export function extractChangedFiles(text: string): string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	const add = (value: string): void => {
+		const file = value.trim().replace(/^["'`]+|[`"']+$/g, "");
+		if (!file || file === "/dev/null" || seen.has(file)) return;
+		seen.add(file);
+		out.push(file);
+	};
+	for (const raw of text.split("\n")) {
+		const label = CHANGED_FILES_LABEL_RE.exec(raw.trim());
+		if (label) {
+			for (const path of extractPaths(label[1])) add(path);
+			continue;
+		}
+		let value: string | undefined;
+		const status = STATUS_LINE_RE.exec(raw);
+		if (status) value = status[1];
+		else {
+			const porcelain = PORCELAIN_LINE_RE.exec(raw);
+			if (porcelain) value = porcelain[1];
+			else {
+				const diff = DIFF_FILE_RE.exec(raw);
+				if (diff) value = diff[1];
+			}
+		}
+		if (value === undefined) continue;
+		const arrow = value.indexOf(" -> ");
+		if (arrow === -1) add(value);
+		else {
+			add(value.slice(0, arrow));
+			add(value.slice(arrow + 4));
+		}
+	}
+	return out;
+}
+
 export interface RetentionState {
 	intent: string[];
 	agreements: string[];
@@ -505,9 +588,10 @@ export function findRetentionState(text: string): RetentionState {
 	};
 	for (const raw of text.split("\n")) {
 		const line = raw.trim();
+		const decl = stateDeclaration(line);
 		if (INTENT_RE.test(line)) state.intent.push(line);
-		if (AGREEMENT_RE.test(line)) state.agreements.push(line);
-		if (CONSTRAINT_RE.test(line)) state.constraints.push(line);
+		if (AGREEMENT_RE.test(decl)) state.agreements.push(line);
+		if (CONSTRAINT_RE.test(decl)) state.constraints.push(line);
 		if (OPEN_WORK_RE.test(line)) state["open-work"].push(line);
 		if (FOLLOW_UP_RE.test(line)) state["follow-up"].push(line);
 	}
@@ -812,6 +896,25 @@ export function boundToolMessage(msg: any, maxChars: number): any {
 	return touched ? { ...msg, content } : msg;
 }
 
+/**
+ * The newest tail unit that carries a failed/error tool result (a failed test output or an
+ * `isError` result). A worker keeps it in the retained tail even when an older unit would be
+ * dropped, so the last failure stays visible; the full output also stays in the session history.
+ */
+function isFailedToolResult(msg: any): boolean {
+	if (msg.role !== "toolResult") return false;
+	if (msg.isError === true) return true;
+	return classifyToolOutput(msg.toolName, messageText(msg)) === "failedTest";
+}
+
+function newestFailedToolUnit(units: readonly RetentionUnit[], tail: readonly any[]): number {
+	for (let u = units.length - 1; u >= 0; u -= 1) {
+		const unit = units[u];
+		if (tail.slice(unit.start, unit.end).some(isFailedToolResult)) return u;
+	}
+	return -1;
+}
+
 export function clipMessage(msg: any, maxChars: number): any {
 	if (!msg) return msg;
 	if (typeof msg.content === "string") return { ...msg, content: clipText(msg.content, maxChars) };
@@ -910,7 +1013,9 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 	//    budgeted and only its newest turn stays verbatim.
 	const newestUnit = units.findLastIndex((unit) => unit.kind !== "system");
 	const newestUserUnit = units.findLastIndex((unit) => tail[unit.start].role === "user");
-	const forced = (u: number): boolean => units[u].kind === "system" || u === newestUnit || u === newestUserUnit;
+	const failedUnit = options.role === "worker" ? newestFailedToolUnit(units, tail) : -1;
+	const forced = (u: number): boolean =>
+		units[u].kind === "system" || u === newestUnit || u === newestUserUnit || u === failedUnit;
 	const keep = new Set<number>();
 	let droppedUnits = 0;
 	let linesUsed = 0;
@@ -948,12 +1053,17 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 		}
 	}
 	const toolKeep = new Map<number, boolean>();
+	const failedToolIndexes = new Set<number>();
+	if (failedUnit >= 0) {
+		const unit = units[failedUnit];
+		for (let k = unit.start; k < unit.end; k += 1) failedToolIndexes.add(k);
+	}
 	let toolCharsUsed = 0;
 	for (const idx of [...keptToolIndexes].reverse()) {
 		const msg = tail[idx];
 		const original = messageText(msg).length;
 		const bounded = msg.isError === true ? original : Math.min(original, options.toolChars);
-		const fitsTools = toolCharsUsed + bounded <= toolsMax;
+		const fitsTools = failedToolIndexes.has(idx) || toolCharsUsed + bounded <= toolsMax;
 		toolKeep.set(idx, fitsTools);
 		if (fitsTools) toolCharsUsed += bounded;
 	}
@@ -1008,10 +1118,12 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 	let stateText = "";
 	if (droppedUnits > 0 || carried.length > 0) {
 		let droppedNarrative = "";
+		let droppedToolsText = "";
 		for (const [u, unit] of units.entries()) {
 			if (keep.has(u)) continue;
 			for (let k = unit.start; k < unit.end; k += 1) {
-				if (tail[k].role !== "toolResult") droppedNarrative += messageText(tail[k]) + "\n";
+				if (tail[k].role === "toolResult") droppedToolsText += messageText(tail[k]) + "\n";
+				else droppedNarrative += messageText(tail[k]) + "\n";
 			}
 		}
 		const droppedState = findRetentionState(droppedNarrative);
@@ -1032,6 +1144,17 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 			stateLines.push(clip ? clipText(line, 400) : line);
 		};
 		for (const line of before.lines) addStateLine(line, false);
+		// A worker keeps its operational state: current branch and changed files (from the
+		// dropped narrative and the dropped tool outputs, e.g. git status/diff). Overleg and the
+		// Boss keep only explicit task state (agreements, decisions, constraints, open work, next
+		// action), so old research detail does not sit in their tail.
+		if (options.role === "worker") {
+			const scan = `${droppedNarrative}\n${droppedToolsText}`;
+			const branch = extractBranch(scan);
+			if (branch !== undefined) addStateLine(`Branch: ${branch}`, true);
+			const changed = extractChangedFiles(scan);
+			if (changed.length > 0) addStateLine(`Changed files: ${changed.join(", ")}`, true);
+		}
 		for (const raw of droppedNarrative.split("\n")) {
 			const line = raw.trim();
 			if (!line || !matched.has(line)) continue;

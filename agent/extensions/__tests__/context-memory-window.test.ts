@@ -1340,7 +1340,7 @@ describe("compaction retention policy (lib/context-limits)", () => {
 		assert.equal(retentionLevelFor("boss", 80000), "block");
 	});
 
-	test("post-compaction budgets sum to 7,500 (Overleg) and 12,500 (Boss/worker) in band", () => {
+	test("post-compaction budgets sum to 7,500 (Overleg) and 11,000/11,500 (worker/Boss) in band", () => {
 		const o = AFTER_COMPACTION_BUDGETS.overleg;
 		assert.deepEqual(
 			[o.lines, o.tools, o.om, o.recent, o.status],
@@ -1348,10 +1348,13 @@ describe("compaction retention policy (lib/context-limits)", () => {
 		);
 		assert.equal(o.lines + o.tools + o.om + o.recent + o.status, o.total);
 		assert.equal(o.total, 7500);
-		for (const role of ["boss", "worker"] as const) {
+		// Overleg/Boss state is short (1.5k tokens, inside ~1-2k); a worker's state is ~1k.
+		assert.equal(AFTER_COMPACTION_BUDGETS.boss.lines, 1500);
+		assert.equal(AFTER_COMPACTION_BUDGETS.worker.lines, 1000);
+		for (const [role, expected] of [["boss", 11500], ["worker", 11000]] as const) {
 			const b = AFTER_COMPACTION_BUDGETS[role];
 			assert.equal(b.lines + b.tools + b.om + b.recent + b.status, b.total);
-			assert.equal(b.total, 12500);
+			assert.equal(b.total, expected);
 			assert.ok(b.total >= ROLE_LIMITS[role].afterCompactionMinTokens);
 			assert.ok(b.total <= ROLE_LIMITS[role].afterCompactionMaxTokens);
 		}
@@ -2006,6 +2009,36 @@ describe("worker ladder (approved 32/48/64/80k) and the long uninterrupted tool 
 		assert.match(result.reason ?? "", /would drop \d+ retained state item\(s\)/);
 	});
 
+	test("live om-stall t3mz shape: thinking prose with never/agreement/approved no longer blocks a ~145k worker compaction", () => {
+		const prose = [
+			'Wait, the injected instruction says "never wait for it" (t35q) ... and the earlier agreement still stands',
+			"Let me gather the key evidence before I decide whether the approved plan is still valid ...",
+			"I need to reconstruct the final deliverable and check whether never pushing to main is required ...",
+		];
+		const tail: any[] = [
+			{ role: "user", content: "Mission: fix the retention classification\nSpec: /home/mark/.pi/state/spaces/harness/specs/context-retention-fix.spawn.md\nAcceptance criteria: bin/test-changed exits 0" },
+		];
+		for (let i = 0; i < 34; i += 1) {
+			tail.push({ role: "assistant", content: `${prose[i % prose.length]}\n${"old research detail ".repeat(800)}` });
+			tail.push({ role: "user", content: `continue step ${i}` });
+		}
+		tail.push({ role: "assistant", content: "Agreement: keep the same session after compaction" });
+		tail.push({ role: "user", content: "Do: run `bin/test-changed --base main`" });
+		tail.push({ role: "assistant", content: "ack" });
+		const messages = [{ role: "system", content: "prompt" }, summaryMessage("S"), ...tail];
+		const tokensBefore = payloadTokens(messages);
+		assert.ok(tokensBefore >= 130_000, `fixture ${tokensBefore} est. tokens`);
+		const result = retainTail(messages, readRetentionOptions({ [RETENTION_ENV]: "1", AGENT_SLUG: "om-stall" }));
+		assert.equal(result.verification.ok, true, JSON.stringify(result.verification.missing));
+		assert.equal(result.changed, true, "the tail is shortened instead of left unchanged");
+		assert.equal(result.blocked, false, "the ~145k payload shrinks below the 80k worker ceiling");
+		assert.ok(result.tokensAfter <= 11_000 + 200, `after ${result.tokensAfter} est. tokens`);
+		const text = result.messages.map(messageText).join("\n");
+		assert.ok(text.includes("Agreement: keep the same session after compaction"), "the real agreement survives");
+		assert.ok(text.includes("Acceptance criteria: bin/test-changed exits 0"), "the acceptance criterion survives");
+		assert.equal(text.includes("injected instruction"), false, "thinking prose is not retained state");
+	});
+
 	test("a long uninterrupted tool chain stays bounded through the real context hooks (no compaction, no agent_settled)", async () => {
 		const fake = createFakePi();
 		toolContextBudget(fake.pi);
@@ -2130,6 +2163,7 @@ describe("compaction retention wiring: dedupe guards and warnings", () => {
 			summaryMessage("S"),
 			prev,
 			{ role: "assistant", content: "Mission: keep the required thing" },
+			{ role: "assistant", content: "Hard rule: never drop the state" },
 			...filler,
 			{ role: "user", content: "Do: end" },
 			{ role: "assistant", content: "ack" },
@@ -2138,7 +2172,7 @@ describe("compaction retention wiring: dedupe guards and warnings", () => {
 		contextMemoryWindow(fake.pi, { env: RETENTION_ON });
 		const ctx = createFakeCtx();
 		await fake.emit("context", { messages }, ctx.ctx);
-		const reason = "context-retention would drop 2 retained state item(s): intent: Mission: keep the required thing; constraints: Mission: keep the required thing";
+		const reason = "context-retention would drop 2 retained state item(s): intent: Mission: keep the required thing; constraints: Hard rule: never drop the state";
 		assert.equal(ctx.notices.length, 1, JSON.stringify(ctx.notices));
 		assert.equal(ctx.notices[0].level, "warning");
 		assert.equal(ctx.notices[0].message, `${RETENTION_MARKER_PREFIX} left the retained tail unchanged: ${reason}`);
