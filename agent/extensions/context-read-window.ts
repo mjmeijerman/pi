@@ -46,6 +46,7 @@ import {
 	MAX_CHARS_ENV as BUDGET_CHARS_ENV,
 	parseMaxChars,
 } from "./tool-context-budget.ts";
+import { toolResultChars, toolRole, type RetentionRole } from "./lib/context-limits.ts";
 
 /** Opt-in flag: only the literal "1" turns the window on. */
 export const ENABLE_ENV = "PI_CONTEXT_READ_WINDOW";
@@ -136,13 +137,17 @@ export function parseWindowChars(raw: string | undefined, fallback = DEFAULT_WIN
  * cap is the ceiling: a page that fits it is never truncated a second time by
  * the budget hook in the `context` phase.
  */
-export function readConfig(env: NodeJS.ProcessEnv = process.env): ReadWindowConfig {
+export function readConfig(env: NodeJS.ProcessEnv = process.env, role?: RetentionRole): ReadWindowConfig {
 	const lines = parseWindowLines(env[LINES_ENV]);
 	let maxChars = parseWindowChars(env[CHARS_ENV]);
 	if (env[BUDGET_ENABLE_ENV] === "1") {
 		const budgetMax = parseMaxChars(env[BUDGET_CHARS_ENV], BUDGET_DEFAULT_MAX_CHARS);
 		maxChars = Math.min(maxChars, budgetMax);
 	}
+	// A read page is never larger than the role's tool cap (Overleg 1,500 · Boss 3,000 ·
+	// worker 6,000 chars); the marker gives the next offset so the rest is read on demand.
+	const effective = role ?? toolRole(env);
+	if (effective !== undefined) maxChars = Math.min(maxChars, toolResultChars(effective));
 	return { enabled: isEnabled(env), lines, maxChars };
 }
 
@@ -380,9 +385,9 @@ export function shapeReadResult(event: any, plan: WindowPlan): ShapedResult | nu
 export default function (pi: ExtensionAPI) {
 	const plans = new Map<string, WindowPlan>();
 
-	pi.on("tool_call", async (event: any) => {
+	pi.on("tool_call", async (event: any, ctx: any) => {
 		if (!isToolCallEventType("read", event)) return undefined;
-		const config = readConfig(process.env);
+		const config = readConfig(process.env, toolRole(process.env, ctx));
 		const picked = windowArgs(event.input, config);
 		if (!picked) return undefined;
 		event.input.offset = picked.offset;

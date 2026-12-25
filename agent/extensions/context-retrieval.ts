@@ -47,6 +47,7 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { toolResultChars, toolRole } from "./lib/context-limits.ts";
 
 /** Opt-in flag: only the literal "1" registers the tool. */
 export const ENABLE_ENV = "PI_CONTEXT_RETRIEVAL";
@@ -156,7 +157,7 @@ export type Runner = (
 	options: { env: NodeJS.ProcessEnv; signal?: AbortSignal; timeoutMs: number },
 ) => Promise<ExecOutcome>;
 
-export interface RetrieveOptions {
+	export interface RetrieveOptions {
 	query: unknown;
 	source?: unknown;
 	limit?: unknown;
@@ -165,6 +166,8 @@ export interface RetrieveOptions {
 	signal?: AbortSignal;
 	env?: NodeJS.ProcessEnv;
 	run?: Runner;
+	/** Output cap in characters; defaults to MAX_OUTPUT_CHARS, and the role cap with retention on. */
+	maxChars?: number;
 }
 
 interface SourceOutcome {
@@ -657,10 +660,10 @@ function formatHit(hit: Hit, rank: number): string {
 	return singleLine(`memory ${rank}. ${hit.citation}${title} score=${score}`);
 }
 
-function clipResult(text: string): { text: string; truncated: boolean } {
-	if (text.length <= MAX_OUTPUT_CHARS) return { text, truncated: false };
+function clipResult(text: string, maxChars: number = MAX_OUTPUT_CHARS): { text: string; truncated: boolean } {
+	if (text.length <= maxChars) return { text, truncated: false };
 	const marker = "\n[truncated: result exceeds the character bound; narrow the query or lower the limit]";
-	const room = Math.max(0, MAX_OUTPUT_CHARS - marker.length);
+	const room = Math.max(0, maxChars - marker.length);
 	return { text: `${clip(text, room)}${marker}`, truncated: true };
 }
 
@@ -669,6 +672,7 @@ function renderResults(
 	warnings: string[],
 	counts: { project: number; memory: number },
 	scopes: { project?: string; session?: string },
+	maxChars: number = MAX_OUTPUT_CHARS,
 ): { text: string; truncated: boolean } {
 	const scopeBits: string[] = [];
 	if (scopes.project) scopeBits.push(`project=${scopes.project}`);
@@ -677,7 +681,7 @@ function renderResults(
 		`context_retrieval: ${hits.length} hit(s) (project ${counts.project}, memory ${counts.memory})` +
 		(scopeBits.length ? ` ${scopeBits.join(" ")}` : "");
 	const lines = [header];
-	let remaining = MAX_OUTPUT_CHARS - header.length - 1;
+	let remaining = maxChars - header.length - 1;
 	let shown = 0;
 	for (const hit of hits) {
 		const line = formatHit(hit, shown + 1);
@@ -701,7 +705,7 @@ function renderResults(
 		lines.push(line);
 		remaining -= line.length + 1;
 	}
-	const bounded = clipResult(lines.join("\n"));
+	const bounded = clipResult(lines.join("\n"), maxChars);
 	return { text: bounded.text, truncated: truncated || bounded.truncated };
 }
 
@@ -769,6 +773,10 @@ export async function retrieve(options: RetrieveOptions): Promise<RetrieveOutcom
 
 	const run = options.run ?? execFileRunner;
 	const env = options.env ?? process.env;
+	// The rendered result never exceeds the role's tool cap (Overleg 1,500 · Boss 3,000 ·
+	// worker 6,000 chars), the existing MAX_OUTPUT_CHARS and an explicit maxChars.
+	const roleCap = Math.min(MAX_OUTPUT_CHARS, toolResultChars(toolRole(env)));
+	const outputMax = Math.min(roleCap, options.maxChars ?? MAX_OUTPUT_CHARS);
 	const realProject = source === "memory" ? null : realDirectory(options.cwd);
 	const tasks: Promise<SourceOutcome>[] = [];
 	if (source === "project" || source === "both") {
@@ -811,7 +819,7 @@ export async function retrieve(options: RetrieveOptions): Promise<RetrieveOutcom
 	}
 	if (!anyOk) return errorOutcome(warnings.join("; ") || "no index could be queried");
 
-	const rendered = renderResults(hits, warnings, counts, scopes);
+	const rendered = renderResults(hits, warnings, counts, scopes, outputMax);
 	return {
 		content: rendered.text,
 		details: {

@@ -1126,3 +1126,21 @@ describe("real Pi read integration (synthetic temp fixtures)", () => {
 		assert.ok(after * 2 < before, `expected at least half saved: before=${before} after=${after}`);
 	});
 });
+
+describe("role-aware read window (Mark approved 2026-12-25)", () => {
+	test("the role tool cap is a ceiling on the read page: overleg 1,500 · boss 3,000 · worker keeps 4,000", () => {
+		assert.equal(readConfig({ [ENABLE_ENV]: "1", PI_SPACE_ROLE: "overleg" }).maxChars, 1500);
+		assert.equal(readConfig({ [ENABLE_ENV]: "1", PI_CONTEXT_ROLE: "boss" }).maxChars, 3000);
+		// The worker cap (6,000) is above the read-window default, so the default of 4,000 stands.
+		assert.equal(readConfig({ [ENABLE_ENV]: "1", AGENT_SLUG: "w" }).maxChars, 4000);
+		assert.equal(readConfig({ [ENABLE_ENV]: "1" }).maxChars, DEFAULT_WINDOW_CHARS, "no role named: the default stands");
+	});
+
+	test("an explicit char cap or PI_CONTEXT_RETENTION=0 still wins", () => {
+		assert.equal(
+			readConfig({ [ENABLE_ENV]: "1", AGENT_SLUG: "w", [CHARS_ENV]: "800" }).maxChars,
+			800,
+		);
+		assert.equal(readConfig({ [ENABLE_ENV]: "1", PI_SPACE_ROLE: "overleg", [CHARS_ENV]: "900" }).maxChars, 900);
+	});
+});

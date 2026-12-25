@@ -12,6 +12,8 @@ import { createFakeCtx, createFakePi } from "./helpers/fake-pi.ts";
 
 const mod = await import("../tool-context-budget.ts");
 const toolContextBudget = mod.default;
+const limits = await import("../lib/context-limits.ts");
+const { classifyToolOutput, toolCharTarget, effectiveToolCharCap, TOOL_CHAR_TARGETS } = limits;
 const {
 	DEFAULT_MAX_CHARS,
 	ENABLE_ENV,
@@ -333,6 +335,197 @@ describe("extension wiring", () => {
 		} finally {
 			if (saved === undefined) delete process.env[ENABLE_ENV];
 			else process.env[ENABLE_ENV] = saved;
+		}
+	});
+});
+
+describe("role-aware cap with compaction retention on", () => {
+	const RETENTION_ON = { PI_CONTEXT_RETENTION: "1" };
+
+	test("overleg 1,500 · boss 3,000 · worker 6,000 chars; off keeps the 4,000 default", () => {
+		assert.deepEqual(readBudget({}), { enabled: false, maxChars: DEFAULT_MAX_CHARS });
+		assert.equal(readBudget({ [ENABLE_ENV]: "1" }).maxChars, DEFAULT_MAX_CHARS);
+		assert.equal(readBudget({ [ENABLE_ENV]: "1", ...RETENTION_ON, PI_SPACE_ROLE: "overleg" }).maxChars, 1500);
+		assert.equal(readBudget({ [ENABLE_ENV]: "1", ...RETENTION_ON, PI_SPACE_ROLE: "boss" }).maxChars, 3000);
+		assert.equal(readBudget({ [ENABLE_ENV]: "1", ...RETENTION_ON, PI_SPACE_ROLE: "worker" }).maxChars, 6000);
+		assert.equal(readBudget({ [ENABLE_ENV]: "1", ...RETENTION_ON, AGENT_SLUG: "w" }).maxChars, 6000);
+		assert.equal(readBudget({ [ENABLE_ENV]: "1", ...RETENTION_ON }).maxChars, 3000, "default role is the Boss");
+	});
+
+	test("an explicit PI_TOOL_CONTEXT_BUDGET_CHARS still wins over the role cap", () => {
+		assert.equal(
+			readBudget({ [ENABLE_ENV]: "1", ...RETENTION_ON, PI_SPACE_ROLE: "overleg", [MAX_CHARS_ENV]: "2000" }).maxChars,
+			2000,
+		);
+		assert.equal(
+			readBudget({ [ENABLE_ENV]: "1", ...RETENTION_ON, PI_SPACE_ROLE: "worker", [MAX_CHARS_ENV]: "1200" }).maxChars,
+			1200,
+		);
+	});
+
+	test("with retention on the context hook bounds a 46,593-char grep to the Overleg cap", async () => {
+		const fake = createFakePi();
+		toolContextBudget(fake.pi);
+		const prev = { ...process.env };
+		Object.assign(process.env, { [ENABLE_ENV]: "1", PI_CONTEXT_RETENTION: "1", PI_SPACE_ROLE: "overleg" });
+		try {
+			const messages = [toolResult({ content: [{ type: "text", text: oneLongLine(HUGE) }] })];
+			const results = await fake.emit("context", { messages }, createFakeCtx().ctx);
+			const text = results[0].messages[0].content[0].text;
+			assert.ok(text.length <= 1500, `got ${text.length} chars`);
+			assert.ok(text.includes("original=46593 chars"));
+			assert.ok(text.includes("offset/limit"));
+		} finally {
+			for (const key of Object.keys(process.env)) if (!(key in prev)) delete process.env[key];
+			Object.assign(process.env, prev);
+		}
+	});
+});
+
+describe("per-kind tool-output targets (Mark approved 2026-12-25)", () => {
+	test("each kind has its approved character maximum", () => {
+		assert.deepEqual(TOOL_CHAR_TARGETS, {
+			gitStatus: 500,
+			fileList: 1000,
+			passingTest: 500,
+			failedTest: 3000,
+			search: 2000,
+			sourceCode: 6000,
+			terminal: 3000,
+		});
+		assert.equal(toolCharTarget("bash", "On branch main\nChanges not staged for commit:\n\tmodified: bin/delegate"), 500);
+		assert.equal(toolCharTarget("ls", "bin/\nagent/\nsrc/"), 1000);
+		assert.equal(toolCharTarget("bash", "ok 1 - first\n# tests 20\n# pass 20\n# fail 0"), 500);
+		assert.equal(toolCharTarget("bash", "not ok 1 - first\n  AssertionError: boom\n# pass 19\n# fail 1"), 3000);
+		assert.equal(toolCharTarget("grep", "agent/extensions/x.ts:12: const a = 1;"), 2000);
+		assert.equal(toolCharTarget("read", "export function a() { return 1; }"), 6000);
+		assert.equal(toolCharTarget("bash", "noise\nmore noise\nstill noise"), 3000);
+		assert.equal(classifyToolOutput("ls", "x"), "fileList");
+		assert.equal(classifyToolOutput("glob", "anything"), "search");
+		assert.equal(classifyToolOutput("read", "anything"), "sourceCode");
+	});
+
+	test("the role cap and the kind target are both ceilings", () => {
+		const source = "export const x = 1;\n";
+		const gitStatus = "On branch main\nChanges not staged for commit:\n\tmodified: x";
+		assert.equal(effectiveToolCharCap("worker", "bash", gitStatus), 500);
+		assert.equal(effectiveToolCharCap("boss", "bash", gitStatus), 500);
+		assert.equal(effectiveToolCharCap("overleg", "bash", gitStatus), 500);
+		assert.equal(effectiveToolCharCap("worker", "read", source), 6000);
+		assert.equal(effectiveToolCharCap("boss", "read", source), 3000);
+		assert.equal(effectiveToolCharCap("overleg", "read", source), 1500);
+		assert.equal(effectiveToolCharCap("worker", "bash", "x"), 3000);
+		assert.equal(effectiveToolCharCap(undefined, "read", source), 6000, "no role: the kind target alone");
+	});
+
+	test("the hook bounds a git status to 500, a passing test to 500, a failed test to 3000 and source to the role cap", async () => {
+		const fake = createFakePi();
+		toolContextBudget(fake.pi);
+		const saved = { ...process.env };
+		Object.assign(process.env, { [ENABLE_ENV]: "1", AGENT_SLUG: "chain-worker" });
+		delete process.env.PI_CONTEXT_ROLE;
+		delete process.env.PI_SPACE_ROLE;
+		try {
+			const results = await fake.emit(
+				"context",
+				{
+					messages: [
+						toolResult({ toolName: "bash", content: [{ type: "text", text: `On branch main\nChanges not staged for commit:\n${"\tmodified: x\n".repeat(400)}` }] }),
+						toolResult({ toolName: "bash", content: [{ type: "text", text: `ok 1 - a\n# tests 400\n# pass 400\n# fail 0\n${"detail\n".repeat(500)}` }] }),
+						toolResult({ toolName: "bash", content: [{ type: "text", text: `not ok 1 - a\nAssertionError: boom\n${"trace\n".repeat(800)}` }] }),
+						toolResult({ toolName: "bash", content: [{ type: "text", text: "noise\n".repeat(3000) }] }),
+						toolResult({ toolName: "read", content: [{ type: "text", text: `agent/x.ts:${"l".repeat(9000)}` }] }),
+					],
+				},
+				createFakeCtx(),
+			);
+			const texts = results[0].messages.map((m: any) => m.content[0].text);
+			assert.ok(texts[0].length <= 500, `git status ${texts[0].length}`);
+			assert.ok(texts[1].length <= 500, `passing test ${texts[1].length}`);
+			assert.ok(texts[2].length <= 3000 && texts[2].length > 2000, `failed test ${texts[2].length}`);
+			assert.ok(texts[3].length <= 3000, `terminal ${texts[3].length}`);
+			assert.ok(texts[4].length <= 6000, `source ${texts[4].length}`);
+			for (const text of texts) assert.ok(text.includes("[pi tool-context-budget]"));
+		} finally {
+			for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+			Object.assign(process.env, saved);
+		}
+	});
+
+	test("with a Boss role the source code cap is 3,000 and an explicit char cap still wins", async () => {
+		const fake = createFakePi();
+		toolContextBudget(fake.pi);
+		const saved = { ...process.env };
+		Object.assign(process.env, { [ENABLE_ENV]: "1", PI_CONTEXT_ROLE: "boss" });
+		delete process.env.AGENT_SLUG;
+		delete process.env.PI_SPACE_ROLE;
+		try {
+			const results = await fake.emit(
+				"context",
+				{ messages: [toolResult({ toolName: "read", content: [{ type: "text", text: `agent/x.ts:${"l".repeat(9000)}` }] })] },
+				createFakeCtx(),
+			);
+			assert.ok(results[0].messages[0].content[0].text.length <= 3000);
+			process.env[ENABLE_ENV + "_CHARS"] = "1200";
+			const tight = await fake.emit(
+				"context",
+				{ messages: [toolResult({ toolName: "read", content: [{ type: "text", text: `agent/x.ts:${"l".repeat(9000)}` }] })] },
+				createFakeCtx(),
+			);
+			assert.ok(tight[0].messages[0].content[0].text.length <= 1200);
+		} finally {
+			for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+			Object.assign(process.env, saved);
+		}
+	});
+});
+
+describe("role key, role caps and toolName in the marker", () => {
+	test("readBudget carries role only when a role is named, and the named role sets the fallback cap", () => {
+		const overleg = readBudget({ [ENABLE_ENV]: "1", PI_CONTEXT_ROLE: "overleg" });
+		assert.deepEqual(overleg, { enabled: true, maxChars: 1500, role: "overleg" });
+		assert.equal("role" in readBudget({}), false, "no role named: no role key");
+		assert.equal("role" in readBudget({ [ENABLE_ENV]: "1" }), false);
+		assert.deepEqual(readBudget({ [ENABLE_ENV]: "1", AGENT_SLUG: "w" }), { enabled: true, maxChars: 6000, role: "worker" });
+		assert.deepEqual(readBudget({}, "boss"), { enabled: false, maxChars: 3000, role: "boss" });
+	});
+
+	test("boundMessages: an explicit budget caps the kind target (min, not max) and a role cap is a second ceiling", () => {
+		const text = "l".repeat(5000);
+		const noRole = boundMessages([toolResult({ toolName: "read", content: [{ type: "text", text }] })], { enabled: true, maxChars: 4000 });
+		assert.ok(noRole.messages[0].content[0].text.length <= 4000, `budget 4000 must cap a 6000 kind target, got ${noRole.messages[0].content[0].text.length}`);
+		assert.ok(noRole.messages[0].content[0].text.includes("[pi tool-context-budget]"));
+		const withRole = boundMessages([toolResult({ toolName: "read", content: [{ type: "text", text }] })], { enabled: true, maxChars: 4000, role: "overleg" });
+		assert.ok(withRole.messages[0].content[0].text.length <= 1500, `overleg caps at 1500, got ${withRole.messages[0].content[0].text.length}`);
+		const worker = boundMessages([toolResult({ toolName: "read", content: [{ type: "text", text }] })], { enabled: true, maxChars: 60000, role: "worker" });
+		assert.equal(worker.messages[0].content[0].text, text, "under the worker cap of 6000 nothing is clipped");
+	});
+
+	test("the marker names a string toolName and omits a non-string one", () => {
+		const text = "x".repeat(9000);
+		const named = boundMessages([toolResult({ toolName: "read", content: [{ type: "text", text }] })], { enabled: true, maxChars: 1000 });
+		assert.ok(named.messages[0].content[0].text.includes("tool=read"), named.messages[0].content[0].text.slice(0, 200));
+		const numbered = boundMessages([toolResult({ toolName: 42, content: [{ type: "text", text }] })], { enabled: true, maxChars: 1000 });
+		const out = numbered.messages[0].content[0].text;
+		assert.ok(out.length <= 1000 + 20);
+		assert.equal(out.includes("tool="), false, "a non-string toolName is not printed");
+	});
+
+	test("with the flag off the hook returns undefined and leaves a long tool result untouched", async () => {
+		const fake = createFakePi();
+		toolContextBudget(fake.pi);
+		const saved = { ...process.env };
+		Object.assign(process.env, { AGENT_SLUG: "w" });
+		delete process.env[ENABLE_ENV];
+		delete process.env.PI_CONTEXT_ROLE;
+		delete process.env.PI_SPACE_ROLE;
+		try {
+			const text = "y".repeat(20000);
+			const result = await fake.emit("context", { messages: [toolResult({ content: [{ type: "text", text }] })] }, createFakeCtx());
+			assert.equal(result[0], undefined, "disabled: the context hook changes nothing");
+		} finally {
+			for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+			Object.assign(process.env, saved);
 		}
 	});
 });

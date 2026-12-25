@@ -33,6 +33,15 @@
  * network, no filesystem, no timers.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+	effectiveToolCharCap,
+	retentionEnabled,
+	retentionRole,
+	toolCharTarget,
+	toolResultChars,
+	toolRole,
+	type RetentionRole,
+} from "./lib/context-limits.ts";
 
 /** Env flag: absent or "0" leaves every message exactly as it was. */
 export const ENABLE_ENV = "PI_TOOL_CONTEXT_BUDGET";
@@ -53,6 +62,8 @@ export interface Budget {
 	enabled: boolean;
 	/** Maximum characters kept per text block, marker included. */
 	maxChars: number;
+	/** The role whose tool cap applies, when one is known (Overleg 1,500 · Boss 3,000 · worker 6,000). */
+	role?: RetentionRole;
 }
 
 export interface TruncatedText {
@@ -85,8 +96,19 @@ export function parseMaxChars(raw: string | undefined, fallback = DEFAULT_MAX_CH
 	return Math.min(n, MAX_ALLOWED_CHARS);
 }
 
-export function readBudget(env: NodeJS.ProcessEnv = process.env): Budget {
-	return { enabled: isEnabled(env), maxChars: parseMaxChars(env[MAX_CHARS_ENV]) };
+/**
+ * The default cap when `PI_TOOL_CONTEXT_BUDGET_CHARS` is unset: 4,000 characters in a plain
+ * run, and with a named role its tool cap (Overleg 1,500 · Boss 3,000 · worker 6,000). An
+ * explicit `PI_TOOL_CONTEXT_BUDGET_CHARS` still wins as the ceiling.
+ */
+export function readBudget(env: NodeJS.ProcessEnv = process.env, role?: RetentionRole): Budget {
+	const effective = role ?? (retentionEnabled(env) ? retentionRole(env) : undefined);
+	const fallback = effective === undefined ? DEFAULT_MAX_CHARS : toolResultChars(effective);
+	return {
+		enabled: isEnabled(env),
+		maxChars: parseMaxChars(env[MAX_CHARS_ENV], fallback),
+		...(effective === undefined ? {} : { role: effective }),
+	};
 }
 
 /** True when `index` sits between the two halves of a surrogate pair. */
@@ -233,8 +255,13 @@ export function boundMessages(messages: any[], budget: Budget): BoundResult {
 		let touched = false;
 		const content = msg.content.map((block: any) => {
 			if (!block || block.type !== "text" || typeof block.text !== "string") return block;
-			const bounded = boundText(block.text, budget.maxChars, {
-				toolName: typeof msg.toolName === "string" ? msg.toolName : undefined,
+			const toolName = typeof msg.toolName === "string" ? msg.toolName : undefined;
+			// The per-kind target maximum (git status 500, passing test 500, file list 1,000,
+			// search 2,000, failed test 3,000, terminal 3,000, source code 6,000) and the role
+			// cap are both ceilings; the explicit budget never widens either.
+			const cap = Math.min(budget.maxChars, effectiveToolCharCap(budget.role, toolName, block.text));
+			const bounded = boundText(block.text, cap, {
+				toolName,
 				toolCallId: typeof msg.toolCallId === "string" ? msg.toolCallId : undefined,
 				messageIndex: index,
 			});
@@ -253,9 +280,8 @@ export function boundMessages(messages: any[], budget: Budget): BoundResult {
 }
 
 export default function (pi: ExtensionAPI) {
-	pi.on("context", async (event) => {
-		const budget = readBudget(process.env);
-		if (!budget.enabled) return undefined;
+	pi.on("context", async (event: any, ctx: any) => {
+		const budget = readBudget(process.env, toolRole(process.env, ctx));
 		const result = boundMessages(event.messages, budget);
 		if (result.truncatedBlocks === 0) return undefined;
 		return { messages: result.messages };

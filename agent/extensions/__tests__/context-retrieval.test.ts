@@ -1199,3 +1199,111 @@ describe("real CLIs on synthetic indexes", () => {
 		}
 	});
 });
+
+describe("role-aware output cap with compaction retention on", () => {
+	test("overleg caps the rendered result at 1,500 chars; off keeps MAX_OUTPUT_CHARS", async () => {
+		const hits = Array.from({ length: 40 }, (_, i) => ({
+			session: "s1",
+			citation: `memory:s1/${"sub".repeat(40)}/file-${i}.md:${i + 1}`,
+			path: `s1/${"sub".repeat(40)}/file-${i}.md`,
+			line_start: i + 1,
+			line_end: i + 1,
+			title: `note ${i} ${"t".repeat(240)}`,
+			score: 1 - i / 100,
+		}));
+		const scope = scopeForSession("s1");
+		const { run } = fakeRunner(() => ok({ scope, hits }));
+		const on = await retrieve({
+			query: "note",
+			limit: MAX_LIMIT,
+			source: "memory",
+			sessionId: "s1",
+			run,
+			env: { PI_CONTEXT_RETENTION: "1", PI_SPACE_ROLE: "overleg" },
+		});
+		assert.equal(on.isError, false);
+		assert.ok(on.content.length <= 1500, `overleg output ${on.content.length}`);
+		assert.equal(on.details.truncated, true);
+		const off = await retrieve({ query: "note", limit: MAX_LIMIT, source: "memory", sessionId: "s1", run, env: {} });
+		assert.ok(off.content.length <= MAX_OUTPUT_CHARS);
+		assert.ok(off.content.length > 1500, `off output ${off.content.length}`);
+		const boss = await retrieve({
+			query: "note",
+			limit: MAX_LIMIT,
+			source: "memory",
+			sessionId: "s1",
+			run,
+			env: { PI_CONTEXT_RETENTION: "1", PI_SPACE_ROLE: "boss" },
+		});
+		assert.ok(boss.content.length <= MAX_OUTPUT_CHARS);
+	});
+
+	test("an explicit maxChars request is honoured and never exceeds MAX_OUTPUT_CHARS", async () => {
+		const hits = Array.from({ length: 30 }, (_, i) => ({
+			session: "s1",
+			citation: `memory:s1/${"seg".repeat(40)}/f-${i}.md:${i + 1}`,
+			path: `s1/${"seg".repeat(40)}/f-${i}.md`,
+			line_start: i + 1,
+			line_end: i + 1,
+			title: `note ${i} ${"t".repeat(240)}`,
+			score: 1,
+		}));
+		const scope = scopeForSession("s1");
+		const { run } = fakeRunner(() => ok({ scope, hits }));
+		const tight = await retrieve({ query: "note", limit: MAX_LIMIT, source: "memory", sessionId: "s1", run, env: {}, maxChars: 900 });
+		assert.ok(tight.content.length <= 900, `got ${tight.content.length}`);
+		const wide = await retrieve({ query: "note", limit: MAX_LIMIT, source: "memory", sessionId: "s1", run, env: {}, maxChars: 99_999 });
+		assert.ok(wide.content.length <= MAX_OUTPUT_CHARS);
+	});
+});
+
+describe("compaction retention: output cap, truncation boundary and join", () => {
+	const hit = (i: number) => ({
+		session: "s1",
+		citation: `src/some/deeper/directory/module${i}.ts:${10 + i}:4 context_retrieval memory hit`,
+		path: `src/some/deeper/directory/module${i}.ts`,
+		line_start: 10 + i,
+		line_end: 10 + i,
+		title: `hit ${i} ` + "t".repeat(80),
+		score: 1,
+	});
+	const memRunner = (hits: any[]) => fakeRunner(() => ok({ scope: scopeForSession("s1"), query: "q", hits }));
+
+	test("text exactly at maxChars is not truncated; one char less clips it and sets truncated", async () => {
+		const first = memRunner([]);
+		const base = await retrieve({ query: "q", source: "memory", sessionId: "s1", run: first.run, env: {} });
+		assert.equal(base.isError, false);
+		assert.equal(base.details.truncated, false);
+		const exact = memRunner([]);
+		const same = await retrieve({ query: "q", source: "memory", sessionId: "s1", run: exact.run, env: {}, maxChars: base.content.length });
+		assert.equal(same.content, base.content);
+		assert.equal(same.details.truncated, false, "length == maxChars is not over the bound");
+		const tighter = memRunner([]);
+		const clipped = await retrieve({ query: "q", source: "memory", sessionId: "s1", run: tighter.run, env: {}, maxChars: base.content.length - 1 });
+		assert.equal(clipped.details.truncated, true);
+		assert.ok(clipped.content.includes("[truncated: result exceeds the character bound; narrow the query or lower the limit]"));
+	});
+
+	test("the hit budget breaks at exactly zero remaining room and lists no hits", async () => {
+		const one = memRunner([hit(1)]);
+		const full = await retrieve({ query: "q", source: "memory", sessionId: "s1", run: one.run, env: {} });
+		const [header, line] = full.content.split("\n");
+		assert.ok(line && line.includes("module1.ts:11:4"), full.content);
+		const exact = memRunner([hit(1)]);
+		const r = await retrieve({ query: "q", source: "memory", sessionId: "s1", run: exact.run, env: {}, maxChars: header.length + 1 + line.length + 1 });
+		assert.equal(r.content, `${header}\n[truncated: 0 of 1 hits shown; lower the limit or narrow the query]`);
+		assert.equal(r.details.truncated, true);
+	});
+
+	test("the overleg role caps the output at 1500 chars", async () => {
+		const hits = Array.from({ length: 8 }, (_, i) => hit(i));
+		const { run } = memRunner(hits);
+		const r = await retrieve({ query: "q", limit: 8, source: "memory", sessionId: "s1", run, env: { PI_SPACE_ROLE: "overleg" } });
+		assert.equal(r.isError, false);
+		assert.ok(r.content.length <= 1500, `content ${r.content.length}`);
+		assert.ok(r.content.includes("[truncated:"), r.content.slice(-120));
+		const { run: runUncapped } = memRunner(hits);
+		const uncapped = await retrieve({ query: "q", limit: 8, source: "memory", sessionId: "s1", run: runUncapped, env: {} });
+		assert.ok(uncapped.content.length > 1500 && uncapped.content.length < 2400, `uncapped ${uncapped.content.length}`);
+	});
+});
