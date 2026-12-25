@@ -571,9 +571,14 @@ export function proposalStampPath(slug: string, root: string = spaceRoot()): str
 }
 
 export async function readProposalStamp(slug: string, root: string = spaceRoot()): Promise<number | null> {
-	const raw = await readFile(proposalStampPath(slug, root), "utf8").catch(() => null);
-	const value = raw === null ? NaN : Number(raw.trim());
-	return Number.isFinite(value) ? value : null;
+	let raw: string;
+	try {
+		raw = await readFile(proposalStampPath(slug, root), "utf8");
+	} catch {
+		return null;
+	}
+	const value = Number(raw);
+	return raw.trim() !== "" && Number.isFinite(value) ? value : null;
 }
 
 export async function writeProposalStamp(slug: string, at: number, root: string = spaceRoot()): Promise<void> {
@@ -4972,7 +4977,7 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 				const [lessons, prs, lastProposalAt] = await Promise.all([
 					spaceLessons(spaceOff.slug, spaceOff.project).catch(() => [] as string[]),
 					openPrs().catch(() => [] as string[]),
-					readProposalStamp(spaceOff.slug).catch(() => null),
+					readProposalStamp(spaceOff.slug),
 				]);
 				const proposal = startProposal({ repeated, lessons, openPrs: prs, lastProposalAt, now: at, space: spaceOff.slug });
 				if (proposal.surface) {

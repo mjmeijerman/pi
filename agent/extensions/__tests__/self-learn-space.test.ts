@@ -67,6 +67,8 @@ const {
 	readProposalStamp,
 	writeProposalStamp,
 	openPrTexts,
+	readSpaceLessons,
+	PROPOSAL_GAP_MS,
 } = mod;
 
 const NOW = 1_800_000_000_000;
@@ -854,5 +856,265 @@ describe("automatic self-learn is off by default (selflearn-off)", () => {
 		} finally {
 			await rm(dir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("mutation killers on the default-off path", () => {
+	const fail = (count: number, tool = "bash", sample = "command not found: zizmor") => ({ count, tool, sample });
+
+	async function withPath<T>(dir: string, fn: () => Promise<T>): Promise<T> {
+		const old = process.env.PATH;
+		process.env.PATH = `${dir}:${old ?? ""}`;
+		try {
+			return await fn();
+		} finally {
+			if (old === undefined) delete process.env.PATH;
+			else process.env.PATH = old;
+		}
+	}
+
+	async function autoOffNow<T>(fn: () => Promise<T>): Promise<T> {
+		const before = process.env.PI_SELF_LEARN_AUTO;
+		delete process.env.PI_SELF_LEARN_AUTO;
+		try {
+			return await fn();
+		} finally {
+			if (before === undefined) delete process.env.PI_SELF_LEARN_AUTO;
+			else process.env.PI_SELF_LEARN_AUTO = before;
+		}
+	}
+
+	test("repeatedErrors keeps only 3+ and puts the worst first", () => {
+		const map = new Map<string, any>([
+			["aaa", fail(3)],
+			["bbb", fail(5)],
+			["ccc", fail(2)],
+		]);
+		assert.deepEqual(
+			repeatedErrors(map).map(([sig, f]: [string, any]) => [sig, f.count]),
+			[
+				["bbb", 5],
+				["aaa", 3],
+			],
+		);
+	});
+
+	test("startProposal: day window boundary, future stamp, low clock, exact text", () => {
+		const repeated = [["sigA", fail(3)]] as [string, any][];
+		const base = {
+			repeated,
+			lessons: [] as string[],
+			openPrs: [] as string[],
+			space: "proj",
+			now: NOW,
+			lastProposalAt: null as number | null,
+		};
+		assert.equal(startProposal({ ...base, lastProposalAt: NOW - PROPOSAL_GAP_MS }).surface, true, "exactly a day ago is free again");
+		const inside = startProposal({ ...base, lastProposalAt: NOW - PROPOSAL_GAP_MS + 1 });
+		assert.equal(inside.surface, false);
+		assert.match(inside.reason, /^a start proposal for proj was already shown 24 h ago — at most one per day$/);
+		const three = startProposal({ ...base, lastProposalAt: NOW - 3 * 3_600_000 });
+		assert.equal(three.surface, false);
+		assert.match(three.reason, /already shown 3 h ago/);
+		assert.equal(startProposal({ ...base, lastProposalAt: NOW + 60_000 }).surface, true, "a stamp ahead of the clock does not block");
+		assert.equal(startProposal({ ...base, now: 1000, lastProposalAt: null }).surface, true, "no stamp never blocks, whatever the clock");
+		const shown = startProposal(base);
+		assert.equal(shown.surface, true);
+		if (shown.surface) {
+			assert.equal(shown.signature, "sigA");
+			assert.equal(shown.count, 3);
+			assert.equal(shown.reason, "bash failed 3× the same way (sigA)");
+			assert.equal(
+				shown.text,
+				"bash failed 3× the same way in space proj: command not found: zizmor. No learner was started. Run `/learn` to start one.",
+			);
+		}
+	});
+
+	test("proposal stamp writes plain digits and reads whitespace around the number", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "proposal-stamp2-"));
+		try {
+			assert.equal(proposalStampPath("s", dir), join(dir, "s", "learn-proposal.stamp"));
+			await writeProposalStamp("s", NOW, dir);
+			assert.equal(await readFile(proposalStampPath("s", dir), "utf8"), `${NOW}\n`);
+			await writeFile(proposalStampPath("s", dir), `  ${NOW} \n`, "utf8");
+			assert.equal(await readProposalStamp("s", dir), NOW, "whitespace around the number is fine");
+			await writeFile(proposalStampPath("s", dir), "   \n", "utf8");
+			assert.equal(await readProposalStamp("s", dir), null, "a blank stamp file is no stamp, not zero");
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("openPrTexts hands gh the exact argv, joins title and body, and treats a red gh with JSON as none", async () => {
+		const binDir = await mkdtemp(join(tmpdir(), "fake-gh2-"));
+		try {
+			const ok = join(binDir, "gh");
+			await writeFile(
+				ok,
+				`#!/usr/bin/env bash\n[ "$*" = "pr list --state open --limit 30 --json number,title,body" ] || exit 3\nprintf '%s' '[{"number":7,"title":"fix the gate","body":"closes abc123"},{"number":8}]'\n`,
+				{ mode: 0o755 },
+			);
+			assert.deepEqual(await openPrTexts(scratch, ok), ["fix the gate\ncloses abc123", "\n"], "a missing title/body is empty, not invented");
+			await withPath(binDir, async () => {
+				assert.deepEqual(await openPrTexts(), ["fix the gate\ncloses abc123", "\n"], "the defaults are gh and the repo");
+			});
+			const red = join(binDir, "gh-red");
+			await writeFile(red, `#!/usr/bin/env bash\nprintf '%s' '[{"title":"t","body":"b"}]'\nexit 1\n`, { mode: 0o755 });
+			assert.deepEqual(await openPrTexts(scratch, red), [], "a non-zero exit is none, even with JSON on stdout");
+		} finally {
+			await rm(binDir, { recursive: true, force: true });
+		}
+	});
+
+	test("readSpaceLessons reads both files, trims, drops blanks, and a missing file adds nothing", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "lessons-"));
+		const proj = join(dir, "proj");
+		const root = join(dir, "spaces");
+		try {
+			await mkdir(join(root, "s"), { recursive: true });
+			await mkdir(proj, { recursive: true });
+			await writeFile(join(root, "s", "space-rules.md"), "  - rule one  \n\n- rule two\n", "utf8");
+			await writeFile(join(proj, "AGENTS.md"), "- agent rule\n", "utf8");
+			assert.deepEqual(await readSpaceLessons("s", proj, root), ["- rule one", "- rule two", "- agent rule"]);
+			await rm(join(proj, "AGENTS.md"), { force: true });
+			assert.deepEqual(await readSpaceLessons("s", proj, root), ["- rule one", "- rule two"], "a missing AGENTS.md adds nothing");
+			await rm(join(root, "s", "space-rules.md"), { force: true });
+			assert.deepEqual(await readSpaceLessons("s", proj, root), [], "neither file: no lesson");
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("learn(compact) off: a surfaced proposal names itself exactly, with an info notice and its stamp", async () => {
+		await clearStamp();
+		await rm(proposalStampPath("proj"), { force: true });
+		await autoOffNow(async () => {
+			const started = setup({ transcriptText: null });
+			for (let i = 0; i < 3; i++) await started.emit("tool_result", boom, started.ctx);
+			const before = (await readRuns()).length;
+			const decision = await started.api.learn("compact", started.ctx);
+			assert.equal(decision.spawn, false);
+			const rows = (await readRuns()).slice(before);
+			const proposal = rows.find((r) => r.kind === "start-proposal");
+			assert.ok(proposal, "a start-proposal row");
+			assert.equal(proposal.space, "proj");
+			assert.equal(proposal.stderr, "", "no stderr on a proposal that surfaced");
+			assert.equal(proposal.reason, `bash failed 3× the same way (${proposal.signature})`);
+			assert.equal(
+				decision.reason,
+				`automatic self-learn is off — only /learn starts a learner; local proposal shown: bash failed 3× the same way (${proposal.signature})`,
+			);
+			const notice = started.notices.find((n: any) => /No learner was started/.test(n.message));
+			assert.ok(notice, "the person was told");
+			assert.equal(notice.level, "info");
+			const skipped = rows.find((r) => r.kind === "spawn-skipped");
+			assert.equal(skipped.reason, decision.reason, "the run log and the decision say the same thing");
+			assert.equal(await readProposalStamp("proj"), NOW, "the day is stamped");
+		});
+	});
+
+	test("learn(compact) off: fewer than three repeats keeps the plain off reason", async () => {
+		await rm(proposalStampPath("proj"), { force: true });
+		await autoOffNow(async () => {
+			const started = setup({ transcriptText: null });
+			await started.emit("tool_result", boom, started.ctx);
+			await started.emit("tool_result", boom, started.ctx);
+			const decision = await started.api.learn("compact", started.ctx);
+			assert.equal(decision.reason, "automatic self-learn is off — only /learn starts a learner");
+		});
+	});
+
+	test("learn(compact) off: a blocked proposal names why, and a cwd no space owns writes no proposal", async () => {
+		await autoOffNow(async () => {
+			await writeProposalStamp("proj", NOW);
+			const blocked = setup({ transcriptText: null });
+			for (let i = 0; i < 3; i++) await blocked.emit("tool_result", boom, blocked.ctx);
+			const decision = await blocked.api.learn("compact", blocked.ctx);
+			assert.match(
+				decision.reason,
+				/^automatic self-learn is off — only \/learn starts a learner; no proposal: a start proposal for proj was already shown 0 h ago/,
+			);
+			await rm(proposalStampPath("proj"), { force: true });
+
+			const outside = setup({ transcriptText: null, cwd: join(scratch, "no-space") });
+			for (let i = 0; i < 3; i++) await outside.emit("tool_result", boom, outside.ctx);
+			const none = await outside.api.learn("compact", outside.ctx);
+			assert.equal(none.reason, "automatic self-learn is off — only /learn starts a learner", "no space learner: no proposal");
+			const row = (await readRuns()).filter((r) => r.kind === "spawn-skipped").at(-1);
+			assert.equal(row?.space, null);
+		});
+	});
+
+	test("learn(compact) off: padded cwd trims, a whitespace cwd falls back to process.cwd(), a non-string or absent ctx does not throw", async () => {
+		await autoOffNow(async () => {
+			const spaceDir = join(scratch, "state", "spaces", "cwdspace");
+			await mkdir(spaceDir, { recursive: true });
+			await writeFile(
+				join(spaceDir, "space.json"),
+				JSON.stringify({ name: "cwdspace", project: process.cwd(), kind: "project" }),
+				"utf8",
+			);
+			try {
+				const padded = setup({ transcriptText: null, cwd: `  ${project}  ` });
+				const beforePadded = (await readRuns()).length;
+				await padded.api.learn("compact", padded.ctx);
+				const rowPadded = await waitRow((r) => r.kind === "spawn-skipped" && r.space === "proj", beforePadded);
+				assert.equal(rowPadded.space, "proj", "a padded cwd still resolves its space");
+
+				const blank = setup({ transcriptText: null, cwd: "   " });
+				const beforeBlank = (await readRuns()).length;
+				await blank.api.learn("compact", blank.ctx);
+				const rowBlank = await waitRow((r) => r.kind === "spawn-skipped" && r.space === "cwdspace", beforeBlank);
+				assert.equal(rowBlank.space, "cwdspace", "a whitespace-only cwd falls back to process.cwd()");
+
+				const odd = setup({ transcriptText: null, cwd: 123 as any });
+				const decisionOdd = await odd.api.learn("compact", odd.ctx);
+				assert.equal(decisionOdd.spawn, false, "a non-string cwd is not an error");
+
+				const noCtx = setup({ transcriptText: null });
+				const decisionNoCtx = await noCtx.api.learn("compact", undefined);
+				assert.equal(decisionNoCtx.spawn, false, "no ctx at all is not an error");
+			} finally {
+				await rm(spaceDir, { recursive: true, force: true });
+			}
+		});
+	});
+
+	test("the default lessons and openPrs deps are used when a case does not inject them", async () => {
+		await clearStamp();
+		await rm(proposalStampPath("proj"), { force: true });
+		await autoOffNow(async () => {
+			const rulesPath = join(scratch, "state", "spaces", "proj", "space-rules.md");
+			const started = setup({ transcriptText: null, deps: { lessons: undefined, openPrs: async () => [] } });
+			for (let i = 0; i < 3; i++) await started.emit("tool_result", boom, started.ctx);
+			const before = (await readRuns()).length;
+			const trial = await started.api.learn("compact", started.ctx);
+			assert.match(trial.reason, /local proposal shown/);
+			const signature = (await readRuns()).slice(before).find((r) => r.kind === "start-proposal")?.signature;
+			assert.match(signature ?? "", /^[0-9a-f]+$/);
+			await writeFile(rulesPath, `- bash: ${signature}\n`, "utf8");
+			await rm(proposalStampPath("proj"), { force: true });
+			const learned = await started.api.learn("compact", started.ctx);
+			assert.match(learned.reason, /no proposal: no concrete error repeated 3× that is not already a lesson or an open PR/);
+			await rm(rulesPath, { force: true });
+
+			const binDir = await mkdtemp(join(tmpdir(), "fake-gh3-"));
+			const shim = join(binDir, "gh");
+			await writeFile(shim, `#!/usr/bin/env bash\nprintf '%s' '[{"title":"fix ${signature}","body":""}]'\n`, {
+				mode: 0o755,
+			});
+			try {
+				await rm(proposalStampPath("proj"), { force: true });
+				const withPr = setup({ transcriptText: null, deps: { lessons: async () => [], openPrs: undefined } });
+				for (let i = 0; i < 3; i++) await withPr.emit("tool_result", boom, withPr.ctx);
+				await withPath(binDir, async () => {
+					const decision = await withPr.api.learn("compact", withPr.ctx);
+					assert.match(decision.reason, /no proposal: no concrete error repeated 3× that is not already a lesson or an open PR/);
+				});
+			} finally {
+				await rm(binDir, { recursive: true, force: true });
+			}
+		});
 	});
 });

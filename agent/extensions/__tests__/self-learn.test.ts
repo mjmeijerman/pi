@@ -4570,6 +4570,16 @@ describe("the publish broker", () => {
 		// no real seconds, which is what keeps this file inside stryker's window.
 		const f = await publishFixture();
 		t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+		// Parked is a fact, not a guess: the loop's own `setTimeout(resolve, pollMs)` is the
+		// signal that the first filesystem look finished. Counting blind `setImmediate`
+		// flushes raced the readdir under a loaded box (stryker's sandbox, 32 test files at
+		// once) and ticked the mocked clock before the beat was ever scheduled.
+		const mockedSetTimeout = globalThis.setTimeout;
+		const waits: number[] = [];
+		globalThis.setTimeout = ((fn: any, ms?: number, ...rest: any[]) => {
+			waits.push(Number(ms));
+			return (mockedSetTimeout as any)(fn, ms, ...rest);
+		}) as any;
 		const started = Date.now();
 		let done = false;
 		const pending = watchPublish({ dir: f.dir, run: f.deps.run, record: f.deps.record, windowMs: 700 }).then(
@@ -4579,21 +4589,26 @@ describe("the publish broker", () => {
 			},
 		);
 		// The first look is filesystem work, so flush the loop until it parks on the beat.
-		for (let i = 0; i < 500 && !done; i += 1) await new Promise((resolve) => setImmediate(resolve));
-		assert.equal(done, false, "an empty queue under a 700 ms window is a wait, not an answer");
-		// One millisecond short of the beat is still a wait: a spinning loop would have
-		// finished here, hundreds of looks deep.
-		t.mock.timers.tick(PUBLISH_POLL_MS - 1);
-		for (let i = 0; i < 500 && !done; i += 1) await new Promise((resolve) => setImmediate(resolve));
-		assert.equal(done, false, `a wait of ${PUBLISH_POLL_MS - 1}ms did not end the watch, so the beat is not shorter`);
-		t.mock.timers.tick(1);
-		const row = await pending;
-		assert.equal(row, null);
-		assert.equal(f.calls.length, 0);
-		assert.ok(
-			Date.now() - started >= PUBLISH_POLL_MS,
-			`the beat is ${PUBLISH_POLL_MS}ms, and this wait lasted ${Date.now() - started}ms of the broker's own clock`,
-		);
+		try {
+			for (let i = 0; i < 5000 && !done && waits.length === 0; i += 1) await new Promise((resolve) => setImmediate(resolve));
+			assert.deepEqual(waits, [PUBLISH_POLL_MS], "the loop parked on one beat of 5000ms");
+			assert.equal(done, false, "an empty queue under a 700 ms window is a wait, not an answer");
+			// One millisecond short of the beat is still a wait: a spinning loop would have
+			// finished here, hundreds of looks deep.
+			t.mock.timers.tick(PUBLISH_POLL_MS - 1);
+			for (let i = 0; i < 500 && !done; i += 1) await new Promise((resolve) => setImmediate(resolve));
+			assert.equal(done, false, `a wait of ${PUBLISH_POLL_MS - 1}ms did not end the watch, so the beat is not shorter`);
+			t.mock.timers.tick(1);
+			const row = await pending;
+			assert.equal(row, null);
+			assert.equal(f.calls.length, 0);
+			assert.ok(
+				Date.now() - started >= PUBLISH_POLL_MS,
+				`the beat is ${PUBLISH_POLL_MS}ms, and this wait lasted ${Date.now() - started}ms of the broker's own clock`,
+			);
+		} finally {
+			globalThis.setTimeout = mockedSetTimeout;
+		}
 	});
 });
 
