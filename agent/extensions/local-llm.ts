@@ -39,7 +39,9 @@ import {
 
 export const LOCAL_OPT_IN_ENV = "PI_LOCAL_LLM";
 export function localOptIn(env: NodeJS.ProcessEnv = process.env): boolean {
-	const value = (env[LOCAL_OPT_IN_ENV] ?? "").trim().toLowerCase();
+	const raw = env[LOCAL_OPT_IN_ENV];
+	if (typeof raw !== "string") return false;
+	const value = raw.trim().toLowerCase();
 	return value === "1" || value === "true" || value === "yes" || value === "on";
 }
 const TIMEOUT_MS = Number(process.env.PI_LOCAL_TIMEOUT_MS ?? 120_000);

@@ -207,7 +207,10 @@ export function applyLocalRoute(options: { paths?: ChainPaths; env?: NodeJS.Proc
 	const route = { provider: APPROVED_PROVIDER, id: APPROVED_MODEL_ID, thinking: APPROVED_THINKING };
 	const same = OM_ROLES.every((role) => {
 		const current = asRecord(asRecord(models[role]));
-		return current?.provider === route.provider && current?.id === route.id && current?.thinking === route.thinking;
+		const provider = current?.provider;
+		const id = current?.id;
+		const thinking = current?.thinking;
+		return provider === route.provider && id === route.id && thinking === route.thinking;
 	});
 	const next = { ...doc, "observational-memory": { ...om, models: { ...models, observer: route, consolidator: route } } };
 	const target = paths.files[0];

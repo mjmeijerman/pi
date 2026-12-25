@@ -56,30 +56,20 @@ export default function qwenLocalOnly(pi: ExtensionAPI) {
 		pinning = true;
 		try {
 			const registry = ctx?.modelRegistry;
+			const find = registry?.find;
 			let target: any;
-			try {
-				if (typeof registry?.find === "function") target = registry.find(LEARNER_PROVIDER, LEARNER_MODEL_ID);
-			} catch {
-				target = undefined;
-			}
+			if (typeof find === "function") target = registry.find(LEARNER_PROVIDER, LEARNER_MODEL_ID);
 			const current = ctx?.model;
-			if (
-				target &&
-				(current?.provider !== LEARNER_PROVIDER || current?.id !== LEARNER_MODEL_ID) &&
-				typeof pi.setModel === "function"
-			) {
-				try {
-					await pi.setModel(target);
-				} catch {
-					// The session keeps its configured default; no local Qwen is selected.
-				}
+			const currentProvider = current?.provider;
+			const currentId = current?.id;
+			const needsModel = target && (currentProvider !== LEARNER_PROVIDER || currentId !== LEARNER_MODEL_ID);
+			const setModel = pi.setModel;
+			if (needsModel && setModel) {
+				await Promise.resolve(setModel.call(pi, target)).catch(() => undefined);
 			}
-			if (typeof pi.setThinkingLevel === "function" && ctx?.thinkingLevel !== LEARNER_THINKING_LEVEL) {
-				try {
-					await pi.setThinkingLevel(LEARNER_THINKING_LEVEL);
-				} catch {
-					// A surface without a thinking-level setter keeps its default.
-				}
+			const setThinking = pi.setThinkingLevel;
+			if (setThinking && ctx?.thinkingLevel !== LEARNER_THINKING_LEVEL) {
+				await Promise.resolve(setThinking.call(pi, LEARNER_THINKING_LEVEL)).catch(() => undefined);
 			}
 		} finally {
 			pinning = false;
@@ -128,7 +118,7 @@ export default function qwenLocalOnly(pi: ExtensionAPI) {
 
 	pi.on("session_start", async (event: any, ctx: any) => {
 		transcriptBoundary = branchLength(ctx);
-		if (learner) await ensureLearnerModel(ctx);
+		await ensureLearnerModel(ctx);
 		if (event?.reason === "reload") {
 			const id = sessionIdOf(ctx);
 			if (id && deliberateSelections().has(id)) requestedModel = undefined;
@@ -139,7 +129,7 @@ export default function qwenLocalOnly(pi: ExtensionAPI) {
 	});
 
 	pi.on("model_select", async (event: any, ctx: any) => {
-		if (learner) await ensureLearnerModel(ctx);
+		await ensureLearnerModel(ctx);
 		const selected = event?.model?.id;
 		const id = sessionIdOf(ctx);
 		if (!isQwenModelId(selected)) {
@@ -162,7 +152,7 @@ export default function qwenLocalOnly(pi: ExtensionAPI) {
 	// selection also probes the local runtime; offline or missing model defers the prompt locally
 	// with a visible notice and never falls back to an external provider.
 	pi.on("input", async (event: any, ctx: any) => {
-		if (learner) await ensureLearnerModel(ctx);
+		await ensureLearnerModel(ctx);
 		const message = verdict(ctx);
 		if (message) {
 			report(ctx, message);

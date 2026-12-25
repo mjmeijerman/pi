@@ -257,6 +257,50 @@ describe("the chain verdict requires the explicit approved route", () => {
 		}
 	});
 
+	test("only provider ollama plus id qwen3.8:27b is classified as local Qwen", () => {
+		const cases: [any, RegExp][] = [
+			[
+				{ provider: "ollama", id: "deepseek-flash", thinking: "low" },
+				/observer routes to ollama\/deepseek-flash \(thinking low\)/,
+			],
+			[
+				{ provider: "openrouter", id: "qwen3.8:27b", thinking: "low" },
+				/observer routes to openrouter\/qwen3\.8:27b \(thinking low\)/,
+			],
+		];
+		for (const [route, pattern] of cases) {
+			const settings = clone(LOCAL_SETTINGS) as any;
+			settings["observational-memory"].models.observer = route;
+			const verdict = omChainVerdict({ env: makeRoot({ settings }).env });
+			assert.equal(verdict.ok, false, JSON.stringify(route));
+			assert.match((verdict as { reason: string }).reason, pattern);
+			assert.doesNotMatch((verdict as { reason: string }).reason, /local Qwen is only for short tasks/);
+		}
+	});
+
+	test("the provider must be deepseek even with the approved model id and thinking", () => {
+		const settings = clone(LOCAL_SETTINGS) as any;
+		settings["observational-memory"].models.observer = {
+			provider: "openrouter",
+			id: "deepseek-flash",
+			thinking: "low",
+		};
+		const verdict = omChainVerdict({ env: makeRoot({ settings }).env });
+		assert.equal(verdict.ok, false);
+		assert.match(
+			(verdict as { reason: string }).reason,
+			/observer routes to openrouter\/deepseek-flash \(thinking low\), not the explicitly approved/,
+		);
+	});
+
+	test("thinking is normalized: outer whitespace and uppercase are accepted", () => {
+		const settings = clone(LOCAL_SETTINGS) as any;
+		settings["observational-memory"].models.observer = { ...ROUTE, thinking: " LOW " };
+		settings["observational-memory"].models.consolidator = { ...ROUTE, thinking: " Low " };
+		const verdict = omChainVerdict({ env: makeRoot({ settings }).env });
+		assert.equal(verdict.ok, true);
+	});
+
 	test("any other cloud route or wrong model/thinking is refused, naming the route", () => {
 		const badRoutes: [any, RegExp][] = [
 			[{ provider: "openrouter", id: "z-ai/glm-5.3", thinking: "low" }, /routes to openrouter\/z-ai\/glm-5\.3 \(thinking low\)/],
@@ -315,6 +359,34 @@ describe("apply writes only the explicit approved route", () => {
 		assert.equal(omChainVerdict({ env }).ok, true);
 		const second = applyLocalRoute({ env });
 		assert.deepEqual(second, { path: join(root, "agent", "settings.json"), changed: false });
+	});
+
+	test("apply reports changed for every partial route mismatch (provider, id, thinking)", () => {
+		const partialRoutes = [
+			{ provider: "openrouter", id: "deepseek-flash", thinking: "low" },
+			{ provider: "deepseek", id: "deepseek-v4-flash", thinking: "low" },
+			{ provider: "deepseek", id: "deepseek-flash", thinking: "medium" },
+		];
+		for (const observer of partialRoutes) {
+			const settings = clone(LOCAL_SETTINGS) as any;
+			settings["observational-memory"].models.observer = observer;
+			const { root, env } = makeRoot({ settings });
+			const result = applyLocalRoute({ env });
+			assert.equal(result.changed, true, JSON.stringify(observer));
+			const written = JSON.parse(readFileSync(join(root, "agent", "settings.json"), "utf8"));
+			assert.deepEqual(written["observational-memory"].models, { observer: ROUTE, consolidator: ROUTE });
+		}
+	});
+
+	test("apply writes the route when the models block or a role is missing", () => {
+		const settings = clone(LOCAL_SETTINGS) as any;
+		settings["observational-memory"] = { compactAtContextTokens: 40000 };
+		const { root, env } = makeRoot({ settings });
+		const result = applyLocalRoute({ env });
+		assert.equal(result.changed, true);
+		const written = JSON.parse(readFileSync(join(root, "agent", "settings.json"), "utf8"));
+		assert.deepEqual(written["observational-memory"].models, { observer: ROUTE, consolidator: ROUTE });
+		assert.equal(written["observational-memory"].compactAtContextTokens, 40000);
 	});
 
 	test("a root with only settings.default.json writes a live settings.json beside it", () => {
@@ -381,6 +453,10 @@ describe("the session gate and the /om-local-chain command", () => {
 		const fake = createFakePi();
 		omLocalChain(fake.pi, { env: ok.env });
 		assert.deepEqual([...fake.commands.keys()], ["om-local-chain"]);
+		assert.equal(
+			fake.commands.get("om-local-chain").description,
+			"Check the OM memory chain (explicit deepseek/deepseek-flash at low thinking); apply writes that route",
+		);
 		const { ctx, notices } = createFakeCtx();
 		await fake.commands.get("om-local-chain").handler("", ctx);
 		assert.equal(notices.length, 1);

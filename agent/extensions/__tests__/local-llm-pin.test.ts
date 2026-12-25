@@ -616,6 +616,63 @@ describe("local-qwen-pin: durable queue and context facts", () => {
 });
 
 describe("local-qwen-pin: local_llm extension", () => {
+	test("local_llm declares the manual opt-in in its tool description", () => {
+		const { tool } = localTool();
+		assert.equal(tool.label, "Local LLM");
+		assert.equal(
+			tool.description,
+			"Manual opt-in local Qwen task (requires PI_LOCAL_LLM=1; default off): summarize, classify, extract, tidy or translate. Never runs automatically and stays loopback-only.",
+		);
+	});
+
+	test("local_llm runs for every explicit truthy opt-in value, including trimmed mixed case", async () => {
+		for (const raw of ["1", "true", "TRUE", " true ", "yes", "YES", " Yes ", "on", "ON", " On "]) {
+			const { env, queue } = envFor({ PI_LOCAL_LLM: raw });
+			const { tool } = localTool();
+			const { ctx } = localCtxOptions();
+			const run = await withEnv(env, () =>
+				withFetch(
+					async () => response(200, { choices: [{ message: { content: "ok" } }] }),
+					(calls) =>
+						tool.execute("t1", { task: "tidy", text: "hello" }, undefined, undefined, ctx).then((result: any) => ({
+							result,
+							calls,
+						})),
+				),
+			);
+			assert.equal(run.calls.length, 1, `PI_LOCAL_LLM=${JSON.stringify(raw)} must opt in`);
+			assert.equal(run.calls[0].url, "http://localhost:11434/v1/chat/completions");
+			assert.equal(run.result.isError, undefined);
+			assert.equal(run.result.content[0].text, "ok");
+			assert.equal(existsSync(queue), false);
+		}
+	});
+
+	test("local_llm refuses invalid opt-in values: no request and no queue", async () => {
+		for (const raw of ["0", "false", "no", "off", "enabled", "1x", "", "   "]) {
+			const { env, queue } = envFor({ PI_LOCAL_LLM: raw });
+			const { tool } = localTool();
+			const { ctx, notices } = localCtxOptions();
+			const run = await withEnv(env, () =>
+				withFetch(
+					async () => {
+						throw new Error("must not be called");
+					},
+					(calls) =>
+						tool.execute("t1", { task: "tidy", text: "hello" }, undefined, undefined, ctx).then((result: any) => ({
+							result,
+							calls,
+						})),
+				),
+			);
+			assert.equal(run.calls.length, 0, `PI_LOCAL_LLM=${JSON.stringify(raw)} must stay disabled`);
+			assert.equal(run.result.isError, true);
+			assert.equal(run.result.details.disabled, true);
+			assert.equal(run.result.details.deferred, false);
+			assert.equal(existsSync(queue), false);
+			assert.equal(notices.length, 1);
+		}
+	});
 
 	test("local_llm is disabled by default: no request, no queue, clear opt-in message", async () => {
 		const { env, queue } = envFor({ PI_LOCAL_LLM: undefined });
@@ -636,6 +693,7 @@ describe("local-qwen-pin: local_llm extension", () => {
 		assert.equal(run.calls.length, 0, "default-off local_llm must not call the local runtime");
 		assert.equal(run.result.isError, true);
 		assert.equal(run.result.details.disabled, true);
+		assert.equal(run.result.details.deferred, false);
 		assert.match(run.result.content[0].text, /disabled by default/);
 		assert.match(run.result.content[0].text, /PI_LOCAL_LLM=1/);
 		assert.equal(existsSync(queue), false);
@@ -1255,6 +1313,157 @@ describe("local-qwen-pin: qwen-local-only extension and probe", () => {
 		assert.deepEqual(run.input[0], { action: "continue" });
 		assert.equal(run.notices.length, 0);
 		assert.equal(existsSync(queue), false);
+	});
+
+	test("non-learner sessions never pin or change model or thinking", async () => {
+		const { env } = envFor({ PI_SELF_LEARN: undefined });
+		await withEnv(env, async () => {
+			const savedArgv = process.argv;
+			process.argv = ["node", "pi"];
+			const { ctx } = sessionCtx(OPENROUTER_QWEN);
+			ctx.thinkingLevel = "high";
+			const setModelCalls: any[] = [];
+			const setThinkingCalls: string[] = [];
+			const fake = createFakePi({
+				setModel: async (next: any) => {
+					setModelCalls.push(next);
+					ctx.model = next;
+					return true;
+				},
+				setThinkingLevel: async (level: string) => {
+					setThinkingCalls.push(level);
+					ctx.thinkingLevel = level;
+				},
+			});
+			try {
+				qwenLocalOnly(fake.pi);
+			} finally {
+				process.argv = savedArgv;
+			}
+			await fake.emit("session_start", { reason: "startup" }, ctx);
+			await fake.emit("model_select", { model: OPENROUTER_QWEN, source: "set" }, ctx);
+			await fake.emit("input", { text: "hi", source: "user" }, ctx);
+			assert.equal(setModelCalls.length, 0);
+			assert.equal(setThinkingCalls.length, 0);
+			assert.equal(ctx.model, OPENROUTER_QWEN);
+			assert.equal(ctx.thinkingLevel, "high");
+		});
+	});
+
+	test("a transcript model_change to Qwen is not recorded as a deliberate non-Qwen selection", async () => {
+		const { env } = envFor({ PI_SELF_LEARN: undefined });
+		await withEnv(env, async () => {
+			pin.deliberateSelections().delete("session-1");
+			const branch: any[] = [];
+			const { fake, ctx } = await instantiate([], DEEPSEEK, branch);
+			await fake.emit("session_start", { reason: "startup" }, ctx);
+			branch.push({ type: "model_change", provider: "openrouter", modelId: "qwen/qwen3.8:27b" });
+			const input = await fake.emit("input", { text: "hi", source: "user" }, ctx);
+			assert.deepEqual(input[0], { action: "continue" });
+			assert.equal(pin.deliberateSelections().has("session-1"), false);
+			pin.deliberateSelections().delete("session-1");
+		});
+	});
+
+	test("learner re-pins when only the provider or only the model id differs", async () => {
+		for (const current of [
+			{ provider: "openrouter", id: "deepseek-flash", baseUrl: "https://openrouter.ai/api/v1" },
+			{ provider: "deepseek", id: "deepseek-v4-flash", baseUrl: "https://api.deepseek.com/v1" },
+		]) {
+			const { env } = envFor({ PI_SELF_LEARN: "1" });
+			await withEnv(env, async () => {
+				const { fake, ctx, setModelCalls } = await instantiate([], DEEPSEEK);
+				ctx.model = current;
+				await fake.emit("model_select", { model: current, source: "set" }, ctx);
+				assert.equal(setModelCalls.length, 1, JSON.stringify(current));
+				assert.equal(setModelCalls[0].provider, "deepseek");
+				assert.equal(setModelCalls[0].id, "deepseek-flash");
+				assert.equal(ctx.model.provider, "deepseek");
+				assert.equal(ctx.model.id, "deepseek-flash");
+			});
+		}
+	});
+
+	test("learner re-pins when the current model is missing", async () => {
+		const { env } = envFor({ PI_SELF_LEARN: "1" });
+		await withEnv(env, async () => {
+			const { fake, ctx, setModelCalls } = await instantiate([], DEEPSEEK);
+			ctx.model = undefined;
+			await fake.emit("session_start", { reason: "startup" }, ctx);
+			assert.equal(setModelCalls.length, 1);
+			assert.equal(setModelCalls[0].id, "deepseek-flash");
+		});
+	});
+
+	test("learner pinning tolerates an undefined context and a missing model registry", async () => {
+		const { env } = envFor({ PI_SELF_LEARN: "1" });
+		await withEnv(env, async () => {
+			const { fake } = await instantiate([], DEEPSEEK);
+			await assert.doesNotReject(() => fake.emit("session_start", { reason: "startup" }, undefined));
+			const noRegistry = {
+				model: DEEPSEEK,
+				thinkingLevel: "low",
+				ui: { notify() {}, setStatus() {} },
+			};
+			await assert.doesNotReject(() => fake.emit("session_start", { reason: "startup" }, noRegistry));
+		});
+	});
+
+	test("learner pinning is quiet on surfaces without model or thinking setters", async () => {
+		const { env } = envFor({ PI_SELF_LEARN: "1" });
+		await withEnv(env, async () => {
+			const savedArgv = process.argv;
+			process.argv = ["node", "pi"];
+			const { ctx } = sessionCtx(OPENROUTER_QWEN);
+			ctx.thinkingLevel = "high";
+			const fake = createFakePi();
+			try {
+				qwenLocalOnly(fake.pi);
+			} finally {
+				process.argv = savedArgv;
+			}
+			await assert.doesNotReject(() => fake.emit("session_start", { reason: "startup" }, ctx));
+			assert.equal(ctx.model, OPENROUTER_QWEN);
+			assert.equal(ctx.thinkingLevel, "high");
+		});
+	});
+
+	test("learner already pinned with low thinking makes no setter calls", async () => {
+		const { env } = envFor({ PI_SELF_LEARN: "1" });
+		await withEnv(env, async () => {
+			const { fake, ctx, setModelCalls, setThinkingCalls } = await instantiate([], DEEPSEEK);
+			ctx.thinkingLevel = "low";
+			await fake.emit("session_start", { reason: "startup" }, ctx);
+			assert.equal(setModelCalls.length, 0);
+			assert.equal(setThinkingCalls.length, 0);
+			assert.equal(ctx.thinkingLevel, "low");
+		});
+	});
+
+	test("learner pinning tolerates rejected setters instead of throwing", async () => {
+		const { env } = envFor({ PI_SELF_LEARN: "1" });
+		await withEnv(env, async () => {
+			const savedArgv = process.argv;
+			process.argv = ["node", "pi"];
+			const { ctx } = sessionCtx(OPENROUTER_QWEN);
+			ctx.thinkingLevel = "high";
+			const fake = createFakePi({
+				setModel: async () => {
+					throw new Error("model denied");
+				},
+				setThinkingLevel: async () => {
+					throw new Error("thinking denied");
+				},
+			});
+			try {
+				qwenLocalOnly(fake.pi);
+			} finally {
+				process.argv = savedArgv;
+			}
+			await assert.doesNotReject(() => fake.emit("session_start", { reason: "startup" }, ctx));
+			assert.equal(ctx.model, OPENROUTER_QWEN);
+			assert.equal(ctx.thinkingLevel, "high");
+		});
 	});
 
 	test("blocked hooks tolerate a missing context or a non-function abort", async () => {
