@@ -3,7 +3,7 @@
  * context-trial — practical paired trial kit for requirement 29 of specs/areas/context-budget.md.
  *
  * Radar Vol. 35 blip 29 (Harness quality evaluation, Assess): a threshold is only kept or lowered
- * on paired evidence from real sessions on the same fixed tasks. `bin/context-compare.mjs` is the
+ * on paired evidence from real sessions on the same fixed tasks. `bin/context-audit compare` is the
  * verdict instrument; this kit is what supplies it with a real, paired benchmark document without
  * asking anyone to hand-assemble JSON.
  *
@@ -13,7 +13,7 @@
  *     fixed text; no session content is read.
  *   - `compare` reads one explicitly named observations JSON that names, per arm and task, the
  *     real session JSONL paths and an independent observer's checklist/recall/drift scores. It
- *     measures every task's supplied sessions through `bin/context-baseline.mjs --json` and
+ *     measures every task's supplied sessions through `bin/context-audit baseline --json` and
  *     prints one `context-compare.v1` benchmark document for the 120k, 40k and 32k arms.
  *   - `control` compares the paired 120k baseline arm against the opt-in 120k canary arm
  *     separately (same budget, the two opt-in canary flags on), so the canary tooling itself is
@@ -21,12 +21,12 @@
  *
  * It is OFFLINE and DETERMINISTIC: it reads only the named observations file and the session
  * paths named in it, writes nothing, uses no clock, no network, no model and no subprocess other
- * than the checkout's own `bin/context-baseline.mjs`, and the same input prints the same bytes.
+ * than the checkout's own `bin/context-audit baseline`, and the same input prints the same bytes.
  *
  * It NEVER exports prompt or transcript content: no session message text, system prompt, summary
  * text, tool output, tool argument or credential is read into or printed in stdout, stderr or
  * JSON. The session scan reads provider/model metadata only; the numbers come from
- * `bin/context-baseline.mjs`, whose report is metadata only.
+ * `bin/context-audit baseline`, whose report is metadata only.
  *
  * Fail closed (exit 2, no partial document): unknown schema or fields, unknown settings, a
  * setting or budget that does not match its arm, an arm that turns the canary on outside the
@@ -36,10 +36,10 @@
  * simulated data presented as real (`--require-real`).
  *
  * Usage:
- *   node bin/context-trial.mjs pack [--json]
- *   node bin/context-trial.mjs compare --observations FILE [--require-real]
- *   node bin/context-trial.mjs control --observations FILE [--require-real]
- *   node bin/context-trial.mjs --help
+ *   bin/context-audit trial pack [--json]
+ *   bin/context-audit trial compare --observations FILE [--require-real]
+ *   bin/context-audit trial control --observations FILE [--require-real]
+ *   bin/context-audit trial --help
  *
  * Exit:
  *   pack     0 printed the pack; 2 bad usage
@@ -74,7 +74,7 @@ const DOC_KEYS = ["schema", "taskSet", "simulated", "observer", "quota", "arms"]
 const ARM_KEYS = ["settings", "provider", "model", "tasks"];
 const TASK_KEYS = ["taskId", "sessions", "checks", "recall", "drift"];
 
-const BASELINE = join(dirname(fileURLToPath(import.meta.url)), "context-baseline.mjs");
+const BASELINE = join(dirname(fileURLToPath(import.meta.url)), "baseline.mjs");
 
 const NOTICE =
 	"Paired trial of the supplied sessions and independent observations only; it never claims real savings, model quality or live Pi behavior.";
@@ -223,12 +223,12 @@ const PACK = {
 	],
 };
 
-const HELP = `Usage: node bin/context-trial.mjs <command> [options]
+const HELP = `Usage: bin/context-audit trial <command> [options]
 
   Practical paired trial kit for requirement 29 of specs/areas/context-budget.md.
   Offline, deterministic, read-only: reads only the named observations JSON and the
   session paths it names; writes nothing, uses no clock, network, model or subprocess
-  beyond the checkout's own bin/context-baseline.mjs.
+  beyond the checkout's own bin/context-audit baseline.
 
 Commands:
   pack [--json]                       print the fixed representative task pack and rubric
@@ -570,7 +570,7 @@ function validateQuota(doc) {
 
 /**
  * loadObservations — validate the observations document and measure every supplied arm/task
- * through bin/context-baseline.mjs. Returns { doc, quota, identity, arms }.
+ * through bin/context-audit baseline. Returns { doc, quota, identity, arms }.
  */
 async function loadObservations(file, mode) {
 	const doc = readJsonFile(file, "observations");
@@ -761,6 +761,17 @@ function summarizeArm(armName, tasks) {
 	const tokens = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, total: 0 };
 	let costUsd = 0;
 	let driftAlerts = 0;
+	let totalCalls = 0;
+	let reRetrieved = 0;
+	const after = { samples: 0, totalTokens: 0, maxTokens: null };
+	const success = {
+		tasks: 0,
+		costUsd: 0,
+		calls: 0,
+		tokens: { input: 0, cacheRead: 0, cacheWrite: 0 },
+		after: { samples: 0, totalTokens: 0, maxTokens: null },
+		reRetrieved: 0,
+	};
 	const compaction = { count: 0, summaryChars: 0, repeatedGroups: 0, repeatedEvents: 0 };
 	let recallHits = 0;
 	let recallTotal = 0;
@@ -776,12 +787,47 @@ function summarizeArm(armName, tasks) {
 		driftAlerts += task.driftAlerts;
 		recallHits += task.recall.hits;
 		recallTotal += task.recall.total;
+		const calls = b.tools && Number.isFinite(b.tools.calls) ? b.tools.calls : 0;
+		const taskAfter = b.compactions && b.compactions.contextAfter ? b.compactions.contextAfter : null;
+		const taskReRetrieved =
+			b.retrieval && Number.isFinite(b.retrieval.reRetrievedAfterCompaction)
+				? b.retrieval.reRetrievedAfterCompaction
+				: 0;
+		totalCalls += calls;
+		reRetrieved += taskReRetrieved;
+		if (taskAfter) {
+			after.samples += taskAfter.samples;
+			after.totalTokens += taskAfter.totalTokens;
+			if (taskAfter.maxTokens !== null) {
+				after.maxTokens = after.maxTokens === null ? taskAfter.maxTokens : Math.max(after.maxTokens, taskAfter.maxTokens);
+			}
+		}
+		if (task.quality === 1) {
+			success.tasks++;
+			success.costUsd += b.cost.loggedUsd;
+			success.calls += calls;
+			success.tokens.input += actual.input;
+			success.tokens.cacheRead += actual.cacheRead;
+			success.tokens.cacheWrite += actual.cacheWrite;
+			success.reRetrieved += taskReRetrieved;
+			if (taskAfter) {
+				success.after.samples += taskAfter.samples;
+				success.after.totalTokens += taskAfter.totalTokens;
+				if (taskAfter.maxTokens !== null) {
+					success.after.maxTokens =
+						success.after.maxTokens === null
+							? taskAfter.maxTokens
+							: Math.max(success.after.maxTokens, taskAfter.maxTokens);
+				}
+			}
+		}
 		compaction.count += b.compactions.count;
 		compaction.summaryChars += b.compactions.summaryChars;
 		compaction.repeatedGroups += b.compactions.repeated.length;
 		compaction.repeatedEvents += b.compactions.repeated.reduce((sum, group) => sum + group.count, 0);
 	}
 	const cacheBase = tokens.input + tokens.cacheRead;
+	const successCacheBase = success.tokens.input + success.tokens.cacheRead;
 	return {
 		arm: armName,
 		tasks: sorted.length,
@@ -792,8 +838,39 @@ function summarizeArm(armName, tasks) {
 		},
 		recall: { hits: recallHits, total: recallTotal, rate: round6(recallHits / recallTotal) },
 		tokens,
-		cache: { readShare: cacheBase > 0 ? round6(tokens.cacheRead / cacheBase) : null },
+		cache: {
+			readShare: cacheBase > 0 ? round6(tokens.cacheRead / cacheBase) : null,
+			writeShare: cacheBase > 0 ? round6(tokens.cacheWrite / cacheBase) : null,
+		},
 		cost: { loggedUsd: round6(costUsd) },
+		calls: {
+			total: totalCalls,
+			perSuccessfulTask: success.tasks > 0 ? round6(success.calls / success.tasks) : null,
+		},
+		contextAfterCompaction: {
+			samples: after.samples,
+			meanTokens: after.samples > 0 ? round6(after.totalTokens / after.samples) : null,
+			maxTokens: after.maxTokens,
+		},
+		retrieval: { reRetrievedAfterCompaction: reRetrieved },
+		perSuccessfulTask: {
+			tasks: success.tasks,
+			costLoggedUsd: round6(success.costUsd),
+			costPerTask: success.tasks > 0 ? round6(success.costUsd / success.tasks) : null,
+			calls: success.calls,
+			callsPerTask: success.tasks > 0 ? round6(success.calls / success.tasks) : null,
+			cache: {
+				readTokens: success.tokens.cacheRead,
+				writeTokens: success.tokens.cacheWrite,
+				readShare: successCacheBase > 0 ? round6(success.tokens.cacheRead / successCacheBase) : null,
+			},
+			contextAfterCompaction: {
+				samples: success.after.samples,
+				meanTokens: success.after.samples > 0 ? round6(success.after.totalTokens / success.after.samples) : null,
+				maxTokens: success.after.maxTokens,
+			},
+			reRetrievedAfterCompaction: success.reRetrieved,
+		},
 		drift: { alerts: driftAlerts },
 		compaction: {
 			count: compaction.count,

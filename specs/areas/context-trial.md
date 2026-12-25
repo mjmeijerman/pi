@@ -1,14 +1,14 @@
 # context-trial
 
 Owner: Mark Meijerman (`mjmeijerman`)
-Review: 2027-06-23 — half-yearly, of eerder wanneer `bin/context-trial.mjs`, de vaste takenlijst
-of `bin/context-compare.mjs` wijzigt.
+Review: 2027-06-23 — half-yearly, of eerder wanneer `bin/context-audit trial`, de vaste takenlijst
+of `bin/context-audit compare` wijzigt.
 
 **Wat dit bestand is.** De praktische uitvoerprocedure voor eis 29 van
 `specs/areas/context-budget.md`: dezelfde vaste taken op 120k, 40k-canary en 32k, plus de aparte
 gepaarde controle 120k-basislijn versus 120k-canary. Radar Vol. 35 blip 29 (Harness quality
 evaluation): een drempel die alleen in proza is beargumenteerd is niet geëvalueerd.
-`bin/context-compare.mjs` is het vonnisinstrument; `bin/context-trial.mjs` is de kit die het van
+`bin/context-audit compare` is het vonnisinstrument; `bin/context-audit trial` is de kit die het van
 echte, gepaarde invoer voorziet zonder dat iemand de JSON met de hand bouwt. Een wijziging aan de
 vaste grenzen of drempelvolgorde in `context-budget.md` is een delta in `specs/changes/`.
 
@@ -18,7 +18,7 @@ vaste grenzen of drempelvolgorde in `context-budget.md` is een delta in `specs/c
   en 2 recallvragen, plus de rubric en de vier armdefinities.
 - `compare` leest één expliciet aangewezen observaties-JSON. Die noemt per arm en per taak de echte
   sessie-JSONL-paden en de onafhankelijk gescoorde checks, recall-antwoorden en drift-alerts. De kit
-  meet elke taak via `bin/context-baseline.mjs --json`, en print één `context-compare.v1`-document
+  meet elke taak via `bin/context-audit baseline --json`, en print één `context-compare.v1`-document
   voor de armen 120k, 40k en 32k.
 - `control` vergelijkt de gepaarde 120k-basislijnarm met de opt-in 120k-canaryarm (zelfde budget
   120000, beide canary-vlaggen aan) en print `context-trial-control.v1`, met exit 0 bij
@@ -27,7 +27,7 @@ vaste grenzen of drempelvolgorde in `context-budget.md` is een delta in `specs/c
 
 Offline en deterministisch: leest alleen de genoemde observaties-JSON en de daarin genoemde
 sessiepaden, schrijft niets, gebruikt geen klok, netwerk of model, en roept alleen de eigen
-`bin/context-baseline.mjs` van de checkout aan. Dezelfde invoer print dezelfde bytes.
+`bin/context-audit baseline` van de checkout aan. Dezelfde invoer print dezelfde bytes.
 
 **Geen prompt- of transcriptexport.** De kit leest uit een sessie alleen provider/model-metadata en
 laat alle cijfers door `context-baseline` leveren. Geen berichttekst, systeemprompt, samenvatting,
@@ -55,22 +55,22 @@ noem de observator in het observatiesbestand (`observer`). Eén sessiepad mag in
 ## Exacte uitvoerprocedure
 
 1. Print de takenlijst en de rubric:
-   `node bin/context-trial.mjs pack` (of `pack --json`).
+   `bin/context-audit trial pack` (of `pack --json`).
 2. Draai per arm en per taak een verse echte Pi-sessie op de taakstelling. Houd de canary-vlaggen
    uit in de drempelarmen (`120k`, `40k`, `32k`); draai de canaryarm `120k-canary` via
-   `bin/context-canary` (zet `PI_TOOL_CONTEXT_BUDGET=1` en `PI_CONTEXT_USAGE_METER=1`, budget blijft
+   `bin/context-audit canary` (zet `PI_TOOL_CONTEXT_BUDGET=1` en `PI_CONTEXT_USAGE_METER=1`, budget blijft
    120000). Noteer per arm en taak het expliciete sessie-JSONL-pad. Wijzig geen 120k-instelling,
    geen sessie, geheugen, credential of live log.
 3. Laat een onafhankelijke observator per taak per arm de 4 checks, de 2 recallvragen en het aantal
    drift-alerts scoren en schrijf het observatiesbestand (schema hieronder). Sessiepaden mogen
    absoluut zijn of relatief aan de map van het observatiesbestand.
 4. **Controle eerst, apart.** Zet alleen de armen `120k` en `120k-canary` in het bestand en draai:
-   `node bin/context-trial.mjs control --observations OBS.json --require-real`
+   `bin/context-audit trial control --observations OBS.json --require-real`
    Exit 0 (`control-clean`) betekent: de opt-in canary veroorzaakt op 120k geen regressie en mag
    naast de drempelproef; exit 1 (`control-regression`) betekent: canary uithouden, niet verder.
 5. **Drempelproef.** Zet `120k`, `40k` en `32k` in het bestand (zonder canary-vlaggen) en draai:
-   `node bin/context-trial.mjs compare --observations OBS.json --require-real > /tmp/trial.json`
-   `node bin/context-compare.mjs --json /tmp/trial.json`
+   `bin/context-audit trial compare --observations OBS.json --require-real > /tmp/trial.json`
+   `bin/context-audit compare --json /tmp/trial.json`
    Exit 0 met `canary-40k` of `rollout-32k` is de enige uitkomst die een drempelverlaging toestaat,
    in die volgorde (eerst 40k, dan 32k). Exit 1 (`keep-120k`) houdt 120k; exit 2 betekent ongeldige,
    ontbrekende of niet-vergelijkbare invoer en levert geen vonnis.
@@ -79,7 +79,7 @@ noem de observator in het observatiesbestand (`observer`). Eén sessiepad mag in
    40k).
 
 Tests: `OMP_NUM_THREADS=4 node --test scripts/context-trial.test.mjs` draait de hele keten op
-synthetische fixtures, inclusief de echte `bin/context-compare.mjs` op het gebouwde document.
+synthetische fixtures, inclusief de echte `bin/context-audit compare` op het gebouwde document.
 
 ## Observatiesbestand (`context-trial-observations.v1`)
 

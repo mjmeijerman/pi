@@ -1,10 +1,10 @@
-// Tests for bin/context-compare.mjs — the offline, deterministic paired quality and cost
+// Tests for bin/context-audit compare — the offline, deterministic paired quality and cost
 // benchmark across the 120k / 40k / 32k compaction thresholds.
 //
 // Radar basis: blip 29 (Harness quality evaluation). Requirement 29 of
 // specs/areas/context-budget.md: the same fixed task set runs on 120k, 40k-canary and 32k,
 // quality and cost are compared, and only with no regression does the threshold move to 40k
-// and then 32k. Every case runs the real bin/context-compare.mjs over synthetic fixture input,
+// and then 32k. Every case runs the real bin/context-audit compare over synthetic fixture input,
 // so the shipped comparison cannot drift unnoticed.
 
 import { test, describe } from "node:test";
@@ -16,8 +16,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const CLI = join(ROOT, "bin/context-compare.mjs");
-const BASELINE = join(ROOT, "bin/context-baseline.mjs");
+const CLI = join(ROOT, "bin/context-audit");
+const BASELINE = join(ROOT, "bin/context-audit");
 const tmp = mkdtempSync(join(tmpdir(), "context-compare-"));
 
 let n = 0;
@@ -29,7 +29,7 @@ function writeFile(body) {
 }
 
 function run(args) {
-	return spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8" });
+	return spawnSync(CLI, ["compare", ...args], { encoding: "utf8" });
 }
 
 function assertNoNaN(value, where = "report") {
@@ -46,7 +46,7 @@ function assertNoNaN(value, where = "report") {
 	}
 }
 
-/** baselineReport — a report shaped exactly like bin/context-baseline.mjs --json output. */
+/** baselineReport — a report shaped exactly like bin/context-audit baseline --json output. */
 function baselineReport({
 	input = 1000,
 	cacheRead = 2000,
@@ -141,7 +141,7 @@ function expectFail(doc, pattern) {
 }
 
 describe("context-compare: baseline format and paired aggregates", () => {
-	test("accepts a real bin/context-baseline.mjs --json report and compares the paired task set", () => {
+	test("accepts a real bin/context-audit baseline --json report and compares the paired task set", () => {
 		const session = join(tmp, "session.jsonl");
 		const lines = [
 			{ type: "session", id: "s1", version: 3, timestamp: "2026-12-23T10:00:00.000Z", cwd: "/project" },
@@ -169,7 +169,7 @@ describe("context-compare: baseline format and paired aggregates", () => {
 			},
 		];
 		writeFileSync(session, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`);
-		const measured = spawnSync(process.execPath, [BASELINE, "--json", session], { encoding: "utf8" });
+		const measured = spawnSync(BASELINE, ["baseline", "--json", session], { encoding: "utf8" });
 		assert.equal(measured.status, 0, measured.stderr);
 		const report = JSON.parse(measured.stdout);
 		assert.equal(report.tool, "context-baseline");
@@ -571,7 +571,7 @@ describe("context-compare: output is metadata only", () => {
 
 		const help = run(["--help"]);
 		assert.equal(help.status, 0);
-		assert.match(help.stdout, /Usage: node bin\/context-compare\.mjs/);
+		assert.match(help.stdout, /Usage: bin\/context-audit compare/);
 		assert.match(help.stdout, /never claims real savings/);
 	});
 
@@ -586,5 +586,68 @@ describe("context-compare: output is metadata only", () => {
 		assert.match(result.stdout, /quota: limitUsd=5\.000000/);
 		assert.match(result.stdout, /separate from cost, never added/);
 		assert.match(result.stdout, /verdict: rollout-32k \(rolloutEligible=true\)/);
+	});
+});
+
+describe("context-audit compare: per-successful-task, cache, compaction context and re-retrieval", () => {
+	test("aggregates cost and calls per successful task and the cache/after-compaction/retrieval metrics", () => {
+		const doc = benchmark();
+		const t1 = doc.arms["120k"].tasks[0];
+		t1.baseline.cost.loggedUsd = 0.1;
+		t1.baseline.tools.calls = 4;
+		t1.baseline.tokens.actual = { input: 100, cacheRead: 300, cacheWrite: 50, output: 10, total: 460 };
+		t1.baseline.compactions.contextAfter = { samples: 1, totalTokens: 200, maxTokens: 200, lastTokens: 200 };
+		t1.baseline.retrieval = { duplicateCalls: 1, reRetrievedAfterCompaction: 1 };
+		const t2 = doc.arms["120k"].tasks[1];
+		t2.quality = 0.5;
+		t2.baseline.cost.loggedUsd = 0.3;
+		t2.baseline.tools.calls = 10;
+		t2.baseline.tokens.actual = { input: 100, cacheRead: 100, cacheWrite: 50, output: 10, total: 260 };
+		t2.baseline.compactions.contextAfter = { samples: 1, totalTokens: 400, maxTokens: 400, lastTokens: 400 };
+		t2.baseline.retrieval = { duplicateCalls: 0, reRetrievedAfterCompaction: 3 };
+
+		const result = run(["--json", writeFile(doc)]);
+		assert.equal(result.status, 0, result.stderr);
+		const out = JSON.parse(result.stdout);
+		assert.deepEqual(out.arms["120k"].calls, { total: 14, perSuccessfulTask: 4 });
+		assert.deepEqual(out.arms["120k"].perSuccessfulTask, {
+			tasks: 1,
+			costLoggedUsd: 0.1,
+			costPerTask: 0.1,
+			calls: 4,
+			callsPerTask: 4,
+			cache: { readTokens: 300, writeTokens: 50, readShare: 0.75 },
+			contextAfterCompaction: { samples: 1, meanTokens: 200, maxTokens: 200 },
+			reRetrievedAfterCompaction: 1,
+		});
+		assert.deepEqual(out.arms["120k"].contextAfterCompaction, { samples: 2, meanTokens: 300, maxTokens: 400 });
+		assert.deepEqual(out.arms["120k"].retrieval, { reRetrievedAfterCompaction: 4 });
+		assert.equal(out.arms["120k"].cache.writeShare, 0.166667);
+
+		const text = run([writeFile(doc)]).stdout;
+		assert.ok(
+			text.includes(
+				"arm 120k perSuccessfulTask: tasks=1 costLoggedUsd=0.100000 costPerTask=0.1 calls=4 callsPerTask=4 cacheReadShare=0.75 cacheWriteTokens=50 contextAfterMean=200 contextAfterMax=200 reRetrieved=1",
+			),
+			text,
+		);
+	});
+
+	test("malformed cache/context-after/retrieval metrics fail closed with a named error", () => {
+		const badAfter = benchmark();
+		badAfter.arms["120k"].tasks[0].baseline.compactions.contextAfter = {
+			samples: -1,
+			totalTokens: 0,
+			maxTokens: null,
+			lastTokens: null,
+		};
+		expectFail(badAfter, /compactions\.contextAfter\.samples must be a non-negative integer/);
+
+		const badRetrieval = benchmark();
+		badRetrieval.arms["120k"].tasks[0].baseline.retrieval = {
+			duplicateCalls: 0,
+			reRetrievedAfterCompaction: -2,
+		};
+		expectFail(badRetrieval, /retrieval\.reRetrievedAfterCompaction must be a non-negative integer/);
 	});
 });

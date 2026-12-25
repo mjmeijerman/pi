@@ -1,4 +1,4 @@
-// Tests for bin/om-injection-budget.mjs — the offline, read-only audit/plan for the full OM
+// Tests for bin/context-audit om-injection-budget — the offline, read-only audit/plan for the full OM
 // injected summary (JOURNEY.md + rendered memory map), requirements 6, 9 and 10 of
 // specs/areas/context-budget.md.
 //
@@ -17,8 +17,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const CLI = join(ROOT, "bin/om-injection-budget.mjs");
-const LAUNCHER = join(ROOT, "bin/om-injection-budget");
+const CLI = join(ROOT, "bin/context/om-injection-budget.mjs");
+const LAUNCHER = join(ROOT, "bin/context-audit");
 const MAX_FILE_BYTES = 512 * 1024;
 const tmp = mkdtempSync(join(tmpdir(), "om-injection-budget-"));
 process.on("exit", () => rmSync(tmp, { recursive: true, force: true }));
@@ -630,9 +630,9 @@ describe("cwd scanning, multiple roots and read-only offline behaviour", () => {
 	});
 
 	test("the bash launcher exists, is executable and runs the CLI", () => {
-		assert.ok((lstatSync(LAUNCHER).mode & 0o111) !== 0, "bin/om-injection-budget must be executable");
-		assert.ok((lstatSync(CLI).mode & 0o111) !== 0, "bin/om-injection-budget.mjs must be executable");
-		const help = spawnSync("bash", [LAUNCHER, "--help"], {
+		assert.ok((lstatSync(LAUNCHER).mode & 0o111) !== 0, "bin/context-audit must be executable");
+		assert.ok((lstatSync(CLI).mode & 0o111) !== 0, "bin/context/om-injection-budget.mjs must be executable");
+		const help = spawnSync("bash", [LAUNCHER, "om-injection-budget", "--help"], {
 			encoding: "utf8",
 			env: { PATH: "/usr/bin:/bin", HOME: tmp },
 		});
@@ -641,7 +641,7 @@ describe("cwd scanning, multiple roots and read-only offline behaviour", () => {
 		const project = newProject();
 		const root = sessionRoot(project);
 		topic(root, "alpha", { updated: "2026-12-01" });
-		const audit = spawnSync("bash", [LAUNCHER, "--root", root, "--as-of", "2026-12-01"], {
+		const audit = spawnSync("bash", [LAUNCHER, "om-injection-budget", "--root", root, "--as-of", "2026-12-01"], {
 			encoding: "utf8",
 			env: { PATH: "/usr/bin:/bin", HOME: tmp },
 		});

@@ -5,12 +5,12 @@
  *
  * Radar basis: blip 29 (Harness quality evaluation) and blip 36 (Agent instruction bloat).
  * This is the prompt/skills instrument for specs/areas/context-budget.md (requirements 1, 2
- * and 5). `bin/context-baseline.mjs` measures what a session actually used from supplied
+ * and 5). `bin/context-audit baseline` measures what a session actually used from supplied
  * session JSONL; this CLI measures what the harness is about to inject from the tree itself.
  * The two do not overlap.
  *
  * Usage:
- *   node bin/context-prompt-audit.mjs [--json] [--root DIR] [--task TEXT]
+ *   bin/context-audit prompt-audit [--json] [--root DIR] [--task TEXT]
  *                                      [--loaded NAME[,NAME]] [--help]
  *
  * What it reads (fixed paths, never a directory scan outside agent/skills):
@@ -44,14 +44,14 @@ import process from "node:process";
 
 const TOOL = "context-prompt-audit";
 const VERSION = 1;
-const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const DEFAULT_AGENTS_MD_LIMIT = 8192;
 const GLOBAL_AGENTS_MD_LIMIT = 3840;
 const SKILL_LINES_LIMIT = 150;
 const MIN_RULE_CHARS = 8;
 const MAX_SKILLS_DEPTH = 8;
 
-const HELP = `Usage: node bin/context-prompt-audit.mjs [--json] [--root DIR] [--task TEXT]
+const HELP = `Usage: bin/context-audit prompt-audit [--json] [--root DIR] [--task TEXT]
                                         [--loaded NAME[,NAME]] [--help]
 
   Offline, read-only, deterministic audit of harness instruction files and the skill

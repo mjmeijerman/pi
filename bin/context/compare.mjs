@@ -11,7 +11,7 @@
  *
  * It is OFFLINE and DETERMINISTIC: it reads one explicitly named JSON benchmark input, writes
  * nothing, uses no clock, no network, no model and no subprocess, and the same input prints the
- * same bytes. It reads each task's `baseline` object as the existing `bin/context-baseline.mjs
+ * same bytes. It reads each task's `baseline` object as the existing `bin/context-audit baseline
  * --json` report and validates that format before using it.
  *
  * It NEVER claims real savings: the report is a comparison of the numbers supplied in the input
@@ -32,7 +32,7 @@
  *         "quality": 1.0,                  // 0..1, from a fixed check list
  *         "recall": { "hits": 4, "total": 4 },
  *         "drift": { "alerts": 0 },        // drift alerts from the usage meter
- *         "baseline": { ... }              // bin/context-baseline.mjs --json report
+ *         "baseline": { ... }              // bin/context-audit baseline --json report
  *       } ] },
  *       "40k": { "tasks": [ ... ] },
  *       "32k": { "tasks": [ ... ] }
@@ -45,7 +45,7 @@
  *   2  invalid, corrupt, incomparable or insufficient input — no verdict, no partial report
  *
  * Usage:
- *   node bin/context-compare.mjs [--json] [--help] [--max-quality-drop N]
+ *   bin/context-audit compare [--json] [--help] [--max-quality-drop N]
  *                                [--max-recall-drop N] [--max-cost-increase-usd N] <input.json>
  */
 
@@ -65,7 +65,7 @@ const NOTICE =
 const SIMULATED_NOTICE =
 	"Simulated inputs: fixture comparison only, not real measurements; no rollout recommendation is made.";
 
-const HELP = `Usage: node bin/context-compare.mjs [--json] [--help] [flags] <benchmark.json>
+const HELP = `Usage: bin/context-audit compare [--json] [--help] [flags] <benchmark.json>
 
   Offline, deterministic paired comparison of one fixed task set across the 120k, 40k and 32k
   compaction thresholds (requirement 29 of specs/areas/context-budget.md). Reads only the named
@@ -81,7 +81,7 @@ Flags:
 Input (schema "context-compare.v1"):
   taskSet (string), simulated (boolean, required), arms.120k/40k/32k, provider/model, quota
   quota.limitUsd and per-task quality (0..1), recall {hits,total}, drift {alerts} and baseline
-  (a bin/context-baseline.mjs --json report). All three arms must hold the same task ids with
+  (a bin/context-audit baseline --json report). All three arms must hold the same task ids with
   the same provider/model, complete baseline reports and known logged cost; anything less fails
   closed with exit 2 and no report.
 
@@ -172,7 +172,7 @@ function round6(value) {
 	return Object.is(rounded, -0) ? 0 : rounded;
 }
 
-/** validateBaseline — accept only the shape `bin/context-baseline.mjs --json` actually prints. */
+/** validateBaseline — accept only the shape `bin/context-audit baseline --json` actually prints. */
 function validateBaseline(report, where) {
 	if (!isObject(report)) throw new Error(`${where}: missing or invalid context-baseline report`);
 	if (report.tool !== BASELINE_TOOL) {
@@ -229,6 +229,32 @@ function validateBaseline(report, where) {
 			);
 		}
 	}
+	const rawCalls = isObject(report.tools) ? report.tools.calls : undefined;
+	if (rawCalls !== undefined && !isFiniteNonNegative(rawCalls)) {
+		throw new Error(`${where}: baseline tools.calls must be a finite non-negative number`);
+	}
+	const rawAfter = isObject(report.compactions.contextAfter) ? report.compactions.contextAfter : null;
+	if (rawAfter !== null) {
+		if (!isNonNegativeInteger(rawAfter.samples)) {
+			throw new Error(`${where}: baseline compactions.contextAfter.samples must be a non-negative integer`);
+		}
+		if (!isFiniteNonNegative(rawAfter.totalTokens)) {
+			throw new Error(`${where}: baseline compactions.contextAfter.totalTokens must be a finite non-negative number`);
+		}
+		for (const key of ["maxTokens", "lastTokens"]) {
+			if (rawAfter[key] !== null && rawAfter[key] !== undefined && !isFiniteNonNegative(rawAfter[key])) {
+				throw new Error(`${where}: baseline compactions.contextAfter.${key} must be null or a finite non-negative number`);
+			}
+		}
+	}
+	const rawRetrieval = isObject(report.retrieval) ? report.retrieval : null;
+	if (rawRetrieval !== null) {
+		for (const key of ["duplicateCalls", "reRetrievedAfterCompaction"]) {
+			if (!isNonNegativeInteger(rawRetrieval[key])) {
+				throw new Error(`${where}: baseline retrieval.${key} must be a non-negative integer`);
+			}
+		}
+	}
 	return {
 		tokens: {
 			input: tokens.input,
@@ -239,6 +265,17 @@ function validateBaseline(report, where) {
 		},
 		costUsd: report.cost.loggedUsd,
 		costUnknownEntries: unknownCost,
+		calls: rawCalls ?? 0,
+		contextAfter: {
+			samples: rawAfter ? rawAfter.samples : 0,
+			totalTokens: rawAfter ? rawAfter.totalTokens : 0,
+			maxTokens: rawAfter && rawAfter.maxTokens !== undefined ? rawAfter.maxTokens : null,
+			lastTokens: rawAfter && rawAfter.lastTokens !== undefined ? rawAfter.lastTokens : null,
+		},
+		retrieval: {
+			duplicateCalls: rawRetrieval ? rawRetrieval.duplicateCalls : 0,
+			reRetrievedAfterCompaction: rawRetrieval ? rawRetrieval.reRetrievedAfterCompaction : 0,
+		},
 		compactions: {
 			count: report.compactions.count,
 			summaryChars: report.compactions.summaryChars,
@@ -406,6 +443,17 @@ function summarizeArm(armName, tasks) {
 	let costUsd = 0;
 	let costUnknownEntries = 0;
 	let driftAlerts = 0;
+	let totalCalls = 0;
+	let reRetrieved = 0;
+	const after = { samples: 0, totalTokens: 0, maxTokens: null };
+	const success = {
+		tasks: 0,
+		costUsd: 0,
+		calls: 0,
+		tokens: { input: 0, cacheRead: 0, cacheWrite: 0 },
+		after: { samples: 0, totalTokens: 0, maxTokens: null },
+		reRetrieved: 0,
+	};
 	const compaction = { count: 0, summaryChars: 0, repeatedGroups: 0, repeatedEvents: 0 };
 	for (const task of sorted) {
 		const b = task.baseline;
@@ -417,12 +465,37 @@ function summarizeArm(armName, tasks) {
 		costUsd += b.costUsd;
 		costUnknownEntries += b.costUnknownEntries;
 		driftAlerts += task.driftAlerts;
+		totalCalls += b.calls;
+		reRetrieved += b.retrieval.reRetrievedAfterCompaction;
+		after.samples += b.contextAfter.samples;
+		after.totalTokens += b.contextAfter.totalTokens;
+		if (b.contextAfter.maxTokens !== null) {
+			after.maxTokens = after.maxTokens === null ? b.contextAfter.maxTokens : Math.max(after.maxTokens, b.contextAfter.maxTokens);
+		}
+		if (task.quality === 1) {
+			success.tasks++;
+			success.costUsd += b.costUsd;
+			success.calls += b.calls;
+			success.tokens.input += b.tokens.input;
+			success.tokens.cacheRead += b.tokens.cacheRead;
+			success.tokens.cacheWrite += b.tokens.cacheWrite;
+			success.after.samples += b.contextAfter.samples;
+			success.after.totalTokens += b.contextAfter.totalTokens;
+			if (b.contextAfter.maxTokens !== null) {
+				success.after.maxTokens =
+					success.after.maxTokens === null
+						? b.contextAfter.maxTokens
+						: Math.max(success.after.maxTokens, b.contextAfter.maxTokens);
+			}
+			success.reRetrieved += b.retrieval.reRetrievedAfterCompaction;
+		}
 		compaction.count += b.compactions.count;
 		compaction.summaryChars += b.compactions.summaryChars;
 		compaction.repeatedGroups += b.compactions.repeatedGroups;
 		compaction.repeatedEvents += b.compactions.repeatedEvents;
 	}
 	const cacheBase = tokens.input + tokens.cacheRead;
+	const successCacheBase = success.tokens.input + success.tokens.cacheRead;
 	return {
 		arm: armName,
 		tasks: sorted.length,
@@ -445,10 +518,39 @@ function summarizeArm(armName, tasks) {
 		},
 		cache: {
 			readShare: cacheBase > 0 ? round6(tokens.cacheRead / cacheBase) : null,
+			writeShare: cacheBase > 0 ? round6(tokens.cacheWrite / cacheBase) : null,
 		},
 		cost: {
 			loggedUsd: round6(costUsd),
 			costUnknownEntries,
+		},
+		calls: {
+			total: totalCalls,
+			perSuccessfulTask: success.tasks > 0 ? round6(success.calls / success.tasks) : null,
+		},
+		contextAfterCompaction: {
+			samples: after.samples,
+			meanTokens: after.samples > 0 ? round6(after.totalTokens / after.samples) : null,
+			maxTokens: after.maxTokens,
+		},
+		retrieval: { reRetrievedAfterCompaction: reRetrieved },
+		perSuccessfulTask: {
+			tasks: success.tasks,
+			costLoggedUsd: round6(success.costUsd),
+			costPerTask: success.tasks > 0 ? round6(success.costUsd / success.tasks) : null,
+			calls: success.calls,
+			callsPerTask: success.tasks > 0 ? round6(success.calls / success.tasks) : null,
+			cache: {
+				readTokens: success.tokens.cacheRead,
+				writeTokens: success.tokens.cacheWrite,
+				readShare: successCacheBase > 0 ? round6(success.tokens.cacheRead / successCacheBase) : null,
+			},
+			contextAfterCompaction: {
+				samples: success.after.samples,
+				meanTokens: success.after.samples > 0 ? round6(success.after.totalTokens / success.after.samples) : null,
+				maxTokens: success.after.maxTokens,
+			},
+			reRetrievedAfterCompaction: success.reRetrieved,
 		},
 		drift: { alerts: driftAlerts },
 		compaction: {
@@ -699,6 +801,14 @@ function formatText(report) {
 				`tokens(input=${arm.tokens.input} cacheRead=${arm.tokens.cacheRead} cacheWrite=${arm.tokens.cacheWrite} output=${arm.tokens.output} total=${arm.tokens.total}) ` +
 				`cacheReadShare=${fmt(arm.cache.readShare)} costLoggedUsd=${arm.cost.loggedUsd.toFixed(6)} driftAlerts=${arm.drift.alerts} ` +
 				`compactions=${arm.compaction.count} summaryChars=${arm.compaction.summaryChars} repeatedGroups=${arm.compaction.repeatedGroups} repeatedEvents=${arm.compaction.repeatedEvents}`,
+		);
+		const per = arm.perSuccessfulTask;
+		lines.push(
+			`  arm ${armName} perSuccessfulTask: tasks=${per.tasks} costLoggedUsd=${per.costLoggedUsd.toFixed(6)} ` +
+				`costPerTask=${fmt(per.costPerTask)} calls=${per.calls} callsPerTask=${fmt(per.callsPerTask)} ` +
+				`cacheReadShare=${fmt(per.cache.readShare)} cacheWriteTokens=${per.cache.writeTokens} ` +
+				`contextAfterMean=${fmt(per.contextAfterCompaction.meanTokens)} contextAfterMax=${fmt(per.contextAfterCompaction.maxTokens)} ` +
+				`reRetrieved=${per.reRetrievedAfterCompaction}`,
 		);
 	}
 	lines.push(`deltas vs ${report.baselineArm}:`);

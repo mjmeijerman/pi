@@ -6,7 +6,7 @@
 // recall of old decisions and loop frequency, and that does not touch real data. These cases pin
 // the measured/simulated split: recall is actually measured through bin/memory-search on
 // throwaway synthetic fixture notes (with path and line citations), while budget drift, loop
-// frequency and the 120k workload replay are simulated through bin/context-loop-replay.mjs.
+// frequency and the 120k workload replay are simulated through bin/context-audit loop-replay.
 // A deliberately failing scenario (no fixture notes) must report failure, and --check is green
 // only while the four horizons pass and that scenario fails as expected.
 
@@ -94,7 +94,7 @@ test("loop frequency reuses the context-loop-replay guard and detects one futile
 	const sixty = measureLoopFrequency(60);
 	assert.deepEqual(measureLoopFrequency(60), sixty, "same input gives the same frequency");
 	assert.equal(sixty.simulated, true);
-	assert.equal(sixty.source, "bin/context-loop-replay.mjs guard policy");
+	assert.equal(sixty.source, "bin/context-audit loop-replay guard policy");
 	assert.equal(sixty.thresholdTokens, 120000, "keep 120k as the default threshold");
 	for (const months of HORIZON_MONTHS) {
 		const loop = measureLoopFrequency(months);

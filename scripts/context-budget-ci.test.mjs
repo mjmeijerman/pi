@@ -3,7 +3,7 @@
 //
 // Radar basis: blip 29 (Harness quality evaluation) and blip 26 (Context profiling).
 // They pin the discovery contract scripts/ci-offline.sh globs, the measured footprint
-// baseline (bytes from bin/context-prompt-audit.mjs, never a token estimate), the
+// baseline (bytes from bin/context-audit prompt-audit, never a token estimate), the
 // meaningful-regression margin and the gate boundary profiles including the preserved
 // 120k worker limit. Every case is offline and read-only; fixtures live under one
 // mktemp directory and are synthetic boundary values, not session measurements.
@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CI = join(ROOT, "scripts/context-budget-ci.mjs");
 const SHELL_SUITE = join(ROOT, "scripts/test-context-budget-ci.sh");
-const AUDIT = join(ROOT, "bin/context-prompt-audit.mjs");
+const AUDIT = join(ROOT, "bin/context-audit");
 const GATE = join(ROOT, "scripts/context-budget-gate.sh");
 const TMP = mkdtempSync(join(tmpdir(), "context-budget-ci-test-"));
 
@@ -37,7 +37,7 @@ function runCiAt(cli, args) {
 }
 
 function auditJson(root) {
-	const res = spawnSync(process.execPath, [AUDIT, "--json", "--root", root], { encoding: "utf8" });
+	const res = spawnSync(AUDIT, ["prompt-audit", "--json", "--root", root], { encoding: "utf8" });
 	assert.equal(res.status, 0, `audit failed: ${res.stderr}`);
 	return JSON.parse(res.stdout);
 }
@@ -91,7 +91,7 @@ describe("enforce measured footprint", () => {
 				`missing measured ${name}=${bytes} in:\n${res.stdout}`,
 			);
 		}
-		assert.ok(res.stdout.includes("baseline_source=node bin/context-prompt-audit.mjs --json commit="));
+		assert.ok(res.stdout.includes("baseline_source=bin/context-audit prompt-audit --json commit="));
 		assert.ok(res.stdout.includes("repo_limits over=0 status=ok"));
 	});
 
@@ -207,7 +207,7 @@ describe("gate profiles", () => {
 		mkdirSync(join(fake, "scripts"), { recursive: true });
 		mkdirSync(join(fake, "bin"), { recursive: true });
 		cpSync(CI, join(fake, "scripts/context-budget-ci.mjs"));
-		cpSync(AUDIT, join(fake, "bin/context-prompt-audit.mjs"));
+		cpSync(AUDIT, join(fake, "bin/context-audit"));
 		writeFileSync(
 			join(fake, "scripts/context-budget-gate.sh"),
 			'#!/usr/bin/env bash\necho "context-budget-gate: PASS"\nexit 0\n',

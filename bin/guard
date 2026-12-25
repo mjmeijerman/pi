@@ -165,11 +165,11 @@ FILL_SCRIPT=${PI_GUARD_FILL_SCRIPT:-$PI_HOME/scripts/herdr-fill.mjs}
 FILL_WAIT_MS=${PI_GUARD_FILL_WAIT_MS:-3000}
 export PI_GUARD_FILL_WAIT_MS=$FILL_WAIT_MS
 # The one-session canary handoff (`arm`/`status`/`cancel`): a narrow per-space opt-in that lets the
-# next safe guard fill of the verified existing Boss shell start this tree's `bin/context-canary`
+# next safe guard fill of the verified existing Boss shell start this tree's `bin/context-audit canary`
 # with DeepSeek Flash at high thinking on the exact session, once. The canary argv is built here
 # from these constants and never from record argv or CLI arguments; no threshold or budget flag is
 # added, so 120k stays unchanged. An arm expires and is consumed before the line is sent.
-CANARY=${PI_GUARD_CANARY:-${PI_GUARD_CANARY_SCRIPT:-$PI_HOME/bin/context-canary}}
+CANARY=${PI_GUARD_CANARY:-${PI_GUARD_CANARY_SCRIPT:-$PI_HOME/bin/context-audit}}
 CANARY_PROVIDER=${PI_GUARD_CANARY_PROVIDER:-deepseek}
 CANARY_MODEL=${PI_GUARD_CANARY_MODEL:-deepseek-flash}
 CANARY_THINKING=${PI_GUARD_CANARY_THINKING:-high}
@@ -317,7 +317,7 @@ Typical use:
   1. bin/guard arm --space <slug>
   2. quit the Boss yourself in that tab (Ctrl-C twice or /quit); do not start pi there
   3. the guard's next pass fills that same tab once with
-     bin/context-canary --provider deepseek --model deepseek-flash --thinking high --session <path>
+     bin/context-audit canary --provider deepseek --model deepseek-flash --thinking high --session <path>
   4. bin/guard status --space <slug>   (then bin/guard cancel --space <slug> if recovery is needed)
 
 Guard reload after changing this file:
@@ -978,7 +978,7 @@ boss_live() {
 # shell to the exact live space id, Boss tab id, terminal and session seen at arm time, with an
 # expiry. The arm is a record field (`canary_resume`), written and consumed under the record lock;
 # the claim is written before the line is sent and the lock is never held across the send. The
-# canary launcher is this tree's `bin/context-canary` with fixed provider/model/thinking and exactly
+# canary launcher is this tree's `bin/context-audit canary` with fixed provider/model/thinking and exactly
 # one session; no record argv or CLI argument can supply words to it. A missing canary, a changed
 # terminal/tab/space/session, an expired arm, a failed or already claimed handoff all refuse before
 # anything is typed. The guard never quits or types into a live Pi: it only fills a quiet shell.
@@ -1030,6 +1030,7 @@ canary_argv_json() {
 	SESSION=${1:-} CANARY=$CANARY PROVIDER=$CANARY_PROVIDER MODEL=$CANARY_MODEL THINKING=$CANARY_THINKING node -e '
 		const a = [
 			String(process.env.CANARY || ""),
+			"canary",
 			"--provider", String(process.env.PROVIDER || ""),
 			"--model", String(process.env.MODEL || ""),
 			"--thinking", String(process.env.THINKING || ""),
@@ -1271,7 +1272,7 @@ guard_arm() {
 	records_unlock "$rec"
 	say "canary arm armed for $name: space_id $mid, tab ${tab_id:-unread}, terminal $terminal, session $session, expires $left (${ttl}s)"
 	say "next: quit the Boss yourself in terminal $terminal now (Ctrl-C twice or /quit); do not start pi there"
-	say "the guard is the only launcher: its next pass fills that same tab once with $CANARY --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $session"
+	say "the guard is the only launcher: its next pass fills that same tab once with $CANARY canary --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $session"
 	say "status: bin/guard status --space $slug   cancel/recovery: bin/guard cancel --space $slug   log: $LOG   reload: systemctl --user restart pi-guard.service (Linux), launchctl kickstart -k gui/\$(id -u)/dev.herdr.pi-guard (macOS), schtasks /End /TN pi-guard && schtasks /Run /TN pi-guard (Windows)"
 	return 0
 }
@@ -1315,7 +1316,7 @@ guard_status() {
 		if (a.concluded_at) console.log("  concluded: " + String(a.concluded_at));
 		if (a.outcome) console.log("  outcome: " + String(a.outcome));
 		if (a.reason) console.log("  reason: " + String(a.reason));
-		console.log("  launcher: " + String(process.env.CANARY || "") + " --provider " + String(process.env.PROVIDER || "") + " --model " + String(process.env.MODEL || "") + " --thinking " + String(process.env.THINKING || "") + " --session " + String(a.session || ""));
+		console.log("  launcher: " + String(process.env.CANARY || "") + " canary --provider " + String(process.env.PROVIDER || "") + " --model " + String(process.env.MODEL || "") + " --thinking " + String(process.env.THINKING || "") + " --session " + String(a.session || ""));
 	' || return 1
 	return 0
 }
@@ -2093,8 +2094,8 @@ fill_boss() {
 		outcome=$(printf '%s' "$out" | field_of outcome)
 		case $outcome in
 		filled)
-			record_canary_conclude "$slug" "consumed" "filled" "guard filled the verified Boss shell with bin/context-canary once"
-			say "$name: canary handoff filled Boss terminal $armterm once with $CANARY --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $armsess — arm consumed, no second tab"
+			record_canary_conclude "$slug" "consumed" "filled" "guard filled the verified Boss shell with bin/context-audit canary once"
+			say "$name: canary handoff filled Boss terminal $armterm once with $CANARY canary --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $armsess — arm consumed, no second tab"
 			;;
 		*)
 			reason=$(printf '%s' "$out" | field_of reason)

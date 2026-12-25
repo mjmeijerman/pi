@@ -12,10 +12,10 @@
  *   - budget drift against the 32k Boss budget (6k instructions + 4k durable memory + 4k
  *     observations + 6k recent + 12k headroom): a deterministic component model whose durable
  *     memory, observations and recent tokens grow toward their caps as the months pass;
- *   - futile-loop frequency: the compaction guard from bin/context-loop-replay.mjs
+ *   - futile-loop frequency: the compaction guard from bin/context-audit loop-replay
  *     (createStore / decideCompaction / observeProgress) is driven with one repeated-summary
  *     37s burst per simulated month plus ordinary distinct-summary compactions;
- *   - a 120k-threshold workload replay from bin/context-loop-replay.mjs (the 120k default is
+ *   - a 120k-threshold workload replay from bin/context-audit loop-replay (the 120k default is
  *     preserved, not changed). Every number carries `simulated: true`.
  *
  * What is MEASURED (on synthetic fixture files, no live data):
@@ -50,7 +50,7 @@ import {
 	observeProgress,
 	simulateWorkload,
 	syntheticSummaryHash,
-} from "../bin/context-loop-replay.mjs";
+} from "../bin/context/loop-replay.mjs";
 
 export const NOTICE =
 	"Simulated estimates on synthetic fixtures only: budget drift, loop frequency and the 120k workload replay are policy simulations, and recall is measured by running bin/memory-search on synthetic fixture notes. Not real Pi sessions, real memory, model quality, token spend or cost.";
@@ -308,7 +308,7 @@ export function budgetDrift(months) {
 /**
  * Simulated futile-loop frequency over N months: one repeated-summary 37s burst (the recorded
  * incident shape) per month plus ordinary distinct-summary compactions, driven through the
- * existing context-loop-replay guard. The 120k policy is the default and stays untouched.
+ * existing context-audit loop-replay guard. The 120k policy is the default and stays untouched.
  */
 export function measureLoopFrequency(months, policyInput = THRESHOLD_POLICIES["120k"]) {
 	assertPositiveMonths(months);
@@ -371,7 +371,7 @@ export function measureLoopFrequency(months, policyInput = THRESHOLD_POLICIES["1
 		estimate: true,
 		months,
 		thresholdTokens: store.policy.thresholdTokens,
-		source: "bin/context-loop-replay.mjs guard policy",
+		source: "bin/context-audit loop-replay guard policy",
 		requests,
 		allowed,
 		blocked,

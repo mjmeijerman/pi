@@ -1,8 +1,8 @@
-// Tests for bin/context-rollout.mjs — the offline, fail-closed rollout controller for the
+// Tests for bin/context-audit rollout — the offline, fail-closed rollout controller for the
 // 120k / 40k / 32k compaction thresholds (requirement 30 of specs/areas/context-budget.md).
 //
 // Radar basis: blip 29 (Harness quality evaluation). Every case runs the real
-// bin/context-rollout.mjs, which in turn spawns the real bin/context-compare.mjs over synthetic
+// bin/context-audit rollout, which in turn spawns the real bin/context-audit compare over synthetic
 // benchmark fixtures in a temp directory, so the controller-to-comparison integration, the
 // 120k -> 40k -> 32k order, the automatic fallback and the isolated state ledger are all pinned
 // on the shipped code. Synthetic fixtures only: no settings, sessions, memory or model calls.
@@ -16,8 +16,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const CLI = join(ROOT, "bin/context-rollout.mjs");
-const BASELINE = join(ROOT, "bin/context-baseline.mjs");
+const CLI = join(ROOT, "bin/context-audit");
+const BASELINE = join(ROOT, "bin/context-audit");
 const tmp = mkdtempSync(join(tmpdir(), "context-rollout-"));
 
 let n = 0;
@@ -33,7 +33,7 @@ function writeInput(body) {
 }
 
 function run(args) {
-	return spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8" });
+	return spawnSync(CLI, ["rollout", ...args], { encoding: "utf8" });
 }
 
 function baselineReport({
@@ -199,8 +199,8 @@ describe("context-rollout: opt-in init and isolated state", () => {
 			join(tmp, "settings.json"),
 		]) {
 			const res = spawnSync(
-				process.execPath,
-				[CLI, "init", "--state", protectedPath, "--profile", "p", "--opt-in"],
+				CLI,
+				["rollout", "init", "--state", protectedPath, "--profile", "p", "--opt-in"],
 				{ encoding: "utf8", env },
 			);
 			assert.equal(res.status, 2, `expected refusal for ${protectedPath}: ${res.stdout}${res.stderr}`);
@@ -209,8 +209,8 @@ describe("context-rollout: opt-in init and isolated state", () => {
 		}
 		const okState = join(fakeHome, ".pi", "rollout-trial-state.json");
 		const ok = spawnSync(
-			process.execPath,
-			[CLI, "init", "--state", okState, "--profile", "p", "--opt-in"],
+			CLI,
+			["rollout", "init", "--state", okState, "--profile", "p", "--opt-in"],
 			{ encoding: "utf8", env },
 		);
 		assert.equal(ok.status, 0, ok.stderr);
@@ -307,7 +307,7 @@ describe("context-rollout: real comparison verdict drives 120k -> 40k -> 32k in 
 		assert.equal(readState(at40).selected, "120k");
 	});
 
-	test("real baseline output from bin/context-baseline.mjs feeds the controller end to end", () => {
+	test("real baseline output from bin/context-audit baseline feeds the controller end to end", () => {
 		const session = join(tmp, `session-${n++}.jsonl`);
 		const lines = [
 			{ type: "session", id: "s1", version: 3, timestamp: "2026-12-23T10:00:00.000Z", cwd: "/project" },
@@ -327,7 +327,7 @@ describe("context-rollout: real comparison verdict drives 120k -> 40k -> 32k in 
 			},
 		];
 		writeFileSync(session, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`);
-		const measured = spawnSync(process.execPath, [BASELINE, "--json", session], { encoding: "utf8" });
+		const measured = spawnSync(BASELINE, ["baseline", "--json", session], { encoding: "utf8" });
 		assert.equal(measured.status, 0, measured.stderr);
 		const report = JSON.parse(measured.stdout);
 
@@ -497,7 +497,7 @@ describe("context-rollout: explicit rollback and output hygiene", () => {
 
 		const help = run(["--help"]);
 		assert.equal(help.status, 0);
-		assert.match(help.stdout, /Usage: node bin\/context-rollout\.mjs/);
+		assert.match(help.stdout, /Usage: bin\/context-audit rollout/);
 		assert.match(help.stdout, /requirement 30/);
 		assert.match(help.stdout, /Simulated or missing evidence never changes the state/);
 	});

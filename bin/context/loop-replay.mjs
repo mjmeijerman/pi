@@ -30,7 +30,7 @@
  * Keep 120k as the default threshold; the 40k and 32k columns exist for comparison only.
  *
  * Usage:
- *   node bin/context-loop-replay.mjs [--scenario all|reproduce|compare|years5|thresholds]
+ *   bin/context-audit loop-replay [--scenario all|reproduce|compare|years5|thresholds]
  *                                     [--threshold 120|40|32] [--years N] [--json]
  *
  * Exit: 0 on a completed simulation, 2 on bad usage or invalid input.
@@ -699,7 +699,7 @@ if (isMain) {
 		const { opts, result } = run(process.argv.slice(2));
 		if (!result) {
 			process.stdout.write(
-				"usage: node bin/context-loop-replay.mjs [--scenario all|reproduce|compare|years5|thresholds] " +
+				"usage: bin/context-audit loop-replay [--scenario all|reproduce|compare|years5|thresholds] " +
 					"[--threshold 120k|40k|32k] [--years N] [--json]\n",
 			);
 		} else if (opts.json) {

@@ -1,13 +1,26 @@
 #!/usr/bin/env bash
-# context-canary — one-session, opt-in canary launcher for the context budget workstream.
+# context-audit — one CLI for the offline context-budget instruments (specs/areas/context-budget.md).
 #
 # Radar basis: blip 29 harness quality evaluation (a change that is not measured on real work is a
-# guess) and blip 5 progressive context disclosure. Requirements 3, 4, 16-25 of
-# specs/areas/context-budget.md each land gated behind an env flag that nothing turns on by
-# default. This launcher is how one session runs with all merged opt-in flags on, so the same
-# tasks can be measured before any default is changed.
+# guess) and blip 5 progressive context disclosure. The measurement and policy tools built for the
+# context-budget workstream share one entry point instead of nine loose scripts in bin/:
 #
-# What it does, and nothing else:
+#   bin/context-audit baseline            measure supplied Pi session JSONL (tokens, tools, compactions)
+#   bin/context-audit compare             compare paired 120k/40k/32k benchmark arms
+#   bin/context-audit loop-replay         replay the compaction loop guard policy offline
+#   bin/context-audit prompt-audit        inventory instruction and skill bytes injected into prompts
+#   bin/context-audit rollout             fail-closed 120k/40k/32k threshold rollout controller
+#   bin/context-audit trial               paired trial kit: pack, compare, control
+#   bin/context-audit canary              one-session opt-in launcher for the seven context flags
+#   bin/context-audit om-injection-budget audit the full OM injection footprint against its budget
+#   bin/context-audit om-memory-budget    measure/clean the rendered OM memory map
+#
+# Every subcommand is offline and deterministic, keeps its own flags and exit codes, and accepts
+# --help (the canary's --help is its own; its `--` ends canary options and passes the rest to pi).
+# The implementations live in bin/context/*.mjs; the canary is the bash block below so a copy of
+# this file starts the canary without any sibling module.
+#
+# What the canary does, and nothing else:
 #   - starts this tree's bin/pi-bare with your arguments untouched, so the Boss OAuth gate, the
 #     worker/bare markers and pi resolution are exactly what a normal bare session already gets;
 #   - sets the seven merged opt-in flags in the child environment only:
@@ -17,20 +30,14 @@
 #   - writes nothing: no settings, no session state, no log, and no record of the arguments you
 #     typed. One invocation, one session; close it and nothing stays behind.
 #
-# What it does not do: pick or change a provider, model or thinking level; touch the 120k budget,
-# the per-component limits, the char cap, the drift thresholds or the subscription quota; edit
-# settings, sessions, credentials or memory; activate anything for the next session. Running
-# `pi` or `bin/pi-bare` directly is unchanged — the extensions stay off there.
-#
-# Rollback is closing the session (or Ctrl-C): the flags were exported in this process only and
-# died with it. A failed child (auth gate refusal, pi missing, pi exiting non-zero) leaves the same
-# clean state and its exit status is passed through.
+# The canary picks or changes no provider, model or thinking level; touches no budget, threshold,
+# setting, session, credential or memory; and activates nothing for the next session. Rollback is
+# closing the session: the flags were exported in this process only.
 #
 # Usage:
-#   bin/context-canary [--help] [--] [pi arguments...]
-#
-#   --help   print this text and exit 0; starts nothing
-#   --       end of canary options; the rest goes to pi verbatim
+#   bin/context-audit <subcommand> [arguments...]
+#   bin/context-audit canary [--help] [--] [pi arguments...]
+#   bin/context-audit --help
 set -uo pipefail
 # bash is resolved at runtime, before anything else runs: see bin/shell-resolve.sh. It re-execs this
 # script under a bash it finds when the shell that started it is not bash (cmd.exe, PowerShell, or a
@@ -46,7 +53,53 @@ elif [ -z "${BASH_VERSION:-}" ]; then
 fi
 
 here=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
-PROG=${0##*/}
+
+top_usage() {
+	cat <<'EOF'
+usage: context-audit <subcommand> [arguments...]
+
+Offline, deterministic context-budget instruments (specs/areas/context-budget.md).
+
+Subcommands:
+  baseline            measure supplied Pi session JSONL (tokens, tools, compactions)
+  compare             compare paired 120k/40k/32k benchmark arms
+  loop-replay         replay the compaction loop guard policy offline
+  prompt-audit        inventory instruction and skill bytes injected into prompts
+  rollout             fail-closed 120k/40k/32k threshold rollout controller
+  trial               paired trial kit: pack, compare, control
+  canary              one-session opt-in launcher that sets the seven context flags
+  om-injection-budget audit the full OM injection footprint against its budget
+  om-memory-budget    measure/clean the rendered OM memory map
+
+Each subcommand accepts --help for its own flags and exit codes.
+EOF
+}
+
+cmd=${1:-}
+case $cmd in
+"")
+	top_usage >&2
+	exit 2
+	;;
+-h | --help | help)
+	top_usage
+	exit 0
+	;;
+baseline | compare | loop-replay | prompt-audit | rollout | trial | om-injection-budget | om-memory-budget)
+	shift
+	exec node "$here/context/$cmd.mjs" "$@"
+	;;
+canary)
+	shift
+	;;
+*)
+	printf 'context-audit: unknown subcommand %s (try --help)\n' "$cmd" >&2
+	exit 2
+	;;
+esac
+
+# --- canary subcommand ---------------------------------------------------------------------------
+PROG="context-audit canary"
 BARE="$here/pi-bare"
 
 # The flags the merged extensions read. Spelled here as literals so a reader of this file can see

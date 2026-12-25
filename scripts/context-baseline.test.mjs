@@ -1,8 +1,8 @@
-// Tests for bin/context-baseline.mjs — the offline, read-only session budget baseline.
+// Tests for bin/context-audit baseline — the offline, read-only session budget baseline.
 //
 // Radar basis: blip 29 (Harness quality evaluation) and blip 26 (Context profiling). The CLI
 // is the measurement instrument for specs/areas/context-budget.md. A fixture would let the
-// shipped aggregation drift, so every case runs the real bin/context-baseline.mjs over
+// shipped aggregation drift, so every case runs the real bin/context-audit baseline over
 // synthetic Pi session JSONL and checks the metadata it prints.
 
 import { test, describe } from "node:test";
@@ -14,7 +14,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const CLI = join(ROOT, "bin/context-baseline.mjs");
+const CLI = join(ROOT, "bin/context-audit");
 const tmp = mkdtempSync(join(tmpdir(), "context-baseline-"));
 
 let n = 0;
@@ -28,7 +28,7 @@ function writeSession(lines) {
 }
 
 function run(args) {
-	return spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8" });
+	return spawnSync(CLI, ["baseline", ...args], { encoding: "utf8" });
 }
 
 function runJson(...paths) {
@@ -521,7 +521,7 @@ describe("context-baseline: CLI boundaries and read-only behaviour", () => {
 
 		const help = run(["--help"]);
 		assert.equal(help.status, 0);
-		assert.match(help.stdout, /Usage: node bin\/context-baseline\.mjs/);
+		assert.match(help.stdout, /Usage: bin\/context-audit baseline/);
 
 		const dir = mkdtempSync(join(tmpdir(), "context-baseline-dir-"));
 		const wanted = join(dir, "wanted.jsonl");
@@ -610,5 +610,83 @@ describe("context-baseline: CLI boundaries and read-only behaviour", () => {
 		assert.equal(report.cost.unknownEntries, 1);
 		assert.equal(report.cost.estimatedUsd, null);
 		assert.equal(report.cost.estimate, "not computed");
+	});
+});
+
+describe("context-audit baseline: cache, context after compaction and re-retrieval", () => {
+	test("reports cache use, post-compaction context and repeated tool fetches without content", () => {
+		const marker = "ARG_MARKER_SECRET_8f3a";
+		const path = writeSession([
+			HEADER,
+			assistant(
+				"a1",
+				{ input: 100, cacheRead: 300, cacheWrite: 50, output: 20, totalTokens: 470, cost: { total: 0.002 } },
+				[{ type: "toolCall", id: "call-1", name: "read", arguments: { file: `/${marker}/a.txt` } }],
+			),
+			toolResult("tr1", "read", [{ type: "text", text: "content" }], undefined),
+			{
+				type: "compaction",
+				id: "c1",
+				timestamp: "2026-12-23T10:00:03.000Z",
+				summary: "s",
+				firstKeptEntryId: "a1",
+				tokensBefore: 50000,
+			},
+			assistant(
+				"a2",
+				{ input: 40, cacheRead: 160, cacheWrite: 0, output: 10, totalTokens: 210, cost: { total: 0.001 } },
+				[
+					{ type: "toolCall", id: "call-2", name: "read", arguments: { file: `/${marker}/a.txt` } },
+					{ type: "toolCall", id: "call-3", name: "bash", arguments: { command: "ls" } },
+					{ type: "toolCall", id: "call-4", name: "bash", arguments: { command: "ls" } },
+				],
+			),
+		]);
+		const report = runJson(path);
+		assert.equal(report.tools.calls, 4);
+		assert.deepEqual(report.cache, {
+			readTokens: 460,
+			writeTokens: 50,
+			promptTokens: 650,
+			readShare: 0.707692,
+			writeShare: 0.076923,
+		});
+		assert.deepEqual(report.compactions.contextAfter, {
+			samples: 1,
+			totalTokens: 200,
+			maxTokens: 200,
+			lastTokens: 200,
+			meanTokens: 200,
+		});
+		assert.deepEqual(report.retrieval, {
+			toolCalls: 4,
+			duplicateCalls: 2,
+			reRetrievedAfterCompaction: 1,
+			reRetrievedShare: 0.25,
+		});
+		const text = run([path]).stdout;
+		assert.ok(text.includes("cache: readTokens=460 writeTokens=50 promptTokens=650 readShare=0.707692 writeShare=0.076923"));
+		assert.ok(text.includes("compaction context after: samples=1 meanTokens=200 maxTokens=200 lastTokens=200"));
+		assert.ok(text.includes("retrieval: toolCalls=4 duplicateCalls=2 reRetrievedAfterCompaction=1 reRetrievedShare=0.25"));
+		assert.equal(text.includes(marker), false);
+	});
+
+	test("a compaction with no following usage counts as missing context-after, not a crash", () => {
+		const report = runJson(
+			writeSession([
+				HEADER,
+				{
+					type: "compaction",
+					id: "c-only",
+					timestamp: "2026-12-23T10:00:01.000Z",
+					summary: "s",
+					firstKeptEntryId: "x",
+					tokensBefore: 100,
+				},
+			]),
+		);
+		assert.equal(report.compactions.contextAfter.samples, 0);
+		assert.equal(report.compactions.contextAfter.meanTokens, null);
+		assert.equal(report.missing.compactionWithoutAfterContext, 1);
 	});
 });

@@ -10,7 +10,7 @@
 #      discovery, the measured footprint baseline, a controlled regression and
 #      the gate's boundary profiles
 #   2. node scripts/context-budget-ci.mjs enforce — the real measured footprint
-#      from bin/context-prompt-audit.mjs against the current baseline; a
+#      from bin/context-audit prompt-audit against the current baseline; a
 #      meaningful regression fails CI and names the measured bytes
 #   3. node scripts/context-budget-ci.mjs gate-profiles — scripts/context-budget-gate.sh
 #      at the deterministic boss-32k, canary-40k and worker-120k boundaries
@@ -26,7 +26,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CI="$ROOT/scripts/context-budget-ci.mjs"
 TESTS="$ROOT/scripts/context-budget-ci.test.mjs"
 
-for f in "$CI" "$TESTS" "$ROOT/scripts/context-budget-gate.sh" "$ROOT/bin/context-prompt-audit.mjs"; do
+for f in "$CI" "$TESTS" "$ROOT/scripts/context-budget-gate.sh" "$ROOT/bin/context-audit" "$ROOT/bin/context/prompt-audit.mjs"; do
 	[ -f "$f" ] || {
 		printf 'context-budget-ci suite: missing %s\n' "$f" >&2
 		exit 1

@@ -5,7 +5,7 @@
  *
  * Radar Vol. 35 blip 29 (Harness quality evaluation, Assess): a threshold that is only argued
  * in prose is not evaluated or controlled. This tool reads the real verdict of the existing
- * paired benchmark (`bin/context-compare.mjs --json`) and selects a threshold for ONE named,
+ * paired benchmark (`bin/context-audit compare --json`) and selects a threshold for ONE named,
  * explicitly opted-in trial profile, kept in an explicit isolated state file.
  *
  * Rules it enforces:
@@ -22,7 +22,7 @@
  *     nothing; it records a decision for a trial profile.
  *
  * Usage:
- *   node bin/context-rollout.mjs [--json] [--help] <command> [flags]
+ *   bin/context-audit rollout [--json] [--help] <command> [flags]
  *
  * Commands:
  *   init     --state <file> --profile <name> --opt-in
@@ -52,16 +52,16 @@ const THRESHOLDS = Object.freeze(["120k", "40k", "32k"]);
 const SAFE_THRESHOLD = "120k";
 const MAX_HISTORY = 20;
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const COMPARE_BIN = join(ROOT, "bin/context-compare.mjs");
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const COMPARE_BIN = join(ROOT, "bin/context/compare.mjs");
 
 const NOTICE =
 	"Isolated trial state only: this controller never edits settings, sessions, memory, credentials or live activation; it records a threshold decision for one opt-in trial profile.";
 
-const HELP = `Usage: node bin/context-rollout.mjs [--json] [--help] <command> [flags]
+const HELP = `Usage: bin/context-audit rollout [--json] [--help] <command> [flags]
 
   Offline, fail-closed rollout controller for the 120k / 40k / 32k compaction thresholds
-  (requirement 30 of specs/areas/context-budget.md). It runs the real bin/context-compare.mjs
+  (requirement 30 of specs/areas/context-budget.md). It runs the real bin/context-audit compare
   on an explicitly named benchmark input and selects a threshold for one opt-in trial profile,
   kept only in the state file named by --state. It reads no Pi settings, sessions, memory or
   credentials, writes nothing but that state file, uses no clock and no network.
@@ -72,7 +72,7 @@ Commands:
   status   --state <file>
            print the selected threshold, validation flags and trial history
   apply    --state <file> --compare <benchmark.json>
-           run bin/context-compare.mjs --json on the benchmark and apply its real verdict:
+           run bin/context-audit compare --json on the benchmark and apply its real verdict:
            120k -> 40k -> 32k in order, only on comparable non-simulated no-regression
            evidence; keep-120k or a bad 32k trial falls back to 40k (if validated) else 120k.
            Simulated or missing evidence never changes the state.
