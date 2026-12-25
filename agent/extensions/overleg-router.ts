@@ -30,8 +30,9 @@
  *   - Picking DeepSeek (`/model` or model cycling) pins this session to DeepSeek Flash high: every
  *     later human turn stays there instead of being switched back to Astra.
  *   - Picking Astra, or running `/overleg-astra`, pins the session to Astra and closes the breaker:
- *     the next human turn tries Astra again and the Astra budget never switches it back — an
- *     over-budget Astra request goes out and the budget is reported as a warning instead.
+ *     the next human turn tries Astra again and the Astra budget never switches it back. An
+ *     over-budget request first condenses Observational Memory and is measured again; when it
+ *     still cannot fit, Astra stays selected and the call is visibly not sent (nothing dropped).
  *   - The router's own programmatic switch (`pi.setModel` inside `applyModel`) and a session
  *     restore are not the person's choice and never change the pin.
  *
@@ -52,19 +53,25 @@
  *     its `turn_start` calls never touch the counter.
  *
  * Hard payload limit:
- *   - Before every Astra call the request is measured — system prompt, tool declarations and the
- *     transcript (tool results, continuation and retry calls included) — against
- *     `ASTRA_MAX_TOKENS` (16,000; `PI_OVERLEG_ASTRA_MAX_TOKENS` overrides). The gate runs in
- *     `turn_start`, which fires once per provider request, so a continuation or retry is measured
- *     like the first call; `before_provider_request` measures the real serialized payload as well
- *     and defers the rest of the turn when it is over.
- *   - Over the limit, the Observational Memory summary (the compaction entry) is condensed and the
- *     request measured again. The condensed text is model-facing only: the session keeps the
- *     original, and a visible `[overleg-budget]` marker says how many characters were left out.
+ *   - Before every Astra call the request is measured — system prompt, provider-shaped tool
+ *     declarations and the model-visible messages (tool results, continuation and retry calls
+ *     included) — against `ASTRA_MAX_TOKENS` (16,000; `PI_OVERLEG_ASTRA_MAX_TOKENS` overrides). The
+ *     gate runs in `turn_start`, which fires once per provider request, so a continuation or
+ *     retry is measured like the first call; `before_provider_request` measures the real
+ *     serialized payload as well and never lets an oversized Astra payload be sent.
+ *   - Over the limit, the Observational Memory summary is condensed and the request measured
+ *     again. The condensed text is model-facing only: the session keeps the original, and a
+ *     visible `[overleg-budget]` marker says how many characters were left out.
  *   - When there is no OM summary, the condensation fails, or the request is still over the limit,
- *     the Astra call is deferred to DeepSeek Flash high with one visible notice. Nothing is
- *     dropped silently and an active turn is never aborted. The two-call cap still counts the
- *     Astra calls that were actually made, and a new human question still resets it.
+ *     an automatic turn defers the Astra call to DeepSeek Flash high with one visible notice. A
+ *     manually chosen Astra keeps Astra selected, never switches to DeepSeek and the call is
+ *     visibly not sent (aborted before dispatch); nothing is dropped from the session or memory.
+ *     The two-call cap still counts the Astra calls that were actually made, and a new human
+ *     question still resets it.
+ *   - Every estimate is labelled `~N tokens (estimate, ceil(chars/4))`; provider-reported usage
+ *     (input, cache read, cache write, output) is recorded per call as exact by
+ *     `overleg-measurement.ts` and shown by `/overleg-measure`; it is never confused with the
+ *     footer's exact totalTokens.
  *   - The compact research result is what the compacted request carries; the full tool history is
  *     never trimmed here — that is `tool-context-budget`'s job, and this gate only summarizes OM.
  *
@@ -97,12 +104,24 @@ import {
 	measureParts,
 	deferredPlan,
 	measurePayload,
+	measurePayloadChars,
+	modelVisibleMessages,
 	omSummaryOf,
 	planAstraBudget,
+	providerTools,
 	tokenLimit,
 	type BudgetPlan,
 	type Condensed,
+	type Projection,
 } from "./lib/overleg-budget.ts";
+import {
+	createCallTrace,
+	formatTraceReport,
+	recordPayload,
+	recordUsage,
+	type CallTrace,
+} from "./lib/overleg-measurement.ts";
+import { fmtEstimateTokens } from "./lib/usage-format.ts";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -160,6 +179,12 @@ export interface RouterState {
 	projectedTokens: number;
 	/** Tokens of the last real Astra payload pi serialized, measured in before_provider_request. */
 	payloadTokens: number;
+	/** Content-free measurement trace of the recent Astra calls, newest last (max 20). */
+	traces: CallTrace[];
+	/** The trace of the call being prepared or awaiting its provider response. */
+	pendingTrace: CallTrace | null;
+	/** Monotonic Astra call counter for trace ids (never reset per turn). */
+	measureCall: number;
 	/** Condensed Observational Memory summary for this human turn, model-facing only. */
 	omOverride: string | null;
 	/** Is the router itself inside `pi.setModel`? A self-switch is not the person's model choice. */
@@ -186,6 +211,9 @@ export function createRouterState(): RouterState {
 		capNotified: false,
 		projectedTokens: 0,
 		payloadTokens: 0,
+		traces: [],
+		pendingTrace: null,
+		measureCall: 0,
 		omOverride: null,
 		budgetNotified: false,
 		applying: 0,
@@ -518,17 +546,17 @@ export interface RouterOptions {
 }
 
 /**
- * The three parts of the coming request, read the same way pi reads them: the system prompt
- * (`ctx.getSystemPrompt()`), the tool declarations (`pi.getAllTools()`) and the transcript with
- * compaction applied (`ctx.sessionManager.buildContextEntries()`). A host without one of those
- * hooks contributes zero, so the gate never throws and never silently skips a part it can read.
+ * The three parts of the coming request as the provider will receive them: the system prompt
+ * (`ctx.getSystemPrompt()`), the provider-shaped tool declarations (name, description, parameters
+ * only — registry metadata such as outputSchema/sourceInfo is never sent) and the model-visible
+ * messages (`buildSessionProjection().messages`, falling back to the compaction-aware context
+ * entries). A host without one of those hooks contributes zero, so the gate never throws and
+ * never silently skips a part it can read.
  */
 export function projectedParts(ctx: any, pi: any): { system: unknown; tools: unknown; messages: unknown } {
 	const system = typeof ctx?.getSystemPrompt === "function" ? safeCall(() => ctx.getSystemPrompt(), undefined) : undefined;
-	const tools = typeof pi?.getAllTools === "function" ? safeCall(() => pi.getAllTools(), undefined) : undefined;
-	const manager = ctx?.sessionManager;
-	const messages =
-		typeof manager?.buildContextEntries === "function" ? safeCall(() => manager.buildContextEntries(), undefined) : undefined;
+	const tools = typeof pi?.getAllTools === "function" ? providerTools(safeCall(() => pi.getAllTools(), undefined)) : undefined;
+	const messages = modelVisibleMessages(ctx?.sessionManager);
 	return { system, tools, messages };
 }
 
@@ -540,27 +568,42 @@ function safeCall(read: () => any, fallback: any): any {
 	}
 }
 
-/** One notice when an explicitly chosen Astra request is over the budget: kept, never switched. */
+/** Why a plan was not allowed; shared by the automatic and the manual-Astra notices. */
+function planWhy(plan: BudgetPlan): string {
+	return plan.reason === "no-om"
+		? "no Observational Memory summary to condense"
+		: plan.reason === "insufficient-space"
+			? "not enough room to condense Observational Memory"
+			: plan.reason === "summarize-failed"
+				? "Observational Memory could not be condensed"
+				: plan.reason === "still-over"
+					? `still ${fmtEstimateTokens(plan.finalTokens)} after condensing Observational Memory`
+					: `unexpected budget state ${plan.reason}`;
+}
+
+/**
+ * One notice when an explicitly chosen Astra request is over the budget: Astra stays selected,
+ * the call is not sent (aborted before dispatch), and nothing is dropped.
+ */
 export function manualBudgetNoticeText(plan: BudgetPlan, limitTokens: number = ASTRA_MAX_TOKENS): string {
-	return `${BUDGET_MARKER} request is ${plan.projectedTokens} tokens, limit ${limitTokens} — over the Astra budget, keeping Astra because you chose it; nothing dropped.`;
+	return (
+		`${BUDGET_MARKER} request ${fmtEstimateTokens(plan.projectedTokens)}, limit ${limitTokens}: ${planWhy(plan)} — ` +
+		"not sent; keeping Astra because you chose it, nothing dropped."
+	);
 }
 
 /** One short notice for the turn: what happened to the Astra call and that nothing was dropped. */
 export function budgetNoticeText(plan: BudgetPlan, limitTokens: number = ASTRA_MAX_TOKENS): string {
 	if (plan.reason === "summarized") {
-		return `${BUDGET_MARKER} Observational Memory condensed by ${plan.condensed?.omittedChars ?? 0} chars for this request (${plan.finalTokens}/${limitTokens} tokens); the full summary stays in the session.`;
+		return (
+			`${BUDGET_MARKER} Observational Memory condensed by ${plan.condensed?.omittedChars ?? 0} chars for this request ` +
+			`(${fmtEstimateTokens(plan.finalTokens)} of limit ${limitTokens}); the full summary stays in the session.`
+		);
 	}
-	const why =
-		plan.reason === "no-om"
-			? "no Observational Memory summary to condense"
-			: plan.reason === "insufficient-space"
-				? "not enough room to condense Observational Memory"
-				: plan.reason === "summarize-failed"
-					? "Observational Memory could not be condensed"
-					: plan.reason === "still-over"
-						? `still ${plan.finalTokens} tokens after condensing Observational Memory`
-						: `unexpected budget state ${plan.reason}`;
-	return `${BUDGET_MARKER} request is ${plan.projectedTokens} tokens, limit ${limitTokens}: ${why} — Astra deferred, this turn on DeepSeek Flash high; nothing dropped.`;
+	return (
+		`${BUDGET_MARKER} request ${fmtEstimateTokens(plan.projectedTokens)}, limit ${limitTokens}: ${planWhy(plan)} — ` +
+		"Astra deferred, this turn on DeepSeek Flash high; nothing dropped."
+	);
 }
 
 /** Install the handlers on one pi instance and return the breaker state they share. */
@@ -577,6 +620,26 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 	function notify(ctx: any, text: string, level: string = "warning"): void {
 		const notify = ctx?.ui?.notify;
 		if (typeof notify === "function") notify.call(ctx.ui, text, level);
+	}
+
+	/** Stop the coming provider request: an oversized Astra call is never dispatched. */
+	function stopRequest(ctx: any): void {
+		if (typeof ctx?.abort === "function") {
+			try {
+				ctx.abort();
+			} catch {
+				// nothing else to stop
+			}
+		}
+	}
+
+	/** Record one content-free trace, keeping the newest 20. */
+	function pushTrace(projection: Projection, limitTokens: number): CallTrace {
+		state.measureCall += 1;
+		const trace = createCallTrace(state.measureCall, limitTokens, projection);
+		state.traces.push(trace);
+		if (state.traces.length > 20) state.traces.splice(0, state.traces.length - 20);
+		return trace;
 	}
 
 	async function fallbackToDeepSeek(ctx: any, failure: Failure): Promise<void> {
@@ -666,15 +729,18 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 	/**
 	 * Measure the coming request and decide whether it may go to Astra. Fits: allowed. Over the
 	 * limit: condense the Observational Memory summary, keep it model-facing for the `context`
-	 * hook, and measure again. Everything else defers to DeepSeek with one visible notice, and
-	 * nothing is ever dropped from the transcript — except when the person chose Astra themselves:
-	 * that choice is honored, the request goes out on Astra and the budget is reported as a warning.
+	 * hook, and measure again. Everything else is not sent as an oversized Astra call: a manual
+	 * Astra stays selected and the call is visibly aborted; an automatic turn defers to DeepSeek.
+	 * Nothing is ever dropped from the transcript.
 	 */
 	async function gateAstraPayload(ctx: any): Promise<boolean> {
 		const limit = tokenLimit(env);
 		const parts = projectedParts(ctx, pi);
+		const projection = measureParts(parts);
+		const trace = pushTrace(projection, limit);
+		state.pendingTrace = trace;
 		const plan = planAstraBudget({
-			projection: measureParts(parts),
+			projection,
 			omSummary: omSummaryOf(parts.messages),
 			limitTokens: limit,
 			summarize: summarizeOm,
@@ -688,22 +754,32 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 			}
 			return true;
 		}
+		trace.deferred = true;
+		state.pendingTrace = null;
+		state.omOverride = null;
 		if (state.manual === "astra") {
-			// The person chose Astra: keep it, report the budget, never switch the model back.
+			// The person chose Astra: keep it, report the budget, never switch the model back,
+			// and never send the oversized request — abort it before dispatch.
 			if (!state.budgetNotified) {
 				state.budgetNotified = true;
 				notify(ctx, manualBudgetNoticeText(plan, limit));
 			}
-			return true;
+			stopRequest(ctx);
+			return false;
 		}
 		if (await applyModel(pi, ctx, state, DEEPSEEK)) {
-			state.omOverride = null;
 			if (!state.budgetNotified) {
 				state.budgetNotified = true;
 				notify(ctx, budgetNoticeText(plan, limit));
 			}
 			return false;
 		}
+		// The switch failed: never fall through to sending an oversized Astra call.
+		if (!state.budgetNotified) {
+			state.budgetNotified = true;
+			notify(ctx, budgetNoticeText(plan, limit));
+		}
+		stopRequest(ctx);
 		return false;
 	}
 
@@ -735,29 +811,39 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 	});
 
 	// The real serialized payload, after tools and system prompt are in it: measured for the
-	// record, and an Astra payload over the limit defers the rest of the turn to DeepSeek.
+	// content-free trace, and an Astra payload over the limit is never sent — an automatic turn
+	// defers to DeepSeek, a manual Astra is aborted with a visible notice and stays selected.
 	pi.on("before_provider_request", async (event: any, ctx: any) => {
 		if (!active(ctx)) return;
 		const payload = event?.payload;
 		if (!payload || typeof payload !== "object") return;
 		state.payloadTokens = measurePayload(payload);
+		recordPayload(state.pendingTrace, measurePayloadChars(payload));
 		if (!isAstra(currentModel(ctx, state))) return;
 		const limit = tokenLimit(env);
 		if (state.payloadTokens <= limit) return;
 		state.projectedTokens = state.payloadTokens;
 		const plan = deferredPlan(state.omOverride ? "still-over" : "no-om", state.payloadTokens);
+		if (state.pendingTrace) state.pendingTrace.deferred = true;
+		state.pendingTrace = null;
 		if (state.manual === "astra") {
-			// The person chose Astra: send it, report the budget, never switch the model back.
+			// The person chose Astra: keep it, report the budget, never switch the model back,
+			// and abort the oversized payload before it is dispatched.
 			if (!state.budgetNotified) {
 				state.budgetNotified = true;
 				notify(ctx, manualBudgetNoticeText(plan, limit));
 			}
+			stopRequest(ctx);
 			return;
 		}
 		if (await applyModel(pi, ctx, state, DEEPSEEK)) {
 			state.omOverride = null;
 			notify(ctx, budgetNoticeText(plan, limit));
+			return;
 		}
+		// The switch failed: never fall through to sending an oversized Astra payload.
+		notify(ctx, budgetNoticeText(plan, limit));
+		stopRequest(ctx);
 	});
 
 	pi.on("after_provider_response", async (event: any, ctx: any) => {
@@ -771,13 +857,27 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 
 	pi.on("message_end", async (event: any, ctx: any) => {
 		if (!active(ctx)) return;
-		if (breakerOpen(state, now())) return;
 		const message = event?.message;
+		// Record the provider's exact usage for the call just answered, content-free.
+		if (message?.role === "assistant" && isAstra({ provider: message.provider, id: message.model })) {
+			const pending = state.pendingTrace;
+			if (pending && !pending.deferred) recordUsage(pending, message.usage);
+			state.pendingTrace = null;
+		}
+		if (breakerOpen(state, now())) return;
 		if (!message || message.role !== "assistant" || message.stopReason !== "error") return;
 		if (!isAstra({ provider: message.provider, id: message.model })) return;
 		const reason = classifyErrorMessage(message.errorMessage);
 		if (!reason) return;
 		await fallbackToDeepSeek(ctx, { reason });
+	});
+
+	pi.registerCommand("overleg-measure", {
+		description: "Show the content-free per-call trace: projection estimate vs payload estimate vs provider exact usage/footer",
+		handler: async (_args: string, ctx: any) => {
+			if (!active(ctx)) return;
+			notify(ctx, formatTraceReport(state.traces), "info");
+		},
 	});
 
 	return { state, fallback: fallbackToDeepSeek };
