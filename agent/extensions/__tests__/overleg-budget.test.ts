@@ -88,6 +88,12 @@ describe("overleg-budget measurement shapes", () => {
 			buildContextEntries: () => [{ type: "message", ok: true }],
 		};
 		assert.deepEqual(modelVisibleMessages(fallback), [{ type: "message", ok: true }]);
+		// A projection without a messages array falls back to the entries too.
+		const notAnArray = {
+			buildSessionProjection: () => ({ messages: "not-an-array" }),
+			buildContextEntries: () => [{ type: "message", fallback: true }],
+		};
+		assert.deepEqual(modelVisibleMessages(notAnArray), [{ type: "message", fallback: true }]);
 		const broken = {
 			buildSessionProjection: () => ({ messages: "not-an-array" }),
 			buildContextEntries: () => {

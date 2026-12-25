@@ -96,22 +96,18 @@ export function providerTools(tools: unknown): unknown {
  * their non-provider fields. Missing or throwing hooks contribute undefined.
  */
 export function modelVisibleMessages(manager: any): unknown {
-	if (manager && typeof manager.buildSessionProjection === "function") {
-		try {
-			const projection = manager.buildSessionProjection();
-			if (projection && Array.isArray(projection.messages)) return projection.messages;
-		} catch {
-			// fall through to the entries fallback
-		}
+	let projection: any;
+	try {
+		projection = manager.buildSessionProjection();
+	} catch {
+		// missing or throwing projection: fall through to the entries fallback
 	}
-	if (manager && typeof manager.buildContextEntries === "function") {
-		try {
-			return manager.buildContextEntries();
-		} catch {
-			return undefined;
-		}
+	if (projection && Array.isArray(projection.messages)) return projection.messages;
+	try {
+		return manager.buildContextEntries();
+	} catch {
+		return undefined;
 	}
-	return undefined;
 }
 
 export interface Projection {
