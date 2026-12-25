@@ -36,6 +36,9 @@ process.env.PI_CODING_AGENT_DIR = scratch;
 // extension's default path was the real one.
 process.env.PI_LEARN_FAIL_LOG = join(scratch, "learn-publish.log");
 delete process.env.PI_SELF_LEARN;
+// Automatic starts are off by default (selflearn-off); the cases below pin the gates that
+// run once a person has opted in, and the opt-out cases delete this again.
+process.env.PI_SELF_LEARN_AUTO = "1";
 // A developer running `npm test` inside `pisandbox` must see the same wiring as CI.
 delete process.env.PI_SANDBOX_MODE;
 // A learner is a tab in the space that owns the compacted session's project, so a test
@@ -1310,6 +1313,9 @@ describe("wiring", () => {
 			// reads ~/.pi/agent/proposals/runs.jsonl or opens the real workspace.
 			ciRuns: async () => ({ runs: [], warning: null }),
 			workspace: async () => ({ reports: [], decisions: [], present: false, warnings: [] }),
+			// No `gh` and no real lessons file: a start proposal reads only what a case passes in.
+			openPrs: async () => [],
+			lessons: async () => [],
 			// One person turn in the default transcript: the space learner starts at every
 			// compaction now, and a test about the failure gate opts out with `transcriptPath: () => null`.
 			transcriptPath: () => join(scratch, "transcript.jsonl"),
@@ -4564,6 +4570,16 @@ describe("the publish broker", () => {
 		// no real seconds, which is what keeps this file inside stryker's window.
 		const f = await publishFixture();
 		t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+		// Parked is a fact, not a guess: the loop's own `setTimeout(resolve, pollMs)` is the
+		// signal that the first filesystem look finished. Counting blind `setImmediate`
+		// flushes raced the readdir under a loaded box (stryker's sandbox, 32 test files at
+		// once) and ticked the mocked clock before the beat was ever scheduled.
+		const mockedSetTimeout = globalThis.setTimeout;
+		const waits: number[] = [];
+		globalThis.setTimeout = ((fn: any, ms?: number, ...rest: any[]) => {
+			waits.push(Number(ms));
+			return (mockedSetTimeout as any)(fn, ms, ...rest);
+		}) as any;
 		const started = Date.now();
 		let done = false;
 		const pending = watchPublish({ dir: f.dir, run: f.deps.run, record: f.deps.record, windowMs: 700 }).then(
@@ -4573,21 +4589,26 @@ describe("the publish broker", () => {
 			},
 		);
 		// The first look is filesystem work, so flush the loop until it parks on the beat.
-		for (let i = 0; i < 500 && !done; i += 1) await new Promise((resolve) => setImmediate(resolve));
-		assert.equal(done, false, "an empty queue under a 700 ms window is a wait, not an answer");
-		// One millisecond short of the beat is still a wait: a spinning loop would have
-		// finished here, hundreds of looks deep.
-		t.mock.timers.tick(PUBLISH_POLL_MS - 1);
-		for (let i = 0; i < 500 && !done; i += 1) await new Promise((resolve) => setImmediate(resolve));
-		assert.equal(done, false, `a wait of ${PUBLISH_POLL_MS - 1}ms did not end the watch, so the beat is not shorter`);
-		t.mock.timers.tick(1);
-		const row = await pending;
-		assert.equal(row, null);
-		assert.equal(f.calls.length, 0);
-		assert.ok(
-			Date.now() - started >= PUBLISH_POLL_MS,
-			`the beat is ${PUBLISH_POLL_MS}ms, and this wait lasted ${Date.now() - started}ms of the broker's own clock`,
-		);
+		try {
+			for (let i = 0; i < 5000 && !done && waits.length === 0; i += 1) await new Promise((resolve) => setImmediate(resolve));
+			assert.deepEqual(waits, [PUBLISH_POLL_MS], "the loop parked on one beat of 5000ms");
+			assert.equal(done, false, "an empty queue under a 700 ms window is a wait, not an answer");
+			// One millisecond short of the beat is still a wait: a spinning loop would have
+			// finished here, hundreds of looks deep.
+			t.mock.timers.tick(PUBLISH_POLL_MS - 1);
+			for (let i = 0; i < 500 && !done; i += 1) await new Promise((resolve) => setImmediate(resolve));
+			assert.equal(done, false, `a wait of ${PUBLISH_POLL_MS - 1}ms did not end the watch, so the beat is not shorter`);
+			t.mock.timers.tick(1);
+			const row = await pending;
+			assert.equal(row, null);
+			assert.equal(f.calls.length, 0);
+			assert.ok(
+				Date.now() - started >= PUBLISH_POLL_MS,
+				`the beat is ${PUBLISH_POLL_MS}ms, and this wait lasted ${Date.now() - started}ms of the broker's own clock`,
+			);
+		} finally {
+			globalThis.setTimeout = mockedSetTimeout;
+		}
 	});
 });
 
@@ -6039,13 +6060,16 @@ describe("the close path", () => {
 	// kill a mutant, and the close path scored 44.23 when its cases sat in scripts/tests.
 
 	/**
-	 * The launch time, ninety seconds ago: `elapsedMs` is a difference and a test that
-	 * only bounds it from below cannot tell it from a sum.
+	 * The launch time, ninety seconds before the call: `elapsedMs` is a difference and a test
+	 * that only bounds it from below cannot tell it from a sum. It is taken here and not at
+	 * module load, because a suite that runs for more than ten seconds before this case (a
+	 * loaded box, 2200 tests ahead of it) would otherwise push `elapsedMs` past its own bound.
 	 */
-	const AT = Date.now() - 90_000;
+	const launchAt = (): number => Date.now() - 90_000;
 
 	/** The outcome the outcome watch reaches, and what the close path does with it. */
 	async function finish(outcome: string, options: Record<string, any> = {}) {
+		const at = launchAt();
 		const calls: string[] = [];
 		const rows: Record<string, any>[] = [];
 		const error = await mod
@@ -6054,7 +6078,7 @@ describe("the close path", () => {
 				launcher: "pane",
 				queue: "/q/2026-11-21-10-00-00-000Z.md",
 				proposal: "/p/2026-11-21-10-00-00-000Z.md",
-				at: AT,
+				at,
 				close: (slug: string) => {
 					calls.push(`close:${slug}`);
 				},
@@ -6070,11 +6094,11 @@ describe("the close path", () => {
 				() => null,
 				(caught: unknown) => caught,
 			);
-		return { calls, rows, error };
+		return { calls, rows, error, at };
 	}
 
 	test("a proposal awaits the publish window and then closes the tab once", async () => {
-		const { calls, rows } = await finish("proposal");
+		const { calls, rows, at } = await finish("proposal");
 		assert.deepEqual(calls, ["wait", "close:learn-1000"], "the hand-off comes first: the learner wrote a branch");
 		assert.equal(rows.length, 1, "one row per outcome");
 		assert.equal(rows[0].outcome, "proposal");
@@ -6084,7 +6108,7 @@ describe("the close path", () => {
 		assert.equal(rows[0].launcher, "pane");
 		assert.equal(rows[0].queue, "/q/2026-11-21-10-00-00-000Z.md");
 		assert.equal(rows[0].proposal, "/p/2026-11-21-10-00-00-000Z.md");
-		assert.equal(rows[0].ts, new Date(AT).toISOString());
+		assert.equal(rows[0].ts, new Date(at).toISOString());
 		assert.ok(
 			Math.abs(rows[0].elapsedMs - 90_000) < 10_000,
 			"elapsed is measured from the launch, not added to it or invented",
