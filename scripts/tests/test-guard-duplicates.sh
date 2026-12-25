@@ -82,9 +82,9 @@ use_installed_app() {
 	mkdir -p "$HOME/.local/share/herdr-app"
 	cp "$WORK/stub/herdr-app" "$HOME/.local/share/herdr-app/herdr-app"
 	chmod +x "$HOME/.local/share/herdr-app/herdr-app"
-	mv "$WORK/stub/herdr-app" "$WORK/stub/herdr-app.path"
+	export PI_GUARD_HERDR_APP="$HOME/.local/share/herdr-app/herdr-app"
 }
-use_stub_app() { mv "$WORK/stub/herdr-app.path" "$WORK/stub/herdr-app"; }
+use_stub_app() { unset PI_GUARD_HERDR_APP; }
 
 PASS_N=0
 FAIL_N=0
