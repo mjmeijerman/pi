@@ -1623,8 +1623,15 @@ pf_check_semgrep() {
 # throwaway HOME. Any test that needs one of the user's own tools fails here, which is what CI
 # would have said ten minutes later.
 pf_check_scrub() {
-	local tmp stub f rc=0 n=0 nskip=0 out path dir= runner=""
+	local tmp stub f rc=0 n=0 nskip=0 out path dir= runner="" node_bin=
 	local missing=() unsupported=()
+	# The runner's PATH is gone inside env -i, so a bare `node` there is found only when it
+	# sits in /usr/bin:/bin: true on a dev box, false on a GitHub runner, where setup-node
+	# puts it in the toolcache (/opt/hostedtoolcache/node/...) — harness-check run 51757364948
+	# on PR #440 said `env: 'node': No such file or directory`. Resolve the interpreter to an
+	# absolute path before the environment is emptied: what the scrub hides is the PATH a
+	# test can reach, not the interpreter that runs the test.
+	node_bin=$(command -v node 2>/dev/null) || node_bin=node
 	printf 'tree: %s\n' "$PF_READ"
 	tmp=$PREFLIGHT_TMP/scrub
 	mkdir -p "$tmp/stub" "$tmp/home"
@@ -1664,7 +1671,7 @@ pf_check_scrub() {
 		n=$((n + 1))
 		dir=${path%/*}
 		case $runner in
-		node) out=$(cd "$dir" && env -i PATH="$stub:/usr/bin:/bin" HOME="$tmp/home" TMPDIR="$tmp" node --test "$path" 2>&1) ;;
+		node) out=$(cd "$dir" && env -i PATH="$stub:/usr/bin:/bin" HOME="$tmp/home" TMPDIR="$tmp" "$node_bin" --test "$path" 2>&1) ;;
 		*) out=$(cd "$dir" && env -i PATH="$stub:/usr/bin:/bin" HOME="$tmp/home" TMPDIR="$tmp" bash "$path" 2>&1) ;;
 		esac
 		if [ $? -ne 0 ]; then
