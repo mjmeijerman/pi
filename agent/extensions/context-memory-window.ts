@@ -58,7 +58,7 @@
  *     fed back in.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { readRetentionOptions, retainTail, RETENTION_MARKER_PREFIX } from "./lib/context-limits.ts";
+import { readRetentionOptions, retainTail, RETENTION_MARKER_PREFIX, currentTurnText, stateHead } from "./lib/context-limits.ts";
 
 /** Env flag: absent or anything other than "1" leaves every message exactly as it was. */
 export const ENABLE_ENV = "PI_CONTEXT_MEMORY_WINDOW";
@@ -357,6 +357,18 @@ function linesOf(raw: string[]): LineInfo[] {
 	return raw.map((text) => ({ text, protected: isProtectedLine(text) }));
 }
 
+/**
+ * Drop lines the current (kept) turn already carries, so the same chronology is not sent
+ * twice: the model pays for the summary and the retained turn on every later request.
+ */
+function dedupeLines(lines: LineInfo[] | null, duplicateText?: string): LineInfo[] | null {
+	if (lines === null || duplicateText === undefined || duplicateText === "") return lines;
+	return lines.filter((line) => {
+		const key = stateHead(line.text);
+		return key === "" || !duplicateText.includes(key);
+	});
+}
+
 function sumCost(lines: LineInfo[]): number {
 	let total = 0;
 	for (const line of lines) total += line.text.length + 1;
@@ -390,7 +402,7 @@ function keepProtected(lines: LineInfo[] | null, kept: Set<number>): void {
  * or the hook is off, and unchanged with a named reason (status "fallback") when the format or
  * budget is unsafe.
  */
-export function boundSummary(summary: string, budget: WindowBudget): BoundSummary {
+export function boundSummary(summary: string, budget: WindowBudget, duplicateText?: string): BoundSummary {
 	const originalChars = summary.length;
 	const unchanged = (
 		status: "unchanged" | "fallback",
@@ -417,10 +429,15 @@ export function boundSummary(summary: string, budget: WindowBudget): BoundSummar
 	if (!parsed.ok) return unchanged("fallback", parsed.reason);
 	const { sections } = parsed;
 
-	const journey = sections.journey === null ? null : linesOf(sections.journey);
+	const journey = dedupeLines(sections.journey === null ? null : linesOf(sections.journey), duplicateText);
 	const map =
-		sections.map === null ? null : { intro: linesOf(sections.map.intro), entries: linesOf(sections.map.entries) };
-	const observations = sections.observations === null ? null : linesOf(sections.observations);
+		sections.map === null
+			? null
+			: {
+					intro: dedupeLines(linesOf(sections.map.intro), duplicateText) as LineInfo[],
+					entries: dedupeLines(linesOf(sections.map.entries), duplicateText) as LineInfo[],
+				};
+	const observations = dedupeLines(sections.observations === null ? null : linesOf(sections.observations), duplicateText);
 
 	const protectedCount = countProtected(journey) + countProtected(map === null ? null : map.entries) + countProtected(observations);
 	const markerPointer = retrievalPointer(sections);
@@ -584,13 +601,13 @@ export function boundSummary(summary: string, budget: WindowBudget): BoundSummar
  * user, assistant, system and tool-result messages, their ordering and tool call/result pairs
  * pass through by reference. When nothing changes the original array is returned.
  */
-export function boundMessages(messages: any[], budget: WindowBudget): BoundMessagesResult {
+export function boundMessages(messages: any[], budget: WindowBudget, duplicateText?: string): BoundMessagesResult {
 	if (!budget.enabled) return { messages, changed: false, boundedCount: 0, fallbacks: [] };
 	const fallbacks: { originalChars: number; reason: string }[] = [];
 	let boundedCount = 0;
 	const out = messages.map((msg) => {
 		if (!msg || msg.role !== "compactionSummary" || typeof msg.summary !== "string") return msg;
-		const result = boundSummary(msg.summary, budget);
+		const result = boundSummary(msg.summary, budget, duplicateText);
 		if (result.status === "fallback") {
 			fallbacks.push({ originalChars: result.originalChars, reason: result.reason ?? "unsafe summary" });
 			return msg;
@@ -628,7 +645,11 @@ export default function contextMemoryWindow(pi: ExtensionAPI, options: Extension
 			maxTokens: omTokens,
 			maxChars: omTokens * 4,
 		};
-		const result = boundMessages(event.messages, budget);
+		const result = boundMessages(
+			event.messages,
+			budget,
+			retention.enabled ? currentTurnText(event.messages) : undefined,
+		);
 		for (const fallback of result.fallbacks) {
 			warnOnce(
 				ctx,

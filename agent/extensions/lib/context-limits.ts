@@ -396,7 +396,7 @@ export function verifyRetention(before: string, after: string): { ok: boolean; m
 		if (!kept.includes(value)) missing.push({ category, value });
 	};
 	for (const category of ["intent", "agreements", "constraints", "open-work", "follow-up"] as const) {
-		for (const line of had[category]) check(category, line.slice(0, 80));
+		for (const line of had[category]) check(category, stateHead(line, 80));
 	}
 	for (const path of had.paths.slice(0, 40)) check("paths", path);
 	for (const command of had.commands.slice(0, 40)) check("commands", command);
@@ -488,10 +488,11 @@ export function clipText(text: string, maxChars: number): string {
 }
 
 function clipToolText(text: string, maxChars: number, path?: string): string {
-	if (text.length <= maxChars) return text;
+	// Only called for text longer than maxChars; the marker carries the provenance and the path.
 	const at = path === undefined ? "" : ` path=${path}`;
 	const marker = ` …[clipped by context-retention: original=${text.length} chars${at}; full original in session history, re-read with offset/limit or context_retrieval]`;
 	const room = Math.max(0, maxChars - marker.length);
+	if (room === 0) return marker.slice(0, maxChars);
 	return `${text.slice(0, safeCut(text, room))}${marker}`;
 }
 
@@ -897,9 +898,12 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 		}
 		const stateLines: string[] = [];
 		const seenState = new Set<string>();
+		// Duplicate chronology is removed: a state line or pointer the OM summary already carries
+		// (the prefix above) is not repeated in the distilled state.
+		const summaryText = lastSummary >= 0 ? messageText(source[lastSummary]) : "";
 		const addStateLine = (line: string, clip: boolean): void => {
 			const key = line.slice(0, 80);
-			if (seenState.has(key)) return;
+			if (seenState.has(key) || (summaryText !== "" && summaryText.includes(key))) return;
 			seenState.add(key);
 			stateLines.push(clip ? clipText(line, 400) : line);
 		};
@@ -911,9 +915,13 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 		}
 		const paths: string[] = [];
 		const commands: string[] = [];
-		for (const value of [...droppedState.paths, ...before.paths]) if (!paths.includes(value)) paths.push(value);
+		for (const value of [...droppedState.paths, ...before.paths]) {
+			if (paths.includes(value) || summaryText.includes(value)) continue;
+			paths.push(value);
+		}
 		for (const value of [...droppedState.commands, ...before.commands]) {
-			if (!commands.includes(value)) commands.push(value);
+			if (commands.includes(value) || summaryText.includes(value)) continue;
+			commands.push(value);
 		}
 		const header =
 			`${RETENTION_MARKER_PREFIX} retained state: distilled from ${droppedUnits} dropped message(s) of this same ` +
@@ -1007,4 +1015,33 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 		blocked,
 		...(reason === undefined ? {} : { reason }),
 	};
+}
+
+/** A line key: leading timestamp stripped, trimmed, first max chars (default 60). */
+export function stateHead(line: string, max = 60): string {
+	return String(line ?? "")
+		.replace(/^\s*\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+/, "")
+		.trim()
+		.slice(0, max);
+}
+
+/** Narrative text of the newest turn (from the newest user message on), which retention always keeps. */
+export function currentTurnText(messages: readonly any[]): string {
+	let from = 0;
+	messages.forEach((msg, i) => {
+		if (msg?.role === "compactionSummary") from = i + 1;
+	});
+	for (let i = messages.length - 1; i >= from; i -= 1) {
+		if (messages[i]?.role === "user") {
+			from = i;
+			break;
+		}
+	}
+	const parts: string[] = [];
+	for (let i = from; i < messages.length; i += 1) {
+		const msg = messages[i];
+		if (!msg || msg.role === "toolResult" || msg.role === "compactionSummary") continue;
+		parts.push(messageText(msg));
+	}
+	return parts.join("\n");
 }
