@@ -50,8 +50,8 @@ function finiteNonNegative(value: unknown): number | null {
  * can never be counted twice.
  */
 export function readExactUsage(raw: unknown): ExactUsage | null {
-	const obj = raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
-	if (!obj) return null;
+	if (raw === null || typeof raw !== "object") return null;
+	const obj = raw as Record<string, unknown>;
 	const input = finiteNonNegative(obj.input);
 	const cacheRead = finiteNonNegative(obj.cacheRead);
 	const cacheWrite = finiteNonNegative(obj.cacheWrite);
