@@ -480,3 +480,10 @@ export function handleStatusInput(
 	markHandled(record.space, record.id, action, env, nowMs);
 	return { handled: true, kind: record.kind, id: record.id, action };
 }
+
+/**
+ * Loaded as a pi extension: the gate itself is wired by overleg-router.ts. pi's loader refuses
+ * to start when an extension file has no callable default export, so this factory must exist
+ * even though it registers nothing itself. Pinned by scripts/tests/test-extension-load.sh.
+ */
+export default function overlegStatusGate(): void {}
