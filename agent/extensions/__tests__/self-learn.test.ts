@@ -6045,13 +6045,16 @@ describe("the close path", () => {
 	// kill a mutant, and the close path scored 44.23 when its cases sat in scripts/tests.
 
 	/**
-	 * The launch time, ninety seconds ago: `elapsedMs` is a difference and a test that
-	 * only bounds it from below cannot tell it from a sum.
+	 * The launch time, ninety seconds before the call: `elapsedMs` is a difference and a test
+	 * that only bounds it from below cannot tell it from a sum. It is taken here and not at
+	 * module load, because a suite that runs for more than ten seconds before this case (a
+	 * loaded box, 2200 tests ahead of it) would otherwise push `elapsedMs` past its own bound.
 	 */
-	const AT = Date.now() - 90_000;
+	const launchAt = (): number => Date.now() - 90_000;
 
 	/** The outcome the outcome watch reaches, and what the close path does with it. */
 	async function finish(outcome: string, options: Record<string, any> = {}) {
+		const at = launchAt();
 		const calls: string[] = [];
 		const rows: Record<string, any>[] = [];
 		const error = await mod
@@ -6060,7 +6063,7 @@ describe("the close path", () => {
 				launcher: "pane",
 				queue: "/q/2026-11-21-10-00-00-000Z.md",
 				proposal: "/p/2026-11-21-10-00-00-000Z.md",
-				at: AT,
+				at,
 				close: (slug: string) => {
 					calls.push(`close:${slug}`);
 				},
@@ -6076,11 +6079,11 @@ describe("the close path", () => {
 				() => null,
 				(caught: unknown) => caught,
 			);
-		return { calls, rows, error };
+		return { calls, rows, error, at };
 	}
 
 	test("a proposal awaits the publish window and then closes the tab once", async () => {
-		const { calls, rows } = await finish("proposal");
+		const { calls, rows, at } = await finish("proposal");
 		assert.deepEqual(calls, ["wait", "close:learn-1000"], "the hand-off comes first: the learner wrote a branch");
 		assert.equal(rows.length, 1, "one row per outcome");
 		assert.equal(rows[0].outcome, "proposal");
@@ -6090,7 +6093,7 @@ describe("the close path", () => {
 		assert.equal(rows[0].launcher, "pane");
 		assert.equal(rows[0].queue, "/q/2026-11-21-10-00-00-000Z.md");
 		assert.equal(rows[0].proposal, "/p/2026-11-21-10-00-00-000Z.md");
-		assert.equal(rows[0].ts, new Date(AT).toISOString());
+		assert.equal(rows[0].ts, new Date(at).toISOString());
 		assert.ok(
 			Math.abs(rows[0].elapsedMs - 90_000) < 10_000,
 			"elapsed is measured from the launch, not added to it or invented",
