@@ -186,40 +186,169 @@ export const RETENTION_ENV = "PI_CONTEXT_RETENTION";
 /** The three roles the ladder distinguishes. */
 export type RetentionRole = "overleg" | "boss" | "worker";
 
-export function retentionEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-	return env[RETENTION_ENV] === "1";
+/**
+ * A role named by the launcher environment, or undefined when nothing names one (plain
+ * runs and tests): a worker carries `AGENT_SLUG` (bin/delegate), Boss and Overleg carry
+ * `PI_CONTEXT_ROLE`/`PI_SPACE_ROLE` (bin/pi-bare). A worker wins over an inherited role:
+ * only workers have `AGENT_SLUG`.
+ */
+export function roleSignal(env: NodeJS.ProcessEnv = process.env): RetentionRole | undefined {
+	if (typeof env.AGENT_SLUG === "string" && env.AGENT_SLUG.trim() !== "") return "worker";
+	const named = String(env.PI_CONTEXT_ROLE ?? env.PI_SPACE_ROLE ?? "").trim().toLowerCase();
+	if (named === "overleg" || named === "worker" || named === "boss") return named;
+	return undefined;
 }
 
-/**
- * Role from the launcher environment: `PI_SPACE_ROLE` / `PI_CONTEXT_ROLE` name it
- * explicitly; a worker carries `AGENT_SLUG` (bin/delegate); everything else is the Boss.
- */
+/** Role from the environment, defaulting to the Boss when nothing names one. */
 export function retentionRole(env: NodeJS.ProcessEnv = process.env): RetentionRole {
-	const named = String(env.PI_SPACE_ROLE ?? env.PI_CONTEXT_ROLE ?? "").trim().toLowerCase();
-	if (named === "overleg") return "overleg";
-	if (named === "worker") return "worker";
-	if (named === "boss") return "boss";
-	return typeof env.AGENT_SLUG === "string" && env.AGENT_SLUG.trim() !== "" ? "worker" : "boss";
+	return roleSignal(env) ?? "boss";
 }
 
 /**
- * The working-context ladder, in estimated tokens. Up to 8k is a normal working
- * context; 8-12k replaces old tool results; 12-16k compacts the retained tail;
- * above 16k the payload is blocked/deferred.
+ * Role for the tool-output caps: `PI_CONTEXT_ROLE`/`PI_SPACE_ROLE`, then the Overleg
+ * session file (`overleg.jsonl`), then `AGENT_SLUG` (worker); undefined when nothing names
+ * one, so a plain run gets the type maxima without a role ceiling.
  */
-export const RETENTION_LADDER = Object.freeze({
-	normalMaxTokens: 8000,
-	replaceToolsMaxTokens: 12000,
-	compactMaxTokens: 16000,
+export function toolRole(env: NodeJS.ProcessEnv = process.env, ctx?: any): RetentionRole | undefined {
+	const named = String(env.PI_SPACE_ROLE ?? env.PI_CONTEXT_ROLE ?? "").trim().toLowerCase();
+	if (named === "overleg" || named === "worker" || named === "boss") return named;
+	try {
+		const file = ctx?.sessionManager?.getSessionFile?.();
+		if (typeof file === "string" && file !== "" && basename(file) === "overleg.jsonl") return "overleg";
+	} catch {
+		// no session manager: fall through to the env signals
+	}
+	if (typeof env.AGENT_SLUG === "string" && env.AGENT_SLUG.trim() !== "") return "worker";
+	return undefined;
+}
+
+/**
+ * The retention ladder and the role tool caps are on whenever a launcher named the role
+ * (Mark approved them 2026-12-25: workers 32/48/64/80k, Overleg 8/12/16k, tool caps per
+ * role). `PI_CONTEXT_RETENTION=1` forces them on without a role signal; `=0`/`false` turns
+ * them off everywhere.
+ */
+export function retentionEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+	const raw = env[RETENTION_ENV];
+	if (raw === "0" || raw === "false") return false;
+	if (raw === "1" || raw === "true") return true;
+	return roleSignal(env) !== undefined;
+}
+
+/**
+ * The working-context ladder per role, in estimated tokens (OM ceil(chars/4) heuristic).
+ * Overleg (8k/12k/16k): up to 8k is normal, 8-12k replaces old tool results, 12-16k
+ * compacts the retained tail, above 16k is blocked/deferred. Boss/worker (Mark approved
+ * 32/48/64/80k): 0-32k normal, 32-48k shrinks irrelevant old tool results, 48-64k
+ * compacts (OM compaction prepared), at 64k the payload pauses, compacts to 10-15k and
+ * resumes in the same session, and from 80k no new model call is made before reduction.
+ */
+export interface RoleLadder {
+	normalMaxTokens: number;
+	replaceToolsMaxTokens: number;
+	/** The first token count at which the pause / compact-and-resume step applies. */
+	pauseStartsAtTokens: number;
+	/** The first token count at which no new model call may be sent before reduction. */
+	blockMaxTokens: number;
+}
+
+export const RETENTION_LADDERS: Readonly<Record<RetentionRole, RoleLadder>> = Object.freeze({
+	overleg: Object.freeze({
+		normalMaxTokens: 8000,
+		replaceToolsMaxTokens: 12000,
+		pauseStartsAtTokens: 16001,
+		blockMaxTokens: 16001,
+	}),
+	boss: Object.freeze({
+		normalMaxTokens: 32000,
+		replaceToolsMaxTokens: 48000,
+		pauseStartsAtTokens: 64000,
+		blockMaxTokens: 80000,
+	}),
+	worker: Object.freeze({
+		normalMaxTokens: 32000,
+		replaceToolsMaxTokens: 48000,
+		pauseStartsAtTokens: 64000,
+		blockMaxTokens: 80000,
+	}),
 });
 
-export type RetentionLevel = "normal" | "replace-tools" | "compact" | "block";
+export function ladderFor(role: RetentionRole): RoleLadder {
+	return RETENTION_LADDERS[role] ?? RETENTION_LADDERS.boss;
+}
 
-export function retentionLevel(estimatedTokens: number): RetentionLevel {
-	if (!Number.isFinite(estimatedTokens) || estimatedTokens <= RETENTION_LADDER.normalMaxTokens) return "normal";
-	if (estimatedTokens <= RETENTION_LADDER.replaceToolsMaxTokens) return "replace-tools";
-	if (estimatedTokens <= RETENTION_LADDER.compactMaxTokens) return "compact";
+/** The Overleg ladder, kept as the default ladder name for callers that do not name a role. */
+export const RETENTION_LADDER = RETENTION_LADDERS.overleg;
+
+export type RetentionLevel = "normal" | "replace-tools" | "compact" | "pause" | "block";
+
+export function retentionLevelFor(role: RetentionRole, estimatedTokens: number): RetentionLevel {
+	const ladder = ladderFor(role);
+	if (!Number.isFinite(estimatedTokens) || estimatedTokens <= ladder.normalMaxTokens) return "normal";
+	if (estimatedTokens <= ladder.replaceToolsMaxTokens) return "replace-tools";
+	if (estimatedTokens < ladder.pauseStartsAtTokens) return "compact";
+	if (estimatedTokens < ladder.blockMaxTokens) return "pause";
 	return "block";
+}
+
+/** The Overleg ladder level, for callers that do not name a role. */
+export function retentionLevel(estimatedTokens: number): RetentionLevel {
+	return retentionLevelFor("overleg", estimatedTokens);
+}
+
+/* -------------------------------------------------------------------------- *
+ * Per-kind tool-output target maxima, in characters (Mark approved 2026-12-25).
+ * The full result stays in the session history / on disk and is fetched on demand
+ * (read with offset/limit, or context_retrieval); the model sees the bounded view.
+ * -------------------------------------------------------------------------- */
+
+export const TOOL_CHAR_TARGETS = Object.freeze({
+	gitStatus: 500,
+	fileList: 1000,
+	passingTest: 500,
+	failedTest: 3000,
+	search: 2000,
+	sourceCode: 6000,
+	terminal: 3000,
+});
+
+export type ToolOutputKind = keyof typeof TOOL_CHAR_TARGETS;
+
+const GIT_STATUS_RE = /^(?:On branch |HEAD detached |Changes not staged |Changes to be committed|Untracked files:|nothing to commit)|^\s*(?:modified|deleted|new file|renamed):\s/m;
+const TEST_FAIL_RE = /^(?:not ok \d+|# fail [1-9]|FAIL\b|\s*FAIL )|\bAssertionError\b|# tests \d+\s*\n# pass \d+\s*\n# fail [1-9]/m;
+const TEST_PASS_RE = /^(?:ok \d+ - |# pass [1-9]|# fail 0\b|PASS\b|\d+ passing)/m;
+const SEARCH_LINE_RE = /^[\w./@+-]+:\d+(?::\d+)?[:\s]/m;
+const LISTING_LINE_RE = /^[\w.@+/-]+\/?$/;
+
+/** Deterministic classification of one tool result's text (no model, no guess). */
+export function classifyToolOutput(toolName: string | undefined, text: string): ToolOutputKind {
+	const name = String(toolName ?? "").trim().toLowerCase();
+	const body = String(text ?? "");
+	if (/^(?:ls|list|list_dir|list_files|dir)$/.test(name)) return "fileList";
+	if (/^(?:grep|rg|search|glob|find|context_retrieval)$/.test(name)) return "search";
+	if (/^(?:read|view|cat|open_file)$/.test(name)) return "sourceCode";
+	if (GIT_STATUS_RE.test(body)) return "gitStatus";
+	if (TEST_FAIL_RE.test(body)) return "failedTest";
+	if (TEST_PASS_RE.test(body)) return "passingTest";
+	const lines = body.split("\n").filter((line) => line.trim() !== "");
+	if (lines.length >= 5 && lines.every((line) => LISTING_LINE_RE.test(line.trim()))) return "fileList";
+	if (SEARCH_LINE_RE.test(body)) return "search";
+	return "terminal";
+}
+
+/** The per-kind target maximum in characters for a tool output. */
+export function toolCharTarget(toolName: string | undefined, text: string): number {
+	return TOOL_CHAR_TARGETS[classifyToolOutput(toolName, text)];
+}
+
+/**
+ * The effective character cap for one tool output: the smaller of the role's tool cap
+ * (Overleg 1,500 · Boss 3,000 · worker 6,000) and the per-kind target maximum.
+ */
+export function effectiveToolCharCap(role: RetentionRole | undefined, toolName: string | undefined, text: string): number {
+	const target = toolCharTarget(toolName, text);
+	if (role === undefined) return target;
+	return Math.min(toolResultChars(role), target);
 }
 
 export interface AfterCompactionBudget {
@@ -308,20 +437,27 @@ const OPEN_WORK_RE =
 	/^(?:\*\*|__)?(?:open|active|remaining)\s+(?:work|tasks?|points?)\b|^(?:\*\*|__)?(?:tasks?|todos?|next steps?|actiepunten?|vervolgstappen?)\b\s*[:\-–—]|^[-*]\s*\[ \]/i;
 const FOLLOW_UP_RE = /^(?:\*\*|__)?(?:do|next action|volgende stap|volgende|vervolg|next step)\b\s*[:\-–—]/i;
 /** A path-like token: at least one slash, so `bin/delegate` and `/home/mark/.pi/state` both match. */
-const PATH_RE = /(?:\/)?(?:[\w.@+-]+\/)+[\w.@+-]+/g;
+const PATH_TOKEN_SPLIT_RE = /[\s"'`()[\]{}<>,;:|]+/;
+const PATH_TOKEN_RE = /^(?:\/)?(?:[\w.@+-]+\/)+[\w.@+-]+$/;
 const COMMAND_SPAN_RE = /`([^`\n]{3,200})`/g;
 const COMMAND_HEAD_RE =
 	/^(?:\.\/)?(?:bin\/[\w.-]+|node |make |git |bash |sh |gw |gh |npm |pnpm |npx |python3? |cargo |go |delegate |space |preflight|test-changed|merge-guard|local-run|jev )/;
 
-/** Exact paths mentioned in a text, in order, deduplicated. */
+/**
+ * Exact paths mentioned in a text, in order, deduplicated. Linear in the text length:
+ * tokens are split on whitespace/delimiters and each is tested once — no regex that can
+ * backtrack over a long run of non-path characters (a 9,000-char tool line stays cheap).
+ */
 export function extractPaths(text: string): string[] {
 	const out: string[] = [];
 	const seen = new Set<string>();
-	for (const match of String(text ?? "").matchAll(PATH_RE)) {
-		const value = match[0];
-		if (value.length < 4 || value.startsWith("//") || seen.has(value)) continue;
-		seen.add(value);
-		out.push(value);
+	for (const raw of String(text ?? "").split(PATH_TOKEN_SPLIT_RE)) {
+		if (raw === "") continue;
+		const token = raw.replace(/[.:,;]+$/, "");
+		if (token.length < 4 || token.startsWith("//") || seen.has(token)) continue;
+		if (!PATH_TOKEN_RE.test(token)) continue;
+		seen.add(token);
+		out.push(token);
 	}
 	return out;
 }
@@ -723,13 +859,14 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 	const source = input.filter((msg) => !isRetentionMessage(msg));
 	const stripped = source.length !== input.length;
 	const tokensBefore = payloadTokens(source);
-	const level = retentionLevel(tokensBefore);
+	const ladder = ladderFor(options.role);
+	const level = retentionLevelFor(options.role, tokensBefore);
 	let lastSummary = -1;
 	source.forEach((msg, i) => {
 		if (msg?.role === "compactionSummary") lastSummary = i;
 	});
 	const hasSummary = lastSummary >= 0;
-	const full = hasSummary || level === "compact" || level === "block";
+	const full = hasSummary || level === "compact" || level === "pause" || level === "block";
 
 	const plain = (changedStripped: boolean, reason?: string): RetentionResult => {
 		const out = changedStripped ? source : input;
@@ -746,7 +883,7 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 			droppedUnits: 0,
 			stubbedToolResults: 0,
 			verification: { ok: true, missing: [] },
-			blocked: after.total > RETENTION_LADDER.compactMaxTokens,
+			blocked: after.total >= ladder.blockMaxTokens,
 			...(reason === undefined ? {} : { reason }),
 		};
 	};
@@ -765,21 +902,25 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 	const linesMax = options.budget.lines * 4;
 	const statusMax = options.budget.status * 4;
 
-	// 1. Select units newest-first. The current turn is never dropped: the newest user message and
-	//    everything after it stay (clipped to the recent budget when they alone exceed it). Older
+	// 1. Select units newest-first. The newest turn and the newest user message (the task) are
+	//    always kept, even when a single message alone is over budget (it is clipped later); older
 	//    units follow the budgets: with full budgets they are dropped and distilled into the state
-	//    lines; at replace-tools they stay and only old tool results are stubbed.
+	//    lines; at replace-tools they stay and only old tool results are stubbed. During a long
+	//    uninterrupted tool chain there is one user message at the start, so the chain itself is
+	//    budgeted and only its newest turn stays verbatim.
 	let newestUserUnit = -1;
+	let newestUnit = -1;
 	for (let u = units.length - 1; u >= 0; u -= 1) {
-		if (units[u].kind !== "system" && tail[units[u].start]?.role === "user") {
+		if (units[u].kind === "system") continue;
+		if (newestUnit < 0) newestUnit = u;
+		if (tail[units[u].start]?.role === "user") {
 			newestUserUnit = u;
 			break;
 		}
 	}
 	const forced = (u: number): boolean => {
 		if (units[u].kind === "system") return true;
-		if (newestUserUnit >= 0) return u >= newestUserUnit;
-		return u === units.length - 1;
+		return u === newestUnit || u === newestUserUnit;
 	};
 	const keep = new Set<number>();
 	let droppedUnits = 0;
@@ -972,18 +1113,30 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 
 	// 6. The dynamic status goes at the very bottom, so the prefix above stays cache-stable.
 	const keptUnits = realKept.length;
+	const ladderMax = ladder.blockMaxTokens > ladder.pauseStartsAtTokens ? ladder.pauseStartsAtTokens : ladder.blockMaxTokens - 1;
 	const buildStatus = (tokensAfterValue: number, blocked: boolean, reasonText?: string): string => {
 		const lines = [
 			`${RETENTION_MARKER_PREFIX} status: level=${level} role=${options.role} session=same ` +
 				`est.tokens=${tokensBefore}->${tokensAfterValue} target<=${options.budget.total} after compaction ` +
-				`(ladder ${RETENTION_LADDER.normalMaxTokens}/${RETENTION_LADDER.replaceToolsMaxTokens}/${RETENTION_LADDER.compactMaxTokens})`,
+				`(ladder ${ladder.normalMaxTokens}/${ladder.replaceToolsMaxTokens}/${ladderMax})`,
 			`kept units=${keptUnits} messages=${keptMessages.length} dropped=${droppedUnits} tool results stubbed=${stubbedToolResults} ` +
 				`verification=${verification.ok ? "ok" : "failed"}`,
 		];
+		if (
+			ladder.blockMaxTokens > ladder.pauseStartsAtTokens &&
+			tokensBefore >= ladder.pauseStartsAtTokens &&
+			tokensAfterValue < ladder.blockMaxTokens
+		) {
+			lines.push(
+				`PAUSED/COMPACTED: the payload was ${tokensBefore} est. tokens (at or above ${ladder.pauseStartsAtTokens}); ` +
+					`compacted to ${tokensAfterValue} and resumes automatically in this same session — no abort, no work lost, ` +
+					"no cloud fallback; originals stay in the session history.",
+			);
+		}
 		if (blocked) {
 			lines.push(
-				`BLOCKED/DEFERRED: ${reasonText ?? "payload is over the 16k ceiling"} — same session and worker; ` +
-					"continue after compaction or a smaller step; originals stay in the session history.",
+				`BLOCKED/DEFERRED: ${reasonText ?? `payload is over the ${ladderMax} est.-token ceiling`} — same session and worker; ` +
+					"no new model call before reduction; continue after compaction or a smaller step; originals stay in the session history.",
 			);
 		}
 		return clipText(lines.join("\n"), statusMax);
@@ -991,10 +1144,10 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 	let statusText = buildStatus(retentionTokens(payloadChars(provisional)), false);
 	let out = [...provisional, { role: "user", content: statusText }];
 	let tokensAfter = payloadTokens(out);
-	let blocked = tokensAfter > RETENTION_LADDER.compactMaxTokens;
+	let blocked = tokensAfter >= ladder.blockMaxTokens;
 	let reason: string | undefined;
 	if (blocked) {
-		reason = `payload is still ${tokensAfter} est. tokens > ${RETENTION_LADDER.compactMaxTokens} after retention`;
+		reason = `payload is still ${tokensAfter} est. tokens >= ${ladder.blockMaxTokens} after retention`;
 		statusText = buildStatus(tokensAfter, true, reason);
 		out = [...provisional, { role: "user", content: statusText }];
 		tokensAfter = payloadTokens(out);

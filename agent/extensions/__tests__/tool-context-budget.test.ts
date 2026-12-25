@@ -12,6 +12,8 @@ import { createFakeCtx, createFakePi } from "./helpers/fake-pi.ts";
 
 const mod = await import("../tool-context-budget.ts");
 const toolContextBudget = mod.default;
+const limits = await import("../lib/context-limits.ts");
+const { classifyToolOutput, toolCharTarget, effectiveToolCharCap, TOOL_CHAR_TARGETS } = limits;
 const {
 	DEFAULT_MAX_CHARS,
 	ENABLE_ENV,
@@ -376,6 +378,104 @@ describe("role-aware cap with compaction retention on", () => {
 		} finally {
 			for (const key of Object.keys(process.env)) if (!(key in prev)) delete process.env[key];
 			Object.assign(process.env, prev);
+		}
+	});
+});
+
+describe("per-kind tool-output targets (Mark approved 2026-12-25)", () => {
+	test("each kind has its approved character maximum", () => {
+		assert.deepEqual(TOOL_CHAR_TARGETS, {
+			gitStatus: 500,
+			fileList: 1000,
+			passingTest: 500,
+			failedTest: 3000,
+			search: 2000,
+			sourceCode: 6000,
+			terminal: 3000,
+		});
+		assert.equal(toolCharTarget("bash", "On branch main\nChanges not staged for commit:\n\tmodified: bin/delegate"), 500);
+		assert.equal(toolCharTarget("ls", "bin/\nagent/\nsrc/"), 1000);
+		assert.equal(toolCharTarget("bash", "ok 1 - first\n# tests 20\n# pass 20\n# fail 0"), 500);
+		assert.equal(toolCharTarget("bash", "not ok 1 - first\n  AssertionError: boom\n# pass 19\n# fail 1"), 3000);
+		assert.equal(toolCharTarget("grep", "agent/extensions/x.ts:12: const a = 1;"), 2000);
+		assert.equal(toolCharTarget("read", "export function a() { return 1; }"), 6000);
+		assert.equal(toolCharTarget("bash", "noise\nmore noise\nstill noise"), 3000);
+		assert.equal(classifyToolOutput("ls", "x"), "fileList");
+		assert.equal(classifyToolOutput("glob", "anything"), "search");
+		assert.equal(classifyToolOutput("read", "anything"), "sourceCode");
+	});
+
+	test("the role cap and the kind target are both ceilings", () => {
+		const source = "export const x = 1;\n";
+		const gitStatus = "On branch main\nChanges not staged for commit:\n\tmodified: x";
+		assert.equal(effectiveToolCharCap("worker", "bash", gitStatus), 500);
+		assert.equal(effectiveToolCharCap("boss", "bash", gitStatus), 500);
+		assert.equal(effectiveToolCharCap("overleg", "bash", gitStatus), 500);
+		assert.equal(effectiveToolCharCap("worker", "read", source), 6000);
+		assert.equal(effectiveToolCharCap("boss", "read", source), 3000);
+		assert.equal(effectiveToolCharCap("overleg", "read", source), 1500);
+		assert.equal(effectiveToolCharCap("worker", "bash", "x"), 3000);
+		assert.equal(effectiveToolCharCap(undefined, "read", source), 6000, "no role: the kind target alone");
+	});
+
+	test("the hook bounds a git status to 500, a passing test to 500, a failed test to 3000 and source to the role cap", async () => {
+		const fake = createFakePi();
+		toolContextBudget(fake.pi);
+		const saved = { ...process.env };
+		Object.assign(process.env, { [ENABLE_ENV]: "1", AGENT_SLUG: "chain-worker" });
+		delete process.env.PI_CONTEXT_ROLE;
+		delete process.env.PI_SPACE_ROLE;
+		try {
+			const results = await fake.emit(
+				"context",
+				{
+					messages: [
+						toolResult({ toolName: "bash", content: [{ type: "text", text: `On branch main\nChanges not staged for commit:\n${"\tmodified: x\n".repeat(400)}` }] }),
+						toolResult({ toolName: "bash", content: [{ type: "text", text: `ok 1 - a\n# tests 400\n# pass 400\n# fail 0\n${"detail\n".repeat(500)}` }] }),
+						toolResult({ toolName: "bash", content: [{ type: "text", text: `not ok 1 - a\nAssertionError: boom\n${"trace\n".repeat(800)}` }] }),
+						toolResult({ toolName: "bash", content: [{ type: "text", text: "noise\n".repeat(3000) }] }),
+						toolResult({ toolName: "read", content: [{ type: "text", text: `agent/x.ts:${"l".repeat(9000)}` }] }),
+					],
+				},
+				createFakeCtx(),
+			);
+			const texts = results[0].messages.map((m: any) => m.content[0].text);
+			assert.ok(texts[0].length <= 500, `git status ${texts[0].length}`);
+			assert.ok(texts[1].length <= 500, `passing test ${texts[1].length}`);
+			assert.ok(texts[2].length <= 3000 && texts[2].length > 2000, `failed test ${texts[2].length}`);
+			assert.ok(texts[3].length <= 3000, `terminal ${texts[3].length}`);
+			assert.ok(texts[4].length <= 6000, `source ${texts[4].length}`);
+			for (const text of texts) assert.ok(text.includes("[pi tool-context-budget]"));
+		} finally {
+			for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+			Object.assign(process.env, saved);
+		}
+	});
+
+	test("with a Boss role the source code cap is 3,000 and an explicit char cap still wins", async () => {
+		const fake = createFakePi();
+		toolContextBudget(fake.pi);
+		const saved = { ...process.env };
+		Object.assign(process.env, { [ENABLE_ENV]: "1", PI_CONTEXT_ROLE: "boss" });
+		delete process.env.AGENT_SLUG;
+		delete process.env.PI_SPACE_ROLE;
+		try {
+			const results = await fake.emit(
+				"context",
+				{ messages: [toolResult({ toolName: "read", content: [{ type: "text", text: `agent/x.ts:${"l".repeat(9000)}` }] })] },
+				createFakeCtx(),
+			);
+			assert.ok(results[0].messages[0].content[0].text.length <= 3000);
+			process.env[ENABLE_ENV + "_CHARS"] = "1200";
+			const tight = await fake.emit(
+				"context",
+				{ messages: [toolResult({ toolName: "read", content: [{ type: "text", text: `agent/x.ts:${"l".repeat(9000)}` }] })] },
+				createFakeCtx(),
+			);
+			assert.ok(tight[0].messages[0].content[0].text.length <= 1200);
+		} finally {
+			for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+			Object.assign(process.env, saved);
 		}
 	});
 });

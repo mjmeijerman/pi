@@ -47,7 +47,7 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { retentionEnabled, retentionRole, toolResultChars } from "./lib/context-limits.ts";
+import { toolResultChars, toolRole } from "./lib/context-limits.ts";
 
 /** Opt-in flag: only the literal "1" registers the tool. */
 export const ENABLE_ENV = "PI_CONTEXT_RETRIEVAL";
@@ -773,11 +773,11 @@ export async function retrieve(options: RetrieveOptions): Promise<RetrieveOutcom
 
 	const run = options.run ?? execFileRunner;
 	const env = options.env ?? process.env;
-	// With compaction retention on, the rendered result never exceeds the role's tool cap
-	// (Overleg 1,500 · Boss 3,000 · worker 6,000 chars) and never the existing MAX_OUTPUT_CHARS.
-	const outputMax = retentionEnabled(env)
-		? Math.min(MAX_OUTPUT_CHARS, toolResultChars(retentionRole(env)), options.maxChars ?? MAX_OUTPUT_CHARS)
-		: Math.min(MAX_OUTPUT_CHARS, options.maxChars ?? MAX_OUTPUT_CHARS);
+	// The rendered result never exceeds the role's tool cap (Overleg 1,500 · Boss 3,000 ·
+	// worker 6,000 chars), the existing MAX_OUTPUT_CHARS and an explicit maxChars.
+	const role = toolRole(env);
+	const roleCap = role === undefined ? MAX_OUTPUT_CHARS : Math.min(MAX_OUTPUT_CHARS, toolResultChars(role));
+	const outputMax = Math.min(roleCap, options.maxChars ?? MAX_OUTPUT_CHARS);
 	const realProject = source === "memory" ? null : realDirectory(options.cwd);
 	const tasks: Promise<SourceOutcome>[] = [];
 	if (source === "project" || source === "both") {

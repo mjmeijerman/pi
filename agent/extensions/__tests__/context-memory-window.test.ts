@@ -1233,6 +1233,8 @@ const {
 	RETENTION_LADDER,
 	RETENTION_MARKER_PREFIX,
 	ROLE_LIMITS,
+	RETENTION_LADDERS,
+	retentionLevelFor,
 	payloadComponents,
 	payloadTokens,
 	readRetentionOptions,
@@ -1290,14 +1292,19 @@ function postCompactionPayload(turns = 7, summary: string = BIG.summary) {
 }
 
 describe("compaction retention policy (lib/context-limits)", () => {
-	test("opt-in flag is the literal 1 and the role comes from the launcher env", () => {
-		assert.equal(retentionEnabled({}), false);
-		assert.equal(retentionEnabled({ [RETENTION_ENV]: "true" }), false);
+	test("retention is on when a launcher names the role; 0 turns it off, 1 forces it on", () => {
+		assert.equal(retentionEnabled({}), false, "a plain run is untouched");
+		assert.equal(retentionEnabled({ PI_CONTEXT_ROLE: "boss" }), true);
+		assert.equal(retentionEnabled({ PI_SPACE_ROLE: "overleg" }), true);
+		assert.equal(retentionEnabled({ AGENT_SLUG: "compaction-retention" }), true);
+		assert.equal(retentionEnabled({ PI_CONTEXT_ROLE: "boss", [RETENTION_ENV]: "0" }), false);
+		assert.equal(retentionEnabled({ AGENT_SLUG: "w", [RETENTION_ENV]: "false" }), false);
 		assert.equal(retentionEnabled({ [RETENTION_ENV]: "1" }), true);
+		assert.equal(retentionEnabled({ [RETENTION_ENV]: "true" }), true);
 		assert.equal(retentionRole({ PI_SPACE_ROLE: "overleg" }), "overleg");
+		assert.equal(retentionRole({ PI_CONTEXT_ROLE: "boss" }), "boss");
 		assert.equal(retentionRole({ PI_CONTEXT_ROLE: "worker" }), "worker");
-		assert.equal(retentionRole({ PI_SPACE_ROLE: "boss" }), "boss");
-		assert.equal(retentionRole({ AGENT_SLUG: "compaction-retention" }), "worker");
+		assert.equal(retentionRole({ AGENT_SLUG: "compaction-retention", PI_CONTEXT_ROLE: "boss" }), "worker", "AGENT_SLUG wins");
 		assert.equal(retentionRole({}), "boss");
 	});
 
@@ -1311,7 +1318,24 @@ describe("compaction retention policy (lib/context-limits)", () => {
 		assert.equal(retentionLevel(Number.NaN), "normal");
 		assert.equal(RETENTION_LADDER.normalMaxTokens, 8000);
 		assert.equal(RETENTION_LADDER.replaceToolsMaxTokens, 12000);
-		assert.equal(RETENTION_LADDER.compactMaxTokens, 16000);
+		assert.equal(RETENTION_LADDER.pauseStartsAtTokens, 16001);
+		assert.equal(RETENTION_LADDER.blockMaxTokens, 16001);
+	});
+
+	test("the approved worker ladder is 32/48/64/80k: pause and auto-resume at 64k, no call from 80k", () => {
+		const worker = RETENTION_LADDERS.worker;
+		assert.equal(worker.normalMaxTokens, 32000);
+		assert.equal(worker.replaceToolsMaxTokens, 48000);
+		assert.equal(worker.pauseStartsAtTokens, 64000);
+		assert.equal(worker.blockMaxTokens, 80000);
+		assert.equal(retentionLevelFor("worker", 32000), "normal");
+		assert.equal(retentionLevelFor("worker", 40000), "replace-tools");
+		assert.equal(retentionLevelFor("worker", 50000), "compact");
+		assert.equal(retentionLevelFor("worker", 64000), "pause");
+		assert.equal(retentionLevelFor("worker", 79999), "pause");
+		assert.equal(retentionLevelFor("worker", 80000), "block");
+		assert.equal(retentionLevelFor("boss", 32000), "normal");
+		assert.equal(retentionLevelFor("boss", 80000), "block");
 	});
 
 	test("post-compaction budgets sum to 7,500 (Overleg) and 12,500 (Boss/worker) in band", () => {
@@ -1379,7 +1403,7 @@ describe("retainTail: same session, short relevant tail", () => {
 		const result = retainTail(messages, { ...readRetentionOptions({ [RETENTION_ENV]: "1" }), enabled: false });
 		assert.equal(result.messages, messages);
 		assert.equal(result.changed, false);
-		assert.equal(result.level, "block");
+		assert.equal(result.level, "replace-tools", "the default role is the Boss: 32/48/64/80k, ~38k is in the 32-48k band");
 	});
 
 	test("a pre-compaction normal payload (no summary, <= 8k) is returned untouched", () => {
@@ -1555,8 +1579,8 @@ describe("retainTail: same session, short relevant tail", () => {
 describe("retainTail upper bound and error path", () => {
 	test("state lines over the lines budget fail open: the tail is unchanged and the loss is named", () => {
 		const tail: any[] = [];
-		for (let i = 0; i < 60; i += 1) {
-			tail.push({ role: "assistant", content: `Agreement ${i}: must never drop agreement ${i} ${"z".repeat(260)}` });
+		for (let i = 0; i < 400; i += 1) {
+			tail.push({ role: "assistant", content: `Agreement ${i}: must never drop agreement ${i} ${"z".repeat(700)}` });
 			tail.push({ role: "user", content: `continue step ${i} on agent/extensions/lib/context-limits.ts` });
 		}
 		const messages = [{ role: "system", content: "prompt" }, summaryMessage(BIG.summary), ...tail];
@@ -1574,7 +1598,7 @@ describe("retainTail upper bound and error path", () => {
 		const messages = transcript(`## Goal\n${"w".repeat(80_000)}`);
 		const result = retainTail(messages, options);
 		assert.equal(result.blocked, true);
-		assert.match(result.reason ?? "", /still \d+ est\. tokens > 16000/);
+		assert.match(result.reason ?? "", /still \d+ est\. tokens >= 16001/);
 		const status = messageText(result.messages[result.messages.length - 1]);
 		assert.ok(status.includes("BLOCKED/DEFERRED:"));
 		assert.ok(status.includes("same session and worker"));
@@ -1617,7 +1641,7 @@ describe("compaction retention wiring and provider-payload measurement", () => {
 
 	test("with retention off the hook keeps the old behaviour (bounded summary, tail untouched)", async () => {
 		const fake = createFakePi();
-		contextMemoryWindow(fake.pi, { env: { [ENABLE_ENV]: "1" } });
+		contextMemoryWindow(fake.pi, { env: { [ENABLE_ENV]: "1", [RETENTION_ENV]: "0" } });
 		const messages = postCompactionPayload(3);
 		const results = await fake.emit("context", { messages }, createFakeCtx().ctx);
 		const out = results[0]?.messages;
@@ -1642,7 +1666,9 @@ describe("compaction retention wiring and provider-payload measurement", () => {
 		const messages = postCompactionPayload(9);
 		// Before: what the provider receives today (memory window on, no retention).
 		const beforeFake = createFakePi();
-		contextMemoryWindow(beforeFake.pi, { env: { [ENABLE_ENV]: "1", PI_SPACE_ROLE: "overleg" } });
+		contextMemoryWindow(beforeFake.pi, {
+			env: { [ENABLE_ENV]: "1", PI_SPACE_ROLE: "overleg", [RETENTION_ENV]: "0" },
+		});
 		const beforeOut = (await beforeFake.emit("context", { messages }, createFakeCtx().ctx))[0].messages;
 		const before = payloadComponents(beforeOut);
 		// The measured shape: ~50k retained tokens, dominated by tool output + the OM summary.
@@ -1842,5 +1868,182 @@ describe("tool-text clipping and messageText details", () => {
 		assert.ok(noName.includes('{"a":1}'));
 		assert.ok(messageText({ role: "assistant", content: [], toolCalls: [{ id: "call_1" }] }).includes('"call_1"'));
 		assert.equal(messageText({ role: "assistant", content: [{ type: "toolCall", name: "read" }] }), "read");
+	});
+});
+
+const toolContextBudget = (await import("../tool-context-budget.ts")).default;
+
+describe("worker ladder (approved 32/48/64/80k) and the long uninterrupted tool chain", () => {
+
+	/** A pre-compaction payload of roughly `totalChars` of tool output across `turns` tool calls. */
+	function chainPayload(turns: number, perResultChars = 32_000) {
+		const messages: any[] = [
+			{ role: "system", content: "You are pi, a coding agent." },
+			{ role: "user", content: "Mission: finish the retention change without losing work; Agreement: never merge without a yes; Do: run `bin/test-changed --base main`." },
+		];
+		for (let i = 0; i < turns; i += 1) {
+			messages.push({
+				role: "assistant",
+				content: [
+					{ type: "text", text: `step ${i}: working on agent/extensions/lib/context-limits.ts` },
+					{ type: "toolCall", id: `call_${i}`, name: "read", arguments: { path: "agent/extensions/lib/context-limits.ts" } },
+				],
+			});
+			messages.push({
+				role: "toolResult",
+				toolCallId: `call_${i}`,
+				toolName: "read",
+				isError: false,
+				content: [{ type: "text", text: `agent/extensions/lib/context-limits.ts:${i}: ${"code ".repeat(perResultChars / 5)}` }],
+			});
+		}
+		return messages;
+	}
+
+	const workerOptions = () => readRetentionOptions({ AGENT_SLUG: "chain-worker" });
+
+	test("the level follows the worker ladder: replace-tools 32-48k, compact 48-64k, pause at 64k, block from 80k", () => {
+		const cases: [number, string][] = [
+			[2, "normal"],
+			[5, "replace-tools"],
+			[7, "compact"],
+			[9, "pause"],
+			[11, "block"],
+		];
+		for (const [turns, expected] of cases) {
+			const messages = chainPayload(turns);
+			const tokens = payloadTokens(messages);
+			const expectedTokens = (turns * 32_100) / 4;
+			assert.ok(Math.abs(tokens - expectedTokens) < 2000, `${turns} turns: ${tokens} vs ~${expectedTokens}`);
+			const result = retainTail(messages, workerOptions());
+			assert.equal(result.role, "worker");
+			assert.equal(result.level, expected, `${turns} turns at ${tokens} est. tokens`);
+		}
+	});
+
+	test("replace-tools keeps every turn and stubs only the old tool results", () => {
+		const messages = chainPayload(5);
+		const result = retainTail(messages, workerOptions());
+		assert.equal(result.level, "replace-tools");
+		assert.equal(result.droppedUnits, 0);
+		assert.ok(result.stubbedToolResults > 0);
+		assert.ok(result.verification.ok);
+		assert.equal(result.blocked, false);
+		assert.ok(result.tokensAfter <= 48_000);
+		const status = messageText(result.messages[result.messages.length - 1]);
+		assert.ok(status.startsWith(`${RETENTION_MARKER_PREFIX} status: level=replace-tools role=worker session=same`));
+		assert.ok(status.includes("ladder 32000/48000/64000"));
+	});
+
+	test("at 48-64k the tail is compacted (old turns distilled, mission/agreement/path/command kept)", () => {
+		const messages = chainPayload(7);
+		const result = retainTail(messages, workerOptions());
+		assert.equal(result.level, "compact");
+		assert.ok(result.droppedUnits > 0);
+		assert.ok(result.verification.ok);
+		assert.equal(result.blocked, false);
+		assert.ok(result.tokensAfter <= 12_500 + 100, `after ${result.tokensAfter}`);
+		assert.ok(result.after.recent <= 3500 && result.after.tools <= 2500 && result.after.lines <= 2500 && result.after.status <= 1500);
+		const all = result.messages.map(messageText).join("\n");
+		assert.ok(all.includes("Mission: finish the retention change without losing work"));
+		assert.ok(all.includes("Agreement: never merge without a yes"));
+		assert.ok(all.includes("Do: run `bin/test-changed --base main`"));
+		assert.equal(result.messages.filter((m) => m.role === "toolResult" && !messageText(m).startsWith(RETENTION_MARKER_PREFIX)).length <= 2, true);
+	});
+
+	test("at 64k it pauses, compacts to 10-15k and says it auto-resumes in the same session", () => {
+		const messages = chainPayload(9);
+		const result = retainTail(messages, workerOptions());
+		assert.equal(result.level, "pause");
+		assert.equal(result.blocked, false, "after compaction to 10-15k the call may proceed: no abort, no work loss");
+		assert.ok(result.tokensAfter >= 1000 && result.tokensAfter <= 12_500 + 100, `after ${result.tokensAfter}`);
+		const status = messageText(result.messages[result.messages.length - 1]);
+		assert.ok(status.includes("PAUSED/COMPACTED:"));
+		assert.ok(status.includes("resumes automatically in this same session"));
+		assert.ok(status.includes("no abort, no work lost"));
+		assert.ok(status.includes("no cloud fallback"));
+		assert.equal(status.includes("BLOCKED/DEFERRED"), false);
+	});
+
+	test("from 80k, a payload that cannot be reduced is blocked/deferred with a named reason", () => {
+		const tail: any[] = [];
+		for (let i = 0; i < 400; i += 1) {
+			tail.push({ role: "assistant", content: `Agreement ${i}: must never drop agreement ${i} ${"z".repeat(700)}` });
+			tail.push({ role: "user", content: `continue step ${i} on agent/extensions/lib/context-limits.ts` });
+		}
+		const messages = [{ role: "system", content: "prompt" }, ...tail];
+		assert.ok(payloadTokens(messages) >= 80_000, `fixture ${payloadTokens(messages)} est. tokens`);
+		const result = retainTail(messages, workerOptions());
+		assert.equal(result.level, "block");
+		assert.equal(result.verification.ok, false);
+		assert.equal(result.changed, false, "fail open: never drop agreements");
+		assert.equal(result.blocked, true);
+		assert.match(result.reason ?? "", /would drop \d+ retained state item\(s\)/);
+	});
+
+	test("a long uninterrupted tool chain stays bounded through the real context hooks (no compaction, no agent_settled)", async () => {
+		const fake = createFakePi();
+		toolContextBudget(fake.pi);
+		contextMemoryWindow(fake.pi, { env: { ...RETENTION_ON, AGENT_SLUG: "chain-worker" } });
+		const saved = { ...process.env };
+		Object.assign(process.env, { PI_TOOL_CONTEXT_BUDGET: "1", AGENT_SLUG: "chain-worker" });
+		delete process.env.PI_CONTEXT_ROLE;
+		delete process.env.PI_SPACE_ROLE;
+		try {
+			const session: any[] = [
+				{ role: "system", content: "You are pi, a coding agent." },
+				{ role: "user", content: "Mission: keep the same session; Hard rule: never merge without a yes; Do: run `bin/preflight --slug compaction-retention --cwd /home/mark/.pi`." },
+			];
+			let peak = 0;
+			const seen: number[] = [];
+			for (let turn = 0; turn < 80; turn += 1) {
+				session.push({
+					role: "assistant",
+					content: [
+						{ type: "text", text: `step ${turn}` },
+						{ type: "toolCall", id: `call_${turn}`, name: "read", arguments: { path: "agent/extensions/lib/context-limits.ts" } },
+					],
+				});
+				// A source read of 9,000 chars each turn: the worker cap is 6,000 per result.
+				session.push({
+					role: "toolResult",
+					toolCallId: `call_${turn}`,
+					toolName: "read",
+					isError: false,
+					content: [{ type: "text", text: `agent/extensions/lib/context-limits.ts:${turn}: ${"c".repeat(9000)}` }],
+				});
+				// Every turn's model call: the two hooks run on the whole session, like Pi does.
+				let payload = session;
+				for (const handler of ["context"]) {
+					for (const result of await fake.emit(handler, { messages: payload }, createFakeCtx().ctx)) {
+						if (result?.messages) payload = result.messages;
+					}
+				}
+				const tokens = payloadTokens(payload);
+				peak = Math.max(peak, tokens);
+				seen.push(tokens);
+				// Never a payload at or above the 80k no-call line.
+				assert.ok(tokens < 80_000, `turn ${turn}: ${tokens} est. tokens is at or above the 80k worker line`);
+				// No single tool result is bigger than the worker source cap (6,000 chars).
+				for (const msg of payload) {
+					if (msg?.role !== "toolResult") continue;
+					assert.ok(messageText(msg).length <= 6000, `turn ${turn}: tool result ${messageText(msg).length} chars`);
+				}
+				if (turn === 79) {
+					const all = payload.map(messageText).join("\n");
+					assert.ok(all.includes("Mission: keep the same session"), "task survives the chain");
+					assert.ok(all.includes("never merge without a yes"), "agreement survives the chain");
+					assert.ok(all.includes("bin/preflight --slug compaction-retention"), "command survives the chain");
+					assert.ok(tokens <= 12_500 + 200, `final payload ${tokens} est. tokens`);
+					const status = messageText(payload[payload.length - 1]);
+					assert.ok(status.startsWith(`${RETENTION_MARKER_PREFIX} status:`));
+				}
+			}
+			// The chain grew and was cut back: the payload is not monotonic in token growth.
+			assert.ok(Math.min(...seen) < 40_000, "the chain was reduced along the way");
+		} finally {
+			for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
+			Object.assign(process.env, saved);
+		}
 	});
 });
