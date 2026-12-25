@@ -81,6 +81,7 @@ import {
 	condenseOm,
 	estimateTokens,
 	measureParts,
+	deferredPlan,
 	measurePayload,
 	omSummaryOf,
 	planAstraBudget,
@@ -648,13 +649,7 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 		const limit = tokenLimit(env);
 		if (state.payloadTokens <= limit) return;
 		state.projectedTokens = state.payloadTokens;
-		const plan: BudgetPlan = {
-			allowed: false,
-			reason: state.omOverride ? "still-over" : "no-om",
-			projectedTokens: state.payloadTokens,
-			finalTokens: state.payloadTokens,
-			condensed: null,
-		};
+		const plan = deferredPlan(state.omOverride ? "still-over" : "no-om", state.payloadTokens);
 		if (await applyModel(pi, ctx, state, DEEPSEEK)) {
 			state.omOverride = null;
 			notify(ctx, budgetNoticeText(plan, limit));

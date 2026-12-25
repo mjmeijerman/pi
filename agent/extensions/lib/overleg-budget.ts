@@ -163,6 +163,11 @@ export interface BudgetPlan {
 	condensed: Condensed | null;
 }
 
+/** The verdict for a call that was already measured too large to send: deferred, none allowed. */
+export function deferredPlan(reason: "no-om" | "still-over", tokens: number): BudgetPlan {
+	return { allowed: false, reason, projectedTokens: tokens, finalTokens: tokens, condensed: null };
+}
+
 /**
  * Decide one Astra call against the limit. Fits, or the OM summary is condensed and the request
  * measured again and now fits, is allowed. Anything else — no OM summary, a condensation that
@@ -181,9 +186,7 @@ export function planAstraBudget(input: {
 		return { allowed: true, reason: "fits", projectedTokens, finalTokens: projectedTokens, condensed: null };
 	}
 	const omChars = typeof omSummary === "string" ? omSummary.length : 0;
-	if (omChars === 0) {
-		return { allowed: false, reason: "no-om", projectedTokens, finalTokens: projectedTokens, condensed: null };
-	}
+	if (omChars === 0) return deferredPlan("no-om", projectedTokens);
 	// Characters the summary may keep: its own length minus what the projection is over the limit.
 	const targetChars = omChars - (projection.chars - limitTokens * 4);
 	if (targetChars < MIN_KEEP_CHARS) {
@@ -197,6 +200,6 @@ export function planAstraBudget(input: {
 	if (finalTokens <= limitTokens) {
 		return { allowed: true, reason: "summarized", projectedTokens, finalTokens, condensed };
 	}
-	return { allowed: false, reason: "still-over", projectedTokens, finalTokens, condensed };
+	return { ...deferredPlan("still-over", projectedTokens), finalTokens, condensed };
 }
 

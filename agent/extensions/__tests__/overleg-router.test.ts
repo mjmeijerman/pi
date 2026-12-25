@@ -1273,6 +1273,7 @@ const {
 	MIN_KEEP_CHARS,
 	applyOmOverride,
 	condenseOm,
+	deferredPlan,
 	estimateTokens,
 	measureParts,
 	measurePayload,
@@ -1562,6 +1563,23 @@ describe("planAstraBudget", () => {
 		});
 		assert.equal(exact.reason, "summarized");
 		assert.equal(exact.allowed, true);
+	});
+
+	test("deferredPlan names a deferred call and allows nothing", () => {
+		assert.deepEqual(deferredPlan("no-om", 20_000), {
+			allowed: false,
+			reason: "no-om",
+			projectedTokens: 20_000,
+			finalTokens: 20_000,
+			condensed: null,
+		});
+		assert.deepEqual(deferredPlan("still-over", 7), {
+			allowed: false,
+			reason: "still-over",
+			projectedTokens: 7,
+			finalTokens: 7,
+			condensed: null,
+		});
 	});
 
 	test("condensing the OM summary to fit allows the call and is measured again", () => {
