@@ -70,6 +70,42 @@ export function fmtCostPart(n: number): string {
 	return Number(n.toFixed(2)).toFixed(2);
 }
 
+/** Marker that a token figure is an estimate, never a provider-reported count. */
+export const ESTIMATE_MARK = "~";
+
+/**
+ * Label a token estimate so it cannot be read as exact provider usage: the figure is
+ * ceil(chars / 4), not a tokenizer and not usage the provider reported.
+ */
+export function fmtEstimateTokens(tokens: number): string {
+	const n = Number.isFinite(tokens) ? Math.max(0, Math.round(tokens)) : 0;
+	return `${ESTIMATE_MARK}${n} tokens (estimate, ceil(chars/4))`;
+}
+
+/** Label an exact, provider-reported token count. */
+export function fmtExactTokens(tokens: number): string {
+	const n = Number.isFinite(tokens) ? Math.max(0, Math.round(tokens)) : 0;
+	return `${n} tokens (provider exact)`;
+}
+
+/**
+ * One line of exact provider accounting: input + cache read + cache write = prompt,
+ * prompt + output = total. Never adds cache sums twice.
+ */
+export function fmtExactAccounting(u: {
+	input: number;
+	cacheRead: number;
+	cacheWrite: number;
+	output: number;
+	promptTokens: number;
+	total: number;
+}): string {
+	return (
+		`input ${u.input} + cache read ${u.cacheRead} + cache write ${u.cacheWrite} = prompt ${u.promptTokens}; ` +
+		`output ${u.output}; total ${u.total} (provider exact)`
+	);
+}
+
 /**
  * Compact token usage for the calm footer and context limits, matching the
  * Chat footer: 66500 -> "66,5k", 120000 -> "120k", 0 -> "0".

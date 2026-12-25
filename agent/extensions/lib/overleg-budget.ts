@@ -9,20 +9,30 @@
  * measurements here and the tests in `agent/extensions/__tests__/overleg-router.test.ts`:
  * `bin/test-changed --base main` exits 0.
  *
- * The limit counts everything the provider receives: the system prompt, the tool declarations
- * and the transcript (tool results and continuations included). The token figure is OM's own
- * estimate, `ceil(chars / 4)`, counted over the JSON of those parts — deterministic, so the same
- * request always measures the same number and a test can assert the boundary.
+ * The limit counts everything the provider receives: the system prompt, the provider-shaped tool
+ * declarations and the model-visible messages (tool results and continuations included). The
+ * transcript is measured through `buildSessionProjection().messages` when the host exposes it,
+ * because raw session entries carry fields the provider never receives (a compaction entry's
+ * `details` and `systemMessage`, entry ids, timestamps, usage records) and `getAllTools()` carries
+ * registry metadata (`outputSchema`, `promptGuidelines`, `sourceInfo`) that is not in the
+ * serialized payload. Measuring those inflated a request of 56,010 exact provider tokens to
+ * `~128,936` — an estimate printed as if it were exact.
+ *
+ * The token figure is OM's own estimate, `ceil(chars / 4)`, counted over the JSON of
+ * those parts — deterministic, so the same request always measures the same number and a test
+ * can assert the boundary. It is always labelled an estimate; provider-reported usage
+ * (input, cache read, cache write, output) is the exact figure and is recorded per call by
+ * `overleg-measurement.ts`.
  *
  * When a request is over the limit the gate first tries Observational Memory: the compaction
  * summary is the one block that is a summary rather than a record, so it is condensed (head and
  * tail kept, a visible `[overleg-budget]` marker in the middle) and the request is measured
  * again. The condensed text is model-facing only: the session, `/session` and the OM ledger keep
  * the original summary, and the marker says how many characters were left out. Nothing is ever
- * dropped silently, and an active turn is never aborted: when there is no OM summary, when the
- * summary cannot be condensed far enough, or when it is still over the limit after condensing,
- * the gate returns "not allowed" and the router defers the Astra call to DeepSeek Flash high with
- * one visible notice.
+ * dropped silently. When there is no OM summary, when the summary cannot be condensed far
+ * enough, or when it is still over the limit after condensing, the gate returns "not allowed":
+ * an automatic turn defers the Astra call to DeepSeek Flash high with one visible notice, and a
+ * manually chosen Astra keeps Astra selected and the call is visibly not sent.
  */
 
 /** Hard per-request token ceiling for an Overleg Astra call: tools + system prompt + transcript. */
@@ -61,6 +71,45 @@ function charCount(part: unknown): number {
 	return JSON.stringify(part)?.length ?? 0;
 }
 
+/**
+ * The tool declarations the provider actually receives: name, description and parameters.
+ * `pi.getAllTools()` also returns `outputSchema`, `promptGuidelines`, `exposure`, `sourceInfo`
+ * and annotations, which never reach the provider and inflated the projection when counted.
+ */
+export const PROVIDER_TOOL_KEYS = ["name", "description", "parameters"] as const;
+export function providerTools(tools: unknown): unknown {
+	if (!Array.isArray(tools)) return tools;
+	return tools.map((tool) => {
+		if (!tool || typeof tool !== "object") return tool;
+		const out: Record<string, unknown> = {};
+		for (const key of PROVIDER_TOOL_KEYS) {
+			const value = (tool as Record<string, unknown>)[key];
+			if (value !== undefined) out[key] = value;
+		}
+		return out;
+	});
+}
+
+/**
+ * The messages pi actually sends: the model-visible session projection when the host exposes it,
+ * else the compaction-aware context entries as a fallback. Never the raw session entries with
+ * their non-provider fields. Missing or throwing hooks contribute undefined.
+ */
+export function modelVisibleMessages(manager: any): unknown {
+	let projection: any;
+	try {
+		projection = manager.buildSessionProjection();
+	} catch {
+		// missing or throwing projection: fall through to the entries fallback
+	}
+	if (projection && Array.isArray(projection.messages)) return projection.messages;
+	try {
+		return manager.buildContextEntries();
+	} catch {
+		return undefined;
+	}
+}
+
 export interface Projection {
 	systemChars: number;
 	toolsChars: number;
@@ -78,17 +127,27 @@ export function measureParts(parts: { system?: unknown; tools?: unknown; message
 	return { systemChars, toolsChars, messagesChars, chars, tokens: estimateTokens(chars) };
 }
 
+/** Characters of a real serialized provider payload, before the estimate. */
+export function measurePayloadChars(payload: unknown): number {
+	return charCount(payload);
+}
+
 /** Tokens of a real serialized provider payload — tools, system prompt and messages together. */
 export function measurePayload(payload: unknown): number {
 	return estimateTokens(charCount(payload));
 }
 
-/** The compaction entry's summary — the Observational Memory block — or undefined when none. */
+/**
+ * The compaction summary — the Observational Memory block — or undefined when none. Reads both
+ * a raw session compaction entry (`type: "compaction"`) and the model-visible
+ * `compactionSummary` message.
+ */
 export function omSummaryOf(entries: unknown): string | undefined {
 	if (!Array.isArray(entries)) return undefined;
 	for (const entry of entries) {
 		if (!entry || typeof entry !== "object") continue;
 		if (entry.type === "compaction" && typeof entry.summary === "string") return entry.summary;
+		if (entry.role === "compactionSummary" && typeof entry.summary === "string") return entry.summary;
 	}
 	return undefined;
 }

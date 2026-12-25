@@ -1298,6 +1298,7 @@ const {
 	tokenLimit,
 } = budget;
 const { budgetNoticeText, projectedParts } = mod;
+const { formatTraceReport } = await import("../lib/overleg-measurement.ts");
 
 /** A context with a system prompt, tool declarations and a transcript the host would send. */
 function budgetSetup(
@@ -1305,6 +1306,7 @@ function budgetSetup(
 		system?: any;
 		tools?: any;
 		entries?: any;
+		projectionMessages?: any;
 		env?: Record<string, string | undefined>;
 		summarizeOm?: (summary: unknown, targetChars: number) => { text: string; omittedChars: number } | null;
 	} = {},
@@ -1314,13 +1316,20 @@ function budgetSetup(
 		["openai/gpt-6.3-astra", ASTRA_MODEL],
 		["deepseek/deepseek-flash", DEEPSEEK_MODEL],
 	]);
+	let aborts = 0;
 	const bundle = createFakeCtx({
 		model: DEEPSEEK_MODEL,
 		thinkingLevel: "high",
 		getSystemPrompt: () => options.system ?? "system prompt",
+		abort: () => {
+			aborts += 1;
+		},
 		sessionManager: {
 			getSessionFile: () => OVERLEG_FILE,
 			buildContextEntries: () => options.entries ?? [],
+			...(options.projectionMessages
+				? { buildSessionProjection: () => ({ messages: options.projectionMessages }) }
+				: {}),
 		},
 		modelRegistry: {
 			find: (provider: string, id: string) => models.get(`${provider}/${id}`),
@@ -1354,6 +1363,9 @@ function budgetSetup(
 		router,
 		bundle,
 		notices: bundle.notices,
+		get aborts() {
+			return aborts;
+		},
 		input(text: string) {
 			return fake.emit("input", { text, source: "interactive" }, ctx);
 		},
@@ -1668,7 +1680,7 @@ describe("budget notices", () => {
 		assert.ok(space.includes("not enough room to condense Observational Memory"));
 
 		const still = budgetNoticeText({ ...base, reason: "still-over" }, 16_000);
-		assert.ok(still.includes("still 18000 tokens after condensing Observational Memory"));
+		assert.ok(still.includes("still ~18000 tokens (estimate, ceil(chars/4)) after condensing Observational Memory"));
 
 		// An unknown reason is said out loud instead of being read as "still over".
 		const odd = budgetNoticeText({ ...base, reason: "wat" as any }, 16_000);
@@ -1679,8 +1691,11 @@ describe("budget notices", () => {
 			16_000,
 		);
 		assert.ok(condensed.includes("condensed by 4321 chars"));
-		assert.ok(condensed.includes("15000/16000 tokens"));
+		assert.ok(condensed.includes("~15000 tokens (estimate, ceil(chars/4)) of limit 16000"));
 		assert.ok(condensed.includes("the full summary stays in the session"));
+		// Estimates are always labelled; provider-exact accounting never uses the estimate label.
+		assert.ok(noOm.includes("(estimate, ceil(chars/4))"));
+		assert.equal(noOm.includes("provider exact"), false);
 	});
 
 	test("a summarized plan without a condensed object still reads 0 chars", () => {
@@ -1696,6 +1711,33 @@ describe("projectedParts", () => {
 			{ getAllTools: () => [{ name: "read" }] },
 		);
 		assert.deepEqual(parts, { system: "sys", tools: [{ name: "read" }], messages: [{ type: "message" }] });
+	});
+
+	test("uses the model-visible projection and provider-shaped tools, dropping what the provider never receives", () => {
+		const visible = [{ role: "user", content: "hi" }];
+		const parts = projectedParts(
+			{
+				getSystemPrompt: () => "sys",
+				sessionManager: {
+					buildContextEntries: () => [{ type: "compaction", summary: "x".repeat(200_000), details: "d".repeat(200_000) }],
+					buildSessionProjection: () => ({ messages: visible }),
+				},
+			},
+			{
+				getAllTools: () => [
+					{
+						name: "read",
+						description: "read a file",
+						parameters: { type: "object" },
+						outputSchema: { huge: "o".repeat(100_000) },
+						promptGuidelines: ["g".repeat(50_000)],
+						sourceInfo: { path: "/x/read.ts", bytes: 1 },
+					},
+				],
+			},
+		);
+		assert.deepEqual(parts.messages, visible);
+		assert.deepEqual(parts.tools, [{ name: "read", description: "read a file", parameters: { type: "object" } }]);
 	});
 
 	test("a host without the hooks, or one that throws, contributes undefined and never throws", () => {
@@ -2114,37 +2156,77 @@ describe("an explicit manual model choice is honored by the router and the budge
 		assert.equal(h.ctx.model.provider, "openai");
 	});
 
-	test("manualBudgetNoticeText reports the budget and keeps Astra, never 'deferred'", () => {
+	test("manualBudgetNoticeText labels the estimate, reports the budget, keeps Astra and says it was not sent", () => {
 		const text = manualBudgetNoticeText(
 			{ allowed: false, reason: "no-om", projectedTokens: 116_474, finalTokens: 116_474, condensed: null },
 			16_000,
 		);
 		assert.match(text, /\[overleg-budget]/);
-		assert.match(text, /116474 tokens/);
+		assert.match(text, /~116474 tokens \(estimate, ceil\(chars\/4\)\)/);
 		assert.match(text, /limit 16000/);
+		assert.match(text, /not sent/);
 		assert.match(text, /keeping Astra because you chose it/);
-		assert.equal(/deferred|DeepSeek/.test(text), false);
+		assert.match(text, /nothing dropped/);
+		assert.equal(/DeepSeek|switch/.test(text), false);
 	});
 
-	test("a manual Astra choice is not switched back by the budget: the warning shows and Astra stays", async () => {
+	test("a manual Astra choice stays Astra and is not sent when it cannot fit: no model switch, memory intact", async () => {
 		const big = { type: "message", message: { role: "tool_result", content: "z".repeat(80_000) } };
 		const h = budgetSetup({ entries: [big] });
 		await h.input("hoi");
 		await h.modelSelect(ASTRA_MODEL);
 		assert.equal(h.router.state.manual, "astra");
 		await h.turnStart();
-		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.ctx.model.provider, "openai", "still Astra: never switched to DeepSeek");
 		assert.equal(h.ctx.model.id, "gpt-6.3-astra");
 		assert.equal(h.ctx.thinkingLevel, "medium");
-		assert.equal(h.router.state.astraCalls, 1, "the Astra call still counts");
+		assert.equal(h.router.state.astraCalls, 0, "the unsent call is not counted");
+		assert.equal(h.aborts, 1, "the oversized request is aborted before dispatch");
 		assert.equal(h.notices.length, 1);
+		assert.match(h.notices[0].message, /not sent/);
+		assert.match(h.notices[0].message, /estimate/);
 		assert.match(h.notices[0].message, /keeping Astra because you chose it/);
 		assert.equal(h.notices.some((n) => /Astra deferred/.test(n.message)), false);
-		// The real payload gate honors the same choice: still Astra, still one notice.
+		// The real payload gate does the same: still Astra, still one notice, aborted, never sent.
 		await h.payload({ model: "gpt-6.3-astra", input: "z".repeat(80_000) });
 		assert.equal(h.ctx.model.provider, "openai");
 		assert.equal(h.notices.length, 1);
+		assert.equal(h.aborts, 2, "the oversized payload is aborted too");
 		assert.equal(big.message.content.length, 80_000, "the transcript is untouched");
+	});
+
+	test("manual Astra condenses Observational Memory, remeasures and sends on Astra when it now fits", async () => {
+		const summary = bigOmSummary();
+		const h = budgetSetup({ entries: compactionEntry(summary) });
+		await h.input("hoi");
+		await h.modelSelect(ASTRA_MODEL);
+		await h.turnStart();
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.router.state.astraCalls, 1);
+		assert.equal(h.aborts, 0, "nothing aborted when condensing made it fit");
+		assert.equal(h.notices.length, 1);
+		assert.equal(h.notices[0].level, "info");
+		assert.match(h.notices[0].message, /Observational Memory condensed by/);
+		assert.match(h.notices[0].message, /estimate/);
+		assert.ok(h.router.state.omOverride && h.router.state.omOverride.length < summary.length);
+	});
+
+	test("manual Astra stays selected and defers visibly when condensing still cannot fit", async () => {
+		const summary = bigOmSummary();
+		const h = budgetSetup({
+			entries: compactionEntry(summary),
+			summarizeOm: (s) => ({ text: String(s).slice(0, 119_990), omittedChars: 10 }),
+		});
+		await h.input("hoi");
+		await h.modelSelect(ASTRA_MODEL);
+		await h.turnStart();
+		assert.equal(h.ctx.model.provider, "openai", "manual Astra is never switched to DeepSeek");
+		assert.equal(h.router.state.astraCalls, 0);
+		assert.equal(h.aborts, 1, "the still-over request is aborted, never sent");
+		assert.equal(h.notices.length, 1);
+		assert.match(h.notices[0].message, /still ~\d+ tokens \(estimate, ceil\(chars\/4\)\)/);
+		assert.match(h.notices[0].message, /not sent/);
+		assert.equal(summary.length, bigOmSummary().length, "the session memory is untouched");
 	});
 
 	test("a manual Astra choice is not cut off by the per-turn Astra call cap", async () => {
@@ -2157,7 +2239,7 @@ describe("an explicit manual model choice is honored by the router and the budge
 		assert.equal(h.notices.length, 0);
 	});
 
-	test("a manual Astra payload over the limit is reported once by the payload gate, never deferred", async () => {
+	test("a manual Astra payload over the limit is aborted once, stays on Astra and says it was not sent", async () => {
 		// The projection fits (so turn_start's gate stays quiet) while the real serialized payload does
 		// not: the before_provider_request gate is the only place the warning can come from.
 		const h = budgetSetup({ entries: [{ type: "message", message: { role: "user", content: "hi" } }] });
@@ -2168,13 +2250,17 @@ describe("an explicit manual model choice is honored by the router and the budge
 		const payload = { model: "gpt-6.3-astra", input: "z".repeat(80_000) };
 		await h.payload(payload);
 		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.aborts, 1, "the oversized payload is aborted, never sent");
 		assert.equal(h.notices.length, 1, "the payload gate warns once and keeps Astra");
 		assert.match(h.notices[0].message, /keeping Astra because you chose it/);
+		assert.match(h.notices[0].message, /not sent/);
+		assert.match(h.notices[0].message, /estimate/);
 		assert.equal(h.notices.some((n) => /Astra deferred/.test(n.message)), false);
 		// A second oversized payload in the same turn adds nothing: the notice is one per turn.
 		await h.payload(payload);
 		assert.equal(h.ctx.model.provider, "openai");
 		assert.equal(h.notices.length, 1);
+		assert.equal(h.aborts, 2, "the second oversized payload is aborted too");
 	});
 
 	test("a manual DeepSeek pick stays even when the request would fit Astra's budget", async () => {
@@ -2198,5 +2284,127 @@ describe("an explicit manual model choice is honored by the router and the budge
 		assert.equal(h.notices.length, 1);
 		assert.match(h.notices[0].message, /Astra deferred/);
 		assert.equal(h.router.state.manual, null);
+	});
+});
+
+describe("per-call measurement trace: estimate vs provider exact", () => {
+	const CONTENT_MARKER = "content-marker-nxu7";
+
+	test("a sent Astra call records projection estimate, payload estimate, exact usage and footer, content-free", async () => {
+		const visible = [
+			{ role: "user", content: `hi ${CONTENT_MARKER}` },
+			{ role: "system", content: "", sections: { base: "s".repeat(400) }, timestamp: 1 },
+		];
+		const h = budgetSetup({ projectionMessages: visible, system: "sys" });
+		await h.input("hoi");
+		await h.turnStart();
+		const payload = { model: "gpt-6.3-astra", messages: [{ role: "user", content: `hi ${CONTENT_MARKER}` }] };
+		await h.payload(payload);
+		const usage = { input: 8100, cacheRead: 40000, cacheWrite: 0, output: 1912, totalTokens: 54098 + 1912 };
+		await h.fake.emit(
+			"message_end",
+			{ message: { role: "assistant", provider: "openai", model: "gpt-6.3-astra", stopReason: "stop", usage } },
+			h.ctx,
+		);
+		const trace = h.router.state.traces.at(-1)!;
+		assert.equal(trace.deferred, false);
+		assert.equal(trace.projection.systemChars, "sys".length);
+		assert.equal(trace.projection.toolsChars, JSON.stringify([]).length);
+		assert.equal(trace.projection.messagesChars, JSON.stringify(visible).length);
+		assert.equal(trace.projection.chars, 3 + 2 + JSON.stringify(visible).length);
+		assert.equal(trace.projection.tokens, Math.ceil(trace.projection.chars / 4));
+		assert.equal(trace.payload!.chars, JSON.stringify(payload).length);
+		assert.equal(trace.payload!.tokens, Math.ceil(JSON.stringify(payload).length / 4));
+		assert.deepEqual(trace.usage, {
+			kind: "exact",
+			input: 8100,
+			cacheRead: 40000,
+			cacheWrite: 0,
+			output: 1912,
+			promptTokens: 48100,
+			total: 56010,
+			recordedTotal: 56010,
+		});
+		assert.equal(trace.footer, 56010, "the footer figure is the provider's exact totalTokens");
+		const report = formatTraceReport(h.router.state.traces);
+		assert.match(report, /projection estimate: ~\d+ tokens \(estimate, ceil\(chars\/4\)\)/);
+		assert.match(report, /payload estimate\s*: ~\d+ tokens \(estimate, ceil\(chars\/4\)\)/);
+		assert.match(report, /provider exact\s+: input 8100 \+ cache read 40000 \+ cache write 0 = prompt 48100; output 1912; total 56010 \(provider exact\)/);
+		assert.match(report, /footer\s*: 56010 tokens \(provider exact totalTokens/);
+		assert.match(report, /difference\s*: .*vs provider exact.*ceil\(chars\/4\)/);
+		assert.equal(report.includes(CONTENT_MARKER), false, "the trace never logs prompt content");
+		assert.equal(h.notices.some((n) => n.message.includes(CONTENT_MARKER)), false);
+	});
+
+	test("/overleg-measure shows the content-free trace of the last calls", async () => {
+		const h = budgetSetup({ entries: [{ type: "message", message: { role: "user", content: "hi" } }] });
+		const command = h.fake.commands.get("overleg-measure");
+		assert.ok(command, "the /overleg-measure command is registered");
+		assert.equal(
+			command.description,
+			"Show the content-free per-call trace: projection estimate vs payload estimate vs provider exact usage/footer",
+		);
+		await command.handler("", h.ctx);
+		assert.equal(h.notices.at(-1)!.level, "info", "the trace notice is informational");
+		assert.match(h.notices.at(-1)!.message, /no Overleg Astra call measured yet/);
+		await h.input("hoi");
+		await h.turnStart();
+		await command.handler("", h.ctx);
+		const text = h.notices.at(-1)!.message;
+		assert.equal(h.notices.at(-1)!.level, "info");
+		assert.match(text, /overleg-measure \(content-free/);
+		assert.match(text, /projection estimate: ~\d+ tokens \(estimate, ceil\(chars\/4\)\)/);
+		assert.match(text, /provider exact\s+: no provider usage recorded/);
+		// Opting out of routing makes the context inactive: /overleg-measure is a no-op, no notice.
+		const off = budgetSetup({ env: { [OPTOUT_ENV]: "0" } });
+		const offCommand = off.fake.commands.get("overleg-measure");
+		assert.ok(offCommand);
+		await offCommand.handler("", off.ctx);
+		assert.equal(off.notices.length, 0, "an inactive context gets no trace notice");
+	});
+
+	test("a deferred manual-Astra call is traced as not sent and gets no provider usage", async () => {
+		const big = { type: "message", message: { role: "tool_result", content: "z".repeat(80_000) } };
+		const h = budgetSetup({ entries: [big] });
+		await h.input("hoi");
+		await h.modelSelect(ASTRA_MODEL);
+		await h.turnStart();
+		const trace = h.router.state.traces.at(-1)!;
+		assert.equal(trace.deferred, true);
+		assert.equal(trace.usage, null);
+		assert.equal(trace.footer, null);
+		assert.match(formatTraceReport(h.router.state.traces), /call 1 \(not sent\)/);
+	});
+
+	test("the 128936-vs-56010 inflation is traced against the provider exact figure and explained", async () => {
+		// A raw-entry projection (compaction details/systemMessage + registry tool metadata) used to
+		// print 128936 as if exact; the provider reported 54098 input incl cache + 1912 output = 56010.
+		const inflated = [
+			{ type: "compaction", summary: "s".repeat(75_741), details: "d".repeat(79_848), systemMessage: "m".repeat(26_565) },
+		];
+		const h = budgetSetup({ entries: inflated, projectionMessages: [{ role: "user", content: "hi" }] });
+		await h.input("hoi");
+		await h.turnStart();
+		const trace = h.router.state.traces.at(-1)!;
+		assert.ok(trace.projection.chars < 1000, "only the model-visible projection is measured");
+		assert.equal(trace.projection.messagesChars, JSON.stringify([{ role: "user", content: "hi" }]).length);
+		await h.payload({ model: "gpt-6.3-astra", messages: [{ role: "user", content: "hi" }] });
+		await h.fake.emit(
+			"message_end",
+			{
+				message: {
+					role: "assistant",
+					provider: "openai",
+					model: "gpt-6.3-astra",
+					stopReason: "stop",
+					usage: { input: 54098, cacheRead: 0, cacheWrite: 0, output: 1912, totalTokens: 56010 },
+				},
+			},
+			h.ctx,
+		);
+		const report = formatTraceReport(h.router.state.traces);
+		assert.match(report, /input 54098 \+ cache read 0 \+ cache write 0 = prompt 54098; output 1912; total 56010 \(provider exact\)/);
+		assert.match(report, /footer\s*: 56010 tokens \(provider exact totalTokens, 56k\)/);
+		assert.match(report, /the estimate is ceil\(chars\/4\) over the system prompt, provider-shaped tools and model-visible messages/);
 	});
 });
