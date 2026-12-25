@@ -1,0 +1,876 @@
+#!/usr/bin/env node
+/**
+ * harness-cleanup — a safe, tested tidy-up for the state a long-lived pi checkout leaves behind.
+ *
+ *   bin/harness-cleanup [--root DIR] [--apply] [--only SECTION]... [--json] [--now ISO|MS] [--help]
+ *
+ * Radar Vol. 35 bloating/state problem: blip 36 (agent instruction bloat) and blip 29 (harness
+ * quality evaluation). Unused snippets and stale prompts are instruction surface nobody retired;
+ * 2.7 GB of sessions, 1.5 GB of a dictation venv whose extension is gone, old reports, old
+ * proposals and ever-growing logs are local state nobody bounded. The measurement is the dry-run
+ * report: bytes and paths this would free, with active sessions, running workers and open-PR
+ * evidence listed as kept.
+ *
+ * Dry-run is the default: nothing is created, moved, trimmed or deleted without --apply.
+ * Destructive cleanup is never run on live state by this tool's own tests; they build temp roots.
+ *
+ * Sections (all by default, or repeat --only):
+ *   sessions    agent/sessions/**\/*.jsonl older than 14 days and outside the active session map
+ *               (agent/herdr-resume/*.json session_path plus any --session in state/spaces/*\/space.json)
+ *               -> state/archive/harness-cleanup/sessions-<stamp>.tar.gz, verified before removal
+ *   reports     state/spaces/*\/reports/*.md older than 30 days, except reports of live delegations
+ *               (state/cache/worker-status.json too) and reports naming an OPEN PR from
+ *               state/cache/open-prs.json or an open pr:N todo -> reports-<stamp>.tar.gz
+ *   state       old preflight receipts, old state/backups files, old state/wip-*.patch,
+ *               old agent/reports/stryker artifacts -> state-assets-<stamp>.tar.gz; empty old
+ *               state/read markers are deleted
+ *   proposals   agent/proposals/*.md that are empty, "# Nothing"/Verdict nothing, or older than
+ *               30 days with no successful publish/applied row in agent/proposals/runs.jsonl.
+ *               runs.jsonl and publish-log.jsonl are the audit log and are never changed.
+ *   snippets    unreferenced agent/snippets/**\/*.md -> snippets-<stamp>.tar.gz
+ *   prompts     agent/prompts/*.md that are unreferenced outside agent/prompts/ and older than
+ *               30 days (or marked retired/outdated) -> prompts-<stamp>.tar.gz
+ *   logs        *.log under agent/, agent/herdr-resume/, state/, state/spaces/*\/state/ plus
+ *               agent/suggestions.jsonl: keep lines newer than 30 days and at most the last 5 MB
+ *   dictation   agent/dictation/venv, removed only when agent/extensions/dictation.ts is absent
+ *
+ * Archives are tar.gz under state/archive/harness-cleanup/; each is extracted into a temp dir and
+ * compared by sha256 before the originals are unlinked (a failed check leaves the tree untouched).
+ * A log is rewritten through a temp file, never truncated in place.
+ *
+ * Exit 0 for a completed dry-run or apply, 1 when an archive/verify/write failed, 2 usage error.
+ */
+'use strict'
+
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const crypto = require('node:crypto')
+const { spawnSync } = require('node:child_process')
+
+const DAY_MS = 24 * 60 * 60 * 1000
+const LIMITS = {
+  sessionDays: 14,
+  reportDays: 30,
+  stateDays: 30,
+  proposalDays: 30,
+  promptDays: 30,
+  logDays: 30,
+  logBytes: 5 * 1024 * 1024,
+}
+
+const SECTIONS = ['sessions', 'reports', 'state', 'proposals', 'snippets', 'prompts', 'logs', 'dictation']
+
+const HELP = `harness-cleanup — dry-run first, lossless archive, explicit --apply.
+
+  bin/harness-cleanup [--root DIR] [--apply] [--only SECTION]... [--json] [--now TIME] [--help]
+
+  --root DIR       inspect that tree instead of this checkout
+  --apply          perform the planned archives, trims and deletes (default is dry-run)
+  --only SECTION   run one section (repeatable): ${SECTIONS.join(', ')}
+  --json           print the plan/result as one JSON object
+  --now TIME       treat TIME (ISO date or epoch ms) as now; for deterministic checks
+  --help           this line
+
+Archives land in state/archive/harness-cleanup/ and are verified before anything is removed.
+Active/resume sessions, live worker reports and open-PR evidence are never touched.`
+
+function parseTime(value) {
+  if (value == null) return Date.now()
+  if (/^\d+$/.test(value)) return Number(value)
+  const ms = Date.parse(value)
+  if (!Number.isFinite(ms)) throw new Error(`--now: cannot parse '${value}'`)
+  return ms
+}
+
+function usageError(message) {
+  process.stderr.write(`harness-cleanup: ${message}\n`)
+  process.exit(2)
+}
+
+function relOf(root, abs) {
+  return path.relative(root, abs).split(path.sep).join('/')
+}
+
+function listFiles(dir, accept) {
+  const out = []
+  const walk = (current) => {
+    let entries
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const abs = path.join(current, entry.name)
+      if (entry.isSymbolicLink()) continue
+      if (entry.isDirectory()) walk(abs)
+      else if (entry.isFile() && (!accept || accept(abs, entry.name))) out.push(abs)
+    }
+  }
+  walk(dir)
+  return out
+}
+
+function listTopFiles(dir, accept) {
+  const out = []
+  let entries
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return out
+  }
+  for (const entry of entries) {
+    if (!entry.isFile()) continue
+    if (entry.isSymbolicLink()) continue
+    const abs = path.join(dir, entry.name)
+    if (!accept || accept(abs, entry.name)) out.push(abs)
+  }
+  return out
+}
+
+function statOf(abs) {
+  try {
+    return fs.statSync(abs)
+  } catch {
+    return null
+  }
+}
+
+function sha256(abs) {
+  return crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex')
+}
+
+function pruneEmptyParents(abs, stopAbs) {
+  let dir = path.dirname(abs)
+  const stop = path.resolve(stopAbs)
+  while (path.resolve(dir).startsWith(stop + path.sep)) {
+    try {
+      if (fs.readdirSync(dir).length > 0) return
+      fs.rmdirSync(dir)
+    } catch {
+      return
+    }
+    dir = path.dirname(dir)
+  }
+}
+
+function writeActions(actions, apply, root, now) {
+  const summary = {}
+  for (const a of actions) {
+    summary[a.section] = summary[a.section] || { archive: 0, delete: 0, trim: 0, keep: 0, bytes: 0 }
+    if (a.action === 'archive' || a.action === 'delete' || a.action === 'trim') {
+      summary[a.section][a.action] += a.count || 1
+      summary[a.section].bytes += a.bytes || 0
+    }
+    if (a.action === 'keep' || a.action === 'skip') summary[a.section].keep += a.count || 1
+  }
+  return { dryRun: !apply, root, now: new Date(now).toISOString(), actions, summary }
+}
+
+function archivePlan(actions, section, root, label, files, now, apply) {
+  const list = files.filter((f) => statOf(f) && fs.statSync(f).isFile())
+  if (list.length === 0) return
+  const rels = list.map((abs) => relOf(root, abs))
+  const bytes = list.reduce((sum, abs) => sum + fs.statSync(abs).size, 0)
+  const stamp = new Date(now).toISOString().replace(/[:.]/g, '-')
+  let tarRel = `state/archive/harness-cleanup/${label}-${stamp}.tar.gz`
+  let n = 1
+  while (fs.existsSync(path.join(root, tarRel))) {
+    n += 1
+    tarRel = `state/archive/harness-cleanup/${label}-${stamp}-${n}.tar.gz`
+  }
+  const action = { section, action: 'archive', count: list.length, bytes, archive: tarRel }
+  if (!apply) {
+    action.reason = 'dry-run'
+    actions.push(action)
+    return
+  }
+  const tarAbs = path.join(root, tarRel)
+  fs.mkdirSync(path.dirname(tarAbs), { recursive: true })
+  const before = new Map(list.map((abs) => [relOf(root, abs), sha256(abs)]))
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-cleanup-'))
+  try {
+    const listFile = path.join(tmp, 'files.txt')
+    fs.writeFileSync(listFile, `${rels.join('\n')}\n`)
+    const tarRun = spawnSync('tar', ['-czf', tarAbs, '-C', root, '-T', listFile], { encoding: 'utf8' })
+    if (tarRun.status !== 0) {
+      throw new Error(`tar -czf failed for ${tarRel}: ${(tarRun.stderr || tarRun.error || '').toString().trim()}`)
+    }
+    const extract = path.join(tmp, 'extract')
+    fs.mkdirSync(extract)
+    const un = spawnSync('tar', ['-xzf', tarAbs, '-C', extract], { encoding: 'utf8' })
+    if (un.status !== 0) {
+      throw new Error(`tar -xzf failed verifying ${tarRel}: ${(un.stderr || un.error || '').toString().trim()}`)
+    }
+    for (const [rel, hash] of before) {
+      const got = path.join(extract, rel)
+      if (!fs.existsSync(got)) throw new Error(`archive verification failed: ${rel} is not in ${tarRel}`)
+      if (sha256(got) !== hash) throw new Error(`archive verification failed: ${rel} differs after extract`)
+    }
+    for (const abs of list) {
+      fs.unlinkSync(abs)
+      pruneEmptyParents(abs, path.dirname(root))
+    }
+    action.reason = 'verified sha256 after extract'
+    actions.push(action)
+  } catch (err) {
+    try {
+      fs.rmSync(tarAbs, { force: true })
+    } catch {}
+    throw err
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+}
+
+function collectSessionPaths(value, add) {
+  if (typeof value === 'string') return
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      if (typeof value[i] === 'string' && /^--session(?:-id)?$/.test(value[i]) && typeof value[i + 1] === 'string') {
+        add(value[i + 1])
+        i += 1
+      } else {
+        collectSessionPaths(value[i], add)
+      }
+    }
+    return
+  }
+  if (value && typeof value === 'object') {
+    for (const [key, child] of Object.entries(value)) {
+      if (['session', 'session_path', 'sessionPath'].includes(key) && typeof child === 'string') add(child)
+      else collectSessionPaths(child, add)
+    }
+  }
+}
+
+function activeSessions(root) {
+  const set = new Set()
+  const add = (p) => {
+    if (!p || typeof p !== 'string') return
+    let abs = path.isAbsolute(p) ? p : path.resolve(root, p)
+    try {
+      abs = fs.realpathSync(abs)
+    } catch {}
+    set.add(abs)
+  }
+  const resumeDir = path.join(root, 'agent', 'herdr-resume')
+  for (const abs of listTopFiles(resumeDir, (_a, name) => name.endsWith('.json'))) {
+    try {
+      collectSessionPaths(JSON.parse(fs.readFileSync(abs, 'utf8')), add)
+    } catch {}
+  }
+  const spacesDir = path.join(root, 'state', 'spaces')
+  let spaces = []
+  try {
+    spaces = fs.readdirSync(spacesDir, { withFileTypes: true }).filter((d) => d.isDirectory())
+  } catch {}
+  for (const entry of spaces) {
+    const spaceJson = path.join(spacesDir, entry.name, 'space.json')
+    try {
+      collectSessionPaths(JSON.parse(fs.readFileSync(spaceJson, 'utf8')), add)
+    } catch {}
+  }
+  return set
+}
+
+function coreSessions(root, now, actions, apply) {
+  const sessionsDir = path.join(root, 'agent', 'sessions')
+  const active = activeSessions(root)
+  const cutoff = now - LIMITS.sessionDays * DAY_MS
+  const all = listFiles(sessionsDir, (_a, name) => name.endsWith('.jsonl'))
+  const old = []
+  let keptActive = 0
+  let keptNew = 0
+  for (const abs of all) {
+    const st = statOf(abs)
+    if (!st) continue
+    let real = abs
+    try {
+      real = fs.realpathSync(abs)
+    } catch {}
+    if (active.has(abs) || active.has(real)) {
+      keptActive += 1
+      continue
+    }
+    if (st.mtimeMs >= cutoff) {
+      keptNew += 1
+      continue
+    }
+    old.push(abs)
+  }
+  if (keptActive) actions.push({ section: 'sessions', action: 'keep', count: keptActive, reason: 'active or resume-map session' })
+  if (keptNew) actions.push({ section: 'sessions', action: 'keep', count: keptNew, reason: `newer than ${LIMITS.sessionDays} days` })
+  archivePlan(actions, 'sessions', root, 'sessions', old, now, apply)
+}
+
+function openPrNumbers(root) {
+  const open = new Set()
+  const cache = path.join(root, 'state', 'cache', 'open-prs.json')
+  try {
+    const data = JSON.parse(fs.readFileSync(cache, 'utf8'))
+    for (const [key, val] of Object.entries(data)) {
+      if (!val || val.state !== 'OPEN') continue
+      const m = String(key).match(/(?:^|#)(\d+)$/)
+      if (m) open.add(m[1])
+    }
+  } catch {}
+  return open
+}
+
+function openTodoPrs(root) {
+  const open = new Set()
+  const spacesDir = path.join(root, 'state', 'spaces')
+  let spaces = []
+  try {
+    spaces = fs.readdirSync(spacesDir, { withFileTypes: true }).filter((d) => d.isDirectory())
+  } catch {}
+  for (const entry of spaces) {
+    const file = path.join(spacesDir, entry.name, 'todos.jsonl')
+    let text
+    try {
+      text = fs.readFileSync(file, 'utf8')
+    } catch {
+      continue
+    }
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue
+      try {
+        const row = JSON.parse(line)
+        if (row.status !== 'open') continue
+        const m = String(row.source || '').match(/^pr:(\d+)$/)
+        if (m) open.add(m[1])
+      } catch {}
+    }
+  }
+  return open
+}
+
+function protectedPaths(root) {
+  const set = new Set()
+  const add = (p) => {
+    if (!p || typeof p !== 'string') return
+    let abs = path.isAbsolute(p) ? p : path.resolve(root, p)
+    try {
+      abs = fs.realpathSync(abs)
+    } catch {}
+    set.add(abs)
+  }
+  const spacesDir = path.join(root, 'state', 'spaces')
+  let spaces = []
+  try {
+    spaces = fs.readdirSync(spacesDir, { withFileTypes: true }).filter((d) => d.isDirectory())
+  } catch {}
+  for (const entry of spaces) {
+    const file = path.join(spacesDir, entry.name, 'delegations.json')
+    try {
+      const delegations = JSON.parse(fs.readFileSync(file, 'utf8'))
+      for (const rec of Object.values(delegations)) {
+        if (!rec || typeof rec !== 'object') continue
+        add(rec.report)
+        add(rec.spec)
+      }
+    } catch {}
+  }
+  const workerStatus = path.join(root, 'state', 'cache', 'worker-status.json')
+  try {
+    const data = JSON.parse(fs.readFileSync(workerStatus, 'utf8'))
+    for (const rec of Object.values(data)) if (rec && typeof rec.report === 'string') add(rec.report)
+  } catch {}
+  return set
+}
+
+function hasBoundedToken(text, needle) {
+  let at = text.indexOf(needle)
+  while (at >= 0) {
+    const before = at === 0 ? '' : text[at - 1]
+    const after = text[at + needle.length] || ''
+    if (!/[A-Za-z0-9_]/.test(before) && !/[A-Za-z0-9_]/.test(after)) return true
+    at = text.indexOf(needle, at + 1)
+  }
+  return false
+}
+
+function reportNamesOpenPr(text, openNumbers) {
+  const low = text.toLowerCase()
+  for (const n of openNumbers) {
+    if (
+      hasBoundedToken(text, `#${n}`) ||
+      hasBoundedToken(low, `pr #${n}`) ||
+      hasBoundedToken(low, `pr ${n}`) ||
+      hasBoundedToken(text, `/pull/${n}`)
+    ) {
+      return `open PR #${n}`
+    }
+  }
+  return null
+}
+
+function coreReports(root, now, actions, apply) {
+  const spacesDir = path.join(root, 'state', 'spaces')
+  const cutoff = now - LIMITS.reportDays * DAY_MS
+  const open = openPrNumbers(root)
+  for (const n of openTodoPrs(root)) open.add(n)
+  const protectedSet = protectedPaths(root)
+  let spaces = []
+  try {
+    spaces = fs.readdirSync(spacesDir, { withFileTypes: true }).filter((d) => d.isDirectory())
+  } catch {}
+  const old = []
+  let kept = 0
+  for (const entry of spaces) {
+    const dir = path.join(spacesDir, entry.name, 'reports')
+    for (const abs of listTopFiles(dir, (_a, name) => name.endsWith('.md'))) {
+      const st = statOf(abs)
+      if (!st || st.mtimeMs >= cutoff) {
+        kept += 1
+        continue
+      }
+      let real = abs
+      try {
+        real = fs.realpathSync(abs)
+      } catch {}
+      if (protectedSet.has(abs) || protectedSet.has(real)) {
+        kept += 1
+        continue
+      }
+      let text = ''
+      try {
+        text = fs.readFileSync(abs, 'utf8')
+      } catch {}
+      if (reportNamesOpenPr(text, open)) {
+        kept += 1
+        continue
+      }
+      old.push(abs)
+    }
+  }
+  if (kept) actions.push({ section: 'reports', action: 'keep', count: kept, reason: 'recent, live-worker or open-PR evidence' })
+  archivePlan(actions, 'reports', root, 'reports', old, now, apply)
+}
+
+function coreState(root, now, actions, apply) {
+  const cutoff = now - LIMITS.stateDays * DAY_MS
+  const assets = []
+  const deletes = []
+  const protectedSet = protectedPaths(root)
+  const considerAsset = (abs) => {
+    const st = statOf(abs)
+    if (!st || st.mtimeMs >= cutoff) return
+    let real = abs
+    try {
+      real = fs.realpathSync(abs)
+    } catch {}
+    if (protectedSet.has(abs) || protectedSet.has(real)) return
+    assets.push(abs)
+  }
+  for (const abs of listTopFiles(path.join(root, 'state', 'preflight'))) considerAsset(abs)
+  const spacesDir = path.join(root, 'state', 'spaces')
+  let spaces = []
+  try {
+    spaces = fs.readdirSync(spacesDir, { withFileTypes: true }).filter((d) => d.isDirectory())
+  } catch {}
+  for (const entry of spaces) {
+    for (const abs of listTopFiles(path.join(spacesDir, entry.name, 'state', 'preflight'))) considerAsset(abs)
+  }
+  for (const abs of listFiles(path.join(root, 'state', 'backups'))) considerAsset(abs)
+  for (const abs of listFiles(path.join(root, 'agent', 'reports', 'stryker'))) considerAsset(abs)
+  const stateDir = path.join(root, 'state')
+  for (const abs of listTopFiles(stateDir, (_a, name) => /^wip-.*\.patch$/.test(name))) considerAsset(abs)
+  for (const abs of listTopFiles(path.join(root, 'state', 'read'))) {
+    const st = statOf(abs)
+    if (st && st.size === 0 && st.mtimeMs < cutoff) deletes.push(abs)
+  }
+  archivePlan(actions, 'state', root, 'state-assets', assets, now, apply)
+  if (deletes.length) {
+    const action = { section: 'state', action: 'delete', count: deletes.length, bytes: 0, paths: deletes.map((a) => relOf(root, a)) }
+    if (apply) {
+      for (const abs of deletes) {
+        try {
+          fs.unlinkSync(abs)
+        } catch {}
+        pruneEmptyParents(abs, path.join(root, 'state', 'read'))
+      }
+      action.reason = 'empty old state/read marker'
+    } else action.reason = 'dry-run: empty old state/read marker'
+    actions.push(action)
+  }
+}
+
+function proposalAudit(root) {
+  const byProposal = new Map()
+  const runsFile = path.join(root, 'agent', 'proposals', 'runs.jsonl')
+  try {
+    for (const line of fs.readFileSync(runsFile, 'utf8').split('\n')) {
+      if (!line.trim()) continue
+      let row
+      try {
+        row = JSON.parse(line)
+      } catch {
+        continue
+      }
+      const p = row.proposal
+      if (typeof p === 'string') {
+        const base = path.basename(p)
+        const list = byProposal.get(base) || []
+        list.push(row)
+        byProposal.set(base, list)
+      }
+    }
+  } catch {}
+  const publishBySlug = new Map()
+  const publishFile = path.join(root, 'agent', 'proposals', 'publish-log.jsonl')
+  try {
+    for (const line of fs.readFileSync(publishFile, 'utf8').split('\n')) {
+      if (!line.trim()) continue
+      try {
+        const row = JSON.parse(line)
+        if (row.slug) publishBySlug.set(row.slug, row)
+      } catch {}
+    }
+  } catch {}
+  return { byProposal, publishBySlug }
+}
+
+function coreProposals(root, now, actions, apply) {
+  const dir = path.join(root, 'agent', 'proposals')
+  const cutoff = now - LIMITS.proposalDays * DAY_MS
+  const open = openPrNumbers(root)
+  for (const n of openTodoPrs(root)) open.add(n)
+  const { byProposal, publishBySlug } = proposalAudit(root)
+  const deletes = []
+  for (const abs of listTopFiles(dir, (_a, name) => name.endsWith('.md'))) {
+    const base = path.basename(abs)
+    let text = ''
+    try {
+      text = fs.readFileSync(abs, 'utf8')
+    } catch {}
+    const trimmed = text.replace(/^\uFEFF/, '').trim()
+    const firstLine = trimmed.split('\n')[0].trim()
+    const isNoop = !trimmed || /^#\s*Nothing\b/i.test(firstLine) || /(?:^|\n)\s*\*\*Verdict:\*\*\s*nothing\b/i.test(text)
+    if (isNoop) {
+      deletes.push({ abs, reason: trimmed ? `# Nothing / Verdict nothing` : 'empty' })
+      continue
+    }
+    const st = statOf(abs)
+    if (!st || st.mtimeMs >= cutoff) continue
+    const rows = byProposal.get(base) || []
+    const success = rows.some(
+      (r) =>
+        (r.kind === 'publish' && r.publish === 'published') ||
+        (r.kind === 'space-learner-outcome' && r.outcome === 'applied'),
+    )
+    if (success) continue
+    const slugs = new Set(rows.map((r) => r.slug).filter(Boolean))
+    const openPr = [...slugs].some((slug) => {
+      const pub = publishBySlug.get(slug)
+      return pub && pub.pr != null && open.has(String(pub.pr))
+    })
+    if (openPr) continue
+    deletes.push({ abs, reason: 'old failed or unpublished proposal (no success in runs.jsonl)' })
+  }
+  if (deletes.length) {
+    const action = {
+      section: 'proposals',
+      action: 'delete',
+      count: deletes.length,
+      bytes: deletes.reduce((sum, d) => sum + ((statOf(d.abs) || { size: 0 }).size), 0),
+      paths: deletes.map((d) => relOf(root, d.abs)),
+      reasons: deletes.map((d) => d.reason),
+    }
+    if (apply) {
+      for (const d of deletes) {
+        try {
+          fs.unlinkSync(d.abs)
+        } catch {}
+      }
+      action.reason = 'empty/# Nothing/old failed proposals removed; runs.jsonl and publish-log.jsonl kept'
+    } else action.reason = 'dry-run'
+    actions.push(action)
+  }
+}
+
+function referenceText(root) {
+  const skipDirs = new Set(['.git', '.worktrees', 'node_modules', 'state', 'archive', '.memory', 'venv', 'sessions', 'npm', 'proposals', 'snippets', 'prompts'])
+  const chunks = []
+  const roots = ['agent', 'bin', 'scripts', 'docs', '.github', 'herdr-mods', 'sandbox', 'git-hooks', 'systemd']
+  const rootFiles = ['AGENTS.md', 'README.md', 'INSTALL.md', 'Makefile']
+  for (const rel of rootFiles) {
+    try {
+      chunks.push(fs.readFileSync(path.join(root, rel), 'utf8'))
+    } catch {}
+  }
+  const walk = (dir) => {
+    let entries
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue
+      const abs = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        if (skipDirs.has(entry.name)) continue
+        walk(abs)
+      } else if (entry.isFile()) {
+        const st = statOf(abs)
+        if (!st || st.size > 1024 * 1024) continue
+        try {
+          const text = fs.readFileSync(abs, 'utf8')
+          if (!text.includes('\u0000')) chunks.push(text)
+        } catch {}
+      }
+    }
+  }
+  for (const rel of roots) walk(path.join(root, rel))
+  return chunks.join('\n')
+}
+
+function frontmatterField(text, field) {
+  const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---/)
+  if (!m) return ''
+  const wanted = field.toLowerCase()
+  const line = m[1]
+    .split(/\r?\n/)
+    .find((l) => /^\s*[A-Za-z][A-Za-z0-9_-]*\s*:/.test(l) && l.split(':')[0].trim().toLowerCase() === wanted)
+  return line ? line.split(':').slice(1).join(':').trim() : ''
+}
+
+function coreSnippets(root, now, actions, apply) {
+  const dir = path.join(root, 'agent', 'snippets')
+  const refs = referenceText(root)
+  const unused = []
+  let used = 0
+  for (const abs of listFiles(dir, (_a, name) => name.endsWith('.md'))) {
+    const rel = relOf(root, abs)
+    const base = path.basename(abs)
+    const text = fs.readFileSync(abs, 'utf8')
+    const name = frontmatterField(text, 'name')
+    const tokens = [rel, base]
+    if (name) tokens.push(name)
+    if (tokens.some((t) => t && refs.includes(t))) used += 1
+    else unused.push(abs)
+  }
+  if (used) actions.push({ section: 'snippets', action: 'keep', count: used, reason: 'referenced by the tree' })
+  archivePlan(actions, 'snippets', root, 'snippets', unused, now, apply)
+}
+
+function corePrompts(root, now, actions, apply) {
+  const dir = path.join(root, 'agent', 'prompts')
+  const refs = referenceText(root)
+  const cutoff = now - LIMITS.promptDays * DAY_MS
+  const outdated = []
+  let kept = 0
+  for (const abs of listTopFiles(dir, (_a, name) => name.endsWith('.md'))) {
+    const rel = relOf(root, abs)
+    const base = path.basename(abs)
+    const text = fs.readFileSync(abs, 'utf8')
+    const retired = /^(?:retired|outdated)\s*:\s*(?:true|yes|1)\b/im.test(text) || /^\s*status\s*:\s*(?:retired|outdated)\b/im.test(text)
+    const referenced = [rel, base].some((t) => refs.includes(t))
+    const st = statOf(abs)
+    if (retired || (!referenced && st && st.mtimeMs < cutoff)) outdated.push(abs)
+    else kept += 1
+  }
+  if (kept) actions.push({ section: 'prompts', action: 'keep', count: kept, reason: 'referenced or not yet old' })
+  archivePlan(actions, 'prompts', root, 'prompts', outdated, now, apply)
+}
+
+function logFiles(root) {
+  const out = new Set()
+  const addDir = (dir, accept) => {
+    for (const abs of listTopFiles(dir, accept)) out.add(abs)
+  }
+  addDir(path.join(root, 'agent'), (_a, name) => name.endsWith('.log'))
+  addDir(path.join(root, 'agent', 'herdr-resume'), (_a, name) => name.endsWith('.log'))
+  addDir(path.join(root, 'state'), (_a, name) => name.endsWith('.log'))
+  const spacesDir = path.join(root, 'state', 'spaces')
+  let spaces = []
+  try {
+    spaces = fs.readdirSync(spacesDir, { withFileTypes: true }).filter((d) => d.isDirectory())
+  } catch {}
+  for (const entry of spaces) addDir(path.join(spacesDir, entry.name, 'state'), (_a, name) => name.endsWith('.log'))
+  const suggestions = path.join(root, 'agent', 'suggestions.jsonl')
+  if (statOf(suggestions) && fs.statSync(suggestions).isFile()) out.add(suggestions)
+  return [...out]
+}
+
+function parseTimestampMs(line) {
+  const jsonTs = line.match(/"ts"\s*:\s*(?:"([^"]+)"|(\d{10,}))/)
+  if (jsonTs) {
+    if (jsonTs[2]) return Number(jsonTs[2])
+    const ms = Date.parse(jsonTs[1])
+    if (Number.isFinite(ms)) return ms
+  }
+  const iso = line.match(/\b(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\b/)
+  if (!iso) return null
+  let token = iso[1].replace(' ', 'T')
+  if (/[+-]\d{4}$/.test(token)) token = `${token.slice(0, -2)}:${token.slice(-2)}`
+  if (!/(?:Z|[+-]\d{2}:\d{2})$/.test(token)) token += 'Z'
+  const ms = Date.parse(token)
+  return Number.isFinite(ms) ? ms : null
+}
+
+function trimLogBuffer(buffer, mtimeMs, now) {
+  const cutoff = now - LIMITS.logDays * DAY_MS
+  const text = buffer.toString('utf8')
+  const parts = text.split(/(?<=\n)/)
+  let sawTimestamp = false
+  let dropped = 0
+  const kept = []
+  for (const line of parts) {
+    const ts = parseTimestampMs(line)
+    if (ts !== null) {
+      sawTimestamp = true
+      if (ts < cutoff) {
+        dropped += 1
+        continue
+      }
+    }
+    kept.push(line)
+  }
+  let nextText = kept.join('')
+  if (!sawTimestamp && mtimeMs < cutoff && nextText.length > 0) {
+    nextText = ''
+    dropped = parts.length
+  }
+  let next = Buffer.from(nextText, 'utf8')
+  if (next.length > LIMITS.logBytes) {
+    let tail = next.subarray(next.length - LIMITS.logBytes)
+    const nl = tail.indexOf(0x0a)
+    if (nl >= 0 && nl + 1 < tail.length) tail = tail.subarray(nl + 1)
+    next = Buffer.from(tail)
+  }
+  return { next, changed: !next.equals(buffer), dropped, before: buffer.length, after: next.length }
+}
+
+function coreLogs(root, now, actions, apply) {
+  for (const abs of logFiles(root)) {
+    const st = statOf(abs)
+    if (!st || st.size === 0) continue
+    const buffer = fs.readFileSync(abs)
+    const result = trimLogBuffer(buffer, st.mtimeMs, now)
+    if (!result.changed) continue
+    const action = {
+      section: 'logs',
+      action: 'trim',
+      count: 1,
+      path: relOf(root, abs),
+      bytes: result.before - result.after,
+      before: result.before,
+      after: result.after,
+      droppedLines: result.dropped,
+    }
+    if (apply) {
+      const tmp = `${abs}.cleanup.${process.pid}.tmp`
+      fs.writeFileSync(tmp, result.next)
+      fs.renameSync(tmp, abs)
+      action.reason = `kept <= ${LIMITS.logDays} days and <= ${LIMITS.logBytes} bytes`
+    } else action.reason = 'dry-run'
+    actions.push(action)
+  }
+}
+
+function coreDictation(root, now, actions, apply) {
+  const venv = path.join(root, 'agent', 'dictation', 'venv')
+  const ext = path.join(root, 'agent', 'extensions', 'dictation.ts')
+  if (!statOf(venv)) return
+  if (fs.existsSync(ext)) {
+    actions.push({ section: 'dictation', action: 'keep', count: 1, path: relOf(root, venv), reason: 'agent/extensions/dictation.ts still exists' })
+    return
+  }
+  let bytes = 0
+  for (const abs of listFiles(venv)) bytes += (statOf(abs) || { size: 0 }).size
+  const action = { section: 'dictation', action: 'delete', count: 1, bytes, path: relOf(root, venv) }
+  if (apply) {
+    fs.rmSync(venv, { recursive: true, force: true })
+    action.reason = 'dictation extension is gone'
+  } else action.reason = 'dry-run: dictation extension is gone'
+  actions.push(action)
+}
+
+function main(argv) {
+  let root = null
+  let apply = false
+  let json = false
+  let nowArg = null
+  const only = []
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]
+    if (arg === '--apply') apply = true
+    else if (arg === '--json') json = true
+    else if (arg === '--help' || arg === '-h') {
+      process.stdout.write(`${HELP}\n`)
+      return
+    } else if (arg === '--root') {
+      root = argv[++i]
+      if (!root) usageError('--root needs a directory')
+    } else if (arg === '--only') {
+      const section = argv[++i]
+      if (!section || !SECTIONS.includes(section)) {
+        usageError(`unknown section '${section || ''}': one of ${SECTIONS.join(', ')}`)
+      }
+      only.push(section)
+    } else if (arg === '--now') {
+      nowArg = argv[++i]
+      if (!nowArg) usageError('--now needs an ISO date or epoch ms')
+    } else usageError(`unknown argument: ${arg}`)
+  }
+  let now
+  try {
+    now = parseTime(nowArg)
+  } catch (err) {
+    usageError(err.message)
+  }
+  const base = root ? path.resolve(root) : path.dirname(path.dirname(fs.realpathSync(__filename)))
+  if (!fs.existsSync(base)) usageError(`no such root: ${base}`)
+  const wanted = only.length ? [...new Set(only)] : SECTIONS.slice()
+  const actions = []
+  const runners = {
+    sessions: coreSessions,
+    reports: coreReports,
+    state: coreState,
+    proposals: coreProposals,
+    snippets: coreSnippets,
+    prompts: corePrompts,
+    logs: coreLogs,
+    dictation: coreDictation,
+  }
+  for (const section of SECTIONS) {
+    if (!wanted.includes(section)) continue
+    runners[section](base, now, actions, apply)
+  }
+  const result = writeActions(actions, apply, base, now)
+  if (json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+    return
+  }
+  const mode = apply ? 'apply' : 'dry-run'
+  const touched = actions.filter((a) => a.action !== 'keep' && a.action !== 'skip')
+  const count = touched.reduce((sum, a) => sum + (a.count || 1), 0)
+  for (const a of actions) {
+    if (a.action === 'archive') {
+      process.stdout.write(
+        `${mode}\t${a.section}\tarchive ${a.count} file(s), ${a.bytes} B -> ${a.archive}${a.reason === 'dry-run' ? ' (planned)' : ''}\n`,
+      )
+    } else if (a.action === 'delete') {
+      const what = a.path ? a.path : a.paths ? `${a.paths.length} path(s)` : `${a.count} file(s)`
+      process.stdout.write(`${mode}\t${a.section}\tdelete ${what}, ${a.bytes} B${apply ? '' : ' (planned)'}\n`)
+    } else if (a.action === 'trim') {
+      process.stdout.write(
+        `${mode}\t${a.section}\ttrim ${a.path} ${a.before} B -> ${a.after} B${apply ? '' : ' (planned)'}\n`,
+      )
+    } else if (a.action === 'keep' || a.action === 'skip') {
+      process.stdout.write(`${mode}\t${a.section}\tkeep ${a.count} (${a.reason})\n`)
+    }
+  }
+  process.stdout.write(`harness-cleanup: ${mode}: ${count} planned change(s)\n`)
+}
+
+try {
+  main(process.argv.slice(2))
+} catch (err) {
+  process.stderr.write(`harness-cleanup: ${err && err.message ? err.message : err}\n`)
+  process.exit(1)
+}
