@@ -26,6 +26,13 @@
  * So the message is only sent where it can be a command: a Boss session, in a
  * checkout whose settings still name the package. Two ways to know that, both
  * read here rather than hoped for.
+ *
+ * A third read joins them: the OM memory chain itself. Observer, consolidator and
+ * memory-map maintenance must resolve to the verified local Ollama Qwen runtime at
+ * no more than 16k tokens per opdracht (`om-local-chain.ts`). A missing
+ * `observational-memory.models` block is the OM package default — openrouter — so
+ * an absent route is a cloud route, and `/om on` is withheld with the reason
+ * instead of turning memory on to spend cloud calls.
  */
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -33,6 +40,7 @@ import { join } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+import { omChainVerdict } from "./om-local-chain.ts";
 import { notABossMarker } from "./lib/not-boss-marker.ts";
 
 /** The package whose extension registers `/om`. A settings file without it has no command. */
@@ -144,6 +152,13 @@ export function decision(env: NodeJS.ProcessEnv = process.env, read: Reader = re
 	}
 	if (!packages.some(namesOmPackage)) {
 		return { run: false, why: `${used} names ${packages.length} package(s) and not ${OM_PACKAGE} — no package, no command` };
+	}
+	const chain = omChainVerdict({ env, read });
+	if (!chain.ok) {
+		return {
+			run: false,
+			why: `the OM memory chain is not local Ollama Qwen at ≤16k tokens per opdracht (${chain.reason}) — /om stays off, so no memory call leaves the machine`,
+		};
 	}
 	return { run: true, why: `${used} names ${OM_PACKAGE}` };
 }

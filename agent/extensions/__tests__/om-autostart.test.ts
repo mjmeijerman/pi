@@ -40,16 +40,33 @@ after(() => {
 });
 
 /** A harness root under $TMP with `agent/settings.json` (and the default when asked). */
-function harnessRootWith(live: unknown, def?: unknown): string {
+const LOCAL_ROUTE = { provider: "ollama", id: "qwen3.8:27b" };
+
+/** The provider registry a local-OM root carries: loopback Ollama, Qwen capped at 16k tokens. */
+const LOCAL_MODELS = {
+	providers: {
+		ollama: {
+			baseUrl: "http://localhost:11434/v1",
+			api: "openai-completions",
+			models: [{ id: "qwen3.8:27b", contextWindow: 16384, maxTokens: 4096 }],
+		},
+	},
+};
+
+function harnessRootWith(live: unknown, def?: unknown, models: unknown = LOCAL_MODELS): string {
 	const root = mkdtempSync(join(tmpdir(), "om-autostart-"));
 	MADE.push(root);
 	mkdirSync(join(root, "agent"), { recursive: true });
 	if (live !== undefined) writeFileSync(join(root, "agent", "settings.json"), JSON.stringify(live));
 	if (def !== undefined) writeFileSync(join(root, "agent", "settings.default.json"), JSON.stringify(def));
+	if (models !== null) writeFileSync(join(root, "agent", "models.json"), JSON.stringify(models));
 	return root;
 }
 
-const WITH_OM = { packages: ["npm:pi-web-access", "git:example/pi-observational-memory.git"] };
+const LOCAL_OM = {
+	"observational-memory": { models: { observer: LOCAL_ROUTE, consolidator: LOCAL_ROUTE } },
+};
+const WITH_OM = { packages: ["npm:pi-web-access", "git:example/pi-observational-memory.git"], ...LOCAL_OM };
 const WITHOUT_OM = { packages: ["npm:pi-web-access"] };
 
 function setup(options: Parameters<typeof omAutostart>[1] = {}) {
@@ -213,6 +230,53 @@ describe("om-autostart reasoning", () => {
 			run: false,
 			why: `${join(root, "agent", "settings.json")} names 1 package(s) and not pi-observational-memory — no package, no command`,
 		});
+	});
+
+	test("a cloud observer/consolidator route withholds /om on, naming the chain", () => {
+		const cloud = { ...WITH_OM, ...{ "observational-memory": { models: { observer: { provider: "deepseek", id: "deepseek-flash" }, consolidator: LOCAL_ROUTE } } } };
+		const root = harnessRootWith(cloud);
+		const verdict = decision(env(root));
+		assert.equal(verdict.run, false);
+		assert.match(verdict.why, /OM memory chain is not local Ollama Qwen/);
+		assert.match(verdict.why, /routes to deepseek\/deepseek-flash, not ollama\/qwen3\.8:27b/);
+	});
+
+	test("a settings file with no observational-memory block withholds /om on, because the OM default is cloud", () => {
+		const root = harnessRootWith({ packages: ["git:example/pi-observational-memory.git"] });
+		const verdict = decision(env(root));
+		assert.equal(verdict.run, false);
+		assert.match(verdict.why, /models\.observer is missing/);
+	});
+
+	test("a missing models.json withholds /om on: the local runtime is unconfirmed", () => {
+		const root = harnessRootWith(WITH_OM, undefined, null);
+		const verdict = decision(env(root));
+		assert.equal(verdict.run, false);
+		assert.match(verdict.why, /no settings file under .*models\.json/);
+	});
+
+	test("a non-loopback Ollama endpoint withholds /om on", () => {
+		const registry = JSON.parse(JSON.stringify(LOCAL_MODELS));
+		registry.providers.ollama.baseUrl = "http://10.0.0.5:11434/v1";
+		const root = harnessRootWith(WITH_OM, undefined, registry);
+		const verdict = decision(env(root));
+		assert.equal(verdict.run, false);
+		assert.match(verdict.why, /not a verified loopback/);
+	});
+
+	test("a local model without the 16k opdracht cap withholds /om on", () => {
+		const registry = JSON.parse(JSON.stringify(LOCAL_MODELS));
+		registry.providers.ollama.models[0].contextWindow = 131072;
+		const root = harnessRootWith(WITH_OM, undefined, registry);
+		const verdict = decision(env(root));
+		assert.equal(verdict.run, false);
+		assert.match(verdict.why, /contextWindow is 131072.*1\.\.16384-token opdracht cap/);
+	});
+
+	test("the local route in settings.default.json is enough to enable /om on", () => {
+		const root = harnessRootWith(undefined, WITH_OM);
+		const verdict = decision(env(root));
+		assert.equal(verdict.run, true);
 	});
 
 	test("an unreadable live file is a skip, and the reason names the code", () => {

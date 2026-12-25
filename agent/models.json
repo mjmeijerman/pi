@@ -33,8 +33,8 @@
       "models": [
         {
           "id": "qwen3.8:27b",
-          "contextWindow": 131072,
-          "maxTokens": 16384
+          "contextWindow": 16384,
+          "maxTokens": 4096
         }
       ],
       "apiKey": "ollama"
