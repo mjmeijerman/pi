@@ -27,6 +27,16 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import { readContainment } from "./sandbox-badge.ts";
 import { fmtCost, fmtCostPart, fmtTokens } from "./lib/usage-format.ts";
+import {
+	latestAssistantTokens,
+	readContextSettings,
+	resolveSpaceSlug,
+	roleForSession,
+	stateDir,
+	tokenLimitFor,
+	usageLine,
+	limitsLine,
+} from "./lib/context-limits.ts";
 
 /** Replace $HOME with ~ in a path (mirrors pi's footer formatting). */
 function fmtCwd(cwd: string): string {
@@ -198,8 +208,23 @@ export default function (pi: ExtensionAPI) {
 						const modelId = context.model?.id ?? "no-model";
 						const level = context.thinkingLevel ?? "off";
 						const containment = readContainment(process.env).mode ? "sandboxed" : "bare";
-						const left = theme.fg("muted", `${modelId} · ${level} · ${containment}`);
-						const right = theme.fg("muted", basename(context.sessionManager.getCwd()));
+						const state = stateDir(process.env);
+						const cwd = context.sessionManager.getCwd();
+						const slug = resolveSpaceSlug(state, cwd, process.env);
+						const limits = readContextSettings(state, slug, process.env);
+						const sessionFile = context.sessionManager.getSessionFile?.();
+						const role = roleForSession(sessionFile, process.env);
+						const branch = context.sessionManager.getBranch();
+						const usage =
+							latestAssistantTokens(branch) ??
+							context.getContextUsage()?.tokens ??
+							0;
+						const base = `${modelId} · ${level} · ${containment}`;
+						const left = theme.fg(
+							"muted",
+							`${base} · ${usageLine(usage, tokenLimitFor(limits, role))} · ${limitsLine(limits)}`,
+						);
+						const right = theme.fg("muted", basename(cwd));
 						return [padBetween(left, right, width)];
 					}
 

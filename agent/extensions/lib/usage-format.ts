@@ -69,3 +69,17 @@ export function fmtCostPart(n: number): string {
 	if (!Number.isFinite(n) || n <= 0) return "";
 	return Number(n.toFixed(2)).toFixed(2);
 }
+
+/**
+ * Compact token usage for the calm footer and context limits, matching the
+ * Chat footer: 66500 -> "66,5k", 120000 -> "120k", 0 -> "0".
+ */
+export function fmtUsageTokens(value: number): string {
+	let n = Number(value);
+	if (!Number.isFinite(n) || n < 0) n = 0;
+	n = Math.round(n);
+	if (n < 1000) return String(n);
+	const compact = (divisor: number, suffix: string) =>
+		`${String(Math.round((n / divisor) * 10) / 10).replace(".", ",")}${suffix}`;
+	return n < 1_000_000 ? compact(1000, "k") : compact(1_000_000, "m");
+}
