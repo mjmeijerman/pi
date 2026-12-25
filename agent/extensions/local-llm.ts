@@ -12,7 +12,13 @@
  * provider. When the local model is offline or missing, the job is written to
  * a durable local queue and reported visibly instead of falling back.
  *
+ * Local execution is an explicit manual opt-in: with `PI_LOCAL_LLM` unset the tool
+ * refuses every call before any request or queue write, so no session silently
+ * reaches the local GPU. Set `PI_LOCAL_LLM=1` when you deliberately want the
+ * local Qwen option; it stays loopback-only and never falls back to cloud.
+ *
  * Env:
+ *   PI_LOCAL_LLM=1       enable local execution (default off)
  *   PI_OLLAMA_URL        default http://localhost:11434
  *   PI_LOCAL_MODEL       default qwen3.8:27b
  *   PI_LOCAL_TIMEOUT_MS  default 120000
@@ -31,6 +37,11 @@ import {
 	localTargetBlockReason,
 } from "./lib/local-qwen-pin.ts";
 
+export const LOCAL_OPT_IN_ENV = "PI_LOCAL_LLM";
+export function localOptIn(env: NodeJS.ProcessEnv = process.env): boolean {
+	const value = (env[LOCAL_OPT_IN_ENV] ?? "").trim().toLowerCase();
+	return value === "1" || value === "true" || value === "yes" || value === "on";
+}
 const TIMEOUT_MS = Number(process.env.PI_LOCAL_TIMEOUT_MS ?? 120_000);
 /** Input ceiling in characters: the model's 16k-token opdracht cap minus room for prompts/output. */
 const MAX_INPUT_CHARS = LOCAL_TOKEN_CAP * 4 - 8_000;
@@ -130,7 +141,7 @@ export default function localLlm(pi: ExtensionAPI) {
 		name: "local_llm",
 		label: "Local LLM",
 		description:
-			"Run a narrow text task on a local open-weight model: summarize a fetched page or log, classify, extract fields as JSON, tidy or translate text. Costs no API tokens and stays on this machine.",
+			"Manual opt-in local Qwen task (requires PI_LOCAL_LLM=1; default off): summarize, classify, extract, tidy or translate. Never runs automatically and stays loopback-only.",
 		promptSnippet: "Narrow text tasks (summarize/classify/extract/tidy/translate) on a local model",
 		promptGuidelines: [
 			"Use local_llm for text-only chores that need no reasoning about code: summarizing fetched pages or long logs, classifying or extracting fields, tidying notes, translating. It runs locally and costs nothing.",
@@ -147,6 +158,15 @@ export default function localLlm(pi: ExtensionAPI) {
 
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const { baseUrl, model } = localConfig();
+			if (!localOptIn()) {
+				const text = `local_llm is disabled by default: local Qwen is a manual opt-in only. Set ${LOCAL_OPT_IN_ENV}=1 for a deliberate local call, or use the active DeepSeek model instead.`;
+				notifyVisible(ctx, text);
+				return {
+					content: [{ type: "text" as const, text }],
+					details: { model, task: params.task, disabled: true, deferred: false },
+					isError: true,
+				};
+			}
 
 			// The pin is checked before building or sending anything: a non-loopback endpoint or
 			// proxy is refused outright and no request is made.

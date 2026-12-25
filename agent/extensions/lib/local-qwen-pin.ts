@@ -21,6 +21,10 @@ export const QWEN_MODEL_ID = "qwen3.8:27b";
 export const LEARNER_ENV = "PI_SELF_LEARN";
 /** The one provider a Qwen request may use; any external provider, alias or retry is blocked. */
 export const OLLAMA_PROVIDER = "ollama";
+/** Learner sessions run on the explicit DeepSeek Flash low route, never on local Qwen. */
+export const LEARNER_PROVIDER = "deepseek";
+export const LEARNER_MODEL_ID = "deepseek-flash";
+export const LEARNER_THINKING_LEVEL = "low";
 /** Default loopback base URL for the local Ollama OpenAI-compatible endpoint. */
 export const OLLAMA_DEFAULT_URL = "http://localhost:11434";
 /** Status key the footer carries while the Qwen pin has a problem. */

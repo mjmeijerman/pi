@@ -8,9 +8,9 @@
  * request for a Qwen id (bare, prefixed, aliased, retried), accepts only provider `ollama` with a
  * verified loopback baseUrl and no proxy/userinfo/redirect, and when the local model is offline or
  * missing writes a durable deferred job and reports it visibly instead of falling back to cloud.
- * Self-learn learner sessions (`PI_SELF_LEARN=1`) are pinned to qwen3.8:27b on local Ollama in
- * every space: a non-Qwen model is re-pinned with `pi.setModel()` when the local model is valid,
- * and otherwise the prompt is deferred locally with a visible notice and zero external requests.
+ * Self-learn learner sessions (`PI_SELF_LEARN=1`) are pinned to the explicit
+ * `deepseek/deepseek-flash` route at `thinking: "low"` in every space; local Qwen is never
+ * auto-selected for a learner. Qwen itself stays a manual local-only option (no cloud Qwen).
  *
  * Layered like boss-oauth-only because a hook that throws is only logged: `input` handles the
  * prompt without a run, `before_agent_start` aborts a run that starts anyway, cache warming is
@@ -20,16 +20,15 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
-	OLLAMA_DEFAULT_URL,
-	OLLAMA_PROVIDER,
-	QWEN_MODEL_ID,
+	LEARNER_MODEL_ID,
+	LEARNER_PROVIDER,
+	LEARNER_THINKING_LEVEL,
 	STATUS_KEY,
 	branchLength,
 	deferLocalQwenJob,
 	deferredNotice,
 	deliberateSelections,
 	factsFromContext,
-	isLoopbackEndpoint,
 	isQwenModelId,
 	learnerSession,
 	probeLocalModel,
@@ -51,49 +50,40 @@ export default function qwenLocalOnly(pi: ExtensionAPI) {
 	let transcriptBoundary: number | undefined;
 	let pinning = false;
 
-	/** A learner session may only run on qwen3.8:27b via verified local Ollama: pin it or block. */
+	/** Learners run on explicit deepseek/deepseek-flash at thinking low; never auto-select local Qwen. */
 	const ensureLearnerModel = async (ctx: any): Promise<void> => {
 		if (!learner || pinning) return;
-		if (!qwenBlockReason(factsFromContext(ctx, QWEN_MODEL_ID, OLLAMA_PROVIDER))) return;
-		const registry = ctx?.modelRegistry;
-		let local: any;
-		try {
-			if (typeof registry?.find === "function") local = registry.find(OLLAMA_PROVIDER, QWEN_MODEL_ID);
-		} catch {
-			local = undefined;
-		}
-		if (!local) return;
-		if (qwenBlockReason(factsFromContext({ model: local }, QWEN_MODEL_ID, OLLAMA_PROVIDER))) return;
-		if (typeof pi.setModel !== "function") return;
 		pinning = true;
 		try {
-			await pi.setModel(local);
-		} catch {
-			// The verdict below fails closed when the local model cannot be selected.
+			const registry = ctx?.modelRegistry;
+			let target: any;
+			try {
+				if (typeof registry?.find === "function") target = registry.find(LEARNER_PROVIDER, LEARNER_MODEL_ID);
+			} catch {
+				target = undefined;
+			}
+			const current = ctx?.model;
+			if (
+				target &&
+				(current?.provider !== LEARNER_PROVIDER || current?.id !== LEARNER_MODEL_ID) &&
+				typeof pi.setModel === "function"
+			) {
+				try {
+					await pi.setModel(target);
+				} catch {
+					// The session keeps its configured default; no local Qwen is selected.
+				}
+			}
+			if (typeof pi.setThinkingLevel === "function" && ctx?.thinkingLevel !== LEARNER_THINKING_LEVEL) {
+				try {
+					await pi.setThinkingLevel(LEARNER_THINKING_LEVEL);
+				} catch {
+					// A surface without a thinking-level setter keeps its default.
+				}
+			}
 		} finally {
 			pinning = false;
 		}
-	};
-
-	/** A learner job that cannot run locally is deferred visibly; it never falls back to cloud. */
-	const deferLearnerPrompt = (event: any, ctx: any, message: string): { action: "handled" } => {
-		const facts = factsFromContext(ctx, QWEN_MODEL_ID, OLLAMA_PROVIDER);
-		const candidate =
-			typeof facts.model?.baseUrl === "string" && facts.model.baseUrl !== ""
-				? facts.model.baseUrl
-				: OLLAMA_DEFAULT_URL;
-		const endpoint = isLoopbackEndpoint(candidate) ? candidate : OLLAMA_DEFAULT_URL;
-		const queued = deferLocalQwenJob({
-			kind: "model-request",
-			model: QWEN_MODEL_ID,
-			endpoint,
-			reason: message,
-			prompt: typeof event?.text === "string" ? event.text : "",
-			cwd: typeof ctx?.cwd === "string" ? ctx.cwd : "",
-		});
-		notifyVisible(ctx, `${message}\n${deferredNotice(queued.path, message)}`);
-		reportStatus(ctx);
-		return { action: "handled" };
 	};
 
 	const applyTranscriptSelection = (ctx: any): void => {
@@ -110,9 +100,7 @@ export default function qwenLocalOnly(pi: ExtensionAPI) {
 
 	const verdict = (ctx: any, overrideModelId?: string): string | undefined => {
 		applyTranscriptSelection(ctx);
-		const asked = learner ? QWEN_MODEL_ID : requestedModel;
-		const askedProvider = learner ? OLLAMA_PROVIDER : requestedProvider;
-		const facts = factsFromContext(ctx, asked, askedProvider);
+		const facts = factsFromContext(ctx, requestedModel, requestedProvider);
 		if (overrideModelId && facts.model) facts.model = { ...facts.model, id: overrideModelId };
 		return qwenBlockReason(facts);
 	};
@@ -151,13 +139,7 @@ export default function qwenLocalOnly(pi: ExtensionAPI) {
 	});
 
 	pi.on("model_select", async (event: any, ctx: any) => {
-		if (learner) {
-			await ensureLearnerModel(ctx);
-			const message = verdict(ctx);
-			if (message) report(ctx, message);
-			else clear(ctx);
-			return;
-		}
+		if (learner) await ensureLearnerModel(ctx);
 		const selected = event?.model?.id;
 		const id = sessionIdOf(ctx);
 		if (!isQwenModelId(selected)) {
@@ -183,7 +165,6 @@ export default function qwenLocalOnly(pi: ExtensionAPI) {
 		if (learner) await ensureLearnerModel(ctx);
 		const message = verdict(ctx);
 		if (message) {
-			if (learner) return deferLearnerPrompt(event, ctx, message);
 			report(ctx, message);
 			return { action: "handled" };
 		}

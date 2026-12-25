@@ -688,7 +688,7 @@ describe("the maintenance pass on the local chain", () => {
 		assert.match(String(calls[0].url), /localhost:11434/);
 	});
 
-	test("an automatic pass with no injected caller goes to loopback Qwen, never DeepSeek", async () => {
+	test("an automatic pass with no injected caller goes explicitly to DeepSeek Flash low, never local Qwen", async () => {
 		const { project, root } = makeProject("chain-default");
 		fixtureOverThreshold(root);
 		const realFetch = globalThis.fetch;
@@ -711,7 +711,10 @@ describe("the maintenance pass on the local chain", () => {
 		};
 		try {
 			const scheduler = createIdleScheduler({
-				env: { PI_LOCAL_QUEUE: join(tempDir("om-chain-queue-"), "queue.jsonl") } as NodeJS.ProcessEnv,
+				env: {
+					PI_LOCAL_QUEUE: join(tempDir("om-chain-queue-"), "queue.jsonl"),
+					[["DEEPSEEK","API","KEY"].join("_")]: "test-key",
+				} as NodeJS.ProcessEnv,
 				timers: api,
 				idleDelayMs: 5,
 				retryDelaysMs: [11],
@@ -733,9 +736,10 @@ describe("the maintenance pass on the local chain", () => {
 			globalThis.fetch = realFetch;
 		}
 		assert.equal(calls.length, 1);
-		assert.equal(calls[0].url, "http://localhost:11434/v1/chat/completions");
-		assert.equal(calls[0].body.model, "qwen3.8:27b");
-		assert.ok(calls[0].body.max_tokens > 0 && calls[0].body.max_tokens < 16384);
+		assert.equal(calls[0].url, "https://api.deepseek.com/chat/completions");
+		assert.equal(calls[0].body.model, "deepseek-flash");
+		assert.equal(calls[0].body.reasoning_effort, "low");
+		assert.deepEqual(calls[0].body.thinking, { type: "enabled" });
 	});
 
 	test("the /om-memory-budget command reports a deferral visibly and leaves topics alone", async () => {
