@@ -85,3 +85,13 @@ test("a grep -q reading a file is not a pipe and passes", () => {
 	assert.equal(status, 0, stdout);
 	assert.match(stdout, /PASS\s+printf-grep-q/, stdout);
 });
+
+// The flag above is a way to drive the row alone; the run that decides a pull
+// request is the bare one. A row only its own flag can reach is a dead gate, so
+// the default run has to reach it.
+test("the plain harness-check run reaches the row", () => {
+	const root = fixture(`if ${WRITER} '%s\\n' "$OUT" ${PIPE} grep -q 'x'; then echo ok; fi\n`);
+	const { status, stdout } = spawnSync("bash", [CHECK, "--root", root], { encoding: "utf8" });
+	assert.equal(status, 1, stdout);
+	assert.match(stdout, /FAIL\s+printf-grep-q\s+scripts\/tests\/case\.test\.sh:1/, stdout);
+});

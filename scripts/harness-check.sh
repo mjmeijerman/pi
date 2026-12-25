@@ -2340,6 +2340,9 @@ if [ "$QUICK" = 0 ]; then
 
 	section "tests — assertions a scanner can prove"
 	check_test_regex_literals
+	# Same shape of gate, same place: a row that only its own --verify-* flag can
+	# reach is dead in the run that decides the PR.
+	check_printf_grep_q
 
 	section "evals — a model graded against the harness's own rules"
 	check_eval_freshness
