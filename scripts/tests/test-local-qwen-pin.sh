@@ -197,9 +197,9 @@ for spec in \
 		fail "expected exit 1, got $STATUS" "$ERR"
 	elif [ -s "$LOG" ]; then
 		fail "fetch was called despite the pin" "$(cat "$LOG")"
-	elif ! printf '%s' "$ERR" | grep -qF "refused"; then
+	elif ! grep -qF "refused" <<<"$ERR"; then
 		fail "stderr does not say refused" "$ERR"
-	elif ! printf '%s' "$ERR" | grep -qF "$needle"; then
+	elif ! grep -qF "$needle" <<<"$ERR"; then
 		fail "stderr does not name '$needle'" "$ERR"
 	elif [ -f "$QUEUE" ]; then
 		fail "a pin rejection must not queue a job" "$(cat "$QUEUE")"
@@ -215,9 +215,9 @@ OFFLINE_QUEUE="$WORK/offline-queue.jsonl"
 run_local "$CASE" stub "$OFFLINE_LOG" PI_LOCAL_QUEUE="$OFFLINE_QUEUE" LOCAL_ENDPOINT="http://localhost:11434/api/chat"
 if [ "$STATUS" -ne 1 ]; then
 	fail "expected exit 1, got $STATUS" "$ERR"
-elif ! printf '%s' "$ERR" | grep -qF "job deferred to $OFFLINE_QUEUE"; then
+elif ! grep -qF "job deferred to $OFFLINE_QUEUE" <<<"$ERR"; then
 	fail "stderr notice does not name the queue" "$ERR"
-elif ! printf '%s' "$ERR" | grep -qF "no cloud fallback"; then
+elif ! grep -qF "no cloud fallback" <<<"$ERR"; then
 	fail "stderr notice does not say no cloud fallback" "$ERR"
 elif [ "$(wc -l <"$OFFLINE_LOG")" -ne 1 ]; then
 	fail "expected exactly one (loopback) fetch attempt, got $(cat "$OFFLINE_LOG")"
@@ -259,15 +259,15 @@ if [ "$STATUS" -ne 0 ]; then
 	fail "expected exit 0, got $STATUS" "$ERR"
 elif [ "$OUT" != "retried locally" ]; then
 	fail "unexpected stdout" "$OUT"
-elif ! printf '%s' "$ERR" | grep -qF "retrying without it"; then
+elif ! grep -qF "retrying without it" <<<"$ERR"; then
 	fail "stderr does not announce the retry" "$ERR"
 elif [ "$(wc -l <"$WORK/server.log")" -ne 2 ]; then
 	fail "expected two loopback requests, got $(cat "$WORK/server.log")"
 fi
 SECOND_BODY="$(tail -n 1 "$WORK/server.log")"
-if printf '%s' "$SECOND_BODY" | grep -q 'keep_alive'; then
+if grep -q 'keep_alive' <<<"$SECOND_BODY"; then
 	fail "the retry still carried keep_alive" "$SECOND_BODY"
-elif printf '%s' "$WORK/server.log" | grep -q 'openrouter\|https://'; then
+elif grep -q 'openrouter\|https://' "$WORK/server.log"; then
 	fail "the retry left loopback" "$(cat "$WORK/server.log")"
 else
 	pass "exit 0, two requests both on loopback, retry without keep_alive"
@@ -280,7 +280,7 @@ REDIRECT_QUEUE="$WORK/redirect-queue.jsonl"
 run_local "$CASE" "http://127.0.0.1:$PORT/redirect" "" PI_LOCAL_QUEUE="$REDIRECT_QUEUE"
 if [ "$STATUS" -ne 1 ]; then
 	fail "expected exit 1, got $STATUS" "$ERR"
-elif ! printf '%s' "$ERR" | grep -qF "refusing to follow"; then
+elif ! grep -qF "refusing to follow" <<<"$ERR"; then
 	fail "stderr does not refuse the redirect" "$ERR"
 elif [ "$(wc -l <"$WORK/server.log")" -ne 1 ]; then
 	fail "redirect was followed; requests: $(cat "$WORK/server.log")"
@@ -297,9 +297,9 @@ MISSING_QUEUE="$WORK/missing-queue.jsonl"
 run_local "$CASE" "http://127.0.0.1:$PORT/missing" "" PI_LOCAL_QUEUE="$MISSING_QUEUE"
 if [ "$STATUS" -ne 1 ]; then
 	fail "expected exit 1, got $STATUS" "$ERR"
-elif ! printf '%s' "$ERR" | grep -qF "job deferred to $MISSING_QUEUE"; then
+elif ! grep -qF "job deferred to $MISSING_QUEUE" <<<"$ERR"; then
 	fail "stderr notice does not name the queue" "$ERR"
-elif ! printf '%s' "$ERR" | grep -qF "missing model"; then
+elif ! grep -qF "missing model" <<<"$ERR"; then
 	fail "stderr does not say the model is missing" "$ERR"
 elif [ "$(wc -l <"$WORK/server.log")" -ne 1 ]; then
 	fail "expected one loopback request, got $(cat "$WORK/server.log")"
