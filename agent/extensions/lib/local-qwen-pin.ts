@@ -314,7 +314,7 @@ export function localQueuePath(env: Record<string, string | undefined> = process
 }
 
 export interface DeferredJobInput {
-	kind: "local_llm" | "local-run" | "model-request";
+	kind: "local_llm" | "local-run" | "model-request" | "om-memory";
 	model: string;
 	endpoint: string;
 	reason: string;
@@ -344,6 +344,113 @@ export function deferLocalQwenJob(
 /** The visible line a person sees when work was deferred locally. */
 export function deferredNotice(path: string, reason: string): string {
 	return `qwen-local-only: local model unavailable (${reason}) — job deferred to ${path}; no cloud fallback was used and no external request was made.`;
+}
+
+/** Hard ceiling for one local Qwen opdracht: the whole request, prompt plus completion. */
+export const LOCAL_TOKEN_CAP = 16_384;
+
+/** OM's own token estimate: `ceil(chars / 4)`, the number the memory budget also counts with. */
+export function estimateTokens(text: string): number {
+	return Math.ceil(text.length / 4);
+}
+
+/** Why a local job cannot run now. None of these may ever turn into a cloud call. */
+export type LocalDeferKind = "offline" | "timeout" | "too-big" | "missing" | "blocked" | "error";
+
+/** A local job that stays local: queued, reported, retried — never sent to another provider. */
+export class LocalDeferError extends Error {
+	readonly kind: LocalDeferKind;
+	constructor(kind: LocalDeferKind, message: string) {
+		super(message);
+		this.name = "LocalDeferError";
+		this.kind = kind;
+	}
+}
+
+export interface LocalChatMessage {
+	role: "system" | "user" | "assistant";
+	content: string;
+}
+
+export interface LocalChatOptions {
+	/** Loopback Ollama base URL; `PI_OLLAMA_URL` when absent. */
+	endpoint?: string | undefined;
+	/** Model tag on the local runtime; `PI_LOCAL_MODEL` when absent. */
+	model?: string | undefined;
+	env?: Record<string, string | undefined> | undefined;
+	fetchImpl?: typeof fetch | undefined;
+	timeoutMs?: number | undefined;
+	/** Ceiling on prompt plus completion tokens; `LOCAL_TOKEN_CAP` when absent. */
+	cap?: number | undefined;
+};
+
+/** The local Ollama endpoint this process is allowed to talk to. */
+export function localEndpoint(env: Record<string, string | undefined> = process.env): string {
+	const override = env.PI_OLLAMA_URL;
+	return typeof override === "string" && override.trim() !== "" ? override.trim() : OLLAMA_DEFAULT_URL;
+}
+
+/** The local model this process is allowed to ask. */
+export function localModel(env: Record<string, string | undefined> = process.env): string {
+	const override = env.PI_LOCAL_MODEL;
+	return typeof override === "string" && override.trim() !== "" ? override.trim() : QWEN_MODEL_ID;
+}
+
+/**
+ * One chat completion on the verified local runtime, capped at `cap` tokens for the whole
+ * opdracht: the request carries `max_tokens = cap - estimateTokens(prompt)` so prompt plus
+ * completion cannot exceed the ceiling. Every failure is a `LocalDeferError` — an oversized
+ * payload is refused before any request, a redirect is never followed, and no failure here is
+ * ever retried on another provider.
+ */
+export async function localChat(
+	messages: LocalChatMessage[],
+	options: LocalChatOptions = {},
+): Promise<{ content: string; maxTokens: number; promptTokens: number; endpoint: string; model: string }> {
+	const env = options.env ?? process.env;
+	const endpoint = options.endpoint ?? localEndpoint(env);
+	const model = options.model ?? localModel(env);
+	const refused = localTargetBlockReason(model, endpoint, env);
+	if (refused) throw new LocalDeferError("blocked", refused);
+	const cap = options.cap ?? LOCAL_TOKEN_CAP;
+	const promptTokens = messages.reduce((sum, entry) => sum + estimateTokens(entry.content), 0);
+	const maxTokens = cap - promptTokens;
+	if (maxTokens < 1) {
+		throw new LocalDeferError(
+			"too-big",
+			`prompt is about ${promptTokens} tokens, above the ${cap}-token local opdracht cap; nothing was sent`,
+		);
+	}
+	const fetchImpl = options.fetchImpl ?? fetch;
+	let res: Response;
+	try {
+		res = await fetchImpl(`${ollamaRoot(endpoint)}/v1/chat/completions`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ model, messages, stream: false, temperature: 0.2, max_tokens: maxTokens }),
+			redirect: "manual",
+			signal: AbortSignal.timeout(options.timeoutMs ?? 120_000),
+		});
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		const name = error instanceof Error ? error.name : "";
+		const timedOut = /timeout|abort/i.test(`${name} ${detail}`);
+		throw new LocalDeferError(timedOut ? "timeout" : "offline", `local model unreachable: ${detail}`);
+	}
+	if (res.status >= 300 && res.status < 400) {
+		throw new LocalDeferError("blocked", `endpoint redirected (HTTP ${res.status}); redirects are never followed`);
+	}
+	if (!res.ok) {
+		const detail = (await res.text().catch(() => "")).slice(0, 300);
+		const missing = res.status === 404 || /not found|try pulling|no such model/i.test(detail);
+		throw new LocalDeferError(missing ? "missing" : "error", `local model HTTP ${res.status}: ${detail}`);
+	}
+	const data = (await res.json()) as { choices?: { message?: { content?: unknown } }[] };
+	const content = data?.choices?.[0]?.message?.content;
+	if (typeof content !== "string" || content.trim() === "") {
+		throw new LocalDeferError("error", "local model returned no content");
+	}
+	return { content: content.trim(), maxTokens, promptTokens, endpoint, model };
 }
 
 export interface ProbeResult {

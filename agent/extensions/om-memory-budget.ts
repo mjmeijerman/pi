@@ -28,7 +28,13 @@
  *     activity, while the session is busy (`ctx.isIdle() === false`), or while another pass holds
  *     the lock;
  *   - the replacement map must be strictly smaller and at or under the threshold, which makes a
- *     second run a no-op (idempotent).
+ *     second run a no-op (idempotent);
+ *   - every automatic pass (the idle scheduler and the `/om-memory-budget` command) calls the
+ *     verified local Ollama Qwen runtime, one opdracht of at most 16,384 tokens (prompt plus
+ *     completion, enforced as `max_tokens` in the request). Offline, a timeout, a missing local
+ *     model or a payload above the cap writes a durable deferral row and reports it visibly —
+ *     the topics are untouched, nothing is lost and no cloud provider is called (Radar blip 40,
+ *     blanket frontier model usage).
  *
  * Radar basis: blip 29, harness quality evaluation — the mechanism is measured on temp
  * fixtures with mocked model calls (threshold boundary, pinned model, archive bytes, index
@@ -41,6 +47,14 @@ import { dirname, join, relative, resolve } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+import {
+	LocalDeferError,
+	deferLocalQwenJob,
+	deferredNotice,
+	localChat,
+	localEndpoint,
+	localModel,
+} from "./lib/local-qwen-pin.ts";
 import { notABossMarker } from "./lib/not-boss-marker.ts";
 
 /** The rendered memory-map token budget. Above this, one maintenance pass is allowed. */
@@ -82,6 +96,7 @@ export type CleanupOutcome =
 	| { status: "below-threshold"; tokens: number }
 	| { status: "skipped"; tokens: number; reason: string }
 	| { status: "failed"; tokens: number; reason: string }
+	| { status: "deferred"; tokens: number; reason: string; kind: string; queuePath: string }
 	| {
 			status: "cleaned";
 			tokensBefore: number;
@@ -379,6 +394,74 @@ export function resolveDeepSeekKey(env: NodeJS.ProcessEnv = process.env): { key:
  * model id. Provider and model are constants here on purpose — nothing reads the Boss/worker
  * model, `ctx.model`, or any model env var.
  */
+/**
+ * A maintenance call that could not run on the local runtime: the job is already on the durable
+ * queue, the topics are untouched, and the caller reports the deferral instead of a loss.
+ */
+export class MemoryDeferredError extends Error {
+	readonly kind: string;
+	readonly queuePath: string;
+	constructor(notice: string, kind: string, queuePath: string) {
+		super(notice);
+		this.name = "MemoryDeferredError";
+		this.kind = kind;
+		this.queuePath = queuePath;
+	}
+}
+
+export interface LocalMaintenanceOptions {
+	env?: NodeJS.ProcessEnv;
+	fetchImpl?: typeof fetch;
+	timeoutMs?: number;
+	cap?: number;
+}
+
+/**
+ * The real maintenance call — the verified local Ollama runtime and nothing else, one opdracht
+ * of at most 16,384 tokens. `localChat` refuses a non-loopback endpoint, a proxy environment, a
+ * redirect and a payload above the cap before or instead of any request; every failure becomes
+ * a durable queue row plus a visible notice, and none of them ever becomes a cloud call.
+ */
+export function localQwenCaller(options: LocalMaintenanceOptions = {}): (input: MaintenanceInput) => Promise<string> {
+	const env = options.env ?? process.env;
+	const fetchImpl = options.fetchImpl ?? fetch;
+	return async (input) => {
+		const messages = [
+			{ role: "system" as const, content: MAINTENANCE_SYSTEM_PROMPT },
+			{ role: "user" as const, content: buildMaintenancePrompt(input) },
+		];
+		try {
+			const result = await localChat(messages, {
+				env,
+				fetchImpl,
+				endpoint: localEndpoint(env),
+				model: localModel(env),
+				timeoutMs: options.timeoutMs,
+				cap: options.cap,
+			});
+			return result.content;
+		} catch (error) {
+			if (!(error instanceof LocalDeferError)) throw error;
+			const queued = deferLocalQwenJob(
+				{
+					kind: "om-memory",
+					model: localModel(env),
+					endpoint: localEndpoint(env),
+					reason: `${error.kind}: ${error.message}`,
+					task: "om-memory-budget",
+				},
+				env,
+			);
+			throw new MemoryDeferredError(deferredNotice(queued.path, `${error.kind}: ${error.message}`), error.kind, queued.path);
+		}
+	};
+}
+
+/**
+ * The legacy DeepSeek caller. No automatic pass reaches it — the scheduler and `/om-memory-budget`
+ * call `localQwenCaller` — and it stays exported for the manual CLI, whose pre-existing contract
+ * and tests pin its endpoint, model and "no DeepSeek API key" failure text.
+ */
 export function deepSeekCaller(options: DeepSeekCallerOptions = {}): (input: MaintenanceInput) => Promise<string> {
 	const env = options.env ?? process.env;
 	const fetchImpl = options.fetchImpl ?? fetch;
@@ -672,6 +755,9 @@ export async function runCleanup(root: string, deps: CleanupDeps = {}): Promise<
 		try {
 			output = await (deps.callModel ?? deepSeekCaller())(input);
 		} catch (error) {
+			if (error instanceof MemoryDeferredError) {
+				return { status: "deferred", tokens: before.tokens, reason: error.message, kind: error.kind, queuePath: error.queuePath };
+			}
 			return { status: "failed", tokens: before.tokens, reason: `DeepSeek unavailable: ${message(error)}` };
 		}
 		let replacements: ParsedReplacement[];
@@ -813,7 +899,7 @@ export function createIdleScheduler(options: ExtensionOptions = {}): IdleSchedul
 			now: options.now,
 			quietWindowMs: options.quietWindowMs,
 			lockRoot: options.lockRoot,
-			callModel: options.callModel,
+			callModel: automaticCallModel(options),
 		});
 		if (gen !== generation || active !== current) return;
 		if (outcome.status === "skipped") {
@@ -828,6 +914,9 @@ export function createIdleScheduler(options: ExtensionOptions = {}): IdleSchedul
 			);
 		} else if (outcome.status === "failed") {
 			current.ctx.ui.notify(`memory map ${outcome.tokens} tokens (OM estimate) — failed (no changes): ${outcome.reason}`, "error");
+		} else if (outcome.status === "deferred") {
+			current.ctx.ui.notify(`memory map ${outcome.tokens} tokens (OM estimate) — ${outcome.reason}`, "warning");
+			retry(gen, current);
 		}
 	}
 	function schedule(ctx: any, delay: number): void {
@@ -867,10 +956,21 @@ export function createIdleScheduler(options: ExtensionOptions = {}): IdleSchedul
 }
 
 /**
+ * The automatic maintenance call: the local Ollama Qwen runtime, one opdracht of at most 16k
+ * tokens, unless a caller injected its own `callModel`. Every automatic pass (the idle
+ * scheduler and `/om-memory-budget`) resolves through here, so no automatic memory maintenance
+ * goes to a cloud provider; the bare `runCleanup` default stays the legacy DeepSeek caller for
+ * the manual CLI, whose contract is pinned elsewhere.
+ */
+function automaticCallModel(options: ExtensionOptions): (input: MaintenanceInput) => Promise<string> {
+	return options.callModel ?? localQwenCaller({ env: options.env ?? process.env });
+}
+
+/**
  * Extension entry: the automatic Boss-only idle scheduler plus the `/om-memory-budget` command.
- * Both measure this session's memory map and, over the threshold, run one DeepSeek-pinned
- * compression pass while the session is idle. The session, its ledger and the Boss's model are
- * never touched.
+ * Both measure this session's memory map and, over the threshold, run one local-Qwen
+ * compression pass (at most 16k tokens per opdracht) while the session is idle. The session, its
+ * ledger and the Boss's model are never touched.
  */
 export default function omMemoryBudget(pi: ExtensionAPI, options: ExtensionOptions = {}) {
 	const scheduler = createIdleScheduler(options);
@@ -884,7 +984,7 @@ export default function omMemoryBudget(pi: ExtensionAPI, options: ExtensionOptio
 		scheduler.cancel();
 	});
 	pi.registerCommand("om-memory-budget", {
-		description: "Measure the rendered OM memory map (OM's ceil(chars/4) estimate) and compress it with DeepSeek above 10,000 estimated tokens",
+		description: "Measure the rendered OM memory map (OM's ceil(chars/4) estimate) and compress it locally with Ollama Qwen above 10,000 estimated tokens",
 		handler: async (_args, ctx) => {
 			let root: string;
 			let sessionId: string;
@@ -901,7 +1001,7 @@ export default function omMemoryBudget(pi: ExtensionAPI, options: ExtensionOptio
 				now: options.now,
 				quietWindowMs: options.quietWindowMs,
 				lockRoot: options.lockRoot,
-				callModel: options.callModel,
+				callModel: automaticCallModel(options),
 			});
 			if (outcome.status === "below-threshold") {
 				ctx.ui.notify(`memory map ${outcome.tokens} tokens (OM estimate, ≤ ${THRESHOLD_TOKENS}) — nothing to do`, "info");
@@ -912,6 +1012,8 @@ export default function omMemoryBudget(pi: ExtensionAPI, options: ExtensionOptio
 				);
 			} else if (outcome.status === "skipped") {
 				ctx.ui.notify(`memory map ${outcome.tokens} tokens (OM estimate) — skipped: ${outcome.reason}`, "warning");
+			} else if (outcome.status === "deferred") {
+				ctx.ui.notify(`memory map ${outcome.tokens} tokens (OM estimate) — ${outcome.reason}`, "warning");
 			} else {
 				ctx.ui.notify(`memory map ${outcome.tokens} tokens (OM estimate) — failed (no changes): ${outcome.reason}`, "error");
 			}

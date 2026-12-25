@@ -22,6 +22,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import {
+	LOCAL_TOKEN_CAP,
 	OLLAMA_DEFAULT_URL,
 	QWEN_MODEL_ID,
 	deferLocalQwenJob,
@@ -31,7 +32,8 @@ import {
 } from "./lib/local-qwen-pin.ts";
 
 const TIMEOUT_MS = Number(process.env.PI_LOCAL_TIMEOUT_MS ?? 120_000);
-const MAX_INPUT_CHARS = 60_000;
+/** Input ceiling in characters: the model's 16k-token opdracht cap minus room for prompts/output. */
+const MAX_INPUT_CHARS = LOCAL_TOKEN_CAP * 4 - 8_000;
 
 const TASKS = ["summarize", "classify", "extract", "tidy", "translate"] as const;
 type Task = (typeof TASKS)[number];

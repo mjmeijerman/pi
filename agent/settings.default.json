@@ -1,7 +1,9 @@
 {
   "theme": "vrolijk",
   "enableSkillCommands": false,
-  "defaultTools": ["+codemode"],
+  "defaultTools": [
+    "+codemode"
+  ],
   "defaultProvider": "deepseek",
   "defaultModel": "deepseek-flash",
   "packages": [
@@ -14,8 +16,14 @@
     "tailTokens": 6000,
     "maxTailTokens": 12000,
     "models": {
-      "observer": { "provider": "deepseek", "id": "deepseek-flash", "thinking": "medium" },
-      "consolidator": { "provider": "deepseek", "id": "deepseek-flash", "thinking": "high" }
+      "observer": {
+        "provider": "ollama",
+        "id": "qwen3.8:27b"
+      },
+      "consolidator": {
+        "provider": "ollama",
+        "id": "qwen3.8:27b"
+      }
     }
   }
 }
