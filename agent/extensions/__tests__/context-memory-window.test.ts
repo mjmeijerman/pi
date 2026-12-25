@@ -1237,6 +1237,8 @@ const {
 	retentionLevelFor,
 	payloadComponents,
 	payloadTokens,
+	extractCommands,
+	extractPaths,
 	readRetentionOptions,
 	retainTail,
 	retentionEnabled,
@@ -1370,6 +1372,29 @@ describe("compaction retention policy (lib/context-limits)", () => {
 			budget: AFTER_COMPACTION_BUDGETS.worker,
 			toolChars: 6000,
 		});
+	});
+
+	test("command extraction needs a real command head at the start of the span", () => {
+		// A command head must start the backticked span; a mention inside prose is not a command.
+		assert.deepEqual(extractCommands("run bin/preflight --slug x"), []);
+		assert.deepEqual(extractCommands("`run bin/preflight --slug x`"), []);
+		assert.deepEqual(extractCommands("`bin/delegate spawn x`"), ["bin/delegate spawn x"]);
+		assert.deepEqual(extractCommands("`./bin/local-run --help`"), ["./bin/local-run --help"]);
+		assert.deepEqual(extractCommands("`python foo.py`"), ["python foo.py"]);
+		assert.deepEqual(extractCommands("`python3 foo.py`"), ["python3 foo.py"]);
+		assert.deepEqual(extractCommands("`the delegate did it`"), [], "a word that merely contains a head is not a command");
+	});
+
+	test("path extraction takes whole tokens with at least one slash and no trailing punctuation", () => {
+		assert.deepEqual(extractPaths("see agent/extensions/lib/context-limits.ts, and /home/mark/.pi/state."), [
+			"agent/extensions/lib/context-limits.ts",
+			"/home/mark/.pi/state",
+		]);
+		assert.deepEqual(extractPaths("`bin/delegate` (x/y)"), ["bin/delegate"]);
+		assert.deepEqual(extractPaths("no slash here, 1/2 is not a path"), []);
+		assert.deepEqual(extractPaths("a/b"), [], "too short to be a path");
+		assert.deepEqual(extractPaths("https://example.com/x"), [], "a URL scheme is not a path");
+		assert.deepEqual(extractPaths("agent/x.ts agent/x.ts"), ["agent/x.ts"], "deduplicated");
 	});
 
 	test("verifyRetention names every lost category and passes when all survive", () => {
