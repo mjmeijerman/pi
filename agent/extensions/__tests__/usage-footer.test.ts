@@ -631,6 +631,8 @@ describe("calm footer tokens and limits", () => {
 	test("latestAssistantTokens ignores non-assistant messages and invalid totals", () => {
 		const branch = [
 			null,
+			{ type: "message" },
+			{ type: "message", message: null },
 			{ type: "message", message: { role: "assistant", usage: { totalTokens: 5000 } } },
 			{ type: "message", message: { role: "user", usage: { totalTokens: 99999 } } },
 			{ type: "message", message: { role: "assistant", usage: { totalTokens: -1 } } },
