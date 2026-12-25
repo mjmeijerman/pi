@@ -2157,6 +2157,26 @@ describe("an explicit manual model choice is honored by the router and the budge
 		assert.equal(h.notices.length, 0);
 	});
 
+	test("a manual Astra payload over the limit is reported once by the payload gate, never deferred", async () => {
+		// The projection fits (so turn_start's gate stays quiet) while the real serialized payload does
+		// not: the before_provider_request gate is the only place the warning can come from.
+		const h = budgetSetup({ entries: [{ type: "message", message: { role: "user", content: "hi" } }] });
+		await h.input("hoi");
+		await h.modelSelect(ASTRA_MODEL);
+		await h.turnStart();
+		assert.equal(h.notices.length, 0, "the projection fits, so nothing was said yet");
+		const payload = { model: "gpt-6.3-astra", input: "z".repeat(80_000) };
+		await h.payload(payload);
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.notices.length, 1, "the payload gate warns once and keeps Astra");
+		assert.match(h.notices[0].message, /keeping Astra because you chose it/);
+		assert.equal(h.notices.some((n) => /Astra deferred/.test(n.message)), false);
+		// A second oversized payload in the same turn adds nothing: the notice is one per turn.
+		await h.payload(payload);
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.notices.length, 1);
+	});
+
 	test("a manual DeepSeek pick stays even when the request would fit Astra's budget", async () => {
 		const h = budgetSetup({ entries: [{ type: "message", message: { role: "user", content: "hi" } }] });
 		await h.input("hoi");
