@@ -33,7 +33,7 @@ import { join } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import { notABossMarker } from "./discord-notify.ts";
+import { notABossMarker } from "./lib/not-boss-marker.ts";
 
 /** The package whose extension registers `/om`. A settings file without it has no command. */
 export const OM_PACKAGE = "pi-observational-memory";
@@ -44,8 +44,8 @@ export type Reader = (file: string) => string;
 export const readFile: Reader = (file) => readFileSync(file, "utf8");
 
 /**
- * The harness root, resolved the way `discord-notify.ts` and `self-learn.ts`
- * resolve it: `$PI_HOME` when the installer wrote one, `$HOME/.pi` otherwise. The
+ * The harness root, resolved the way `self-learn.ts` resolves it: `$PI_HOME`
+ * when the installer wrote one, `$HOME/.pi` otherwise. The
  * env argument is the test seam; nothing here hardcodes a path.
  */
 export function harnessRoot(env: NodeJS.ProcessEnv = process.env): string {

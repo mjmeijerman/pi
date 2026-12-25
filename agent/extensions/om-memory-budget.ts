@@ -41,7 +41,7 @@ import { dirname, join, relative, resolve } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import { notABossMarker } from "./discord-notify.ts";
+import { notABossMarker } from "./lib/not-boss-marker.ts";
 
 /** The rendered memory-map token budget. Above this, one maintenance pass is allowed. */
 export const THRESHOLD_TOKENS = 10_000;

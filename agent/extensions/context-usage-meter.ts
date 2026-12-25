@@ -31,7 +31,7 @@
  *     `totalTokens` when present and otherwise the sum of the four components.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { notABossMarker } from "./discord-notify.ts";
+import { notABossMarker } from "./lib/not-boss-marker.ts";
 import { fmtCost, fmtTokens } from "./lib/usage-format.ts";
 
 /** The opt-in flag: only the literal "1" turns the meter on. */
