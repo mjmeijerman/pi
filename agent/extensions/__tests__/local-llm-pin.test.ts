@@ -1436,6 +1436,42 @@ describe("local-qwen-pin: qwen-local-only extension and probe", () => {
 		}
 	});
 
+	test("learner never invokes a pi.setModel that is not a function", async () => {
+		const { env } = envFor({ PI_SELF_LEARN: "1" });
+		const run = await withEnv(env, () =>
+			withFetch(
+				async () => {
+					throw new Error("must not be called");
+				},
+				async () => {
+					const savedArgv = process.argv;
+					process.argv = ["node", "pi"];
+					const { ctx } = sessionCtx(DEEPSEEK, [], { localModel: LOCAL });
+					const fake = createFakePi();
+					let reads = 0;
+					const invoked: any[] = [];
+					Object.defineProperty(fake.pi, "setModel", {
+						configurable: true,
+						get() {
+							reads += 1;
+							// A host accessor: the first probe looks like a function, a later read does not.
+							return reads === 1 ? (model: any) => invoked.push(model) : undefined;
+						},
+					});
+					try {
+						qwenLocalOnly(fake.pi);
+					} finally {
+						process.argv = savedArgv;
+					}
+					await fake.emit("session_start", { reason: "startup" }, ctx);
+					return { invoked, reads };
+				},
+			),
+		);
+		assert.equal(run.invoked.length, 0, "a non-function setModel must never be invoked");
+		assert.equal(run.reads, 2, "the guard probes setModel before the call site reads it");
+	});
+
 	test("blocked hooks tolerate a missing context or a non-function abort", async () => {
 		const { fake, ctx } = await instantiate(["--model", "qwen3.8:27b"], OPENROUTER_QWEN);
 		await fake.emit("session_start", { reason: "startup" }, ctx);
