@@ -50,6 +50,7 @@ const {
 	isAstra,
 	isAutomatedInput,
 	isOverlegRole,
+	manualBudgetNoticeText,
 	noticeText,
 	recordNamesOverleg,
 	retryAfterMs,
@@ -86,6 +87,8 @@ interface HarnessOptions {
 	registryError?: string;
 	now?: number;
 	noRegistry?: boolean;
+	/** Mimic real pi: every `setModel` fires `model_select` before it resolves. */
+	setFiresModelSelect?: boolean;
 }
 
 function setup(options: HarnessOptions = {}) {
@@ -123,7 +126,11 @@ function setup(options: HarnessOptions = {}) {
 		async setModel(model: any) {
 			setModelCalls.push(model);
 			if (options.astraSetModel === false && model?.provider === "openai") return false;
+			const previousModel = ctx.model;
 			ctx.model = model;
+			if (options.setFiresModelSelect) {
+				await fake.emit("model_select", { model, previousModel, source: "set" }, ctx);
+			}
 			return true;
 		},
 		setThinkingLevel(level: string) {
@@ -159,6 +166,11 @@ function setup(options: HarnessOptions = {}) {
 		},
 		turnStart(turnIndex = 0) {
 			return fake.emit("turn_start", { turnIndex, timestamp: clock.now }, ctx);
+		},
+		/** The person's own pick in `/model` (or Ctrl+P): the host has already switched ctx.model. */
+		modelSelect(model: any, source: string = "set") {
+			ctx.model = model;
+			return fake.emit("model_select", { model, previousModel: undefined, source }, ctx);
 		},
 	};
 }
@@ -954,7 +966,7 @@ describe("currentModel and default export", () => {
 		});
 	});
 
-	test("the default export registers the input, turn_start, context, payload, response and message_end hooks", () => {
+	test("the default export registers the input, turn_start, context, payload, response, model_select and message_end hooks", () => {
 		const fake = createFakePi();
 		mod.default(fake.pi);
 		assert.deepEqual([...fake.handlers.keys()].sort(), [
@@ -963,6 +975,7 @@ describe("currentModel and default export", () => {
 			"context",
 			"input",
 			"message_end",
+			"model_select",
 			"turn_start",
 		]);
 	});
@@ -1352,6 +1365,11 @@ function budgetSetup(
 		},
 		payload(payload: any) {
 			return fake.emit("before_provider_request", { payload }, ctx);
+		},
+		/** The person's own pick in `/model`: the host has already switched ctx.model. */
+		modelSelect(model: any, source: string = "set") {
+			ctx.model = model;
+			return fake.emit("model_select", { model, previousModel: undefined, source }, ctx);
 		},
 	};
 }
@@ -1941,5 +1959,244 @@ describe("the router enforces the 16,000-token limit before every Astra call", (
 		assert.equal(h.ctx.model.provider, "openai");
 		assert.equal(h.notices.length, 0);
 		assert.equal(h.router.state.omOverride, null);
+	});
+});
+
+describe("Astra exhaustion keeps DeepSeek until the window ends or the person retries", () => {
+	test("a 5-hour usage limit message opens the breaker instead of leaving Astra in place", async () => {
+		const h = setup();
+		await h.input("hoi");
+		assert.equal(h.ctx.model.provider, "openai");
+		await h.messageEnd({
+			role: "assistant",
+			provider: "openai",
+			model: "gpt-6.3-astra",
+			stopReason: "error",
+			errorMessage: "You have reached your 5-hour usage limit. Your limit will reset in 3 hours.",
+		});
+		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.ctx.model.id, "deepseek-flash");
+		assert.equal(h.ctx.thinkingLevel, "high");
+		assert.equal(h.router.state.reason, "rate_limit");
+		assert.equal(h.router.state.openUntil, h.clock.now + DEFAULT_WINDOW_MS);
+		assert.equal(h.notices.length, 1);
+		assert.match(h.notices[0].message, /rate-limited.*DeepSeek Flash high/);
+	});
+
+	test("every human turn inside the open window stays on DeepSeek with no second notice", async () => {
+		const h = setup();
+		await h.input("hoi");
+		await h.messageEnd({
+			role: "assistant",
+			provider: "openai",
+			model: "gpt-6.3-astra",
+			stopReason: "error",
+			errorMessage: "usage limit reached",
+		});
+		const openedUntil = h.router.state.openUntil;
+		h.clock.now += 60_000;
+		h.setModelCalls.length = 0;
+		await h.input("nog een");
+		await h.input("en nog een");
+		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.router.state.openUntil, openedUntil);
+		assert.equal(h.notices.length, 1);
+		assert.equal(h.setModelCalls.some((m) => m.provider === "openai"), false);
+	});
+
+	test("usage, 5-hour, quota and exhausted wording all classify as an Astra limit", () => {
+		assert.equal(classifyErrorMessage("You've reached your usage limit"), "rate_limit");
+		assert.equal(classifyErrorMessage("usage limit reached"), "rate_limit");
+		assert.equal(classifyErrorMessage("5-hour limit reached, try again later"), "rate_limit");
+		assert.equal(classifyErrorMessage("Your 5 hour limit resets at 14:00"), "rate_limit");
+		assert.equal(classifyErrorMessage("hourly limit exceeded"), "rate_limit");
+		assert.equal(classifyErrorMessage("You have exhausted your plan"), "quota");
+		assert.equal(classifyErrorMessage("out of credits"), "quota");
+	});
+
+	test("an exhausted plan keeps DeepSeek for the whole window even across a retry-after", async () => {
+		const h = setup();
+		await h.input("hoi");
+		await h.response(429, { "retry-after": "18000" });
+		assert.equal(h.ctx.model.provider, "deepseek");
+		h.clock.now += 17_000_000;
+		h.setModelCalls.length = 0;
+		await h.input("nog een");
+		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.setModelCalls.some((m) => m.provider === "openai"), false);
+
+		h.clock.now += 1_000_000;
+		await h.input("na het venster");
+		assert.equal(h.ctx.model.provider, "openai");
+	});
+
+	test("a manual DeepSeek pick keeps automated turns on DeepSeek too", async () => {
+		const h = setup();
+		await h.modelSelect(ASTRA_MODEL);
+		await h.input("delegate: w1 is reported");
+		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.router.state.humanTurn, false);
+	});
+});
+
+describe("an explicit manual model choice is honored by the router and the budget", () => {
+	test("choosing DeepSeek keeps every later human turn on DeepSeek Flash high", async () => {
+		const h = setup();
+		await h.input("hoi");
+		assert.equal(h.ctx.model.provider, "openai");
+		await h.modelSelect(DEEPSEEK_MODEL);
+		assert.equal(h.router.state.manual, "deepseek");
+		h.setModelCalls.length = 0;
+		await h.input("nog eens");
+		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.ctx.model.id, "deepseek-flash");
+		assert.equal(h.ctx.thinkingLevel, "high");
+		assert.equal(h.notices.length, 0);
+		assert.equal(h.setModelCalls.some((m) => m.provider === "openai"), false);
+	});
+
+	test("the DeepSeek pin survives any clock jump: no window ever flips it back to Astra", async () => {
+		const h = setup();
+		await h.modelSelect(DEEPSEEK_MODEL);
+		h.clock.now += 12 * 60 * 60 * 1000;
+		await h.input("hoi");
+		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.router.state.manual, "deepseek");
+	});
+
+	test("choosing Astra is the explicit retry: the breaker closes and the turn runs on Astra", async () => {
+		const h = setup();
+		await h.input("hoi");
+		await h.response(429, { "retry-after": "3600" });
+		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.ok(h.router.state.openUntil > h.clock.now);
+		await h.modelSelect(ASTRA_MODEL);
+		assert.equal(h.router.state.manual, "astra");
+		assert.equal(h.router.state.openUntil, 0);
+		assert.equal(h.router.state.notified, false);
+		await h.input("weer");
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.ctx.thinkingLevel, "medium");
+	});
+
+	test("/overleg-astra is the explicit retry command", async () => {
+		const h = setup();
+		await h.input("hoi");
+		await h.response(429, { "retry-after": "600" });
+		const command = h.fake.commands.get("overleg-astra");
+		assert.ok(command, "the /overleg-astra command is registered");
+		await command.handler("", h.ctx);
+		assert.equal(h.router.state.manual, "astra");
+		assert.equal(h.router.state.openUntil, 0);
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.match(h.notices[h.notices.length - 1].message, /Astra selected again/);
+		await h.input("hoi");
+		assert.equal(h.ctx.model.provider, "openai");
+	});
+
+	test("a session restore does not count as the person's choice", async () => {
+		const h = setup({ initialModel: DEEPSEEK_MODEL });
+		await h.modelSelect(DEEPSEEK_MODEL, "restore");
+		assert.equal(h.router.state.manual, null);
+		await h.input("hoi");
+		assert.equal(h.ctx.model.provider, "openai");
+	});
+
+	test("the router's own setModel never counts as the person's choice", async () => {
+		const h = setup({ setFiresModelSelect: true });
+		await h.input("hoi");
+		assert.equal(h.router.state.manual, null);
+		await h.response(429, { "retry-after": "120" });
+		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.router.state.manual, null);
+		h.clock.now += 120_000;
+		await h.input("hoi");
+		assert.equal(h.ctx.model.provider, "openai");
+	});
+
+	test("manualBudgetNoticeText reports the budget and keeps Astra, never 'deferred'", () => {
+		const text = manualBudgetNoticeText(
+			{ allowed: false, reason: "no-om", projectedTokens: 116_474, finalTokens: 116_474, condensed: null },
+			16_000,
+		);
+		assert.match(text, /\[overleg-budget]/);
+		assert.match(text, /116474 tokens/);
+		assert.match(text, /limit 16000/);
+		assert.match(text, /keeping Astra because you chose it/);
+		assert.equal(/deferred|DeepSeek/.test(text), false);
+	});
+
+	test("a manual Astra choice is not switched back by the budget: the warning shows and Astra stays", async () => {
+		const big = { type: "message", message: { role: "tool_result", content: "z".repeat(80_000) } };
+		const h = budgetSetup({ entries: [big] });
+		await h.input("hoi");
+		await h.modelSelect(ASTRA_MODEL);
+		assert.equal(h.router.state.manual, "astra");
+		await h.turnStart();
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.ctx.model.id, "gpt-6.3-astra");
+		assert.equal(h.ctx.thinkingLevel, "medium");
+		assert.equal(h.router.state.astraCalls, 1, "the Astra call still counts");
+		assert.equal(h.notices.length, 1);
+		assert.match(h.notices[0].message, /keeping Astra because you chose it/);
+		assert.equal(h.notices.some((n) => /Astra deferred/.test(n.message)), false);
+		// The real payload gate honors the same choice: still Astra, still one notice.
+		await h.payload({ model: "gpt-6.3-astra", input: "z".repeat(80_000) });
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.notices.length, 1);
+		assert.equal(big.message.content.length, 80_000, "the transcript is untouched");
+	});
+
+	test("a manual Astra choice is not cut off by the per-turn Astra call cap", async () => {
+		const h = budgetSetup({ entries: [{ type: "message", message: { role: "user", content: "hi" } }] });
+		await h.input("hoi");
+		await h.modelSelect(ASTRA_MODEL);
+		for (let i = 0; i < MAX_ASTRA_CALLS + 2; i += 1) await h.turnStart(i);
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.router.state.astraCalls, MAX_ASTRA_CALLS + 2);
+		assert.equal(h.notices.length, 0);
+	});
+
+	test("a manual Astra payload over the limit is reported once by the payload gate, never deferred", async () => {
+		// The projection fits (so turn_start's gate stays quiet) while the real serialized payload does
+		// not: the before_provider_request gate is the only place the warning can come from.
+		const h = budgetSetup({ entries: [{ type: "message", message: { role: "user", content: "hi" } }] });
+		await h.input("hoi");
+		await h.modelSelect(ASTRA_MODEL);
+		await h.turnStart();
+		assert.equal(h.notices.length, 0, "the projection fits, so nothing was said yet");
+		const payload = { model: "gpt-6.3-astra", input: "z".repeat(80_000) };
+		await h.payload(payload);
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.notices.length, 1, "the payload gate warns once and keeps Astra");
+		assert.match(h.notices[0].message, /keeping Astra because you chose it/);
+		assert.equal(h.notices.some((n) => /Astra deferred/.test(n.message)), false);
+		// A second oversized payload in the same turn adds nothing: the notice is one per turn.
+		await h.payload(payload);
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.notices.length, 1);
+	});
+
+	test("a manual DeepSeek pick stays even when the request would fit Astra's budget", async () => {
+		const h = budgetSetup({ entries: [{ type: "message", message: { role: "user", content: "hi" } }] });
+		await h.input("hoi");
+		await h.modelSelect(DEEPSEEK_MODEL);
+		await h.input("weer");
+		assert.equal(h.ctx.model.provider, "deepseek");
+		await h.turnStart();
+		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.ctx.thinkingLevel, "high");
+		assert.equal(h.notices.length, 0);
+	});
+
+	test("without an explicit choice the 16,000-token hard limit still defers to DeepSeek", async () => {
+		const big = { type: "message", message: { role: "tool_result", content: "z".repeat(80_000) } };
+		const h = budgetSetup({ entries: [big] });
+		await h.input("hoi");
+		await h.turnStart();
+		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.notices.length, 1);
+		assert.match(h.notices[0].message, /Astra deferred/);
+		assert.equal(h.router.state.manual, null);
 	});
 });
