@@ -554,7 +554,12 @@ describe("calm footer tokens and limits", () => {
 		assert.deepEqual(parseContextSettings(null, []), { max_context_tokens: 120000, overleg_max_context_tokens: 16000 });
 		const boxed = new String(JSON.stringify({ max_context_tokens: 50000 }));
 		const fnSetting = Object.assign(() => {}, { max_context_tokens: 50000 });
+		const arrSetting = Object.assign([], { max_context_tokens: 50000 });
 		assert.deepEqual(parseContextSettings(boxed, fnSetting), {
+			max_context_tokens: 120000,
+			overleg_max_context_tokens: 16000,
+		});
+		assert.deepEqual(parseContextSettings(arrSetting, null), {
 			max_context_tokens: 120000,
 			overleg_max_context_tokens: 16000,
 		});
