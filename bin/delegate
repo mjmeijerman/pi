@@ -1654,6 +1654,202 @@ report_needs_decision() {
 	head -n 20 -- "$report" | grep -qiE '^[[:space:]]*[*_>#-]*[[:space:]]*decision needed[[:space:]]*:'
 }
 
+# --- per-space todo / decision-inbox hooks ------------------------------------------------------
+# bin/todo is the single writer of state/spaces/<slug>/todos.jsonl (the decision inbox the person
+# reads instead of a scrollback). delegate is where two facts that need a person become true: a
+# report's first line says DECISION NEEDED, and a published pull request carries a Review tier of
+# Medium or High, which needs a human to merge it. Every hook sources bin/todo, writes through its
+# functions and never touches the file itself; every hook is best-effort so a todo that cannot be
+# written never fails the delegate command around it and no caller without these events sees any
+# change. (Radar blip 17: risk-tiered human oversight.)
+
+todo_lib_loaded=0
+todo_lib_load() {
+	[ "${todo_lib_loaded:-0}" = 1 ] && return 0
+	local todo=$self_bin/todo
+	[ -f "$todo" ] || todo=$BIN/todo
+	[ -f "$todo" ] || return 1
+	# shellcheck source=bin/todo disable=SC1091
+	. "$todo" || return 1
+	todo_lib_loaded=1
+	return 0
+}
+
+# todo_decision_text <report> -- the decision asked on the report's first non-empty line, the
+# DECISION NEEDED: label stripped, or nonzero when that line does not carry the marker.
+todo_decision_text() {
+	local report=${1:-} line
+	[ -f "$report" ] || return 1
+	while IFS= read -r line || [ -n "$line" ]; do
+		[ -n "${line//[[:space:]]/}" ] || continue
+		printf '%s\n' "$line" | grep -qiE '^[[:space:]]*[*_>#-]*[[:space:]]*decision needed[[:space:]]*:' || return 1
+		line=$(printf '%s\n' "$line" | sed -E 's/^[[:space:]]*[*_>#-]*[[:space:]]*[Dd][Ee][Cc][Ii][Ss][Ii][Oo][Nn][[:space:]]+[Nn][Ee][Ee][Dd][Ee][Dd][[:space:]]*:[[:space:]]*//')
+		printf '%s' "${line:-DECISION NEEDED (see report)}"
+		return 0
+	done <"$report"
+	return 1
+}
+
+# todo_report_tier <report> -- High, Medium or Low from the report's Review tier line, the same
+# markdown-tolerant parse bin/publish uses; empty when there is no readable tier line.
+todo_report_tier() {
+	local report=${1:-} tier_line tier_raw tier_word
+	[ -f "$report" ] || return 0
+	tier_line=$(grep -m1 -iE '^[[:space:]]*[*_]*[[:space:]]*review[[:space:]]+tier[*_]*:[[:space:]]*[*_]*' "$report" || true)
+	[ -n "$tier_line" ] || return 0
+	tier_raw=${tier_line#*:}
+	tier_raw=$(printf '%s' "$tier_raw" | sed -e 's/^[[:space:]*_]*//')
+	tier_raw=${tier_raw%%[[:space:]]*}
+	tier_word=$(printf '%s' "$tier_raw" | tr -d "\`*_\".'" | tr '[:upper:]' '[:lower:]')
+	case $tier_word in
+	high) printf 'High' ;;
+	medium) printf 'Medium' ;;
+	low) printf 'Low' ;;
+	esac
+}
+
+# todo_source_open <space> <prefix> -- the open todo sources in <space> starting with <prefix>.
+todo_sources_open() {
+	local space=${1:-} prefix=${2:-}
+	[ -n "$space" ] || return 0
+	[ -f "$SPACES_DIR/$space/todos.jsonl" ] || return 0
+	node -e '
+		const fs = require("fs");
+		const prefix = process.argv[2] || "";
+		let lines = [];
+		try { lines = fs.readFileSync(process.argv[1], "utf8").split("\n"); } catch {}
+		for (const line of lines) {
+			const t = line.trim();
+			if (!t) continue;
+			let o;
+			try { o = JSON.parse(t); } catch { continue; }
+			if (!o || o.status !== "open" || typeof o.source !== "string") continue;
+			if (o.source.startsWith(prefix)) process.stdout.write(o.source + "\n");
+		}' "$SPACES_DIR/$space/todos.jsonl" "$prefix"
+}
+
+# todo_decision_sync_worker <space> <slug> <report> -- one worker's DECISION NEEDED line becomes a
+# high-priority todo under the stable source decision:<slug>; a report without the marker closes it.
+todo_decision_sync_worker() {
+	local space=${1:-} slug=${2:-} report=${3:-} text=""
+	[ -n "$space" ] && [ -n "$slug" ] || return 0
+	[ -f "$report" ] || return 0
+	if [ -s "$report" ] && text=$(todo_decision_text "$report"); then
+		todo_add "$space" "$text" "worker $slug reported DECISION NEEDED — report: $report" "decision:$slug" high >/dev/null 2>&1 || true
+	else
+		todo_auto_resolve "$space" "decision:$slug" "worker $slug reported without DECISION NEEDED" >/dev/null 2>&1 || true
+	fi
+	return 0
+}
+
+# todo_sync_decisions -- every tracked worker's report against its decision:<slug> todo, then every
+# open decision todo whose worker is no longer tracked (closed) is auto-resolved. Idempotent: the
+# same source maps to the same todo id, so adding again reopens and updates, never duplicates.
+todo_sync_decisions() {
+	todo_lib_load || return 0
+	local delegations tracked="" slug space report source d sp
+	delegations=$(delegations_all)
+	if [ -f "$delegations" ]; then
+		tracked=$(node -e '
+			const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}
+			for(const k of Object.keys(j)){const v=j[k]||{};process.stdout.write(String(v.slug||k)+"\n")}' "$delegations" 2>/dev/null) || tracked=""
+		while IFS=$'\t' read -r slug space report; do
+			[ -n "$slug" ] || continue
+			[ -n "$space" ] || continue
+			[ -n "$report" ] || report="$(space_reports "$space")/$slug.md"
+			[ -f "$report" ] || continue
+			todo_decision_sync_worker "$space" "$slug" "$report"
+		done <<<"$(node -e '
+			const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}
+			for(const k of Object.keys(j)){const v=j[k]||{};process.stdout.write([String(v.slug||k),String(v.spaceName||""),String(v.report||"")].join("\t")+"\n")}' "$delegations" 2>/dev/null)"
+	fi
+	for d in "$SPACES_DIR"/*/todos.jsonl; do
+		[ -f "$d" ] || continue
+		sp=${d%/todos.jsonl}; sp=${sp##*/}
+		while IFS= read -r source; do
+			[ -n "$source" ] || continue
+			slug=${source#decision:}
+			[ -n "$slug" ] || continue
+			if ! printf '%s\n' "$tracked" | grep -qxF "$slug"; then
+				todo_auto_resolve "$sp" "$source" "worker $slug closed" >/dev/null 2>&1 || true
+			fi
+		done <<<"$(todo_sources_open "$sp" 'decision:')"
+	done
+	return 0
+}
+
+# todo_sync_prs -- an open pr:<number> todo whose pull request GitHub now reports MERGED is
+# auto-resolved. Only spaces that hold an open pr: source ask gh, so a tree with no such todo never
+# touches the network (and a suite with a gh stub never sees an unexpected call).
+todo_sync_prs() {
+	todo_lib_load || return 0
+	command -v gh >/dev/null 2>&1 || return 0
+	local d sp source pr state project
+	for d in "$SPACES_DIR"/*/todos.jsonl; do
+		[ -f "$d" ] || continue
+		sp=${d%/todos.jsonl}; sp=${sp##*/}
+		project=$(space_field "$sp" project)
+		while IFS= read -r source; do
+			[ -n "$source" ] || continue
+			pr=${source#pr:}
+			case $pr in '' | *[!0-9]*) continue ;; esac
+			state=""
+			if [ -n "$project" ] && [ -d "$project" ]; then
+				state=$(cd "$project" && gh pr view "$pr" --json state --jq .state 2>/dev/null) || state=""
+			else
+				state=$(gh pr view "$pr" --json state --jq .state 2>/dev/null) || state=""
+			fi
+			case $state in
+			MERGED | merged) todo_auto_resolve "$sp" "$source" "PR #$pr merged" >/dev/null 2>&1 || true ;;
+			esac
+		done <<<"$(todo_sources_open "$sp" 'pr:')"
+	done
+	return 0
+}
+
+todo_sync_all() {
+	todo_sync_decisions || true
+	todo_sync_prs || true
+	return 0
+}
+
+# todo_note_pr_published <space> <slug> <pr-number> <report> -- a PR just published or refreshed
+# by delegate finish/land: Medium and High tiers add (or reopen) a high-priority merge todo under
+# the stable source pr:<number>; Low creates none and closes any stale one for that PR.
+todo_note_pr_published() {
+	local space=${1:-} slug=${2:-} pr=${3:-} report=${4:-} tier
+	[ -n "$space" ] && [ -n "$pr" ] || return 0
+	todo_lib_load || return 0
+	tier=$(todo_report_tier "$report")
+	case $tier in
+	High | Medium)
+		todo_add "$space" "Merge PR #$pr — Review tier $tier needs your merge permission" \
+			"worker $slug published PR #$pr at Review tier: $tier — merging needs a person. report: $report" \
+			"pr:$pr" high >/dev/null 2>&1 || true
+		;;
+	Low)
+		todo_auto_resolve "$space" "pr:$pr" "Review tier Low needs no human merge permission" >/dev/null 2>&1 || true
+		;;
+	esac
+	return 0
+}
+
+# todo_worker_closed <space> <slug> [merged-pr] -- a close closes the worker's decision todo, and
+# a close that names the merged PR closes its merge todo too.
+todo_worker_closed() {
+	local space=${1:-} slug=${2:-} merged=${3:-} pr=""
+	[ -n "$space" ] || return 0
+	todo_lib_load || return 0
+	[ -z "$slug" ] || todo_auto_resolve "$space" "decision:$slug" "worker $slug closed" >/dev/null 2>&1 || true
+	pr=$(printf '%s' "$merged" | grep -oE '[0-9]+$' || true)
+	case $pr in
+	'' | *[!0-9]*) ;;
+	*) todo_auto_resolve "$space" "pr:$pr" "PR #$pr merged" >/dev/null 2>&1 || true ;;
+	esac
+	return 0
+}
+
+
 # mark_read <slug> -- records that reports/<slug>.md has been read: one empty file per worker in
 # state/read/. It is the only thing that clears the in-flight block in cmd_spawn, so the two
 # writing commands are the ones that actually show the boss the report: `delegate wait` (it prints
@@ -3970,6 +4166,7 @@ cmd_wait() {
 			"$prog" "$slug" "$BIN" >&2
 		exit 2
 	fi
+	todo_sync_all || true
 
 	# Forever is the boss's loop: poll, say one line, and start the same spec again when the
 	# terminal died without a report. Three restarts is the ceiling; after that the answer is a
@@ -3993,6 +4190,7 @@ cmd_wait() {
 			fi
 			if [ "$state" = reported ]; then
 				elapsed=$((SECONDS - t0))
+				todo_sync_all || true
 				if [ "$json_out" = 1 ]; then
 					printf '{"slug":"%s","state":"reported","waited_seconds":%d,"report":"%s"}\n' \
 						"$slug" "$elapsed" "$report"
@@ -4060,6 +4258,7 @@ Its last terminal was $(delegation_field "$slug" terminal), and $(delegation_fie
 		# `worker_reported`, not `report_written`: a told worker's old file is not an answer, and
 		# returning on it is the publish-a-half-finished-branch bug this exists to stop.
 		if worker_reported "$slug"; then
+			todo_sync_all || true
 			if [ "$json_out" = 1 ]; then
 				printf '{"slug":"%s","state":"reported","waited_seconds":%d,"report":"%s"}\n' \
 					"$slug" "$elapsed" "$report"
@@ -4161,6 +4360,7 @@ cmd_list() {
 		# line to print, so the return waits until after the rows below.
 		say "no workers"
 		cmd_list_prs "$space_opt" "$prs_opt"
+		todo_sync_all || true
 		return 0
 	fi
 	# Reconcile against herdr before anything is printed: the state of each row is read from what
@@ -4235,6 +4435,7 @@ cmd_list() {
 		printf '%s: %s worker(s) read unknown because herdr could not be asked — %s, then %s/delegate list again\n' \
 			"$prog" "${unknown_n:-0}" "$HERDR_REPAIR" "$BIN" >&2
 	fi
+	todo_sync_all || true
 }
 
 # cmd_status <slug> -- one word, from the tool: `working`, `reported`, `closed` or `unknown` (exit 1
@@ -4275,6 +4476,7 @@ cmd_status() {
 	else
 		printf '%s\n' "$word"
 	fi
+	todo_sync_all || true
 	return "$rc"
 }
 
@@ -4645,6 +4847,7 @@ cmd_notify_boss() {
 	done
 	[ "$all" = 1 ] || [ -n "$target" ] || die 'usage: delegate notify-boss [<slug>|--all]'
 	merged=$(delegations_all)
+	todo_sync_all || true
 	rows=$(node -e '
 		const fs=require("fs");
 		let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}
@@ -5613,6 +5816,7 @@ fi
 		fi
 	fi
 
+	todo_worker_closed "${worker_space:-$SPACE}" "$slug" "$merged" || true
 	printf '{"closed":"%s","space":"%s"}\n' "$slug" "$space"
 }
 
@@ -6016,6 +6220,7 @@ cmd_finish() {
 		local pr_repo
 		pr_repo=$(repo_slug "$(space_field "$SPACE" remote)")
 		record_decision publish "$slug" "$publish_word" "#$pr_n at $pr_sha" false "$slug" "" "{\"pr\":$pr_n,\"sha\":\"$pr_sha\"${pr_repo:+,\"repo\":\"$pr_repo\"}}"
+		todo_note_pr_published "$SPACE" "$slug" "$pr_n" "$(report_path "$slug")" || true
 	fi
 
 	# --keep-open: publish and stop. A red check is fixed in the worker's own terminal with
@@ -6067,6 +6272,7 @@ cmd_finish() {
 			"$prog" "$slug" >&2
 		printf '  %s/delegate clean --all\n' "$BIN" >&2
 	fi
+	todo_sync_all || true
 	say "finish: $slug — preflighted, $publish_word, wiped, closed, cleaned"
 }
 
@@ -6766,6 +6972,7 @@ cmd_sweep() {
 			const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}
 			Object.keys(j).forEach(k=>process.stdout.write(k+"\n"))' "$DELEGATIONS")
 	fi
+	todo_sync_all || true
 	# set -euo pipefail: a here-string keeps the read out of a pipeline's exit status.
 	while IFS= read -r slug; do
 		[ -n "$slug" ] || continue
@@ -6808,6 +7015,7 @@ cmd_sweep() {
 			kept=$((kept + 1))
 		fi
 	done <<<"$slugs"
+	todo_sync_all || true
 	say "$closed closed, $kept kept"
 }
 

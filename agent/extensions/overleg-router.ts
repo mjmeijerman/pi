@@ -26,6 +26,17 @@
  *   - `PI_OVERLEG_ROUTER=0` (also `false`, `off`, `no`) is the explicit opt-out: the extension
  *     does nothing at all.
  *
+ * Per-turn Astra call cap:
+ *   - One human-typed Overleg turn spends at most `MAX_ASTRA_CALLS` (2) Astra model calls,
+ *     tool-continuation calls included: `turn_start` fires once per provider request, so the
+ *     first two Astra calls are counted and any further continuation of that turn is switched to
+ *     DeepSeek Flash high with one short notice.
+ *   - The count lives on `RouterState.astraCalls` (compact per-human-turn metadata), reset on
+ *     every human `input` event. Research and terminal work belongs on DeepSeek via the Werk-Boss
+ *     handoff, so this is the ceiling for what an Overleg conversation may spend on Astra.
+ *   - Automated turns are never counted: a non-interactive `input` marks the turn non-human and
+ *     its `turn_start` calls never touch the counter.
+ *
  * Fallback and circuit breaker:
  *   - Astra is judged unavailable before a turn when the registry has no such model, reports a
  *     registry error, has no OpenAI credentials, or reports the credential is not an OAuth
@@ -45,6 +56,7 @@
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readdirSync, readFileSync } from "node:fs";
+import { handleStatusInput } from "./overleg-status-gate.ts";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -62,6 +74,8 @@ export const WINDOW_ENV = "PI_OVERLEG_ROUTER_WINDOW_MS";
 export const OVERLEG_SESSION = "overleg.jsonl";
 /** Default limit window: one hour. */
 export const DEFAULT_WINDOW_MS = 60 * 60 * 1000;
+/** Most Astra model calls one human-typed Overleg turn may spend, continuations included. */
+export const MAX_ASTRA_CALLS = 2;
 
 /** Human-typed Overleg turns run here, with no budget cap. */
 export const ASTRA = { provider: "openai", id: "gpt-6.3-astra", thinking: "medium" } as const;
@@ -87,10 +101,25 @@ export interface RouterState {
 	notified: boolean;
 	model: RoleModel | undefined;
 	thinking: string | undefined;
+	/** Astra calls spent in the current human-typed turn; compact metadata for the cap. */
+	astraCalls: number;
+	/** Is the running turn a human-typed one? Automated turns are never counted. */
+	humanTurn: boolean;
+	/** Has the cap notice shown for this human turn? One notice per turn. */
+	capNotified: boolean;
 }
 
 export function createRouterState(): RouterState {
-	return { openUntil: 0, reason: null, notified: false, model: undefined, thinking: undefined };
+	return {
+		openUntil: 0,
+		reason: null,
+		notified: false,
+		model: undefined,
+		thinking: undefined,
+		astraCalls: 0,
+		humanTurn: false,
+		capNotified: false,
+	};
 }
 
 /** Default on; the only way off is the explicit opt-out env flag. */
@@ -257,6 +286,11 @@ export function breakerOpen(state: RouterState, now: number): boolean {
 	return state.openUntil > now;
 }
 
+/** One short notice when a human turn reaches the Astra call cap. */
+export function capNoticeText(limit: number = MAX_ASTRA_CALLS): string {
+	return `overleg-router: ${limit} Astra calls for this turn reached — continuation on DeepSeek Flash high.`;
+}
+
 /** Reset an expired breaker: the window is over, so the next failure may notify again. */
 export function expireBreaker(state: RouterState, now: number): boolean {
 	if (state.openUntil !== 0 && state.openUntil <= now) {
@@ -409,6 +443,11 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 	const active = (ctx: any): boolean =>
 		routingEnabled(env) && isOverlegRole(env, sessionFileOf(ctx), argv);
 
+	function notify(ctx: any, text: string, level: string = "warning"): void {
+		const notify = ctx?.ui?.notify;
+		if (typeof notify === "function") notify.call(ctx.ui, text, level);
+	}
+
 	async function fallbackToDeepSeek(ctx: any, failure: Failure): Promise<void> {
 		const retry = failure.retryAfterMs ?? 0;
 		const window = retry > 0 ? retry : windowMs(env);
@@ -417,17 +456,24 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 		await applyModel(pi, ctx, state, DEEPSEEK);
 		if (!state.notified) {
 			state.notified = true;
-			const notify = ctx?.ui?.notify;
-			if (typeof notify === "function") notify.call(ctx.ui, noticeText(failure.reason, window), "warning");
+			notify(ctx, noticeText(failure.reason, window));
 		}
 	}
 
 	pi.on("input", async (event: any, ctx: any) => {
 		if (!active(ctx)) return;
+		// A verified internal status envelope is handled locally before any model call or context
+		// injection; a human message, fake prefix or forged envelope returns null and routes as before.
+		const gated = handleStatusInput(event, ctx, { env, now });
+		if (gated?.handled) return { action: "handled" };
+		state.astraCalls = 0;
+		state.capNotified = false;
 		if (isAutomatedInput(event)) {
+			state.humanTurn = false;
 			await applyModel(pi, ctx, state, DEEPSEEK);
 			return;
 		}
+		state.humanTurn = true;
 		const at = now();
 		expireBreaker(state, at);
 		if (breakerOpen(state, at)) {
@@ -440,6 +486,23 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 			return;
 		}
 		if (!(await applyModel(pi, ctx, state, ASTRA))) await fallbackToDeepSeek(ctx, { reason: "unavailable" });
+	});
+
+	pi.on("turn_start", async (_event: any, ctx: any) => {
+		if (!active(ctx)) return;
+		if (!state.humanTurn) return;
+		if (!isAstra(currentModel(ctx, state))) return;
+		if (state.astraCalls >= MAX_ASTRA_CALLS) {
+			// The cap is reached: every further continuation of this turn runs on DeepSeek.
+			if (await applyModel(pi, ctx, state, DEEPSEEK)) {
+				if (!state.capNotified) {
+					state.capNotified = true;
+					notify(ctx, capNoticeText(MAX_ASTRA_CALLS));
+				}
+				return;
+			}
+		}
+		state.astraCalls += 1;
 	});
 
 	pi.on("after_provider_response", async (event: any, ctx: any) => {

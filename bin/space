@@ -711,15 +711,16 @@ render_warn_sections() {
 # A question between spaces used to be an improvisation: a raw `<hc from="…">` line in a Boss's
 # terminal, answered with `hc send <machine id>`, and nothing a later reader could find. This verb
 # is the record. One file per question in the *asking* space's `asks/` (id, when, from, to, the
-# question, and `open`), one line typed into the asked space's Boss tab through the same resolution
-# `delegate notify-boss` uses (`space_boss_send`, bin/space-lib.sh), and a refusal that leaves
-# nothing behind when the question was never delivered: an ask nobody received is not a record of
-# anything, and an `open` file for it is a lie a later reader would have to disprove.
+# question, `open`, and the live terminal/tab that asked as `source_terminal`/`source_tab` when
+# `HC_TERMINAL_ID` is known), one line typed into the asked space's Boss tab through the same
+# resolution `delegate notify-boss` uses (`space_boss_send`, bin/space-lib.sh), and a refusal that
+# leaves nothing behind when the question was never delivered: an ask nobody received is not a
+# record of anything, and an `open` file for it is a lie a later reader would have to disprove.
 #
 # The asking space is `space_self`: PI_SPACE_SLUG, else the record whose project holds $PWD, else
 # the folder's own name. `--list` reads the same files back, open ones only, newest first.
 cmd_ask() {
-	local target="" question="" list=0 json=0 self dir file id ts terminal
+	local target="" question="" list=0 json=0 self dir file id ts terminal source_terminal source_tab
 	while [ "$#" -gt 0 ]; do
 		case $1 in
 		--list) list=1; shift ;;
@@ -748,12 +749,17 @@ cmd_ask() {
 	while [ -f "$dir/$id.json" ]; do id=$(space_ask_id); done
 	file=$dir/$id.json
 	ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+	source_terminal=${HC_TERMINAL_ID:-}
+	source_tab=""
+	if [ -n "$source_terminal" ]; then
+		source_tab=$(space_herdr_tab "$source_terminal") || source_tab=""
+	fi
 	node -e '
 		const fs = require("fs");
-		const [file, id, ts, from, to, question] = process.argv.slice(1);
-		const rec = { id, ts, from, to, question, status: "open", replies: [] };
+		const [file, id, ts, from, to, question, source_terminal, source_tab] = process.argv.slice(1);
+		const rec = { id, ts, from, to, question, status: "open", replies: [], source_terminal, source_tab };
 		fs.writeFileSync(file, JSON.stringify(rec, null, 2) + "\n");
-	' "$file" "$id" "$ts" "$self" "$target" "$question" || {
+	' "$file" "$id" "$ts" "$self" "$target" "$question" "$source_terminal" "$source_tab" || {
 		rm -f -- "$file"
 		die "could not write $file"
 	}
@@ -816,11 +822,11 @@ space_asks_list() {
 # The ask file is found in this space's `asks/` first (a space that was asked keeps its own copy
 # there), then in any other space's, which is what makes the plain case work: the asker wrote the
 # file, the asked space answers it by id. One record either way — the file is appended to, never
-# copied — and `status: answered` is what takes it off every `--list`. The reply goes back into the
-# asker's Boss tab, resolved from the asker's own record, so the person who asked hears it where
-# they asked it.
+# copied — and `status: answered` is what takes it off every `--list`. The reply goes back to the
+# recorded source terminal/tab (`space_send_explicit`), and only falls back to the asker's Boss tab
+# when the ask has no source or that source is gone; the fallback is printed in the message.
 cmd_answer() {
-	local id=${1:-} reply="" file="" self dir s found="" terminal
+	local id=${1:-} reply="" file="" self dir s found="" terminal src_terminal="" src_tab=""
 	[ "$#" -gt 0 ] && shift
 	reply="$*"
 	[ -n "$id" ] || die 'usage: bin/space answer <id> "<reply>"'
@@ -852,20 +858,30 @@ cmd_answer() {
 		j.status = "answered";
 		j.answered = ts;
 		fs.writeFileSync(file, JSON.stringify(j, null, 2) + "\n");
-		process.stdout.write(String(j.from || ""));
+		process.stdout.write([j.from || "", j.source_terminal || "", j.source_tab || ""].join("\t") + "\n");
 	' "$file" "$id" "$reply" >"$file.from" || {
 		rm -f -- "$file.from"
 		die "could not write $file"
 	}
-	found=$(cat "$file.from")
+	IFS=$'\t' read -r found src_terminal src_tab <"$file.from"
 	rm -f -- "$file.from"
 	[ -n "$found" ] || found=$self
+	if [ -n "$src_terminal" ] || [ -n "$src_tab" ]; then
+		if terminal=$(space_send_explicit "$src_terminal" "$src_tab" "answer $id: $reply"); then
+			say "answer $id → $found (source tab ${src_tab:-$terminal})"
+			return 0
+		fi
+	fi
 	if ! terminal=$(space_boss_send "$found" "answer $id: $reply"); then
 		printf '%s: space %s has no live Boss tab — the answer is recorded in %s but not delivered\n' \
 			"$prog" "$found" "$file" >&2
 		return 1
 	fi
-	say "answer $id → $found"
+	if [ -n "$src_terminal" ] || [ -n "$src_tab" ]; then
+		say "answer $id → $found (Boss fallback: source tab gone)"
+	else
+		say "answer $id → $found (Boss fallback: no recorded source)"
+	fi
 }
 
 # cmd_policy — `max_open_prs`, read and written in one place.

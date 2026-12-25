@@ -550,6 +550,76 @@ space_boss_send() {
 	printf '%s' "$terminal"
 }
 
+# space_herdr_tab <terminal> — the herdr tab that currently holds a terminal, or nothing.
+# Reads the same `hc ls --all --json` list as the role resolver; an unlisted terminal has no tab.
+space_herdr_tab() {
+	local terminal=$1 terms
+	command -v hc >/dev/null 2>&1 || return 1
+	terms=$(space_herdr_terminals) || terms=""
+	[ -n "$terms" ] || return 1
+	printf '%s' "$terms" | TERM=$terminal node -e '
+		let raw = "";
+		process.stdin.on("data", (c) => (raw += c)).on("end", () => {
+			let j = {};
+			try { j = JSON.parse(raw); } catch { return; }
+			const entries = [];
+			for (const k of ["terminals", "tabs", "spaces"]) if (Array.isArray(j[k])) entries.push(...j[k]);
+			for (const e of entries) {
+				if (!e || typeof e !== "object") continue;
+				const terms = [];
+				if (typeof e.terminal === "string" && e.terminal.trim()) terms.push(e.terminal.trim());
+				if (Array.isArray(e.terminals)) for (const t of e.terminals) {
+					const id = typeof t === "string" ? t.trim() : String(t?.terminal ?? t?.id ?? "").trim();
+					if (id) terms.push(id);
+				}
+				if (!terms.includes(process.env.TERM)) continue;
+				const tab = String(e.tab ?? e.id ?? "").trim();
+				if (tab) process.stdout.write(tab);
+				return;
+			}
+		});'
+}
+
+# space_send_explicit <terminal> <tab> <text> — send to a recorded terminal or tab.
+#
+# Unlike `space_boss_send`, this does not resolve a role: it targets the terminal recorded on the
+# ask, falling back to the recorded tab when herdr still lists that tab under another terminal id.
+# When herdr cannot answer at all, the recorded terminal is used; when herdr lists terminals and
+# neither the terminal nor the tab is among them, the source is gone and the caller falls back.
+space_send_explicit() {
+	local terminal=${1:-} tab=${2:-} text=$3 terms target=""
+	command -v hc >/dev/null 2>&1 || return 1
+	terms=$(space_herdr_terminals) || terms=""
+	if [ -n "$terms" ]; then
+		target=$(printf '%s' "$terms" | TERM=$terminal TAB=$tab node -e '
+			let raw = "";
+			process.stdin.on("data", (c) => (raw += c)).on("end", () => {
+				let j = {};
+				try { j = JSON.parse(raw); } catch { return; }
+				const entries = [];
+				for (const k of ["terminals", "tabs", "spaces"]) if (Array.isArray(j[k])) entries.push(...j[k]);
+				const live = [];
+				for (const e of entries) {
+					if (!e || typeof e !== "object") continue;
+					const tab = String(e.tab ?? e.id ?? "").trim();
+					if (typeof e.terminal === "string" && e.terminal.trim()) live.push({ terminal: e.terminal.trim(), tab });
+					if (Array.isArray(e.terminals)) for (const t of e.terminals) {
+						const id = typeof t === "string" ? t.trim() : String(t?.terminal ?? t?.id ?? "").trim();
+						if (id) live.push({ terminal: id, tab });
+					}
+				}
+				const term = process.env.TERM || "", wantTab = process.env.TAB || "";
+				const hit = (term && live.find((x) => x.terminal === term)) || (wantTab && live.find((x) => x.tab === wantTab));
+				if (hit) process.stdout.write(hit.terminal);
+			});')
+	else
+		target=$terminal
+	fi
+	[ -n "$target" ] || return 1
+	hc send "$target" "$text" >/dev/null 2>&1 || return 1
+	printf '%s' "$target"
+}
+
 # space_writable <dir> — a project this person can actually work in.
 space_writable() {
 	local dir=$1 probe

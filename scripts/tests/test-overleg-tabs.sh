@@ -421,5 +421,42 @@ run "$GUARD" --once --space hook2
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
 if [ -s "$HERDR_LOG" ]; then fail 'a record with both live role tabs had something opened' "$(herdr)"; else pass 'both live role tabs are left alone'; fi
 
+# ------------------------------------------- an old Chat tab on an app without mod props --------
+new_case 'a snapshot without mod props re-binds the record old Chat tab from the Werk-Boss to Overleg'
+make_record rebind rebind "$PROJ" s-rebind '{"overleg":"Overleg","chat_terminal":"t-Boss"}'
+spaces '{"spaces":[{"id":"s-rebind","name":"rebind","tabs":[{"id":"tb-Boss","name":"Boss","terminals":[{"terminal":"t-Boss"}]},{"id":"tb-Overleg","name":"Overleg","terminals":[{"terminal":"t-Overleg"}]},{"id":"tb-oldchat","name":"Chat"}]}]}'
+hc_state '{"t-Boss":"pi","t-Overleg":"pi"}'
+clear_log
+run "$GUARD" --once --space rebind
+if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
+if grep -qF 'do tab.close --id tb-oldchat' "$HERDR_LOG"; then
+	pass 'the old Chat tab bound to the Werk-Boss is closed'
+else
+	fail 'the old Chat tab was left beside the new one' "$(herdr)" "$OUT"
+fi
+if [ "$(grep -cF 'do tab.new --name Chat ' "$HERDR_LOG")" -eq 1 ] && grep -qF 'do tab.new --name Chat --space s-rebind --mod chat --props {"terminal":"t-Overleg"} --focus false' "$HERDR_LOG"; then
+	pass 'exactly one Chat tab is opened with props terminal=Overleg and --focus false'
+else
+	fail 'the Chat tab was not opened on the Overleg terminal' "$(herdr)" "$OUT"
+fi
+if [ "$(field "$(record rebind)" 'j.chat_terminal')" = t-Overleg ]; then
+	pass 'chat_terminal is updated to the Overleg terminal'
+else
+	fail 'chat_terminal still names the Werk-Boss' "$(cat "$(record rebind)")"
+fi
+if ! grep -qF 'do tab.new --name Overleg ' "$HERDR_LOG" && ! grep -qF 'do tab.new --name Boss ' "$HERDR_LOG"; then
+	pass 'the live role tabs are left alone'
+else
+	fail 'a role tab was opened beside the live ones' "$(herdr)"
+fi
+clear_log
+run "$GUARD" --once --space rebind
+if [ "$RC" -eq 0 ]; then pass 'the second pass exits 0'; else fail 'the second pass failed' "$OUT"; fi
+if [ -s "$HERDR_LOG" ]; then
+	fail 'the second pass touched herdr after the re-bind' "$(herdr)" "$OUT"
+else
+	pass 'the second pass does nothing'
+fi
+
 printf '\n== test-overleg-tabs: %d passed, %d failed\n' "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]

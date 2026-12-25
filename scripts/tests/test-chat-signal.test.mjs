@@ -18,11 +18,14 @@ import {
 	extractSessionMessages,
 	footerLine,
 	formatDate,
+	formatTokens,
 	formatTime,
 	groupMessages,
+	limitsLine,
 	matchSessionFile,
 	messageText,
 	newestSessionName,
+	parseContextSettings,
 	parseProps,
 	parseSessionMeta,
 	WORKER_COLORS,
@@ -38,6 +41,8 @@ import {
 	sessionDirName,
 	settingsDefaults,
 	spaceForFolder,
+	tokenLimitFor,
+	usageLine,
 	typingIndicator,
 	withOutbox,
 } from "../../herdr-mods/chat/chat.mjs";
@@ -124,7 +129,7 @@ test("session meta reads cwd, model and thinking from the change entries", () =>
 		JSON.stringify({ type: "model_change", provider: "deepseek", modelId: "deepseek-flash" }),
 		JSON.stringify({ type: "thinking_level_change", thinkingLevel: "low" }),
 	].join("\n");
-	assert.deepEqual(parseSessionMeta(lines), { cwd: "/home/someone/project", model: "deepseek/deepseek-flash", thinking: "low" });
+	assert.deepEqual(parseSessionMeta(lines), { cwd: "/home/someone/project", model: "deepseek/deepseek-flash", thinking: "low", usage: 0 });
 	assert.deepEqual(settingsDefaults({ defaultModel: " deepseek-flash ", thinking: "medium" }), { model: "deepseek-flash", thinking: "medium" });
 	assert.deepEqual(settingsDefaults({}), { model: "", thinking: "" });
 });
@@ -143,14 +148,22 @@ test("session meta takes the newer assistant message model over a stale model_ch
 			thinkingLevel: "high",
 		}),
 	].join("\n");
-	assert.deepEqual(parseSessionMeta(lines), { cwd: "/home/someone/project", model: "openai/gpt-6", thinking: "high" });
+	assert.deepEqual(parseSessionMeta(lines), { cwd: "/home/someone/project", model: "openai/gpt-6", thinking: "high", usage: 0 });
 	// Nested message fields work too, and a later model_change still wins over the message.
 	const later = [
 		lines,
 		JSON.stringify({ type: "message", message: { role: "assistant", provider: "anthropic", model: "claude-x", thinkingLevel: "medium" } }),
 		JSON.stringify({ type: "model_change", provider: "deepseek", modelId: "deepseek-flash" }),
 	].join("\n");
-	assert.deepEqual(parseSessionMeta(later), { cwd: "/home/someone/project", model: "deepseek/deepseek-flash", thinking: "medium" });
+	assert.deepEqual(parseSessionMeta(later), { cwd: "/home/someone/project", model: "deepseek/deepseek-flash", thinking: "medium", usage: 0 });
+});
+
+test("session meta reads the latest assistant usage totalTokens, 0 when none", () => {
+	const msg = (tokens) => JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "x" }], usage: { totalTokens: tokens } } });
+	assert.equal(parseSessionMeta("").usage, 0);
+	assert.equal(parseSessionMeta(JSON.stringify({ type: "message", message: { role: "user", usage: { totalTokens: 999 } } })).usage, 0);
+	assert.equal(parseSessionMeta(msg(66500)).usage, 66500);
+	assert.equal(parseSessionMeta([msg(1000), msg(66500)].join("\n")).usage, 66500);
 });
 
 test("speaker labels: own Jij, boss, delegate via its space, hc via resume or live space, raw fallback", () => {
@@ -422,6 +435,26 @@ test("timestamps are visible on every group and a new day gets a date divider", 
 test("footer: model · thinking · sandboxed|bare, sandboxed unless bare", () => {
 	assert.equal(footerLine({ model: "deepseek-flash", thinking: "low", containment: "sandboxed" }), "deepseek-flash · low · sandboxed");
 	assert.equal(footerLine({ model: "deepseek-flash", thinking: "low", containment: "bare" }), "deepseek-flash · low · bare");
+	assert.equal(formatTokens(0), "0");
+	assert.equal(formatTokens(66500), "66,5k");
+	assert.equal(formatTokens(120000), "120k");
+	assert.equal(formatTokens(40000), "40k");
+	assert.equal(usageLine({ usage: 66500, limit: 120000 }), "tokens 66,5k / 120k");
+	assert.equal(limitsLine({ max_context_tokens: 120000, overleg_max_context_tokens: 40000 }), "limiet 120k · Overleg 40k");
+	// Missing or invalid files fall back to bin/context-settings defaults.
+	assert.deepEqual(parseContextSettings(null, null), { max_context_tokens: 120000, overleg_max_context_tokens: 40000 });
+	assert.deepEqual(parseContextSettings("{bad", "[]"), { max_context_tokens: 120000, overleg_max_context_tokens: 40000 });
+	assert.deepEqual(parseContextSettings({ max_context_tokens: -1, overleg_max_context_tokens: "x" }, null), { max_context_tokens: 120000, overleg_max_context_tokens: 40000 });
+	// Global sets both keys; a per-space key wins over global, key by key.
+	const global = { max_context_tokens: 200000, overleg_max_context_tokens: 50000 };
+	const space = { max_context_tokens: 300000 };
+	assert.deepEqual(parseContextSettings(global, null), { max_context_tokens: 200000, overleg_max_context_tokens: 50000 });
+	assert.deepEqual(parseContextSettings(global, space), { max_context_tokens: 300000, overleg_max_context_tokens: 50000 });
+	// The Overleg role uses overleg_max_context_tokens; Boss and workers use max_context_tokens.
+	assert.equal(tokenLimitFor({ max_context_tokens: 300000, overleg_max_context_tokens: 50000 }, "overleg"), 50000);
+	assert.equal(tokenLimitFor({ max_context_tokens: 300000, overleg_max_context_tokens: 50000 }, "boss"), 300000);
+	assert.equal(tokenLimitFor(null, "overleg"), 40000);
+	assert.equal(tokenLimitFor(null, "boss"), 120000);
 	assert.equal(containmentLabel({ mode: "bare" }), "bare");
 	assert.equal(containmentLabel({ mode: "sandboxed" }), "sandboxed");
 	assert.equal(containmentLabel({ record: { boss_argv: ["/home/someone/.pi/bin/pi-bare"] } }), "bare");
@@ -494,6 +527,10 @@ test("the mod uses the app's pieces: watchFolder, hc send, the Dutch placeholder
 	assert.match(MAIN, /hc\(\["send", terminal, text/);
 	assert.match(MAIN, /Schrijf een bericht…/);
 	assert.match(MAIN, /footerLine\(/);
+	assert.match(MAIN, /usageLine\(/);
+	assert.match(MAIN, /limitsLine\(/);
+	assert.match(MAIN, /parseContextSettings\(/);
+	assert.match(MAIN, /context-settings\.json/);
 	assert.match(MAIN, /collectCandidates\(/);
 	assert.match(MAIN, /spaceForFolder\(/);
 	// Pure module stays free of the app and filesystem.
