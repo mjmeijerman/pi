@@ -1502,7 +1502,7 @@ worker_reported() {
 # terminal, so a reopened worker whose terminal is gone now is not working, it is gone. The three
 # facts have to agree before the word is `reported`.
 worker_state() {
-	local slug=${1:-} report terminal
+	local slug=${1:-} report terminal delivery
 	report=$(report_path "$slug")
 	if report_written "$report"; then
 		if worker_reopened "$slug"; then
@@ -1525,10 +1525,24 @@ worker_state() {
 	# worker died" either: it is a herdr this side cannot see — another core, a socket from inside a
 	# sandbox — so it is `unknown` with the repair, not `gone` and not `working`. A terminal herdr
 	# lists as finished is a tab that is gone, not a worker still typing: same word, `gone`.
+	# A record whose task was never delivered is never `working`: a live tab with an empty pi prompt
+	# is `unsent`, so nobody waits on a worker that has no task. A record written before task
+	# delivery existed carries no field and keeps the old answer.
+	delivery=$(delegation_field "$slug" taskDelivery)
 	case $(terminal_probe "$terminal" | cut -f1) in
-	live) printf 'working' ;;
+	live)
+		case $delivery in
+		pending | failed | draft) printf 'unsent' ;;
+		*) printf 'working' ;;
+		esac
+		;;
 	finished | absent) printf 'gone' ;;
-	none) printf 'working' ;;
+	none)
+		case $delivery in
+		pending | failed | draft) printf 'unsent' ;;
+		*) printf 'working' ;;
+		esac
+		;;
 	*) printf 'unknown' ;;
 	esac
 }
@@ -1598,6 +1612,10 @@ worker_next() {
 	working)
 		printf '%s/delegate wait %s --forever\t%s' "$BIN" "$slug" \
 			'its terminal is live and its report is not written yet'
+		;;
+	unsent)
+		printf '%s/delegate repair %s\t%s' "$BIN" "$slug" \
+			'its task was never delivered to the terminal; repair re-sends it in the existing tab'
 		;;
 	reported)
 		printf '%s/delegate finish %s\t%s' "$BIN" "$slug" \
@@ -3315,6 +3333,147 @@ worker_task_text() { # <slug> <spec> <report> [<first-port> <last-port>]
 		"$1" "$2" "$3" "$verify"
 }
 
+# task_probe <terminal> — what herdr says about the worker's prompt, in one word:
+#   ok       pi is working on a task, or its first message started (turn > 0)
+#   draft    herdr holds the first message unsent, or sent but not started: a draft waiting for Enter
+#   idle     pi is up with an empty prompt and no task in it
+#   not-pi   the terminal is live but no pi runs in it (a shell where the task would be typed as a command)
+#   dead     herdr says the terminal finished
+#   unknown  hc cannot be asked, or does not answer terminal JSON (older stub/older hc): never a reason
+#            to refuse a send that succeeded, so callers keep the send path rather than block
+task_probe() {
+	local terminal=${1:-} raw
+	[ -n "$terminal" ] || { printf 'unknown'; return 0; }
+	command -v hc >/dev/null 2>&1 || { printf 'unknown'; return 0; }
+	raw=$(hc get "$terminal" --json 2>/dev/null) || { printf 'unknown'; return 0; }
+	printf '%s' "$raw" | node -e '
+		let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{
+			let t;try{t=JSON.parse(s)}catch{console.log("unknown");return}
+			if(!t||typeof t!=="object"||!t.state){console.log("unknown");return}
+			if(t.state==="finished"){console.log("dead");return}
+			if(t.state!=="live"){console.log("unknown");return}
+			const fm=t.first_message;
+			const status=String(t.status||"").toLowerCase();
+			const turn=Number(t.turn||0);
+			if(status==="working"||turn>0||(fm&&fm.started===true)){console.log("ok");return}
+			if(fm&&(fm.sent===false||(fm.sent===true&&fm.started!==true))){console.log("draft");return}
+			const fg=(t.foreground&&t.foreground.argv)||[];
+			const pgm=Array.isArray(fg)?fg.join(" ").toLowerCase():"";
+			if(pgm.includes("pi")){console.log("idle");return}
+			console.log("not-pi");
+		})'
+}
+
+# record_task_delivery <slug> <state> [terminal] — persist whether the task reached the worker.
+# `pending` is written before the first send, so a spawn that dies during the banner wait is visible
+# as an undelivered task instead of a worker that looks like it is running. `delivered` is written
+# only after the send or herdr's own facts say the task is in pi; `failed` keeps the honest word.
+record_task_delivery() {
+	local slug=${1:-} state=${2:-} terminal=${3:-}
+	[ -n "$slug" ] && [ -n "$state" ] || return 0
+	local file
+	file=$(delegation_file "$slug" 2>/dev/null) || file=""
+	[ -n "$file" ] || file=$DELEGATIONS_WRITE
+	local script='
+		const fs=require("fs");const [file,slug,state,terminal]=process.argv.slice(1);
+		let j={};try{j=JSON.parse(fs.readFileSync(file,"utf8"))}catch{}
+		if(j[slug]){
+			j[slug].taskDelivery=state;
+			j[slug].taskDelivered=state==="delivered";
+			j[slug].taskDeliveredAt=state==="delivered"?new Date().toISOString():null;
+			if(terminal)j[slug].taskTerminal=terminal;
+		}
+		process.stdout.write(JSON.stringify(j,null,2)+"\n");'
+	records_mutate "$file" "$script" "$slug" "$state" "$terminal" >/dev/null 2>&1 || true
+	# `list`/`status` read a merged snapshot ($DELEGATIONS) taken before recovery: keep that view in
+	# step in the same command, so the state word computed right after the write is not stale.
+	if [ -n "${DELEGATIONS:-}" ] && [ "$DELEGATIONS" != "$file" ] && [ -f "$DELEGATIONS" ]; then
+		records_mutate "$DELEGATIONS" "$script" "$slug" "$state" "$terminal" >/dev/null 2>&1 || true
+	fi
+}
+
+# deliver_task <slug> <terminal> <text> — hand the worker's task to pi and verify it arrived.
+# tab.new --task, hc send and the draft that needs Enter are one path: probe herdr, press Enter for a
+# draft, send with one retry, then verify (herdr's working/turn facts, or the task text on screen).
+# Returns 0 delivered, 1 failed (recorded failed, caller must not call the worker working), 2 unknown
+# (hc cannot report terminal facts; the send itself succeeded, preserved for stubs and old hc).
+deliver_task() {
+	local slug=${1:-} terminal=${2:-} text=${3:-} probe tries pause i
+	[ -n "$slug" ] && [ -n "$terminal" ] && [ -n "$text" ] || return 1
+	tries=${PI_TASK_VERIFY_TRIES:-3}
+	pause=${PI_TASK_VERIFY_PAUSE:-1}
+	case $tries in '' | *[!0-9]*) tries=3 ;; esac
+	case $pause in '' | *[!0-9.]*) pause=1 ;; esac
+	probe=$(task_probe "$terminal")
+	case $probe in
+	ok)
+		record_task_delivery "$slug" delivered "$terminal"
+		return 0
+		;;
+	dead | not-pi)
+		record_task_delivery "$slug" failed "$terminal"
+		return 1
+		;;
+	draft)
+		# The start prompt sits in the prompt as a draft: one Enter submits it.
+		hc keys "$terminal" enter >/dev/null 2>&1 || true
+		;;
+	esac
+	# Wait for a submitted draft to start before sending a duplicate of the same text.
+	if [ "$probe" = draft ]; then
+		for i in $(seq 1 "$tries"); do
+			sleep "$pause" 2>/dev/null || true
+			case $(task_probe "$terminal") in
+			ok) record_task_delivery "$slug" delivered "$terminal"; return 0 ;;
+			draft) hc keys "$terminal" enter >/dev/null 2>&1 || true ;;
+			esac
+		done
+	fi
+	if ! hc send "$terminal" "$text" >/dev/null 2>&1; then
+		sleep "$pause" 2>/dev/null || true
+		if ! hc send "$terminal" "$text" >/dev/null 2>&1; then
+			record_task_delivery "$slug" failed "$terminal"
+			return 1
+		fi
+	fi
+	probe=$(task_probe "$terminal")
+	[ "$probe" = unknown ] && { record_task_delivery "$slug" delivered "$terminal"; return 0; }
+	for i in $(seq 1 "$tries"); do
+		case $probe in
+		ok) record_task_delivery "$slug" delivered "$terminal"; return 0 ;;
+		draft) hc keys "$terminal" enter >/dev/null 2>&1 || true ;;
+		not-pi) record_task_delivery "$slug" failed "$terminal"; return 1 ;;
+		dead) record_task_delivery "$slug" failed "$terminal"; return 1 ;;
+		esac
+		sleep "$pause" 2>/dev/null || true
+		probe=$(task_probe "$terminal")
+	done
+	[ "$probe" = unknown ] && { record_task_delivery "$slug" delivered "$terminal"; return 0; }
+	[ "$probe" = ok ] && { record_task_delivery "$slug" delivered "$terminal"; return 0; }
+	record_task_delivery "$slug" failed "$terminal"
+	return 1
+}
+
+# task_recover <slug> — re-deliver a task a record says was never delivered, in the tab that already
+# exists. Never opens a second tab. Called from list/status/tell and `delegate repair`.
+task_recover() {
+	local slug=${1:-} delivery terminal spec report first last text rc=0
+	[ -n "$slug" ] || return 2
+	delivery=$(delegation_field "$slug" taskDelivery)
+	case $delivery in pending | failed | draft) ;; *) return 2 ;; esac
+	terminal=$(delegation_field "$slug" terminal)
+	[ -n "$terminal" ] || return 1
+	spec=$(delegation_field "$slug" spec)
+	report=$(report_path "$slug")
+	first=$(delegation_field "$slug" portFirst)
+	[ -n "$first" ] || first=$(delegation_field "$slug" port)
+	last=$(delegation_field "$slug" portLast)
+	if [ -n "$first" ] && [ -z "$last" ]; then last=$((first + 9)); fi
+	text=$(worker_task_text "$slug" "$spec" "$report" "$first" "$last")
+	deliver_task "$slug" "$terminal" "$text" || rc=$?
+	return "$rc"
+}
+
 cmd_spawn() {
 	local slug="" cwd="" space_opt="" mode="" thinking="" task="" override_jev=0 allow_matrix=0 reason="" runner="" acceptance=0 patch="" patch_given=0 updates=0 paths=""
 	[ "$#" -ge 1 ] || die 'usage: delegate spawn <slug> --cwd DIR [--space SLUG] [--mode M] [--thinking LEVEL] [--paths a,b] [--acceptance] [--patch FILE] [--updates PR] [--allow-matrix --reason TEXT] [--override-jev --reason TEXT] "<task>"'
@@ -3951,8 +4110,10 @@ Open it again, or make a new space and start there:
   herdr-app ls
   $self_bin/space new --name <slug> --project $cwd"
 
+	local task_text
+	task_text=$(worker_task_text "$spawn_slug" "$spec" "$report" "$port_first" "$port_last")
 	out=$(herdr-app do tab.new --name "$spawn_slug" --space "$space_id" --folder "$cwd" \
-		--argv "$argv" --task "$(worker_task_text "$spawn_slug" "$spec" "$report" "$port_first" "$port_last")" --focus false 2>&1) \
+		--argv "$argv" --task "$task_text" --focus false 2>&1) \
 		|| die "tab.new failed for $spawn_slug in space $SPACE ($space_id): $out"
 
 	space=$(printf '%s' "$out" | json_field space)
@@ -3973,7 +4134,10 @@ Open it again, or make a new space and start there:
 			// so a host that changed underneath the worker cannot move the number under it. `port` is
 			// the field an older record and an older reader have; then both carry the same block.
 			portSlot:Number(portSlot),port:Number(port),portFirst:Number(portFirst||port),portLast:Number(portLast),
-			acceptanceSpec:sourceSpec||null,started:new Date().toISOString()};
+			acceptanceSpec:sourceSpec||null,started:new Date().toISOString(),
+			// Durable task delivery: `pending` until pi has the task in hand, so a spawn that dies
+			// during the banner wait is recovered (or reported unsent), never read as working.
+			taskDelivery:"pending",taskDelivered:false,taskDeliveredAt:null};
 		process.stdout.write(JSON.stringify(j,null,2)+"\n");' \
 		"$spawn_slug" "$space" "$tab" "$pane" "$terminal" "$cwd" "$mode" "$thinking" "$record_spec" "$report" \
 		"$jev_effort" "$overridden" "$reason" "${updates_branch:-$base_branch}" "$acceptance_bool" "$source_spec" "$SPACE" "$updates" \
@@ -4002,8 +4166,15 @@ Open it again, or make a new space and start there:
 		printf '%s: warning: %s did not start in terminal %s (tab %s): %s\n' \
 			"$prog" "$spawn_slug" "${terminal:-?}" "${tab:-?}" "${last_line:-the terminal printed nothing}" >&2
 	fi
-	hc send "$terminal" "$(worker_task_text "$spawn_slug" "$spec" "$report" "$port_first" "$port_last")" >/dev/null 2>&1 \
-		|| printf '%s: warning: could not send the task to %s\n' "$prog" "$terminal" >&2
+	local delivery_rc=0
+	deliver_task "$spawn_slug" "$terminal" "$task_text" || delivery_rc=$?
+	if [ "$delivery_rc" = 1 ]; then
+		printf '%s: error: could not deliver the task to %s in terminal %s (tab %s), so %s is not working.\n' \
+			"$prog" "$spawn_slug" "$terminal" "${tab:-?}" "$spawn_slug" >&2
+		printf 'Its record says taskDelivery=failed. Re-deliver without a second tab:\n  %s/delegate repair %s\n' \
+			"$self_bin" "$spawn_slug" >&2
+		return 1
+	fi
 
 	# The spawn summary carries the block as words, not only inside the JSON: the boss is the one who
 	# hands the number on, and a number it has to parse out of a line is a number it will guess at.
@@ -4093,14 +4264,20 @@ It is a bash this Windows can spell: install Git for Windows, or set PI_GIT_BASH
 			e.restarts=Number(e.restarts||0)+1;
 			e.restartList=Array.isArray(e.restartList)?e.restartList:[];
 			e.restartList.push({attempt:Number(attempt),space,terminal:terminal||"",at:new Date().toISOString()});
+			e.taskDelivery="pending";e.taskDelivered=false;e.taskDeliveredAt=null;
 		}
 		process.stdout.write(JSON.stringify(j,null,2)+"\n");' \
 		"$slug" "$space" "$tab" "$terminal" "$attempt" \
 		|| printf '%s: warning: restart %s of %s could not be recorded in %s\n' "$prog" "$attempt" "$slug" "$DELEGATIONS_WRITE" >&2
 
 	record_decision restart "$spec" "restarted" "the terminal was gone before a report; restart $attempt of 3 as $slug-r$attempt$mode_note" false "$slug"
-	hc send "$terminal" "$(worker_task_text "$slug" "$spec" "$report" "$port_first" "$port_last")" >/dev/null 2>&1 ||
-		printf '%s: warning: could not send the task to restarted worker %s\n' "$prog" "$terminal" >&2
+	local task_text delivery_rc=0
+	task_text=$(worker_task_text "$slug" "$spec" "$report" "$port_first" "$port_last")
+	deliver_task "$slug" "$terminal" "$task_text" || delivery_rc=$?
+	if [ "$delivery_rc" = 1 ]; then
+		printf '%s: warning: could not deliver the task to restarted worker %s (%s); its record says taskDelivery=failed — %s/delegate repair %s\n' \
+			"$prog" "$slug" "$terminal" "$self_bin" "$slug" >&2
+	fi
 	return 0
 }
 
@@ -4180,6 +4357,7 @@ cmd_wait() {
 			# for minutes must ask again each time, or a worker that starts working after a restart
 			# would still read "gone" from the first poll.
 			herdr_terminals_read=""
+			task_recover "$slug" >/dev/null 2>&1 || true
 			state=$(worker_state "$slug")
 			# A herdr that cannot be asked is not a worker that is slow: waiting is the boss's loop,
 			# and a boss cannot wait for a herdr that is not running. Stopping here names the repair
@@ -4369,6 +4547,9 @@ cmd_list() {
 	local slug states=""
 	while IFS= read -r slug; do
 		[ -n "$slug" ] || continue
+		# Heal a task that was never delivered (interrupted spawn, unsent draft) in its existing tab
+		# before the row is printed, so `list` cannot show `working` for a worker with no task.
+		task_recover "$slug" >/dev/null 2>&1 || true
 		states="$states$slug=$(worker_word "$slug")"$'\n'
 	done <<<"$(node -e '
 		const fs = require("fs");
@@ -4459,6 +4640,7 @@ cmd_status() {
 	done
 	[ -n "$slug" ] || die 'usage: delegate status <slug> [--json]'
 	DELEGATIONS=$(delegations_all)
+	if delegation_tracked "$slug"; then task_recover "$slug" >/dev/null 2>&1 || true; fi
 	word=$(worker_word "$slug") || rc=1
 	# `unknown` is a fact about herdr, not about the worker, so the repair goes beside it on stderr:
 	# a reader who has the word and not the command asks the same question again in a minute.
@@ -4563,6 +4745,7 @@ cmd_tell() {
 	[ -n "$worker_space" ] || worker_space=$(space_of_slug "$slug")
 	if [ -n "$worker_space" ] && space_exists "$worker_space"; then use_space "$worker_space"; fi
 	DELEGATIONS=$(delegations_all)
+	if delegation_tracked "$slug"; then task_recover "$slug" >/dev/null 2>&1 || true; fi
 	word=$(worker_word "$slug") ||
 		die "no such worker: $slug — nothing to tell.
 What is tracked:  $BIN/delegate list"
@@ -7019,6 +7202,21 @@ cmd_sweep() {
 	say "$closed closed, $kept kept"
 }
 
+# cmd_repair <slug> — deliver a worker's task again in the tab it already has, never a second tab.
+# Prints the state word afterwards and exits non-zero when the task still has not arrived.
+cmd_repair() {
+	local slug=${1:-} word rc=0
+	[ -n "$slug" ] || die 'usage: delegate repair <slug>'
+	DELEGATIONS=$(delegations_all)
+	word=$(worker_word "$slug") ||
+		die "no such worker: $slug — nothing to repair. What is tracked: $BIN/delegate list"
+	task_recover "$slug" || rc=$?
+	word=$(worker_word "$slug") || true
+	printf '%s\n' "$word"
+	[ "$rc" = 1 ] && return 1
+	return 0
+}
+
 # Dispatch only when executed: sourcing this file just gives you the functions.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 	case ${1:-} in
@@ -7028,6 +7226,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 	status) shift; cmd_status "$@" ;;
 	next) shift; cmd_next "$@" ;;
 	tell) shift; cmd_tell "$@" ;;
+	repair) shift; cmd_repair "$@" ;;
 	notify-boss) shift; cmd_notify_boss "$@" ;;
 	close) shift; cmd_close "$@" ;;
 	stats)
@@ -7040,6 +7239,6 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 	finish) shift; cmd_finish "$@" ;;
 	clean) shift; cmd_clean "$@" ;;
 	land) shift; cmd_land "$@" ;;
-	*) die 'usage: delegate spawn|wait|list|status|next|tell|notify-boss|close|stats|sweep|wipe|finish|clean|land ...' ;;
+	*) die 'usage: delegate spawn|wait|list|status|next|tell|repair|notify-boss|close|stats|sweep|wipe|finish|clean|land ...' ;;
 	esac
 fi
