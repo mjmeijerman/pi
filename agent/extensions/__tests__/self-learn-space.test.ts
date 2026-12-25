@@ -1081,6 +1081,28 @@ describe("mutation killers on the default-off path", () => {
 		});
 	});
 
+	test("a lessons or openPrs dep that throws is no exclusion: the proposal still surfaces", async () => {
+		await clearStamp();
+		await rm(proposalStampPath("proj"), { force: true });
+		await autoOffNow(async () => {
+			const started = setup({
+				transcriptText: null,
+				deps: {
+					lessons: async () => {
+						throw new Error("rules unreadable");
+					},
+					openPrs: async () => {
+						throw new Error("gh down");
+					},
+				},
+			});
+			for (let i = 0; i < 3; i++) await started.emit("tool_result", boom, started.ctx);
+			const decision = await started.api.learn("compact", started.ctx);
+			assert.match(decision.reason, /local proposal shown: bash failed 3× the same way/);
+			assert.equal(started.started.length, 0, "a failed read is no reason to start anything");
+		});
+	});
+
 	test("the default lessons and openPrs deps are used when a case does not inject them", async () => {
 		await clearStamp();
 		await rm(proposalStampPath("proj"), { force: true });

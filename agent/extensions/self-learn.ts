@@ -584,7 +584,7 @@ export async function readProposalStamp(slug: string, root: string = spaceRoot()
 export async function writeProposalStamp(slug: string, at: number, root: string = spaceRoot()): Promise<void> {
 	const path = proposalStampPath(slug, root);
 	await mkdir(dirname(path), { recursive: true });
-	await writeFile(path, `${at}\n`, "utf8");
+	await writeFile(path, `${at}\n`);
 }
 
 /** Open pulls as one text each, so a signature an open PR already covers is skipped. */
@@ -605,9 +605,16 @@ export async function openPrTexts(cwd = REPO, bin = "gh"): Promise<string[]> {
 
 /** The lessons a space already holds: its space rules file and the project's AGENTS.md. */
 export async function readSpaceLessons(slug: string, project: string, root: string = spaceRoot()): Promise<string[]> {
+	const readText = async (path: string): Promise<string> => {
+		try {
+			return (await readFile(path)).toString("utf8");
+		} catch {
+			return "";
+		}
+	};
 	const [rules, agents] = await Promise.all([
-		readFile(join(root, slug, "space-rules.md"), "utf8").catch(() => ""),
-		readFile(join(project, "AGENTS.md"), "utf8").catch(() => ""),
+		readText(join(root, slug, "space-rules.md")),
+		readText(join(project, "AGENTS.md")),
 	]);
 	return `${rules}\n${agents}`
 		.split("\n")
@@ -4968,9 +4975,12 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 		// Automatic learners are off: a compaction surfaces at most one local proposal a day
 		// and never starts one. `/learn` is the only start that reaches this line at all.
 		if (trigger !== "manual" && !autoLearnEnabled()) {
-			const sessionCwdOff = typeof ctx?.cwd === "string" && ctx.cwd.trim() ? ctx.cwd.trim() : process.cwd();
+			// The raw cwd is handed on: `learnerSpace` trims and normalises it, so a second trim
+			// here is a branch nobody can tell apart. planLearners always puts the space learner
+			// first, so the first plan's space is the one that owns this compaction.
+			const sessionCwdOff = typeof ctx?.cwd === "string" && ctx.cwd.trim() ? ctx.cwd : process.cwd();
 			const planOff = planLearners(await readSpaceRecords(), sessionCwdOff);
-			const spaceOff = planOff.learners.find((learner) => learner.purpose === "space")?.space;
+			const spaceOff = planOff.learners[0]?.space;
 			const repeated = repeatedErrors(errors);
 			let reason = "automatic self-learn is off — only /learn starts a learner";
 			if (spaceOff && repeated.length > 0) {
