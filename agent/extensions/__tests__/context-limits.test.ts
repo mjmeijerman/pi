@@ -29,6 +29,8 @@ import {
 	RETENTION_CATEGORIES,
 	extractPaths,
 	extractCommands,
+	extractBranch,
+	extractChangedFiles,
 	findRetentionState,
 	verifyRetention,
 	RETENTION_MARKER_PREFIX,
@@ -232,8 +234,8 @@ describe("ladders, levels and budgets", () => {
 
 	test("post-compaction budgets per role and an unknown role falls back to boss", () => {
 		assert.deepEqual({ ...AFTER_COMPACTION_BUDGETS.overleg }, { lines: 1500, tools: 1500, om: 1500, recent: 2000, status: 1000, total: 7500 });
-		assert.deepEqual({ ...AFTER_COMPACTION_BUDGETS.boss }, { lines: 2500, tools: 2500, om: 2500, recent: 3500, status: 1500, total: 12500 });
-		assert.deepEqual({ ...AFTER_COMPACTION_BUDGETS.worker }, { lines: 2500, tools: 2500, om: 2500, recent: 3500, status: 1500, total: 12500 });
+		assert.deepEqual({ ...AFTER_COMPACTION_BUDGETS.boss }, { lines: 1500, tools: 2500, om: 2500, recent: 3500, status: 1500, total: 11500 });
+		assert.deepEqual({ ...AFTER_COMPACTION_BUDGETS.worker }, { lines: 1000, tools: 2500, om: 2500, recent: 3500, status: 1500, total: 11000 });
 		assert.deepEqual({ ...afterCompactionBudget("worker") }, { ...AFTER_COMPACTION_BUDGETS.worker });
 		assert.deepEqual({ ...afterCompactionBudget("nope" as any) }, { ...AFTER_COMPACTION_BUDGETS.boss });
 		assert.equal(toolResultChars("overleg"), 1500);
@@ -268,7 +270,7 @@ describe("ladders, levels and budgets", () => {
 		assert.equal(b.enabled, false);
 		assert.equal(b.role, "boss");
 		assert.equal(b.toolChars, 3000);
-		assert.equal(b.budget.total, 12500);
+		assert.equal(b.budget.total, 11500);
 		assert.equal(retentionTokens(0), 0);
 		assert.equal(retentionTokens(1), 1);
 		assert.equal(retentionTokens(4), 1);
@@ -678,6 +680,140 @@ describe("findRetentionState and verifyRetention", () => {
 		assert.deepEqual(findRetentionState("leading spaces /home/x/y").paths, ["/home/x/y"]);
 	});
 
+	test("assistant prose and thinking that mention agreement/approved/never/always/do not are not retained state", () => {
+		const prose = [
+			// The live worker om-stall t3mz shape: thinking lines that mention the words in running prose.
+			'Wait, the injected instruction says "never wait for it" (t35q) ... so the agreement still holds',
+			"Let me gather the key evidence before I decide whether the approved plan is still valid ...",
+			"I need to reconstruct the final deliverable and check whether never pushing to main is required ...",
+			"Never mind, let me look at the code first.",
+			"Don't worry, the tests will tell us whether always keeping the session is needed.",
+			"Do not worry about it, the plan approved earlier was fine.",
+			"The decision to always keep the session was made in prose and is not explicit state.",
+			"you never delete it and must not skip the check",
+		].join("\n");
+		const state = findRetentionState(prose);
+		assert.deepEqual(state.agreements, [], "prose never becomes an agreement");
+		assert.deepEqual(state.constraints, [], "prose never becomes a constraint");
+		assert.equal(state.intent.length + state["open-work"].length + state["follow-up"].length, 0);
+		assert.equal(verifyRetention(prose, "nothing kept").ok, true, "prose alone never blocks compaction");
+	});
+
+	test("explicit agreements, decisions, constraints and acceptance lines still match, with bullet/bold/timestamp prefixes", () => {
+		const lines = [
+			"Agreement: keep the same session after compaction",
+			"Afspraak: nooit zonder yes mergen",
+			"- **Decision:** keep the 8k Overleg ladder",
+			"1. Hard rule: never merge without a yes",
+			"2026-12-25T18:00:00  Beslissing: bewaar de staat",
+			"Decision needed: may this test change?",
+			"Beslissing nodig: kies een budget",
+			"Never merge without a yes",
+			"must not drop the retained state",
+			"We decided to keep the worker",
+			"Spec: /home/mark/.pi/state/spaces/harness/specs/x.spawn.md",
+			"Acceptance criteria: bin/test-changed exits 0",
+			"Meet: bash scripts/mutate-changed.sh prints 100%",
+		];
+		const state = findRetentionState(lines.join("\n"));
+		for (const line of [
+			"Agreement: keep the same session after compaction",
+			"Afspraak: nooit zonder yes mergen",
+			"- **Decision:** keep the 8k Overleg ladder",
+			"2026-12-25T18:00:00  Beslissing: bewaar de staat",
+			"We decided to keep the worker",
+		]) {
+			assert.ok(state.agreements.includes(line), `agreements must include: ${line}`);
+		}
+		for (const line of ["1. Hard rule: never merge without a yes", "Never merge without a yes", "must not drop the retained state"]) {
+			assert.ok(state.constraints.includes(line), `constraints must include: ${line}`);
+		}
+		for (const line of [
+			"Spec: /home/mark/.pi/state/spaces/harness/specs/x.spawn.md",
+			"Acceptance criteria: bin/test-changed exits 0",
+			"Meet: bash scripts/mutate-changed.sh prints 100%",
+		]) {
+			assert.ok(state["open-work"].includes(line), `open work must include: ${line}`);
+		}
+		// A labeled agreement is one category: the Dutch "nooit" inside it is not also a constraint.
+		assert.equal(state.constraints.includes("Afspraak: nooit zonder yes mergen"), false);
+		// Decision needed / Beslissing nodig are escalations (intent), never agreements.
+		assert.ok(state.intent.includes("Decision needed: may this test change?"));
+		assert.ok(state.intent.includes("Beslissing nodig: kies een budget"));
+		assert.equal(state.agreements.includes("Decision needed: may this test change?"), false);
+		assert.equal(state.agreements.includes("Beslissing nodig: kies een budget"), false);
+		// No explicit state line is lost: every explicit agreement/constraint is still verified.
+		const before = lines.join("\n");
+		const missing = verifyRetention(before, "nothing kept").missing.map((m: any) => `${m.category}:${m.value}`);
+		assert.ok(missing.includes("agreements:Agreement: keep the same session after compaction"));
+		assert.ok(missing.includes("constraints:1. Hard rule: never merge without a yes"));
+		assert.ok(missing.includes("open-work:Acceptance criteria: bin/test-changed exits 0"));
+	});
+
+	test("explicit state anchors, prefixes and near-exclusions are exact", () => {
+		const lines = [
+			"10. Decision: keep the ten-item numbering",
+			"2026-12-25T18:00:00.123  Decision: keep the fraction",
+			"-  Decision: double space marker",
+			"Plan - Decision: not a declaration",
+			"Decision  needed: pick two",
+			"Beslissing  nodig: kies",
+			"Conclusie: kern",
+			"Hard constraints: never force push",
+			"Hard constraint: never force push",
+			"Constraint: never force push",
+			"Beperking: nooit force push",
+			"Regel: nooit force push",
+			"Must  not force push",
+			"Must not force push",
+			"Do not  worry about formatting",
+			"Don't  worry about it",
+			"Never  mind, continue",
+			"Acceptance  criteria: bins",
+			"Acceptation: not English",
+			"Acceptatie  criteria: bins",
+			"Acceptatie criteria: bins",
+			"Acceptance: bins",
+			"Acceptatie: bins",
+		];
+		const state = findRetentionState(lines.join("\n"));
+		for (const line of [
+			"10. Decision: keep the ten-item numbering",
+			"2026-12-25T18:00:00.123  Decision: keep the fraction",
+			"-  Decision: double space marker",
+			"Conclusie: kern",
+		]) {
+			assert.ok(state.agreements.includes(line), `agreement expected: ${line}`);
+		}
+		assert.equal(state.agreements.includes("Plan - Decision: not a declaration"), false, "a prefix later in the line is not a declaration");
+		assert.equal(state.agreements.includes("Decision  needed: pick two"), false, "Decision  needed is an escalation, not an agreement");
+		assert.equal(state.agreements.includes("Beslissing  nodig: kies"), false, "Beslissing  nodig is an escalation, not an agreement");
+		for (const line of [
+			"Hard constraints: never force push",
+			"Hard constraint: never force push",
+			"Constraint: never force push",
+			"Beperking: nooit force push",
+			"Regel: nooit force push",
+			"Must  not force push",
+			"Must not force push",
+		]) {
+			assert.ok(state.constraints.includes(line), `constraint expected: ${line}`);
+		}
+		for (const line of ["Do not  worry about formatting", "Don't  worry about it", "Never  mind, continue"]) {
+			assert.equal(state.constraints.includes(line), false, `conversational, not a constraint: ${line}`);
+		}
+		for (const line of [
+			"Acceptance  criteria: bins",
+			"Acceptatie  criteria: bins",
+			"Acceptatie criteria: bins",
+			"Acceptance: bins",
+			"Acceptatie: bins",
+		]) {
+			assert.ok(state["open-work"].includes(line), `open work expected: ${line}`);
+		}
+		assert.equal(state["open-work"].includes("Acceptation: not English"), false);
+	});
+
 	test("verifyRetention compares the first 80 chars, dedupes, slices at 40 paths/commands, reports each miss", () => {
 		const long = "Decision: " + "x".repeat(100);
 		const ok = verifyRetention(long, long.slice(0, 80));
@@ -694,8 +830,12 @@ describe("findRetentionState and verifyRetention", () => {
 		]);
 		const twice = verifyRetention("Decision: keep it\nDecision: keep it", "");
 		assert.equal(twice.missing.length, 1, "a repeated value is reported once");
-		const both = verifyRetention("We decided to always go", "no");
-		assert.deepEqual(both.missing.map((m: any) => m.category).sort(), ["agreements", "constraints"], "the same line in two categories is two misses");
+		// A line can still sit in two categories ("Task:" is intent and open work), and each is a miss.
+		const both = verifyRetention("Task: run the checks", "no");
+		assert.deepEqual(both.missing.map((m: any) => m.category).sort(), ["intent", "open-work"], "the same line in two categories is two misses");
+		// "We decided to always go" is one explicit agreement; the "always" inside it is prose.
+		const decided = verifyRetention("We decided to always go", "no");
+		assert.deepEqual(decided.missing.map((m: any) => m.category), ["agreements"], "a decision is not also a constraint");
 		const paths = Array.from({ length: 45 }, (_, i) => `agent/p${i}.ts`);
 		const manyPaths = verifyRetention(paths.join("\n"), paths.slice(0, 40).join("\n"));
 		assert.equal(manyPaths.ok, true, "only the first 40 paths are checked");
@@ -931,6 +1071,69 @@ describe("stateHead and currentTurnText", () => {
 		assert.equal(currentTurnText([]), "");
 		assert.equal(currentTurnText([{ role: "compactionSummary", summary: "S" }]), "");
 		assert.equal(currentTurnText([{ role: "assistant", content: "a" }, { role: "user", content: "u" }, { role: "assistant", content: "b" }]), "u\nb");
+	});
+});
+
+describe("extractBranch and extractChangedFiles: worker operational state", () => {
+	test("extractBranch reads git status 'On branch X' and an explicit Branch: line, and nothing else", () => {
+		assert.equal(extractBranch("On branch context-retention-fix\nnothing to commit, working tree clean"), "context-retention-fix");
+		assert.equal(extractBranch("Branch: fix/ctx-ret"), "fix/ctx-ret");
+		assert.equal(extractBranch("current branch = main"), "main");
+		assert.equal(extractBranch("we talked about branching off"), undefined);
+		assert.equal(extractBranch(""), undefined);
+		assert.equal(extractBranch("Plan On branch topic"), undefined, "On branch only starts a line");
+		assert.equal(extractBranch("  branch: topic"), "topic", "indented explicit branch line");
+		assert.equal(extractBranch("current  branch: topic"), "topic", "current branch with extra spacing");
+		assert.equal(extractBranch("Branch:  topic"), "topic", "branch with extra spacing after the colon");
+		assert.equal(extractBranch("Branch:topic"), "topic", "branch with no space after the colon");
+		assert.equal(extractBranch("On branch  topic"), "topic", "On branch with extra spacing");
+	});
+
+	test("extractChangedFiles reads git status long form, porcelain, diff headers and a Changed files: label", () => {
+		const status = [
+			"\tmodified:   agent/extensions/lib/context-limits.ts",
+			"\tnew file:   agent/extensions/__tests__/x.test.ts",
+			"\tdeleted:    agent/old.ts",
+			"\trenamed:    agent/a.ts -> agent/b.ts",
+			"\tcopied:     agent/c.ts",
+		].join("\n");
+		assert.deepEqual(extractChangedFiles(status), [
+			"agent/extensions/lib/context-limits.ts",
+			"agent/extensions/__tests__/x.test.ts",
+			"agent/old.ts",
+			"agent/a.ts",
+			"agent/b.ts",
+			"agent/c.ts",
+		]);
+		assert.deepEqual(extractChangedFiles(" M agent/x.ts\n?? scripts/y.sh\nA  docs/z.md"), ["agent/x.ts", "scripts/y.sh", "docs/z.md"]);
+		assert.deepEqual(extractChangedFiles("+++ b/agent/x.ts\n--- a/agent/del.ts\n+++ /dev/null"), ["agent/x.ts", "agent/del.ts"]);
+		assert.deepEqual(
+			extractChangedFiles("Changed files: `agent/x.ts`, agent/y.ts and /home/mark/.pi/state"),
+			["agent/x.ts", "agent/y.ts", "/home/mark/.pi/state"],
+		);
+		assert.deepEqual(extractChangedFiles("modified:   `agent/x.ts`\nmodified:   `agent/x.ts`"), ["agent/x.ts"], "dedupe and strip backticks");
+		assert.deepEqual(extractChangedFiles("modified: `"), [], "an empty value after stripping quotes is skipped");
+		assert.deepEqual(extractChangedFiles("M  /dev/null"), [], "/dev/null is not a file");
+		assert.deepEqual(extractChangedFiles("plain prose with no file here"), []);
+		// Exact line-shape edges: anchors, spacing and quoting.
+		assert.deepEqual(extractChangedFiles("note modified: agent/fake.ts"), [], "modified: only starts a status line");
+		assert.deepEqual(extractChangedFiles("modified:   agent/x.ts   "), ["agent/x.ts"], "status value is trimmed");
+		assert.deepEqual(extractChangedFiles(" M agent/x.ts extra"), [], "porcelain path runs to end of line");
+		assert.deepEqual(extractChangedFiles("x M agent/x.ts"), [], "porcelain status starts the line");
+		assert.deepEqual(extractChangedFiles(" M agent/x.ts   "), ["agent/x.ts"], "trailing spaces after porcelain path");
+		assert.deepEqual(extractChangedFiles(" M  agent/x.ts"), ["agent/x.ts"], "extra spaces after porcelain status");
+		assert.deepEqual(extractChangedFiles("+++ b/agent/x.ts extra"), [], "diff header is the whole line");
+		assert.deepEqual(extractChangedFiles("note +++ b/agent/x.ts"), [], "diff header starts the line");
+		assert.deepEqual(extractChangedFiles("+++ b/agent/x.ts   "), ["agent/x.ts"], "trailing spaces after diff header");
+		assert.deepEqual(extractChangedFiles("note changed files: agent/fake.ts"), [], "Changed files: starts the line");
+		assert.deepEqual(extractChangedFiles("  Changed files: agent/pad.ts"), ["agent/pad.ts"], "label line is trimmed");
+		assert.deepEqual(extractChangedFiles("Changed files: agent/y.ts"), ["agent/y.ts"], "label with single space");
+		assert.deepEqual(extractChangedFiles("Changed files:agent/z.ts"), ["agent/z.ts"], "label with no space");
+		assert.deepEqual(extractChangedFiles("Changed files : agent/sp.ts"), ["agent/sp.ts"], "label with space before the colon");
+		assert.deepEqual(extractChangedFiles("Changed file: agent/one.ts"), ["agent/one.ts"], "singular Changed file:");
+		assert.deepEqual(extractChangedFiles("modified: \"\"agent/q.ts\"\""), ["agent/q.ts"], "two pairs of quotes are stripped");
+		assert.deepEqual(extractChangedFiles("modified: ''agent/r.ts''"), ["agent/r.ts"], "two single quotes are stripped");
+		assert.deepEqual(extractChangedFiles("modified: agent/mid\"q.ts"), ["agent/mid\"q.ts"], "an interior quote is kept");
 	});
 });
 
@@ -1288,18 +1491,19 @@ describe("retainTail: compaction, distillation, dedupe and verification", () => 
 		const prevState = usr(`${RETENTION_MARKER_PREFIX} retained state: distilled from 1 dropped message(s) of this same session.\n- ${carriedLine}`);
 		const filler = Array.from({ length: 12 }, (_, i) => asst(`filler ${String(i).padStart(2, "0")} ` + "f".repeat(987)));
 		const mission = asst("Mission: keep the required thing");
-		const tail = [usr("start"), mission, ...filler, usr("Do: end"), asst("ack")];
+		const rule = asst("Hard rule: never drop the state");
+		const tail = [usr("start"), mission, rule, ...filler, usr("Do: end"), asst("ack")];
 		const messages = [sum("S"), prevState, ...tail];
 		const r = retainTail(messages, await ROPTS("overleg"));
 		assert.equal(r.droppedUnits, 0, "fail-open returns plain counts");
 		assert.equal(r.verification.ok, false);
 		assert.deepEqual(r.verification.missing, [
 			{ category: "intent", value: "Mission: keep the required thing" },
-			{ category: "constraints", value: "Mission: keep the required thing" },
+			{ category: "constraints", value: "Hard rule: never drop the state" },
 		]);
 		assert.equal(
 			r.reason,
-			"context-retention would drop 2 retained state item(s): intent: Mission: keep the required thing; constraints: Mission: keep the required thing",
+			"context-retention would drop 2 retained state item(s): intent: Mission: keep the required thing; constraints: Hard rule: never drop the state",
 		);
 		assert.equal(stateOf(r), "");
 		assert.equal(r.messages.some((m: any) => m === prevState), false, "the old synthetic state is still stripped");
@@ -2052,5 +2256,245 @@ describe("retainTail: remaining guards, budgets and footer accounting", () => {
 		assert.equal(currentTurnText([usr("only")]), "only");
 		assert.equal(currentTurnText([usr("u"), { role: "toolResult", content: "out" }, asst("a")]), "u\na");
 		assert.equal(currentTurnText([usr("u"), asst("a"), sum("S2")]), "");
+	});
+});
+
+describe("role-specific retention: Overleg/Boss state vs worker operational state", () => {
+	const toolUnit = (id: string, textLen: number) => [
+		{ role: "assistant", content: [{ type: "text", text: `run ${id}` }, { type: "toolCall", id, name: "read", arguments: { path: "agent/x.ts" } }] },
+		{ role: "toolResult", toolCallId: id, toolName: "read", isError: false, content: [{ type: "text", text: `${"r".repeat(textLen)}` }] },
+	];
+	const gitStatus = [
+		"On branch context-retention-fix",
+		"Changes not staged for commit:",
+		...Array.from({ length: 30 }, (_, i) => `\tmodified:   agent/extensions/lib/file-${i}.ts`),
+	].join("\n");
+
+	/** One fixture sized to the role's real recent/tool budgets so every pre-tail message is dropped. */
+	function roleFixture(role: "overleg" | "boss" | "worker") {
+		const recentChars = AFTER_COMPACTION_BUDGETS[role].recent * 4;
+		const specUser = usr(
+			"Spec: /home/mark/.pi/state/spaces/harness/specs/context-retention-fix.spawn.md\n" +
+				"Acceptance criteria: bin/test-changed --base main exits 0, bash scripts/mutate-changed.sh prints 100% and bin/preflight --slug x exits 0\n" +
+				"Mission: fix the retention classification",
+		);
+		const prose = (i: number) =>
+			asst(
+				`thought ${i}: Wait, the injected instruction says "never wait for it" (t35q) ... ` +
+					"the plan and old research detail ".repeat(20) +
+					" and the agreement was approved earlier ...",
+			);
+		const decision = asst("Decision: keep the same session after compaction " + "and never spawn a duplicate worker ".repeat(8));
+		const nextAction = asst("Do: run `bin/preflight --slug context-retention-fix` then continue with the remaining work on the retention state budget and the report evidence");
+		const gitUnit = [
+			{ role: "assistant", content: [{ type: "text", text: "checking the branch" }, { type: "toolCall", id: "g1", name: "bash", arguments: { command: "git status" } }] },
+			{ role: "toolResult", toolCallId: "g1", toolName: "bash", isError: false, content: [{ type: "text", text: gitStatus }] },
+		];
+		const t1 = toolUnit("t1", 5000);
+		const t2 = toolUnit("t2", 3000);
+		const t3 = toolUnit("t3", 2000);
+		const ack = asst("ack");
+		const lastUser = usr("Do: run `bin/test-changed --base main`");
+		const keptTools = role === "worker" ? [t1, t2, t3] : [t2, t3];
+		const keptLineChars =
+			lineCharsOf(ack) + lineCharsOf(lastUser) + keptTools.reduce((n, unit) => n + lineCharsOf(unit[0]), 0);
+		// Leaves 20 chars of recent budget, so no older state message fits in the kept tail.
+		const filler = asst("x".repeat(recentChars - keptLineChars - 20));
+		return [
+			sum("S"),
+			specUser,
+			prose(0),
+			prose(1),
+			decision,
+			nextAction,
+			...gitUnit,
+			...t1,
+			...t2,
+			...t3,
+			filler,
+			lastUser,
+			ack,
+		];
+	}
+	const allText = (r: { messages: any[] }) => r.messages.map(messageText).join("\n");
+
+	test("Overleg/Boss keep explicit state only; a worker also keeps branch and changed files", async () => {
+		const worker = retainTail(roleFixture("worker"), await ROPTS("worker"));
+		const overleg = retainTail(roleFixture("overleg"), await ROPTS("overleg"));
+		const boss = retainTail(roleFixture("boss"), await ROPTS("boss"));
+		for (const [name, r] of [["worker", worker], ["overleg", overleg], ["boss", boss]] as const) {
+			assert.equal(r.verification.ok, true, `${name}: ${JSON.stringify(r.verification.missing)}`);
+			assert.equal(r.droppedUnits > 0, true, `${name} dropped older units`);
+			const text = allText(r);
+			// Real explicit state survives: decision, acceptance/spec lines and the next action.
+			assert.ok(text.includes("Decision: keep the same session after compaction"), `${name}: real decision kept`);
+			assert.ok(text.includes("Spec: /home/mark/.pi/state/spaces/harness/specs/context-retention-fix.spawn.md"), `${name}: spec line kept`);
+			assert.ok(text.includes("Acceptance criteria: bin/test-changed --base main exits 0"), `${name}: acceptance criterion kept`);
+			assert.ok(text.includes("Do: run `bin/preflight --slug context-retention-fix`"), `${name}: next action kept`);
+			// Planning prose and thinking are dropped, and never block compaction.
+			const state = stateOf(r);
+			assert.equal(state.includes("injected instruction"), false, `${name}: prose is not distilled`);
+			assert.equal(state.includes("thought 0"), false, `${name}: thinking is not distilled`);
+			assert.equal(
+				r.messages.some((m: any) => messageText(m).includes("thought 0:")),
+				false,
+				`${name}: dropped prose leaves the payload`,
+			);
+		}
+		// A worker keeps its operational state: branch and changed files from the dropped git status.
+		const workerState = stateOf(worker);
+		assert.ok(workerState.includes("- Branch: context-retention-fix"), workerState);
+		assert.ok(workerState.includes("- Changed files: agent/extensions/lib/file-0.ts, agent/extensions/lib/file-1.ts"), workerState);
+		assert.ok(workerState.includes("file-2.ts"), workerState);
+		assert.ok(workerState.includes("clipped by context-retention"), "long Changed files line is clipped");
+		assert.equal(workerState.includes("file-29.ts"), false, "clipping drops the tail of the changed-files list");
+		// Overleg and Boss keep only task state: no branch/changed-files lines, and a 1-2k state budget.
+		for (const r of [overleg, boss]) {
+			const state = stateOf(r);
+			assert.equal(state.includes("Branch:"), false, "Overleg/Boss do not distill a branch line");
+			assert.equal(state.includes("Changed files:"), false, "Overleg/Boss do not distill changed files");
+			assert.ok(r.after.lines <= 1500, `Overleg/Boss state budget <= 1.5k tokens, got ${r.after.lines}`);
+		}
+		assert.ok(worker.after.lines <= 1000, `worker state budget <= 1k tokens, got ${worker.after.lines}`);
+	});
+
+	test("worker replace-tools keeps the failed result content and stubs older results", async () => {
+		const failed = { role: "toolResult", toolCallId: "f1", toolName: "bash", isError: false, content: [{ type: "text", text: `not ok 1 - old failure\n${"e".repeat(5000)}` }] };
+		const neighbor = { role: "toolResult", toolCallId: "n1", toolName: "bash", isError: false, content: [{ type: "text", text: `old neighbour\n${"n".repeat(5000)}` }] };
+		const newest = { role: "toolResult", toolCallId: "z1", toolName: "bash", isError: false, content: [{ type: "text", text: `newest output\n${"z".repeat(10000)}` }] };
+		const messages = [usr("Mission: fix the retention"), failed, neighbor, newest, asst("filler " + "f".repeat(120000)), usr("Do: run `bin/test-changed --base main`"), asst("ack")];
+		const r = retainTail(messages, await ROPTS("worker"));
+		assert.equal(r.level, "replace-tools");
+		assert.equal(r.changed, true);
+		assert.equal(r.verification.ok, true, JSON.stringify(r.verification.missing));
+		const keptFailed = r.messages.find((m: any) => m.toolCallId === "f1");
+		assert.ok(messageText(keptFailed).includes("not ok 1 - old failure"), "failed result stays content");
+		const keptNeighbor = r.messages.find((m: any) => m.toolCallId === "n1");
+		assert.ok(messageText(keptNeighbor).startsWith(`${RETENTION_MARKER_PREFIX} old tool result replaced`), "the older neighbour beyond the tool budget is stubbed");
+	});
+
+	test("a worker keeps Branch without Changed files, Changed files without Branch, and clipped state", async () => {
+		const workerRecent = AFTER_COMPACTION_BUDGETS.worker.recent * 4;
+		const make = async (gitText: string) => {
+			const unit = [
+				{ role: "assistant", content: [{ type: "text", text: "git" }, { type: "toolCall", id: "g1", name: "bash", arguments: {} }] },
+				{ role: "toolResult", toolCallId: "g1", toolName: "bash", isError: false, content: [{ type: "text", text: gitText }] },
+			];
+			const ack = asst("ack");
+			const lastUser = usr("Do: run `bin/test-changed --base main`");
+			const filler = asst("x".repeat(workerRecent - 5 - lineCharsOf(ack) - lineCharsOf(lastUser)));
+			return [sum("S"), ...unit, filler, lastUser, ack];
+		};
+		const branchOnly = retainTail(await make("On branch feature-x\nnothing to commit, working tree clean"), await ROPTS("worker"));
+		assert.equal(branchOnly.verification.ok, true, JSON.stringify(branchOnly.verification.missing));
+		const branchState = stateOf(branchOnly);
+		assert.ok(branchState.includes("- Branch: feature-x"), branchState);
+		assert.equal(branchState.includes("Changed files:"), false, "no Changed files line when none were reported");
+		const longBranch = "b".repeat(450);
+		const clippedBranch = retainTail(await make(`On branch ${longBranch}\nnothing to commit`), await ROPTS("worker"));
+		const clippedState = stateOf(clippedBranch);
+		assert.ok(clippedState.includes("clipped by context-retention"), clippedState);
+		assert.equal(clippedState.includes(longBranch), false, "the long Branch line is clipped");
+		const filesOnly = retainTail(await make("modified: agent/only.ts\nmodified: agent/second.ts"), await ROPTS("worker"));
+		assert.equal(filesOnly.verification.ok, true, JSON.stringify(filesOnly.verification.missing));
+		const filesState = stateOf(filesOnly);
+		assert.ok(filesState.includes("- Changed files: agent/only.ts, agent/second.ts"), filesState);
+		assert.equal(filesState.includes("Branch:"), false, "no Branch line when none was reported");
+	});
+
+	test("a worker without changed-file lines keeps Branch, and dropped tool outputs stay newline-separated", async () => {
+		const workerRecent = AFTER_COMPACTION_BUDGETS.worker.recent * 4;
+		const ack = asst("ack");
+		const lastUser = usr("Do: run `bin/preflight --slug x`");
+		const filler = asst("x".repeat(workerRecent - 5 - lineCharsOf(ack) - lineCharsOf(lastUser)));
+		const oldA = [
+			{ role: "assistant", content: [{ type: "text", text: "git a" }, { type: "toolCall", id: "a1", name: "bash", arguments: {} }] },
+			{ role: "toolResult", toolCallId: "a1", toolName: "bash", isError: false, content: [{ type: "text", text: "modified: agent/a.ts" }] },
+		];
+		const oldB = [
+			{ role: "assistant", content: [{ type: "text", text: "git b" }, { type: "toolCall", id: "a2", name: "bash", arguments: {} }] },
+			{ role: "toolResult", toolCallId: "a2", toolName: "bash", isError: false, content: [{ type: "text", text: "modified: agent/b.ts" }] },
+		];
+		const r = retainTail([sum("S"), ...oldA, ...oldB, filler, lastUser, ack], await ROPTS("worker"));
+		assert.equal(r.verification.ok, true, JSON.stringify(r.verification.missing));
+		const state = stateOf(r);
+		assert.ok(state.includes("- Changed files: agent/a.ts, agent/b.ts"), state);
+	});
+
+	test("a stale assistant report that says 'not ok' is not a failed tool result", async () => {
+		const workerRecent = AFTER_COMPACTION_BUDGETS.worker.recent * 4;
+		const ack = asst("ack");
+		const lastUser = usr("Do: run `bin/test-changed --base main`");
+		const stale = asst("not ok 1 - old stale report that was already fixed");
+		const filler = asst("x".repeat(workerRecent - 10 - lineCharsOf(ack) - lineCharsOf(lastUser)));
+		const r = retainTail([sum("S"), stale, filler, lastUser, ack], await ROPTS("worker"));
+		assert.equal(r.verification.ok, true, JSON.stringify(r.verification.missing));
+		assert.equal(allText(r).includes("stale report"), false, "the stale assistant message is dropped");
+		assert.ok(r.droppedUnits > 0);
+	});
+
+	test("dropped messages are joined with newlines so a later state line is not swallowed", async () => {
+		const workerRecent = AFTER_COMPACTION_BUDGETS.worker.recent * 4;
+		const ack = asst("ack");
+		const lastUser = usr("Do: run `bin/preflight --slug x`");
+		const filler = asst("x".repeat(workerRecent - 20 - lineCharsOf(ack) - lineCharsOf(lastUser)));
+		const oldEnd = asst("older work ends without a period");
+		const oldAgreement = asst("Agreement: keep the same session after compaction");
+		const r = retainTail([sum("S"), oldEnd, oldAgreement, filler, lastUser, ack], await ROPTS("worker"));
+		assert.equal(r.verification.ok, true, JSON.stringify(r.verification.missing));
+		const state = stateOf(r);
+		assert.ok(state.includes("- Agreement: keep the same session after compaction"), state);
+	});
+
+	test("a worker keeps the newest failed-test and error tool results from a long tool chain; Overleg drops them", async () => {
+		const chain = (failed: "failedTest" | "isError") => {
+			const failedResult =
+				failed === "failedTest"
+					? { role: "toolResult", toolCallId: "c1", toolName: "bash", isError: false, content: [{ type: "text", text: `not ok 1 - retention\n# fail 1\nAssertionError: expected 2\n${"e".repeat(2400)}` }] }
+					: { role: "toolResult", toolCallId: "c1", toolName: "bash", isError: true, content: [{ type: "text", text: `boom: the gate refused\n${"e".repeat(2400)}` }] };
+			const messages: any[] = [
+				sum("S"),
+				{ role: "assistant", content: [{ type: "text", text: "run the suite" }, { type: "toolCall", id: "c1", name: "bash", arguments: {} }] },
+				failedResult,
+			];
+			for (let i = 0; i < 12; i += 1) {
+				messages.push({
+					role: "assistant",
+					content: [{ type: "text", text: `step ${i}` }, { type: "toolCall", id: `c${i + 2}`, name: "read", arguments: {} }],
+				});
+				messages.push({
+					role: "toolResult",
+					toolCallId: `c${i + 2}`,
+					toolName: "read",
+					isError: false,
+					content: [{ type: "text", text: `agent/x.ts:${i}: ` + "x".repeat(i === 11 ? 5000 : 3000) }],
+				});
+			}
+			messages.push(usr("Do: run `bin/preflight --slug context-retention-fix`"), asst("ack"));
+			return messages;
+		};
+
+		for (const failed of ["failedTest", "isError"] as const) {
+			const messages = chain(failed);
+			const worker = retainTail(messages, await ROPTS("worker"));
+			assert.equal(worker.verification.ok, true, JSON.stringify(worker.verification.missing));
+			const keptWorker = worker.messages.filter((m: any) => m.role === "toolResult").map((m: any) => ({ id: m.toolCallId, text: messageText(m) }));
+			const failedMsg = keptWorker.find((m: any) => m.id === "c1");
+			assert.ok(failedMsg, `${failed}: the failed tool result stays in the worker tail`);
+			assert.equal(failedMsg.text.startsWith("[pi context-retention] old tool result replaced"), false, `${failed}: kept as content, not stubbed`);
+			assert.ok(worker.messages.some((m: any) => m.toolCallId === "c1"), "its assistant tool call stays paired with it");
+			// The newest tool result is kept as well: the chain's tail is the current state.
+			assert.ok(keptWorker.some((m: any) => m.id === "c13"), "the newest tool result stays");
+			for (const msg of worker.messages) {
+				if (msg?.role !== "toolResult") continue;
+				assert.ok(messageText(msg).length <= 6000, `worker tool result ${messageText(msg).length} chars`);
+			}
+			// Overleg does not force-keep an old failure: it keeps explicit state only.
+			const overleg = retainTail(messages, await ROPTS("overleg"));
+			assert.equal(overleg.verification.ok, true, JSON.stringify(overleg.verification.missing));
+			const overlegIds = overleg.messages.filter((m: any) => m.role === "toolResult").map((m: any) => m.toolCallId);
+			assert.equal(overlegIds.includes("c1"), false, `${failed}: Overleg drops the older failed unit`);
+			assert.ok(overlegIds.includes("c13"), "Overleg keeps the newest tool result");
+		}
 	});
 });
