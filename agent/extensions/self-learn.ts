@@ -144,6 +144,19 @@ export const SPAWN_REQUEST_TTL_MS = 15 * 60 * 1000;
 
 /** Two occurrences of one failure is a pattern; one is an accident. */
 export const MIN_REPEATS = 2;
+/**
+ * Automatic learners are off: a compaction, a restart or a running session never starts
+ * one on its own. `/learn` is the only start, and this env var the only way back on — no
+ * space record and no session state can flip it, so a restart keeps it off.
+ */
+export const AUTO_LEARN_ENV = "PI_SELF_LEARN_AUTO";
+export function autoLearnEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+	return env[AUTO_LEARN_ENV] === "1";
+}
+/** A repeated concrete error only earns a local start proposal at this count. */
+export const PROPOSAL_MIN_REPEATS = 3;
+/** At most one local start proposal per space per day. */
+export const PROPOSAL_GAP_MS = 24 * 60 * 60 * 1000;
 /** At most one learner per session this often. */
 export const MIN_GAP_MS = 10 * 60 * 1000;
 /**
@@ -495,6 +508,118 @@ export function decideLearner(input: Evidence): Decision {
 	if (notes >= 1) parts.push(`${notes} /suggest note${notes === 1 ? "" : "s"}`);
 	const judged = (input.diedLearners ?? []).map((learner) => learner.slug);
 	return judged.length > 0 ? { spawn: true, reason: parts.join("; "), judged } : { spawn: true, reason: parts.join("; ") };
+}
+
+/** The concrete errors that repeated at least `PROPOSAL_MIN_REPEATS` times, worst first. */
+export function repeatedErrors(errors: Map<string, Failure>): [string, Failure][] {
+	return [...errors.entries()]
+		.filter(([, failure]) => failure.count >= PROPOSAL_MIN_REPEATS)
+		.sort((a, b) => b[1].count - a[1].count);
+}
+
+export interface StartProposalInput {
+	/** From `repeatedErrors`: already past the count, worst first. */
+	repeated: readonly [string, Failure][];
+	/** Lines already learned for this space (its space rules and the project's AGENTS.md). */
+	lessons: readonly string[];
+	/** Open pull requests, one text each, so work already in flight is not proposed again. */
+	openPrs: readonly string[];
+	lastProposalAt: number | null;
+	now: number;
+	space: string;
+}
+
+export type StartProposal =
+	| { surface: false; reason: string }
+	| { surface: true; signature: string; count: number; reason: string; text: string };
+
+/**
+ * Should a repeated concrete error surface a local proposal to start a learner? Pure, and
+ * the whole answer lives here: never a start, only a line a person reads. The text is a
+ * local template, so no model call — no cloud, and no Qwen wait — is on this path.
+ */
+export function startProposal(input: StartProposalInput): StartProposal {
+	const { repeated, lessons, openPrs, lastProposalAt, now, space } = input;
+	if (lastProposalAt !== null && lastProposalAt <= now && now - lastProposalAt < PROPOSAL_GAP_MS) {
+		return {
+			surface: false,
+			reason: `a start proposal for ${space} was already shown ${Math.round((now - lastProposalAt) / 3_600_000)} h ago — at most one per day`,
+		};
+	}
+	const open = repeated
+		.filter(([signature]) => !lessons.some((line) => line.includes(signature)))
+		.filter(([signature]) => !openPrs.some((pr) => pr.includes(signature)));
+	if (open.length === 0) {
+		return {
+			surface: false,
+			reason: `no concrete error repeated ${PROPOSAL_MIN_REPEATS}× that is not already a lesson or an open PR`,
+		};
+	}
+	const [signature, failure] = open[0];
+	return {
+		surface: true,
+		signature,
+		count: failure.count,
+		reason: `${failure.tool} failed ${failure.count}× the same way (${signature})`,
+		text: `${failure.tool} failed ${failure.count}× the same way in space ${space}: ${failure.sample}. No learner was started. Run \`/learn\` to start one.`,
+	};
+}
+
+/** Where the day's single start proposal is stamped, per space. */
+export function proposalStampPath(slug: string, root: string = spaceRoot()): string {
+	return join(root, slug, "learn-proposal.stamp");
+}
+
+export async function readProposalStamp(slug: string, root: string = spaceRoot()): Promise<number | null> {
+	let raw: string;
+	try {
+		raw = await readFile(proposalStampPath(slug, root), "utf8");
+	} catch {
+		return null;
+	}
+	const value = Number(raw);
+	return raw.trim() !== "" && Number.isFinite(value) ? value : null;
+}
+
+export async function writeProposalStamp(slug: string, at: number, root: string = spaceRoot()): Promise<void> {
+	const path = proposalStampPath(slug, root);
+	await mkdir(dirname(path), { recursive: true });
+	await writeFile(path, `${at}\n`);
+}
+
+/** Open pulls as one text each, so a signature an open PR already covers is skipped. */
+export async function openPrTexts(cwd = REPO, bin = "gh"): Promise<string[]> {
+	const result = await runOnce(
+		[bin, "pr", "list", "--state", "open", "--limit", "30", "--json", "number,title,body"],
+		cwd,
+		5_000,
+	);
+	if (result.status !== 0) return [];
+	try {
+		const rows = JSON.parse(result.stdout) as { title?: string; body?: string }[];
+		return rows.map((row) => `${row.title ?? ""}\n${row.body ?? ""}`);
+	} catch {
+		return [];
+	}
+}
+
+/** The lessons a space already holds: its space rules file and the project's AGENTS.md. */
+export async function readSpaceLessons(slug: string, project: string, root: string = spaceRoot()): Promise<string[]> {
+	const readText = async (path: string): Promise<string> => {
+		try {
+			return (await readFile(path)).toString("utf8");
+		} catch {
+			return "";
+		}
+	};
+	const [rules, agents] = await Promise.all([
+		readText(join(root, slug, "space-rules.md")),
+		readText(join(project, "AGENTS.md")),
+	]);
+	return `${rules}\n${agents}`
+		.split("\n")
+		.map((line) => line.trim())
+		.filter(Boolean);
 }
 
 /**
@@ -4337,6 +4462,10 @@ export interface SelfLearnDeps {
 	 */
 	ghosts?: GhostSweepDeps;
 	now?: () => number;
+	/** The lessons already held for a space; the default reads space-rules.md and AGENTS.md. */
+	lessons?: (slug: string, project: string) => Promise<string[]>;
+	/** Open pulls as texts; the default asks `gh`, and a sandbox sees an empty list. */
+	openPrs?: () => Promise<string[]>;
 }
 
 export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
@@ -4346,6 +4475,8 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 	const has = deps.has ?? ((cmd: string) => existsSync(`/home/mark/.local/bin/${cmd}`));
 	const fileExists = deps.exists ?? existsSync;
 	const ciRuns = deps.ciRuns ?? (() => ghCiRuns());
+	const spaceLessons = deps.lessons ?? ((slug: string, project: string) => readSpaceLessons(slug, project));
+	const openPrs = deps.openPrs ?? (() => openPrTexts());
 	const workspace = deps.workspace ?? (() => readWorkspace());
 	const readTranscriptTail = deps.transcript ?? readTranscript;
 	const transcriptPath =
@@ -4841,6 +4972,49 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 
 	async function learn(trigger: "compact" | "manual", ctx: any): Promise<Decision> {
 		const at = now();
+		// Automatic learners are off: a compaction surfaces at most one local proposal a day
+		// and never starts one. `/learn` is the only start that reaches this line at all.
+		if (trigger !== "manual" && !autoLearnEnabled()) {
+			// The raw cwd is handed on: `learnerSpace` trims and normalises it, so a second trim
+			// here is a branch nobody can tell apart. planLearners always puts the space learner
+			// first, so the first plan's space is the one that owns this compaction.
+			const sessionCwdOff = typeof ctx?.cwd === "string" && ctx.cwd.trim() ? ctx.cwd : process.cwd();
+			const planOff = planLearners(await readSpaceRecords(), sessionCwdOff);
+			const spaceOff = planOff.learners[0]?.space;
+			const repeated = repeatedErrors(errors);
+			let reason = "automatic self-learn is off — only /learn starts a learner";
+			if (spaceOff && repeated.length > 0) {
+				const [lessons, prs, lastProposalAt] = await Promise.all([
+					spaceLessons(spaceOff.slug, spaceOff.project).catch(() => [] as string[]),
+					openPrs().catch(() => [] as string[]),
+					readProposalStamp(spaceOff.slug),
+				]);
+				const proposal = startProposal({ repeated, lessons, openPrs: prs, lastProposalAt, now: at, space: spaceOff.slug });
+				if (proposal.surface) {
+					await writeProposalStamp(spaceOff.slug, at).catch(() => undefined);
+					notify(ctx, proposal.text, "info");
+					await record({
+						ts: new Date(at).toISOString(),
+						kind: "start-proposal",
+						space: spaceOff.slug,
+						signature: proposal.signature,
+						reason: proposal.reason,
+						stderr: "",
+					});
+					reason = `${reason}; local proposal shown: ${proposal.reason}`;
+				} else {
+					reason = `${reason}; no proposal: ${proposal.reason}`;
+				}
+			}
+			await record({
+				ts: new Date(at).toISOString(),
+				kind: "spawn-skipped",
+				space: spaceOff?.slug ?? null,
+				reason,
+				stderr: reason,
+			});
+			return { spawn: false, reason };
+		}
 		// The newest proposal closes the /suggest window: one note that has
 		// already produced a proposal must not start a learner again.
 		const newestProposal = await newestProposalAt();
@@ -5163,6 +5337,23 @@ export default function selfLearn(pi: ExtensionAPI, deps: SelfLearnDeps = {}) {
 			});
 		} else {
 			const request = parsed.request;
+			// A request for an automatic start dies here like any other off switch: a
+			// running session that restarts must not pick up the learner a compaction
+			// left behind. Only the person's own `/learn` is launched.
+			if (request.trigger !== "manual" && !autoLearnEnabled()) {
+				const reason = "automatic self-learn is off — only /learn starts a learner";
+				await record({
+					ts: new Date().toISOString(),
+					kind: "spawn-skipped",
+					slug: request.slug,
+					request: file,
+					status: null,
+					reason,
+					stderr: reason,
+				});
+				await unlink(claimed).catch(() => undefined);
+				return;
+			}
 			// The evidence travelled inside the request: this session writes the file the
 			// learner is told to read, at the path the requesting session chose, so the
 			// proposal lands where that session's evidence expected it. A learner told to
