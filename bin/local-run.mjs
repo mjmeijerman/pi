@@ -13,16 +13,31 @@
  *
  * Exit 0 = the model answered (answer on stdout). Exit 1 = no answer (reason on stderr).
  *
+ * Qwen is pinned to the verified local ollama runtime (bin/local-model.mjs): a non-loopback
+ * endpoint, userinfo, external proxy variable or provider-prefixed qwen model is refused before
+ * any request, and redirects are never followed. Offline or missing local model writes a durable
+ * deferred job (PI_LOCAL_QUEUE or $PI_HOME/state/local-qwen-queue.jsonl) and reports it visibly;
+ * there is no cloud fallback.
+ *
  * Every request asks ollama to keep the model resident for KEEP_ALIVE (bin/local-model.mjs), so a
  * local task after an idle gap does not pay the model load again. An endpoint that refuses the
- * field with 400 gets one retry without it, announced on stderr.
+ * field with 400 gets one retry without it, announced on stderr; the retry stays on the same
+ * verified loopback endpoint.
  *
  * Every invocation is recorded in state/usage.jsonl (see bin/usage.mjs): kind "local-run",
  * model, latency, ok/error, and the task clipped to 200 characters. The answer itself is not
  * logged. PI_BOSS_CONTEXT, when the caller sets it, lands on the line as context.
  */
 import process from "node:process";
-import { MODEL, ENDPOINT, TIMEOUT, KEEP_ALIVE } from "./local-model.mjs";
+import {
+	MODEL,
+	ENDPOINT,
+	TIMEOUT,
+	KEEP_ALIVE,
+	deferLocalJob,
+	deferredNotice,
+	localTargetError,
+} from "./local-model.mjs";
 import { logUsage, context } from "./usage.mjs";
 
 const started = Date.now();
@@ -49,6 +64,29 @@ function fail(message, code = 1, errorClass = "unreachable") {
 	process.exit(code);
 }
 
+function deferAndExit(reason) {
+	const queued = deferLocalJob({
+		kind: "local-run",
+		model: MODEL,
+		endpoint: ENDPOINT,
+		reason,
+		task: taskForLog,
+	});
+	logUsage({
+		kind: "local-run",
+		command: "run",
+		model: MODEL,
+		started,
+		latency_ms: Date.now() - started,
+		ok: false,
+		error: "deferred",
+		context: context(),
+		task: taskForLog,
+	});
+	process.stderr.write(`local-run: ${deferredNotice(queued.path, reason, MODEL)}\n`);
+	process.exit(1);
+}
+
 async function readStdin() {
 	const chunks = [];
 	for await (const chunk of process.stdin) chunks.push(chunk);
@@ -62,16 +100,22 @@ if (!task && !process.stdin.isTTY) task = (await readStdin()).trim();
 if (!task) fail('usage: local-run "<task>" (or pipe the task on stdin): no task text', 1, "usage");
 taskForLog = task;
 
+const refused = localTargetError();
+if (refused) fail(`refused: ${refused} — no request was sent`, 1, "pin");
+
 async function post(body) {
+	const pinned = localTargetError();
+	if (pinned) fail(`refused: ${pinned} — no request was sent`, 1, "pin");
 	try {
 		return await fetch(ENDPOINT, {
 			method: "POST",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify(body),
+			redirect: "manual",
 			signal: AbortSignal.timeout(TIMEOUT),
 		});
 	} catch (error) {
-		fail(`local model unreachable (${ENDPOINT}): ${error.message}`, 1, "unreachable");
+		deferAndExit(`offline: ${error.message}`);
 	}
 }
 
@@ -87,15 +131,28 @@ const body = {
 };
 
 let response = await post(body);
+if (response.status >= 300 && response.status < 400) {
+	fail(`local endpoint redirected (HTTP ${response.status}) — refusing to follow`, 1, "redirect");
+}
 // An endpoint that does not know keep_alive refuses the whole request with 400. One retry
-// without the field, and say so: the answer matters, the warm-up is the optimisation.
+// without the field, and say so: the answer matters, the warm-up is the optimisation. The retry
+// is on the same verified loopback endpoint, never anywhere else.
 if (response.status === 400) {
 	process.stderr.write(`local-run: endpoint refused keep_alive=${KEEP_ALIVE} (HTTP 400); retrying without it\n`);
 	const bare = { ...body };
 	delete bare.keep_alive;
 	response = await post(bare);
+	if (response.status >= 300 && response.status < 400) {
+		fail(`local endpoint redirected (HTTP ${response.status}) — refusing to follow`, 1, "redirect");
+	}
 }
-if (!response.ok) fail(`local model returned HTTP ${response.status}`, 1, "http");
+if (!response.ok) {
+	const detail = await response.text().catch(() => "");
+	if (response.status === 404 || /not found|try pulling|no such model/i.test(detail)) {
+		deferAndExit(`missing model: HTTP ${response.status}${detail ? ` ${detail.slice(0, 200)}` : ""}`);
+	}
+	fail(`local model returned HTTP ${response.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`, 1, "http");
+}
 
 const payload = await response.json().catch(() => null);
 const answer = payload?.message?.content;

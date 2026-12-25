@@ -6,20 +6,30 @@
  * #40 blanket frontier model usage (Caution).
  *
  * Exposes one tool, `local_llm`, that talks to an Ollama OpenAI-compatible
- * endpoint. Nothing is routed automatically: the agent picks it for tasks that
- * need no reasoning, and `/local` proves the endpoint is up.
+ * endpoint. The endpoint is pinned to verified loopback (localhost /
+ * 127.0.0.1 / ::1) with no userinfo, no proxy and no redirect follow
+ * (agent/extensions/lib/local-qwen-pin.ts); Qwen never escapes to a cloud
+ * provider. When the local model is offline or missing, the job is written to
+ * a durable local queue and reported visibly instead of falling back.
  *
  * Env:
  *   PI_OLLAMA_URL        default http://localhost:11434
  *   PI_LOCAL_MODEL       default qwen3.8:27b
  *   PI_LOCAL_TIMEOUT_MS  default 120000
+ *   PI_LOCAL_QUEUE       default $PI_HOME/state/local-qwen-queue.jsonl
  */
-import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
+import {
+	OLLAMA_DEFAULT_URL,
+	QWEN_MODEL_ID,
+	deferLocalQwenJob,
+	deferredNotice,
+	endpointBlockReason,
+	localTargetBlockReason,
+} from "./lib/local-qwen-pin.ts";
 
-const BASE_URL = (process.env.PI_OLLAMA_URL ?? "http://localhost:11434").replace(/\/+$/, "");
-const MODEL = process.env.PI_LOCAL_MODEL ?? "qwen3.8:27b";
 const TIMEOUT_MS = Number(process.env.PI_LOCAL_TIMEOUT_MS ?? 120_000);
 const MAX_INPUT_CHARS = 60_000;
 
@@ -45,19 +55,54 @@ interface ChatResponse {
 	error?: { message?: string } | string;
 }
 
+/** The endpoint and model this call uses, read from the environment at call time. */
+function localConfig(env: NodeJS.ProcessEnv = process.env): { baseUrl: string; model: string } {
+	return {
+		baseUrl: (env.PI_OLLAMA_URL ?? OLLAMA_DEFAULT_URL).replace(/\/+$/, ""),
+		model: env.PI_LOCAL_MODEL ?? QWEN_MODEL_ID,
+	};
+}
+
+class LocalModelError extends Error {
+	status: number | undefined;
+	deferred: boolean;
+	constructor(message: string, status: number | undefined, deferred: boolean) {
+		super(message);
+		this.name = "LocalModelError";
+		this.status = status;
+		this.deferred = deferred;
+	}
+}
+
 async function chat(
+	baseUrl: string,
+	model: string,
 	body: { messages: { role: string; content: string }[] },
 	signal: AbortSignal,
 ): Promise<ChatResponse> {
-	const res = await fetch(`${BASE_URL}/v1/chat/completions`, {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({ model: MODEL, temperature: 0.2, stream: false, ...body }),
-		signal,
-	});
+	// Fail closed here too: no caller can reach an unverified endpoint through this function.
+	const refused = localTargetBlockReason(model, baseUrl);
+	if (refused) throw new LocalModelError(refused, undefined, false);
+	let res: Response;
+	try {
+		res = await fetch(`${baseUrl}/v1/chat/completions`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ model, temperature: 0.2, stream: false, ...body }),
+			redirect: "manual",
+			signal,
+		});
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		throw new LocalModelError(`unreachable: ${message}`, undefined, true);
+	}
+	if (res.status >= 300 && res.status < 400) {
+		throw new LocalModelError(`endpoint redirected (HTTP ${res.status})`, res.status, false);
+	}
 	if (!res.ok) {
 		const detail = (await res.text().catch(() => "")).slice(0, 300);
-		throw new Error(`local model HTTP ${res.status}: ${detail}`);
+		const missing = res.status === 404 || /not found|try pulling|no such model/i.test(detail);
+		throw new LocalModelError(`local model HTTP ${res.status}: ${detail}`, res.status, missing);
 	}
 	return (await res.json()) as ChatResponse;
 }
@@ -70,6 +115,14 @@ function textOf(data: ChatResponse): string {
 	return content.trim();
 }
 
+function notifyVisible(ctx: any, message: string): void {
+	try {
+		if (ctx && typeof ctx.ui?.notify === "function") ctx.ui.notify(message, "warning");
+	} catch {
+		// A notice that throws must not take the local job with it.
+	}
+}
+
 export default function localLlm(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "local_llm",
@@ -80,6 +133,7 @@ export default function localLlm(pi: ExtensionAPI) {
 		promptGuidelines: [
 			"Use local_llm for text-only chores that need no reasoning about code: summarizing fetched pages or long logs, classifying or extracting fields, tidying notes, translating. It runs locally and costs nothing.",
 			"Do not use local_llm when the answer needs codebase knowledge, multi-step reasoning, or a change to files; use the normal tools for those.",
+			"If local_llm defers a job because the local model is offline, do not redo it on an external provider: the job is queued locally and waits for Ollama.",
 		],
 		parameters: Type.Object({
 			task: StringEnum(TASKS),
@@ -89,7 +143,21 @@ export default function localLlm(pi: ExtensionAPI) {
 			),
 		}),
 
-		async execute(_toolCallId, params, signal) {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			const { baseUrl, model } = localConfig();
+
+			// The pin is checked before building or sending anything: a non-loopback endpoint or
+			// proxy is refused outright and no request is made.
+			const refused = localTargetBlockReason(model, baseUrl);
+			if (refused) {
+				notifyVisible(ctx, refused);
+				return {
+					content: [{ type: "text" as const, text: refused }],
+					details: { model, task: params.task, error: refused, blocked: true, deferred: false },
+					isError: true,
+				};
+			}
+
 			const input =
 				params.text.length > MAX_INPUT_CHARS
 					? `${params.text.slice(0, MAX_INPUT_CHARS)}\n\n[truncated at ${MAX_INPUT_CHARS} characters]`
@@ -100,6 +168,8 @@ export default function localLlm(pi: ExtensionAPI) {
 
 			try {
 				const data = await chat(
+					baseUrl,
+					model,
 					{
 						messages: [
 							{ role: "system", content: SYSTEM[params.task] },
@@ -111,7 +181,7 @@ export default function localLlm(pi: ExtensionAPI) {
 				return {
 					content: [{ type: "text" as const, text: textOf(data) }],
 					details: {
-						model: MODEL,
+						model,
 						task: params.task,
 						promptTokens: data.usage?.prompt_tokens ?? null,
 						completionTokens: data.usage?.completion_tokens ?? null,
@@ -119,14 +189,35 @@ export default function localLlm(pi: ExtensionAPI) {
 				};
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
-				return {
-					content: [
-						{
-							type: "text" as const,
-							text: `local_llm unavailable (${MODEL} at ${BASE_URL}): ${message}\nDo the task with the normal tools instead.`,
+				if (error instanceof LocalModelError && error.deferred) {
+					const queued = deferLocalQwenJob({
+						kind: "local_llm",
+						model,
+						endpoint: baseUrl,
+						reason: message,
+						task: params.task,
+						prompt,
+						instruction: params.instruction ?? "",
+					});
+					const notice = deferredNotice(queued.path, message);
+					notifyVisible(ctx, notice);
+					return {
+						content: [{ type: "text" as const, text: notice }],
+						details: {
+							model,
+							task: params.task,
+							error: message,
+							deferred: true,
+							queue: queued.path,
 						},
-					],
-					details: { model: MODEL, task: params.task, error: message },
+						isError: true,
+					};
+				}
+				const text = `local_llm unavailable (${model} at ${baseUrl}): ${message}\nNo cloud request was made; fix the local runtime or retry when it is available.`;
+				notifyVisible(ctx, text);
+				return {
+					content: [{ type: "text" as const, text }],
+					details: { model, task: params.task, error: message, deferred: false },
 					isError: true,
 				};
 			}
@@ -136,20 +227,32 @@ export default function localLlm(pi: ExtensionAPI) {
 	pi.registerCommand("local", {
 		description: "Check the local model endpoint and list installed models",
 		handler: async (_args, ctx) => {
+			const { baseUrl, model } = localConfig();
+			const refused = endpointBlockReason(baseUrl);
+			if (refused) {
+				ctx.ui.notify(`local model refused: ${refused}. No request was sent.`, "error");
+				return;
+			}
 			const started = Date.now();
 			try {
-				const res = await fetch(`${BASE_URL}/api/tags`, { signal: AbortSignal.timeout(5000) });
+				const res = await fetch(`${baseUrl}/api/tags`, {
+					redirect: "manual",
+					signal: AbortSignal.timeout(5000),
+				});
+				if (res.status >= 300 && res.status < 400) {
+					throw new Error(`endpoint redirected (HTTP ${res.status})`);
+				}
 				if (!res.ok) throw new Error(`HTTP ${res.status}`);
 				const data = (await res.json()) as { models?: { name: string }[] };
 				const names = (data.models ?? []).map((m) => m.name);
-				const present = names.includes(MODEL);
+				const present = names.includes(model);
 				ctx.ui.notify(
-					`${present ? "ready" : "MISSING"} ${MODEL} · ${Date.now() - started}ms · installed: ${names.join(", ") || "none"}`,
+					`${present ? "ready" : "MISSING"} ${model} · ${Date.now() - started}ms · installed: ${names.join(", ") || "none"}`,
 					present ? "info" : "warning",
 				);
 			} catch (error) {
 				ctx.ui.notify(
-					`local model unreachable at ${BASE_URL}: ${error instanceof Error ? error.message : String(error)}`,
+					`local model unreachable at ${baseUrl}: ${error instanceof Error ? error.message : String(error)}`,
 					"error",
 				);
 			}
