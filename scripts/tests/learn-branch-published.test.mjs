@@ -154,6 +154,28 @@ test("the commit body's proposal path is put in the repair command", () => {
 	assert.match(items[0].message, /--proposal agent\/proposals\/2026-11-15-11-51-43-805Z\.md/);
 });
 
+test("a learn branch pushed to origin at the same sha is published, with no publish-log row", () => {
+	const { dir, git } = fixture({ ageMin: 300 });
+	const origin = mkdtempSync(join(tmpdir(), "learn-branch-origin-"));
+	git("init", "-q", "--bare", origin);
+	git("remote", "add", "origin", origin);
+	git("push", "-q", "origin", "learn/learn-13-22");
+	const items = check(dir);
+	assert.deepEqual(items.filter((item) => item.status === "FAIL"), [], `a pushed branch is published: ${JSON.stringify(items)}`);
+	assert.equal(items.at(-1).status, "PASS");
+});
+
+test("a learn branch origin does not carry is still an unfinished run", () => {
+	const { dir, git } = fixture({ ageMin: 300 });
+	const origin = mkdtempSync(join(tmpdir(), "learn-branch-origin-"));
+	git("init", "-q", "--bare", origin);
+	git("remote", "add", "origin", origin);
+	const items = check(dir);
+	assert.equal(items.length, 1, `expected one item, got ${JSON.stringify(items)}`);
+	assert.equal(items[0].status, "FAIL");
+	assert.equal(items[0].path, "learn/learn-13-22");
+});
+
 test("no learn/* branches at all is a pass, not a silent skip", () => {
 	const { dir } = fixture({ slug: "" });
 	const items = check(dir);
