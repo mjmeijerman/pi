@@ -31,6 +31,12 @@ fi
 #   1. the space is gone from `herdr-app ls` → rebuild it with the record's own name, project
 #      folder and Boss tab name, then a `tab.new` for every other tab the record lists. Never a new
 #      space name, never a new project folder: the record is what the person wrote down.
+#   1a. gone from the list is not gone. A young herdr-core (`PI_GUARD_RECOVERY_SECONDS`, 120 s), an
+#      answer with no `spaces` array at all, or an empty list while herdr-core still holds
+#      terminals is a machine still recovering: nothing is rebuilt, and one log line says why
+#      (`recovery_reason`). Before anything is opened the record is re-read under its lock and
+#      herdr-app asked again, so a recovery that finished — or a second guard racing the same
+#      absence — leaves one space where there was one, never two (`rebuild_guarded`).
 #   1b. the Boss is bare. An argv that is a sandboxing wrapper (`pi`, `pisandbox`, `pi-sandboxed`),
 #      or that points into the retired `~/big-boss-pi` checkout, is rewritten to this tree's
 #      `bin/pi-bare` on the pass that reads it, and said once.
@@ -98,7 +104,9 @@ fi
 # addition, and it is the only file the guard ever writes. `boss` and `boss_argv` are `bin/space`'s
 # own fields, written when the space is made; a record from before them reads as `Boss` and no argv.
 #
-# The app is asked once per pass (`herdr-app ls`), every action is one line, and that line is also
+# The app is asked once per pass (`herdr-app ls`) — and once more, under the record lock, before a
+# missing space is rebuilt (`rebuild_guarded`): a recovery that finished between the two readings is
+# the difference between one space and two. Every action is one line, and that line is also
 # appended to `state/guard.log`: the Windows logon entry runs this through a hidden `.vbs`
 # (`state/guard-hidden.vbs`), whose stdout goes nowhere, so a pass that supervised nothing used to
 # read exactly like a pass with nothing to do — silence. `--once` runs exactly one pass so a test
@@ -240,6 +248,9 @@ if [ -n "$NODE" ]; then
 	PATH="$(dirname -- "$NODE"):$PATH"
 	export PATH
 fi
+# This machine, named once: a record that carries a `machine` field is only this guard's to open
+# here, and the rebuild claim says which machine opened a space.
+HOST_NAME=$(node -e 'process.stdout.write(require("os").hostname())' 2>/dev/null) || HOST_NAME=""
 # Where the one line per action goes as well as stdout. `state/guard.log` is the file the install's
 # own "the guard log: …" line points at, and the only place a refusal made by a hidden process can
 # be read. SPACE_STATE is space-lib's (`PI_SPACE_ROOT` in a test), so a test writes its own log.
@@ -1701,6 +1712,205 @@ resume_sweep() {
 	esac
 }
 
+# snapshot_spaces — how many spaces this pass's `herdr-app ls` answer names, or nothing when the
+# answer is not a space listing at all.
+#
+# Why this is a question of its own: a JSON answer without a `spaces` array (`{}`, an app still
+# starting, a half-written reply) read as "every space is gone" and one pass rebuilt all 20 of them.
+# A listing is an object carrying a `spaces` array; anything else is not evidence about any space.
+snapshot_spaces() {
+	printf '%s' "$SNAP" | "$NODE" -e '
+		let d = "";
+		process.stdin.on("data", (c) => (d += c)).on("end", () => {
+			let j = {};
+			try { j = JSON.parse(d); } catch { process.exit(1); }
+			if (!j || typeof j !== "object" || !Array.isArray(j.spaces)) process.exit(1);
+			process.stdout.write(String(j.spaces.length));
+		});' 2>/dev/null
+}
+
+# core_uptime_ms — how long herdr-core has been up, in milliseconds, or nothing when it does not say.
+core_uptime_ms() {
+	local status
+	[ -n "$HC" ] || return 0
+	status=$("$HC" server status 2>/dev/null) || return 0
+	printf '%s' "$status" | "$NODE" -e '
+		let d = "";
+		process.stdin.on("data", (c) => (d += c)).on("end", () => {
+			let j = {};
+			try { j = JSON.parse(d); } catch { return; }
+			const ms = Number(j && j.uptime_ms);
+			if (Number.isFinite(ms) && ms >= 0) process.stdout.write(String(ms));
+		});' 2>/dev/null
+}
+
+# core_terminal_count — how many terminals herdr-core lists right now, or nothing when it does not
+# answer. `hc ls --all` is the same list `scripts/herdr-resume.mjs` reads, so the two programs agree
+# on what the core holds.
+core_terminal_count() {
+	local out
+	[ -n "$HC" ] || return 0
+	out=$("$HC" ls --all 2>/dev/null) || return 0
+	printf '%s' "$out" | "$NODE" -e '
+		let d = "";
+		process.stdin.on("data", (c) => (d += c)).on("end", () => {
+			let j = {};
+			try { j = JSON.parse(d); } catch { return; }
+			if (!j || !Array.isArray(j.terminals)) return;
+			process.stdout.write(String(j.terminals.length));
+		});' 2>/dev/null
+}
+
+# recovery_reason — why a space missing from this pass's snapshot must NOT be rebuilt, or nothing
+# when the snapshot is evidence enough to rebuild it.
+#
+# Why this exists: on 2026-12-24 21:36 one guard pass read a `herdr-app ls` answer that named no
+# space while herdr-core was still handing back the recovered terminals. It rebuilt every one of the
+# 20 recorded spaces in sixty seconds (`harness: space gone, recreating with 2 tabs` twenty times in
+# state/guard.log) and left every project with a duplicate space beside the original. A space that
+# is not in the list is not proof it is gone when the machine is still coming up. Two readings say
+# "recovering, not closed":
+#
+#   young-core   herdr-core has been up less than PI_GUARD_RECOVERY_SECONDS (120): a boot has not
+#                finished giving its terminals and its space list back yet.
+#   empty-list   the app listed no space at all while herdr-core still holds at least one terminal —
+#                an empty list is not evidence that every space is gone (the rule
+#                scripts/herdr-resume.mjs already applies to terminals).
+#
+# No answer from herdr-core (no hc, or an hc that says nothing) is neither reading: a guard whose own
+# promise is to put a recorded space back is not held hostage to a program that is not installed.
+recovery_reason() {
+	local uptime secs n
+	[ -n "$HC" ] || return 0
+	secs=${PI_GUARD_RECOVERY_SECONDS:-120}
+	case $secs in '' | *[!0-9]*) secs=120 ;; esac
+	uptime=$(core_uptime_ms)
+	if [ -n "$uptime" ] && [ "$uptime" -lt $((secs * 1000)) ]; then
+		printf 'herdr-core has been up %s s, less than %s s, so the machine is still recovering' "$((uptime / 1000))" "$secs"
+		return 0
+	fi
+	if [ "$(snapshot_spaces)" = 0 ]; then
+		n=$(core_terminal_count)
+		case ${n:-} in '' | *[!0-9]*) return 0 ;; esac
+		if [ "$n" -gt 0 ]; then
+			printf 'herdr-app listed no space at all while herdr-core still holds %s terminal(s), so the list is incomplete' "$n"
+			return 0
+		fi
+	fi
+	return 0
+}
+
+# rebuild_claim_locked <slug> <record-id> <name> <project> — decide, under the record lock, whether
+# this pass may rebuild the space, and record the claim when it may. Prints one word:
+#
+#   ok            the claim is written: rebuild
+#   norecord      the record is gone
+#   changed       the record no longer names this id, name and project (bin/space forget/new or
+#                 another guard's adoption rewrote it after this pass read its snapshot)
+#   machine:<m>   the record belongs to another machine, so it is not ours to open here
+#   claimed:<pid> a live other guard already claimed this rebuild a moment ago
+#
+# Called with the record lock held, and the lock is never held across `space.new`: the claim is
+# what two racing guards read, the same shape `boss_claim` has.
+rebuild_claim_locked() {
+	local slug=$1 rid=$2 name=$3 project=$4
+	RECORD=$(space_record "$slug") WANT_ID=$rid WANT_NAME=$name WANT_PROJECT=$project \
+		HOST=$HOST_NAME MY_PID=$$ CLAIM_MS=$((${PI_GUARD_REBUILD_CLAIM_SECONDS:-60} * 1000)) \
+		"$NODE" -e '
+		const fs = require("fs");
+		const file = process.env.RECORD;
+		let r = {};
+		try { r = JSON.parse(fs.readFileSync(file, "utf8")); } catch { process.stdout.write("norecord"); process.exit(0); }
+		if (String(r.id || "") !== process.env.WANT_ID || String(r.name || "") !== process.env.WANT_NAME || String(r.project || "") !== process.env.WANT_PROJECT) {
+			process.stdout.write("changed"); process.exit(0);
+		}
+		const machine = String(r.machine || "");
+		if (machine && process.env.HOST && machine !== process.env.HOST) {
+			process.stdout.write("machine:" + machine); process.exit(0);
+		}
+		const c = r.rebuild_claim && typeof r.rebuild_claim === "object" ? r.rebuild_claim : null;
+		const at = c ? Date.parse(String(c.at || "")) : NaN;
+		const age = Number.isFinite(at) ? Date.now() - at : -1;
+		const ms = Number(process.env.CLAIM_MS || 0);
+		const pid = c ? Number(c.pid || 0) : 0;
+		let alive = false;
+		if (pid > 0 && pid !== Number(process.env.MY_PID)) { try { process.kill(pid, 0); alive = true; } catch {} }
+		if (c && age >= 0 && age <= ms && alive && String(c.machine || "") === process.env.HOST) {
+			process.stdout.write("claimed:" + pid); process.exit(0);
+		}
+		r.rebuild_claim = { at: new Date().toISOString(), pid: Number(process.env.MY_PID), machine: process.env.HOST, name: process.env.WANT_NAME, project: process.env.WANT_PROJECT };
+		const tmp = file + ".tmp." + process.pid;
+		fs.writeFileSync(tmp, JSON.stringify(r, null, 2) + "\n");
+		fs.renameSync(tmp, file);
+		process.stdout.write("ok");' 2>/dev/null
+}
+
+# rebuild_guarded <slug> <name> <boss> <overleg> <record-id> — rebuild a space that is missing from
+# this pass's snapshot, behind every recheck that keeps one absence from becoming two spaces:
+#
+#   recovery  the machine is still coming up (`recovery_reason`): a space missing now is not proven
+#             gone, so nothing is opened this pass.
+#   lock      the record lock is taken for the rechecks and the claim, never across `space.new`.
+#   record    re-read under the lock: same id, same name, same project, and a record that carries a
+#             `machine` belongs to this host.
+#   snapshot  herdr-app is asked again: a space that is back on the second answer is a recovery that
+#             finished, not a closed space, and nothing is opened.
+#   claim     a live other guard that claimed this rebuild seconds ago is opening it.
+#   folder    the project folder is still a readable directory.
+rebuild_guarded() {
+	local slug=$1 name=$2 boss=$3 overleg=$4 rid=$5 rec reason verdict snap2 project
+	project=$(space_field "$slug" project)
+	reason=$(recovery_reason)
+	if [ -n "$reason" ]; then
+		say "$name: not rebuilt — $reason; a space missing now is not evidence it is gone (PI_GUARD_RECOVERY_SECONDS)"
+		return 0
+	fi
+	rec=$(space_record "$slug")
+	if ! records_lock "$rec"; then
+		say "$name: the record stayed locked, so the missing space was left alone this pass"
+		return 0
+	fi
+	verdict=$(rebuild_claim_locked "$slug" "$rid" "$name" "$project")
+	records_unlock "$rec"
+	case $verdict in
+	ok) ;;
+	changed)
+		say "$name: the record changed while this pass was reading it, so nothing was rebuilt — the next pass decides from the new record"
+		return 0
+		;;
+	machine:*)
+		say "$name: the record says machine '${verdict#machine:}', not this one ('$HOST_NAME') — not rebuilt here"
+		return 0
+		;;
+	claimed:*)
+		say "$name: guard ${verdict#claimed:} claimed this rebuild a moment ago — left to it, no second space"
+		return 0
+		;;
+	*)
+		say "$name: the record could not be read under the lock, so nothing was rebuilt this pass"
+		return 0
+		;;
+	esac
+	if [ -n "$HERDR_APP" ] && command -v "$HERDR_APP" >/dev/null 2>&1; then
+		snap2=$("$HERDR_APP" ls 2>/dev/null) || snap2=""
+	else
+		snap2=""
+	fi
+	if [ -n "$snap2" ]; then
+		SNAP=$snap2
+		verdict=$(space_match "$slug")
+		if [ -n "$(printf '%s' "$verdict" | field_of id)" ]; then
+			say "$name: herdr listed its space again on the re-check — nothing was rebuilt this pass"
+			return 0
+		fi
+	fi
+	if ! folder_ready "$project"; then
+		say "$name: project folder is gone, skipped — bin/space forget $slug if you mean it"
+		return 0
+	fi
+	rebuild_space "$slug" "$name" "$boss" "$overleg"
+}
+
 # rebuild_space <slug> <name> <boss> <overleg> — the space itself is gone: make it again exactly
 # as the record says, with both fixed role tabs (Werk-Boss and Overleg, each on its own saved
 # session and argv), then the tabs the record lists.
@@ -2093,7 +2303,7 @@ one_space() {
 			say "$name: a space on $project is already open as '$other' — not cloning it (bin/space forget $slug if this record is stale)"
 			return 0
 		fi
-		rebuild_space "$slug" "$name" "$boss" "$overleg"
+		rebuild_guarded "$slug" "$name" "$boss" "$overleg" "$(space_field "$slug" id)"
 		return 0
 	fi
 	# The live space is this record's: herdr's ids are adopted into the record and nothing opens.
@@ -2207,6 +2417,12 @@ pass() {
 		else
 			say "harness: herdr-app did not answer ($HERDR_APP ls), so no space can be supervised — is the app running? (log: $LOG)"
 		fi
+		return 0
+	fi
+	if [ "$DRY" = 0 ] && [ -z "$(snapshot_spaces)" ]; then
+		# An answer that is not a space listing at all (`{}`, a half-written reply) proves nothing
+		# about any space, and reading it as "every space is gone" is what rebuilt all 20 of them.
+		say "harness: herdr-app answered without a space list ($HERDR_APP ls), so no space was touched this pass — is the app still starting? (log: $LOG)"
 		return 0
 	fi
 	slugs=$(space_slugs)
