@@ -196,7 +196,7 @@ if ((j.unmapped || []).length > 0) process.exit(0);
 const tests = (j.ran || [])
 	.filter((t) => /^agent\/extensions\/__tests__\/.*\.test\.ts$/.test(t))
 	.map((t) => t.replace(/^agent\//, ""));
-if (tests.length > 0) process.stdout.write(tests.join(" "));
+if (tests.length > 0) process.stdout.write(tests.join("\n"));
 ' 2>/dev/null
 }
 
@@ -267,8 +267,8 @@ if [ "$LIST_ONLY" -eq 1 ]; then
 fi
 
 if [ "$LIST_TESTS" -eq 1 ]; then
-	scope="$(test_scope)"
-	[ -n "$scope" ] && printf '%s\n' "$scope"
+	mapfile -t scope_files < <(test_scope)
+	[ "${#scope_files[@]}" -gt 0 ] && paste -sd' ' - <<<"${scope_files[*]}"
 	exit 0
 fi
 
@@ -283,11 +283,11 @@ printf '== mutate-changed: npx stryker run --mutate <above, comma joined> --forc
 
 # The suites a mutant can fail, from bin/test-changed's own map; unset leaves
 # the full glob in agent/stryker.conf.json.
-scope="$(test_scope)"
-if [ -n "$scope" ]; then
-	export STRYKER_TEST_FILES="$scope"
-	printf '== mutate-changed: mutant tests scoped to %d file(s) by bin/test-changed:\n' "$(printf '%s\n' $scope | wc -l | tr -d ' ')"
-	printf '%s\n' $scope | sed 's/^/   agent\//'
+mapfile -t scope_files < <(test_scope)
+if [ "${#scope_files[@]}" -gt 0 ]; then
+	export STRYKER_TEST_FILES="$(printf '%s\n' "${scope_files[@]}" | paste -sd' ' -)"
+	printf '== mutate-changed: mutant tests scoped to %d file(s) by bin/test-changed:\n' "${#scope_files[@]}"
+	printf '%s\n' "${scope_files[@]}" | sed 's/^/   agent\//'
 fi
 
 cd "$ROOT/agent" || {
