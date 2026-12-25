@@ -156,8 +156,8 @@ run "$DELEGATE" status w1
 if [ "$RC" -eq 0 ] && [ "$OUT" = reported ]; then pass 'delegate status still says reported, unchanged'; else fail "status exited $RC and said '$OUT'"; fi
 if [ "$(count_src decision:w1)" = 1 ]; then pass 'one todo exists under source decision:w1'; else fail "expected 1 decision:w1 todo" "$(todos)"; fi
 if [ "$(row_src decision:w1 'r.status')" = open ] && [ "$(row_src decision:w1 'r.priority')" = high ]; then pass 'it is open and high priority'; else fail 'status or priority wrong' "$(todos)"; fi
-if printf '%s' "$(row_src decision:w1 'r.text')" | grep -q 'may I change the public schema mapping'; then pass 'the text is the decision asked'; else fail 'text lost the decision' "$(todos)"; fi
-if printf '%s' "$(row_src decision:w1 'r.why')" | grep -q 'w1' && printf '%s' "$(row_src decision:w1 'r.why')" | grep -qF "$REPORT"; then pass 'the why names the worker and the report path'; else fail 'why does not name worker and report' "$(row_src decision:w1 'r.why')"; fi
+if grep -q 'may I change the public schema mapping' <<<"$(row_src decision:w1 'r.text')"; then pass 'the text is the decision asked'; else fail 'text lost the decision' "$(todos)"; fi
+if grep -q 'w1' <<<"$(row_src decision:w1 'r.why')" && grep -qF "$REPORT" <<<"$(row_src decision:w1 'r.why')"; then pass 'the why names the worker and the report path'; else fail 'why does not name worker and report' "$(row_src decision:w1 'r.why')"; fi
 
 # ------------------------------------------------ 2. no duplicate, then reopen the same id --
 new_case 'observing the same report again does not duplicate, and a resolved source reopens with the same id'
@@ -183,7 +183,7 @@ if [ "$(row_src decision:w1 'r.status')" = done ] && [ "$(row_src decision:w1 'r
 else
 	fail 'the decision todo stayed open or resolved by hand' "$(todos)"
 fi
-if printf '%s' "$(row_src decision:w1 'r.resolution_reason')" | grep -q 'without DECISION NEEDED'; then pass 'the reason names the missing marker'; else fail 'reason does not say why' "$(row_src decision:w1 'r.resolution_reason')"; fi
+if grep -q 'without DECISION NEEDED' <<<"$(row_src decision:w1 'r.resolution_reason')"; then pass 'the reason names the missing marker'; else fail 'reason does not say why' "$(row_src decision:w1 'r.resolution_reason')"; fi
 
 # ------------------------------------------------ 4. a closed worker resolves and stays gone --
 new_case 'a closed worker auto-resolves its decision todo and no sweep re-creates it'
@@ -216,8 +216,8 @@ hook demo w1 42 "$REPORT"; hrc=$?
 if [ "$hrc" -eq 0 ]; then pass 'the publish hook exits 0'; else fail "the published hook exited $hrc"; fi
 if [ "$(count_src pr:42)" = 1 ]; then pass 'one todo exists under source pr:42'; else fail 'no pr:42 todo' "$(todos)"; fi
 if [ "$(row_src pr:42 'r.status')" = open ] && [ "$(row_src pr:42 'r.priority')" = high ]; then pass 'it is open and high priority'; else fail 'pr:42 is not open/high' "$(todos)"; fi
-if printf '%s' "$(row_src pr:42 'r.text')" | grep -q '42' && printf '%s' "$(row_src pr:42 'r.text')" | grep -qi 'merge'; then pass 'the text tells the person to merge PR 42'; else fail 'text does not ask to merge #42' "$(row_src pr:42 'r.text')"; fi
-if printf '%s' "$(row_src pr:42 'r.why')" | grep -q 'w1' && printf '%s' "$(row_src pr:42 'r.why')" | grep -q 'Medium'; then pass 'the why names the worker and the tier'; else fail 'why lacks worker or tier' "$(row_src pr:42 'r.why')"; fi
+if grep -q '42' <<<"$(row_src pr:42 'r.text')" && grep -qi 'merge' <<<"$(row_src pr:42 'r.text')"; then pass 'the text tells the person to merge PR 42'; else fail 'text does not ask to merge #42' "$(row_src pr:42 'r.text')"; fi
+if grep -q 'w1' <<<"$(row_src pr:42 'r.why')" && grep -q 'Medium' <<<"$(row_src pr:42 'r.why')"; then pass 'the why names the worker and the tier'; else fail 'why lacks worker or tier' "$(row_src pr:42 'r.why')"; fi
 id_pr=$(row_src pr:42 'r.id')
 hook demo w1 42 "$REPORT"
 hook demo w1 42 "$REPORT"
@@ -251,7 +251,7 @@ if [ "$(row_src pr:42 'r.status')" = done ] && [ "$(row_src pr:42 'r.resolved_by
 else
 	fail 'status left pr:42 open' "$(todos)"
 fi
-if printf '%s' "$(row_src pr:42 'r.resolution_reason')" | grep -q 'merged'; then pass 'the reason says the PR merged'; else fail 'reason lacks merged' "$(row_src pr:42 'r.resolution_reason')"; fi
+if grep -q 'merged' <<<"$(row_src pr:42 'r.resolution_reason')"; then pass 'the reason says the PR merged'; else fail 'reason lacks merged' "$(row_src pr:42 'r.resolution_reason')"; fi
 hook demo w1 44 "$REPORT"
 printf 'MERGED\n' >"$GH_STATE_FILE"
 run "$DELEGATE" list

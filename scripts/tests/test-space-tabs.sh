@@ -185,7 +185,7 @@ if grep -q '"space": "s-boss"' "$(sd demo)/delegations.json"; then pass 'the rec
 
 new_case 'list prints the space and the tab'
 run "$DELEGATE" list
-if printf '%s\n' "$OUT" | grep -q '^w1 .*s-boss/tb2'; then pass 'the row carries the tab, and the space it is in'; else fail 'the row hides which tab the worker is' "$OUT"; fi
+if grep -q '^w1 .*s-boss/tb2' <<<"$OUT"; then pass 'the row carries the tab, and the space it is in'; else fail 'the row hides which tab the worker is' "$OUT"; fi
 
 # ------------------------------------------- a space at its worker limit spawns nothing --
 # The limit is the space's own number (`worker_limit = max_open_prs`, three by default), so this is

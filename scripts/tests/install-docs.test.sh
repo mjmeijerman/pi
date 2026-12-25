@@ -153,7 +153,7 @@ expect_fail_with() { # needle...
 		return 1
 	fi
 	for needle in "$@"; do
-		if ! printf '%s' "$OUT" | grep -qF -- "$needle"; then
+		if ! grep -qF -- "$needle" <<<"$OUT"; then
 			fail "the report does not say '$needle'" "${OUT:-<empty>}"
 			return 1
 		fi
@@ -168,7 +168,7 @@ expect_pass_with() { # needle...
 		return 1
 	fi
 	for needle in "$@"; do
-		if ! printf '%s' "$OUT" | grep -qF -- "$needle"; then
+		if ! grep -qF -- "$needle" <<<"$OUT"; then
 			fail "the report does not say '$needle'" "${OUT:-<empty>}"
 			return 1
 		fi

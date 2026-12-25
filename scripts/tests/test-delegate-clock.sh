@@ -100,7 +100,7 @@ fail() {
 	shift
 	[ "$#" -eq 0 ] || printf '%s\n' "$@" | sed 's/^/     /'
 }
-has_stdout() { printf '%s\n' "$OUT" | grep -Fq -- "$1"; }
+has_stdout() { grep -Fq -- "$1" <<<"$OUT"; }
 has_stderr() { grep -Fq -- "$1" "$ERR" 2>/dev/null; }
 stdout_count() { printf '%s\n' "$OUT" | grep -Fc -- "$1" || true; }
 stderr_count() { grep -Fc -- "$1" "$ERR" 2>/dev/null || true; }
@@ -146,7 +146,7 @@ RC=$?
 wait "$WRITER" 2>/dev/null
 if [ "$RC" -eq 0 ]; then pass 'the wait returns on the report'; else fail "the wait did not return (exit $RC)" "$OUT"; fi
 if [ "$(stderr_count 'waiting ')" -eq 0 ]; then pass 'PI_WAIT_TICK=0 prints no tick'; else fail 'a tick was printed with the ticks off' "$(cat "$ERR")"; fi
-if printf '%s\n' "$(last_line)" | grep -Eq "^waited 0m0[0-9]s — w1 reported"; then
+if grep -Eq "^waited 0m0[0-9]s — w1 reported" <<<"$(last_line)"; then
 	pass 'the last line still names the total'
 else
 	fail 'the silent wait lost the total' "last line: $(last_line)"
@@ -246,7 +246,7 @@ if has_stderr 'of 3 checks pending: '; then pass 'the tick names how many of how
 if has_stderr 'unit'; then pass 'the tick names the check it is waiting for'; else fail 'the tick names no check' "$(cat "$ERR")"; fi
 if has_stdout 'waiting '; then fail 'a tick went to stdout' "$OUT"; else pass 'no tick went to stdout'; fi
 LASTERR=$(tail -1 "$ERR")
-if printf '%s\n' "$LASTERR" | grep -Eq '^waited 0m0[0-9]s — pr 209: checks [0-9]+, pending [0-9]+, fail [0-9]+$'; then
+if grep -Eq '^waited 0m0[0-9]s — pr 209: checks [0-9]+, pending [0-9]+, fail [0-9]+$' <<<"$LASTERR"; then
 	pass 'the last line names the total it waited'
 else
 	fail 'the last line does not name the total' "last stderr line: $LASTERR"

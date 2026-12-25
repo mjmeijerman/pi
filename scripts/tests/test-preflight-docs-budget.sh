@@ -49,7 +49,7 @@ expect_rc() { # <why> <0|nonzero>
 	esac
 }
 out_has() { # <text> <why>
-	if printf '%s\n' "$OUT" | grep -Fq -- "$1"; then
+	if grep -Fq -- "$1" <<<"$OUT"; then
 		pass "$2"
 	else
 		fail "$2" "missing: $1" "$OUT"

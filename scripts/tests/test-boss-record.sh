@@ -193,7 +193,7 @@ case $(herdr) in
 *"do tab.new --name Boss --space sp-olddemo --folder $PROJ"*) pass 'the tab is opened by its name' ;;
 *) fail 'no tab named Boss was opened' "$(herdr)" ;;
 esac
-if printf '%s\n' "$(herdr)" | grep -qF -- "$ID"; then
+if grep -qF -- "$ID" <<<"$(herdr)"; then
 	fail 'a tab was named after the id'
 else
 	pass 'no tab is named after the id'
@@ -209,7 +209,7 @@ case $(herdr) in
 *"do tab.new --name Boss --space sp-noname"*) pass 'the tab is opened as Boss' ;;
 *) fail 'the fallback name is not Boss' "$(herdr)" ;;
 esac
-if printf '%s\n' "$(herdr)" | grep -qF -- "$ID"; then fail 'the id was used as a name'; else pass 'the id never becomes a name'; fi
+if grep -qF -- "$ID" <<<"$(herdr)"; then fail 'the id was used as a name'; else pass 'the id never becomes a name'; fi
 
 new_case 'a Boss tab that is already there is recorded, never opened again'
 make_record live live "$PROJ" '{"boss":"Boss","tabs":[{"name":"Boss","folder":"'"$PROJ"'","argv":["sh","-lc","pi"]}]}'

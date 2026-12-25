@@ -126,14 +126,14 @@ merge() {
 	REASON="$(printf '%s\n' "$out" | sed -n 's/^reason=//p')"
 }
 expect_blocked() {
-	if [ "$BLOCKED" = 1 ] && printf '%s' "$REASON" | grep -qF -- "$1"; then
+	if [ "$BLOCKED" = 1 ] && grep -qF -- "$1" <<<"$REASON"; then
 		pass "blocked, reason says: $1"
 	else
 		fail "expected a block mentioning '$1'" "blocked=$BLOCKED notice=$NOTICE reason=$REASON"
 	fi
 }
 expect_allowed() {
-	if [ "$BLOCKED" = 0 ] && printf '%s' "$NOTICE" | grep -qF -- "low-risk, green, mergeable and no open finding"; then
+	if [ "$BLOCKED" = 0 ] && grep -qF -- "low-risk, green, mergeable and no open finding" <<<"$NOTICE"; then
 		pass "merged without asking"
 	else
 		fail 'expected the low-risk merge to pass' "blocked=$BLOCKED notice=$NOTICE reason=$REASON"

@@ -206,13 +206,13 @@ hc_state '{"t-Boss":"pi"}'
 clear_log
 run "$GUARD" --once --space old
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
-if printf '%s\n' "$OUT" | grep -qF 'migrated to two tabs'; then pass 'one line says the space was migrated'; else fail 'the migration is not said out loud' "$OUT"; fi
+if grep -qF 'migrated to two tabs' <<<"$OUT"; then pass 'one line says the space was migrated'; else fail 'the migration is not said out loud' "$OUT"; fi
 if [ "$(field "$(record old)" 'j.overleg')" = Overleg ] && [ "$(field "$(record old)" 'j.overleg_session')" = "$PI_SESSIONS_DIR/--$(printf '%s' "$PROJ" | sed 's#^/##; s#[/:]#-#g')--/overleg.jsonl" ]; then
 	pass 'the record gains the Overleg role and its own saved session'
 else
 	fail 'the record was not migrated' "$(cat "$(record old)")"
 fi
-if printf '%s\n' "$(field "$(record old)" 'JSON.stringify(j.overleg_argv)')" | grep -qF '"gpt-6.3-astra","--thinking","medium"'; then
+if grep -qF '"gpt-6.3-astra","--thinking","medium"' <<<"$(field "$(record old)" 'JSON.stringify(j.overleg_argv)')"; then
 	pass 'the migrated Overleg argv defaults to OpenAI Astra medium'
 else
 	fail 'the migrated Overleg argv has no Astra default' "$(cat "$(record old)")"
@@ -247,7 +247,7 @@ fi
 clear_log
 run "$GUARD" --once --space old
 if [ -s "$HERDR_LOG" ]; then fail 'the second pass opened something: a duplicate tab' "$(herdr)"; else pass 'a second pass opens no duplicate role tab'; fi
-if printf '%s\n' "$OUT" | grep -qF 'migrated to two tabs'; then fail 'the migration line repeats on the next pass' "$OUT"; else pass 'the migration is said once'; fi
+if grep -qF 'migrated to two tabs' <<<"$OUT"; then fail 'the migration line repeats on the next pass' "$OUT"; else pass 'the migration is said once'; fi
 
 # ------------------------------------ independent restart: the Overleg tab is gone -------------
 new_case 'a missing Overleg tab comes back while the running Werk-Boss is left alone'
@@ -376,7 +376,7 @@ else
 	fail 'the fill typed into the wrong terminal' "$(cat "$HC_SEND" 2>/dev/null)" "$OUT"
 fi
 SEND_LINE=$(grep '^t-Overleg|' "$HC_SEND" 2>/dev/null | head -n 1)
-if printf '%s' "$SEND_LINE" | grep -qF -- '--provider openai --model gpt-6.3-astra' && printf '%s' "$SEND_LINE" | grep -qF 'overleg.jsonl'; then
+if grep -qF -- '--provider openai --model gpt-6.3-astra' <<<"$SEND_LINE" && grep -qF 'overleg.jsonl' <<<"$SEND_LINE"; then
 	pass 'the line is the Overleg own argv and session'
 else
 	fail 'the Overleg fill line is not its own argv' "$SEND_LINE"

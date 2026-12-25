@@ -257,7 +257,7 @@ printf 'feat: bad slug\n' >"$WORK/bad-slug"
 out=$(run_hook "$WORK/bad-slug" AGENT_SLUG='Not A Slug' 2>&1)
 status=$?
 expect_status "the hook exits non-zero" 1 "$status" "$out"
-if printf '%s' "$out" | grep -q 'is not a worker slug'; then
+if grep -q 'is not a worker slug' <<<"$out"; then
 	pass "the message names the value that is wrong"
 else
 	fail "the message names the value that is wrong" "$out"
@@ -269,7 +269,7 @@ case_start "no message file: the hook says what is missing"
 out=$(env -u PI_AGENT_SLUG AGENT_SLUG=some-worker "$HOOK" 2>&1)
 status=$?
 expect_status "the hook exits non-zero" 1 "$status" "$out"
-if printf '%s' "$out" | grep -q 'no commit message file to stamp'; then
+if grep -q 'no commit message file to stamp' <<<"$out"; then
 	pass "the message says what is missing"
 else
 	fail "the message says what is missing" "$out"

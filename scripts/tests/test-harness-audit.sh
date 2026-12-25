@@ -79,7 +79,7 @@ report_path() {
 	printf '%s' "$found"
 }
 
-say() { printf '%s' "$OUT" | grep -qF -- "$1"; }
+say() { grep -qF -- "$1" <<<"$OUT"; }
 
 # expect_out_no — no finding of this kind was reported. The summary line names only the kinds with
 # a non-zero count, so absence is the assertion, not a zero.

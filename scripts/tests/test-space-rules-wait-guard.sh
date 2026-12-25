@@ -48,10 +48,10 @@ fail() {
 }
 case_start() { CASE_N=$((CASE_N + 1)); CASE=$1; printf '\n== %s\n' "$CASE"; }
 out_has() { # <text> <why>
-	if printf '%s\n' "$OUT" | grep -Fq -- "$1"; then pass "$2"; else fail "$2" "missing: $1" "$OUT"; fi
+	if grep -Fq -- "$1" <<<"$OUT"; then pass "$2"; else fail "$2" "missing: $1" "$OUT"; fi
 }
 out_hasnt() { # <text> <why>
-	if printf '%s\n' "$OUT" | grep -Fq -- "$1"; then fail "$2" "unexpected: $1" "$OUT"; else pass "$2"; fi
+	if grep -Fq -- "$1" <<<"$OUT"; then fail "$2" "unexpected: $1" "$OUT"; else pass "$2"; fi
 }
 expect_rc() { # <why> <0|1>
 	if [ "$RC" -eq "$2" ]; then pass "$1"; else fail "$1" "exit $RC, expected $2" "$OUT"; fi
@@ -69,12 +69,12 @@ wait_line_is_qualified() {
 	case $text in
 	*"until the report file exists"* | *"until the report"*) return 1 ;;
 	esac
-	printf '%s' "$text" | grep -Fq 'end your turn' && return 0
-	printf '%s' "$text" | grep -Fq 'end the turn' && return 0
-	printf '%s' "$text" | grep -Eiq 'only for a script|nothing else to do|a script|cannot end its turn' && return 0
+	grep -Fq 'end your turn' <<<"$text" && return 0
+	grep -Fq 'end the turn' <<<"$text" && return 0
+	grep -Eiq 'only for a script|nothing else to do|a script|cannot end its turn' <<<"$text" && return 0
 	case $text in
 	*--forever*)
-		printf '%s' "$text" | grep -Eiq 'script' && return 0
+		grep -Eiq 'script' <<<"$text" && return 0
 		;;
 	esac
 	return 1

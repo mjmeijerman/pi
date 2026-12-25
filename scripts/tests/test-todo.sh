@@ -99,7 +99,7 @@ expect_usage_err() {
 		fail "the refusal was silent" "stdout: ${OUT:-<empty>}"
 		return 1
 	fi
-	if [ -n "$needle" ] && ! printf '%s' "$ERR" | grep -qF -- "$needle"; then
+	if [ -n "$needle" ] && ! grep -qF -- "$needle" <<<"$ERR"; then
 		fail "stderr does not say '$needle'" "$ERR"
 		return 1
 	fi
@@ -133,7 +133,7 @@ case_start 'add writes the documented record and list shows it'
 run "$TODO" add harness "Approve spec" --why "worker is blocked" --source "spec:w1" --priority high --json
 REC="$OUT"
 if expect_ok; then
-	if printf '%s' "$REC" | grep -qE '"id":"t-[0-9a-f]{10}"' &&
+	if grep -qE '"id":"t-[0-9a-f]{10}"' <<<"$REC" &&
 		[ "$(jget "$REC" 'r.space')" = harness ] &&
 		[ "$(jget "$REC" 'r.text')" = 'Approve spec' ] &&
 		[ "$(jget "$REC" 'r.why')" = 'worker is blocked' ] &&
@@ -155,8 +155,8 @@ else
 	fail 'todos.jsonl is missing or not one line' "$(cat "$FILE" 2>/dev/null)"
 fi
 run "$TODO" list harness
-if expect_ok && printf '%s' "$OUT" | grep -qF "t-" && printf '%s' "$OUT" | grep -qF "Approve spec" &&
-	printf '%s' "$OUT" | grep -qF "source=spec:w1"; then
+if expect_ok && grep -qF "t-" <<<"$OUT" && grep -qF "Approve spec" <<<"$OUT" &&
+	grep -qF "source=spec:w1" <<<"$OUT"; then
 	pass 'text list prints the id, text and source'
 else
 	fail 'text list does not show the todo' "$OUT"
@@ -213,7 +213,7 @@ else
 fi
 run "$TODO" list harness --json
 OPEN="$OUT"
-if [ "$(jget "$OPEN" 'r.length')" = 2 ] && ! printf '%s' "$OPEN" | grep -qF "$ID_A"; then
+if [ "$(jget "$OPEN" 'r.length')" = 2 ] && ! grep -qF "$ID_A" <<<"$OPEN"; then
 	pass 'list defaults to open and hides the done todo'
 else
 	fail 'open list should hold 2 records without the done id' "$OPEN"
@@ -228,7 +228,7 @@ run "$TODO" list harness --status all --json
 if [ "$(jget "$OUT" 'r.length')" = 3 ]; then pass '--status all shows open and done'
 else fail '--status all should show 3 records' "$OUT"; fi
 run "$TODO" done harness t-doesnotexist
-if [ "$STATUS" -ne 0 ] && printf '%s' "$ERR" | grep -qF 't-doesnotexist' && [ -n "$ERR" ]; then
+if [ "$STATUS" -ne 0 ] && grep -qF 't-doesnotexist' <<<"$ERR" && [ -n "$ERR" ]; then
 	pass 'done on an unknown id fails and names the id on stderr'
 else
 	fail "expected a non-zero exit naming the id, got $STATUS" "stderr: $ERR"
@@ -263,8 +263,8 @@ fi
 ALPHA_FILE="$STATE/alpha/todos.jsonl"
 run "$TODO" list alpha --json
 if [ "$(jget "$OUT" 'r.length')" = 2 ] &&
-	printf '%s' "$OUT" | grep -qF 'access:api-key' && printf '%s' "$OUT" | grep -qF 'Manual note' &&
-	! printf '%s' "$OUT" | grep -qF 'pr:42'; then
+	grep -qF 'access:api-key' <<<"$OUT" && grep -qF 'Manual note' <<<"$OUT" &&
+	! grep -qF 'pr:42' <<<"$OUT"; then
 	pass 'other sources and manual todos stay open'
 else
 	fail 'open list after auto-resolve is wrong' "$OUT"
@@ -306,8 +306,8 @@ run "$TODO" list --all --json
 ALL_OPEN="$OUT"
 # Open across spaces so far: beta's 1 plus harness's 2 (spec:w1, Manual two); alpha is all done.
 if expect_ok && [ "$(jget "$ALL_OPEN" 'r.length')" = 3 ] &&
-	printf '%s' "$ALL_OPEN" | grep -qF '"space":"beta"' && printf '%s' "$ALL_OPEN" | grep -qF '"space":"harness"' &&
-	! printf '%s' "$ALL_OPEN" | grep -qF '"space":"gamma"'; then
+	grep -qF '"space":"beta"' <<<"$ALL_OPEN" && grep -qF '"space":"harness"' <<<"$ALL_OPEN" &&
+	! grep -qF '"space":"gamma"' <<<"$ALL_OPEN"; then
 	pass 'open todos from beta and harness, each tagged with its space; done spaces absent'
 else
 	fail 'list --all open is wrong' "$ALL_OPEN"
@@ -315,13 +315,13 @@ fi
 run "$TODO" list --all --status all --json
 ALL_ALL="$OUT"
 # All records so far: harness 3, alpha 3, beta 1, gamma 1.
-if [ "$(jget "$ALL_ALL" 'r.length')" = 8 ] && printf '%s' "$ALL_ALL" | grep -qF '"space":"gamma"'; then
+if [ "$(jget "$ALL_ALL" 'r.length')" = 8 ] && grep -qF '"space":"gamma"' <<<"$ALL_ALL"; then
 	pass 'list --all --status all includes gamma'
 else
 	fail 'list --all --status all is wrong' "$ALL_ALL"
 fi
 run "$TODO" list --all
-if expect_ok && printf '%s' "$OUT" | grep -qF 'beta' && printf '%s' "$OUT" | grep -qF 'Review beta PR'; then
+if expect_ok && grep -qF 'beta' <<<"$OUT" && grep -qF 'Review beta PR' <<<"$OUT"; then
 	pass 'text list --all names the space beside its todos'
 else
 	fail 'text list --all is wrong' "$OUT"

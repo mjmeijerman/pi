@@ -71,7 +71,7 @@ expect_failed() {
 		fail "the failure was silent: exit $STATUS, nothing on stderr" "stdout: ${OUT:-<empty>}"
 		return 1
 	fi
-	if [ -n "$needle" ] && ! printf '%s' "$ERR" | grep -qF -- "$needle"; then
+	if [ -n "$needle" ] && ! grep -qF -- "$needle" <<<"$ERR"; then
 		fail "stderr does not say '$needle'" "$ERR"
 		return 1
 	fi

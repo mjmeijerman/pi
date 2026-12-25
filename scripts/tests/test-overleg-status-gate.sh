@@ -68,35 +68,35 @@ fails_with() {
 
 new_case "send stores a record and delivers a signed envelope to the Overleg terminal"
 OUT=$(PI_SPACE_ROOT="$WORK/root" "$INBOX" send demo receipt werk-boss "taak klaar" --json)
-check "send --json succeeds and reports delivered" 'printf "%s" "$OUT" | grep -q "\"delivered\":true"'
-check "delivery targets the Overleg terminal" 'printf "%s" "$OUT" | grep -q "\"terminal\":\"t-Overleg\""'
+check "send --json succeeds and reports delivered" 'grep -q "\"delivered\":true" <<<"$OUT"'
+check "delivery targets the Overleg terminal" 'grep -q "\"terminal\":\"t-Overleg\"" <<<"$OUT"'
 ID=$(printf '%s' "$OUT" | node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>process.stdout.write(JSON.parse(s).id))')
 ENVELOPE=$(printf '%s' "$OUT" | node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>process.stdout.write(JSON.parse(s).envelope))')
 check "the stored record exists in overleg-inbox.jsonl" 'grep -qF "$ID" "$WORK/root/state/spaces/demo/overleg-inbox.jsonl"'
 check "hc send received the signed envelope on t-Overleg" 'grep -qF "t-Overleg|$ENVELOPE" "$HC_SEND"'
-check "the envelope carries the v1 prefix" 'printf "%s" "$ENVELOPE" | grep -q "^overleg-inbox:v1:"'
+check "the envelope carries the v1 prefix" 'grep -q "^overleg-inbox:v1:" <<<"$ENVELOPE"'
 check "the per-space key is mode 600" '[ "$(stat -c %a "$WORK/root/state/spaces/demo/overleg-inbox.key")" = 600 ]'
 KEY=$(cat "$WORK/root/state/spaces/demo/overleg-inbox.key")
-check "send output never prints the secret" '! printf "%s" "$OUT" | grep -qF "$KEY"'
+check "send output never prints the secret" '! grep -qF -- "$KEY" <<<"$OUT"'
 ENTRIES=$(wc -l <"$HC_SEND")
 new_case "--no-deliver stores without touching hc"
 OUT2=$(PI_SPACE_ROOT="$WORK/root" "$INBOX" send demo receipt guard "stil" --json --no-deliver)
-check "--no-deliver reports stored, not delivered" 'printf "%s" "$OUT2" | grep -q "\"delivered\":false"'
+check "--no-deliver reports stored, not delivered" 'grep -q "\"delivered\":false" <<<"$OUT2"'
 check "hc send count did not grow" '[ "$(wc -l <"$HC_SEND")" = "$ENTRIES" ]'
 
 new_case "list and show consult the local store"
 LIST=$(PI_SPACE_ROOT="$WORK/root" "$INBOX" list demo)
-check "list prints the record and pending status" 'printf "%s" "$LIST" | grep -qF "$ID" && printf "%s" "$LIST" | grep -q "receipt  pending  werk-boss  taak klaar"'
+check "list prints the record and pending status" 'grep -qF -- "$ID" <<<"$LIST" && grep -q "receipt  pending  werk-boss  taak klaar" <<<"$LIST"'
 LIST_JSON=$(PI_SPACE_ROOT="$WORK/root" "$INBOX" list demo --status pending --json)
 check "list --json returns both pending records" '[ "$(printf "%s" "$LIST_JSON" | node -e '\''let s="";process.stdin.on("data",c=>s+=c).on("end",()=>process.stdout.write(String(JSON.parse(s).length)))'\'')" = 2 ]'
 SHOW=$(PI_SPACE_ROOT="$WORK/root" "$INBOX" show demo "$ID")
-check "show prints the record fields" 'printf "%s" "$SHOW" | grep -q "^kind: receipt$" && printf "%s" "$SHOW" | grep -q "^text: taak klaar$"'
+check "show prints the record fields" 'grep -q "^kind: receipt$" <<<"$SHOW" && grep -q "^text: taak klaar$" <<<"$SHOW"'
 SHOW_JSON=$(PI_SPACE_ROOT="$WORK/root" "$INBOX" show demo "$ID" --json)
 check "show --json returns the record by id" '[ "$(printf "%s" "$SHOW_JSON" | node -e '\''let s="";process.stdin.on("data",c=>s+=c).on("end",()=>process.stdout.write(JSON.parse(s).id))'\'')" = "$ID" ]'
 
 new_case "progress records carry ref/state and filter by kind"
 PROG=$(PI_SPACE_ROOT="$WORK/root" "$INBOX" send demo progress worker:w1 "bezig" --ref job-1 --state done --no-deliver --json)
-check "progress accepts a registered worker sender and state" 'printf "%s" "$PROG" | grep -q "\"state\":\"done\""'
+check "progress accepts a registered worker sender and state" 'grep -q "\"state\":\"done\"" <<<"$PROG"'
 ONLY_PROGRESS=$(PI_SPACE_ROOT="$WORK/root" "$INBOX" list demo --kind progress --json)
 check "list --kind progress returns only that record" '[ "$(printf "%s" "$ONLY_PROGRESS" | node -e '\''let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{const a=JSON.parse(s);process.stdout.write(String(a.length)+":"+a[0].sender)})'\'')" = "1:worker:w1" ]'
 FILTERED=$(PI_SPACE_ROOT="$WORK/root" "$INBOX" list demo --status handled --json)

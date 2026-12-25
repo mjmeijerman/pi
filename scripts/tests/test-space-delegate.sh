@@ -174,10 +174,10 @@ esac
 # ------------------------------------------------------------------- the list --
 new_case 'list shows the space, and --space filters'
 run "$DELEGATE" list
-if printf '%s\n' "$OUT" | grep -q '^w1 .*other'; then pass 'each row carries its space'; else fail 'the space column is missing or wrong' "$OUT"; fi
+if grep -q '^w1 .*other' <<<"$OUT"; then pass 'each row carries its space'; else fail 'the space column is missing or wrong' "$OUT"; fi
 run "$DELEGATE" list --space inner
-if printf '%s\n' "$OUT" | grep -q '^w2 '; then pass 'the filter keeps the space it names'; else fail 'the filter dropped the space it names' "$OUT"; fi
-if printf '%s\n' "$OUT" | grep -q '^w1 '; then fail 'the filter let another space through' "$OUT"; else pass 'the filter drops other spaces'; fi
+if grep -q '^w2 ' <<<"$OUT"; then pass 'the filter keeps the space it names'; else fail 'the filter dropped the space it names' "$OUT"; fi
+if grep -q '^w1 ' <<<"$OUT"; then fail 'the filter let another space through' "$OUT"; else pass 'the filter drops other spaces'; fi
 run "$DELEGATE" list --space nowhere
 if [ "$RC" -ne 0 ]; then pass 'an unknown space is refused'; else fail 'an unknown space listed something' "$OUT"; fi
 
@@ -189,7 +189,7 @@ cat >"$LEGACY" <<JSON
 JSON
 BEFORE_SUM=$(cksum "$LEGACY")
 run "$DELEGATE" list
-if printf '%s\n' "$OUT" | grep -q '^oldworker '; then pass 'a worker from the old record is listed'; else fail 'the old record is not read' "$OUT"; fi
+if grep -q '^oldworker ' <<<"$OUT"; then pass 'a worker from the old record is listed'; else fail 'the old record is not read' "$OUT"; fi
 run "$DELEGATE" spawn w5 --paths a.txt --space other --cwd "$OTHER" "write five lines in a.txt"
 AFTER_SUM=$(cksum "$LEGACY")
 if [ "$BEFORE_SUM" = "$AFTER_SUM" ]; then pass 'the old record is untouched by a new spawn'; else fail 'the old record was written'; fi

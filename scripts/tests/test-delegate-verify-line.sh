@@ -50,7 +50,7 @@ text() { # <slug> <spec> <report> [<first-port> <last-port>]
 		_ "$DELEGATE" "$@" 2>&1
 }
 
-has() { printf '%s\n' "$1" | grep -Fq -- "$2"; }
+has() { grep -Fq -- "$2" <<<"$1"; }
 line() { printf '%s\n' "$1" | sed -n "${2}p"; }
 count() { printf '%s\n' "$1" | grep -Fc -- "$2"; }
 new_case() { printf '\n-- %s\n' "$1"; }

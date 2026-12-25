@@ -175,11 +175,11 @@ if grep -F 'do tab.new' "$HERDR_LOG" | grep -qvE 'do tab.new --name (Overleg|Cha
 if [ "$(field "$(record demo)" id)" = "sp-live" ]; then pass "herdr's id is what the record now says"; else fail 'the record kept the dead id' "$(cat "$(record demo)")"; fi
 if [ "$(field "$(record demo)" uberboss_tab)" = "tb-boss" ]; then pass 'the Boss tab id is adopted too'; else fail 'uberboss_tab was not adopted' "$(cat "$(record demo)")"; fi
 if [ "$(field "$(record demo)" terminals)" = '["t9"]' ]; then pass 'the terminals that tab holds are adopted'; else fail 'terminals were not adopted' "$(cat "$(record demo)")"; fi
-if printf '%s\n' "$OUT" | grep -qF 'adopted herdr'; then pass 'the log says it adopted'; else fail 'the adoption is not in the log' "$OUT"; fi
+if grep -qF 'adopted herdr' <<<"$OUT"; then pass 'the log says it adopted'; else fail 'the adoption is not in the log' "$OUT"; fi
 clear_log
 run "$GUARD" --once --space demo
 if [ -s "$HERDR_LOG" ]; then fail 'a second pass opened something' "$(herdr)"; else pass 'a second pass opens nothing'; fi
-if printf '%s\n' "$OUT" | grep -qF 'adopted herdr'; then fail 'a second pass adopts again' "$OUT"; else pass 'a record that already agrees is not rewritten again'; fi
+if grep -qF 'adopted herdr' <<<"$OUT"; then fail 'a second pass adopts again' "$OUT"; else pass 'a record that already agrees is not rewritten again'; fi
 
 # --------------------------------------- two records on one folder: name, never a clone --
 new_case 'two records on one folder match by name and neither is cloned'
@@ -202,7 +202,7 @@ spaces '{"spaces":[{"id":"sp-x","name":"one","folder":"'"$PROJ"'","tabs":[]},{"i
 clear_log
 run "$GUARD" --once --space gamma
 if grep -qF 'do space.new' "$HERDR_LOG"; then fail 'a space was cloned onto a folder already claimed twice' "$(herdr)"; else pass 'no clone: a folder two records claim decides nothing'; fi
-if printf '%s\n' "$OUT" | grep -qF 'is already open as'; then pass 'the space that is there is named in the log'; else fail 'the log names no space on that folder' "$OUT"; fi
+if grep -qF 'is already open as' <<<"$OUT"; then pass 'the space that is there is named in the log'; else fail 'the log names no space on that folder' "$OUT"; fi
 
 # ----------------------------------------- a new terminal id: the newest session, by folder --
 new_case 'a resume with a terminal the record never had opens the newest session for the folder'
@@ -223,12 +223,12 @@ else
 fi
 # The entry's `["sh","-lc","pi"]` decided the session before this case existed; now it decides
 # nothing at all, so the sandboxed interpreter it remembers never reaches the app.
-if printf '%s\n' "$(herdr)" | grep -qF -- '-lc'; then
+if grep -qF -- '-lc' <<<"$(herdr)"; then
 	fail 'the entry argv reached the app: a resume entry never decides the command' "$(herdr)"
 else
 	pass 'the entry argv never reaches the app'
 fi
-if printf '%s\n' "$(herdr)" | grep -qF -- "$OLDER"; then
+if grep -qF -- "$OLDER" <<<"$(herdr)"; then
 	fail 'the entry terminal id chose the session instead of the folder'
 else
 	pass 'the stale terminal id does not choose the session'
@@ -255,7 +255,7 @@ if grep -qF "do space.new --name closed --folder $PROJ --tab Boss --argv [\"$BAR
 else
 	fail 'the rebuilt Boss tab carries no session' "$(herdr)"
 fi
-if printf '%s\n' "$(herdr)" | grep -qF -- "$DISPATCH"; then
+if grep -qF -- "$DISPATCH" <<<"$(herdr)"; then
 	fail 'a dispatch transcript was opened as the Boss' "$(herdr)"
 else
 	pass 'a finished worker session in the same folder is never picked'
@@ -265,7 +265,7 @@ if [ "$(field "$(record closed)" boss_argv)" = "[\"$BARE\",\"--provider\",\"$BOS
 else
 	fail 'the record lost the session it opened' "$(cat "$(record closed)")"
 fi
-if printf '%s\n' "$OUT" | grep -qF 'Boss tab resumes session'; then pass 'the log names the session it picked'; else fail 'the pick is not in the log' "$OUT"; fi
+if grep -qF 'Boss tab resumes session' <<<"$OUT"; then pass 'the log names the session it picked'; else fail 'the pick is not in the log' "$OUT"; fi
 # The second rebuild reads the argv the record kept — still exactly one `--session`, no second.
 spaces '{"spaces":[]}'
 clear_log
@@ -287,7 +287,7 @@ for sandboxed in "pi" "/home/mark/.pi/bin/pi-sandboxed" "pisandbox"; do
 	clear_log
 	run "$SPACE" new --name "sand-${sandboxed##*/}" --project "$PROJ" --argv "[\"$sandboxed\"]"
 	if [ "$RC" -ne 0 ]; then pass "a sandboxed --argv ('$sandboxed') is refused"; else fail "a sandboxed --argv ('$sandboxed') was accepted"; fi
-	if printf '%s\n' "$OUT" | grep -qF "$BARE" && printf '%s\n' "$OUT" | grep -qi 'bare'; then
+	if grep -qF "$BARE" <<<"$OUT" && grep -qi 'bare' <<<"$OUT"; then
 		pass 'the refusal is one line naming the bare Boss'
 	else
 		fail 'the refusal does not say what to use' "$OUT"
@@ -310,7 +310,7 @@ if grep -qE 'do (space\.new|tab\.new --name Boss )' "$HERDR_LOG"; then fail 'a s
 if [ "$(printf '%s\n' "$OUT" | grep -c 'Boss argv was not bare')" -eq 1 ]; then pass 'it says so, once'; else fail 'the rewrite is said zero or twice' "$OUT"; fi
 clear_log
 run "$GUARD" --once --space retired
-if printf '%s\n' "$OUT" | grep -qF 'Boss argv was not bare'; then fail 'the same rewrite is said again on the next pass' "$OUT"; else pass 'a record that is bare already is left alone'; fi
+if grep -qF 'Boss argv was not bare' <<<"$OUT"; then fail 'the same rewrite is said again on the next pass' "$OUT"; else pass 'a record that is bare already is left alone'; fi
 if grep -qE 'do (space\.new|tab\.new --name (Boss|Overleg) )' "$HERDR_LOG"; then fail 'the second pass opened a role tab' "$(herdr)"; else pass 'the second pass opens no role tab'; fi
 # bakmark's shape: the sandboxing wrapper written down as `["pi"]`.
 make_record wrapped wrapped "$PROJ" sp-wrapped '{"boss_argv":["pi"]}'
@@ -328,7 +328,7 @@ clear_log
 run "$GUARD" --once --dry-run
 if [ "$RC" -eq 0 ]; then pass 'the dry pass exits 0'; else fail 'the dry pass failed' "$OUT"; fi
 if [ -s "$HERDR_LOG" ]; then fail 'the dry run opened something' "$(herdr)"; else pass 'no space.new and no tab.new'; fi
-if printf '%s\n' "$OUT" | grep -qF 'dry-run'; then pass 'the plan is printed'; else fail 'a dry run says nothing' "$OUT"; fi
+if grep -qF 'dry-run' <<<"$OUT"; then pass 'the plan is printed'; else fail 'a dry run says nothing' "$OUT"; fi
 
 printf '\n%s: %d passed, %d failed\n' "${0##*/}" "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]

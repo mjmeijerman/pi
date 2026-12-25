@@ -299,7 +299,7 @@ case $OUT in
 *2026-01-03-cccccc*) fail 'the answered ask is listed' "$OUT" ;;
 *) pass 'the answered ask is not listed' ;;
 esac
-if printf '%s\n' "$OUT" | grep -qE '^2026-01-02-bbbbbb	harness	[0-9]+[smhd]	newer question$'; then
+if grep -qE '^2026-01-02-bbbbbb	harness	[0-9]+[smhd]	newer question$' <<<"$OUT"; then
 	pass 'a row is id<TAB>from<TAB>age<TAB>question'
 else
 	fail 'a row is not id<TAB>from<TAB>age<TAB>question' "$OUT"
@@ -339,14 +339,14 @@ printf '# stale again\n' >"$SD/harness/space-rules.md"
 cp "$SD/harness/space-rules.md" "$WORK/before.md"
 run "$WORK/proj-harness" harness rules --render --dry-run
 if [ "$RC" -eq 0 ]; then pass 'dry-run exits 0'; else fail 'dry-run failed' "$OUT"; fi
-if printf '%s\n' "$OUT" | grep -q '^-# stale again$'; then pass 'the diff removes the stale line'; else fail 'the diff has no `-` line' "$OUT"; fi
-if printf '%s\n' "$OUT" | grep -q '^+'; then pass 'the diff adds the rendered line'; else fail 'the diff has no `+` line' "$OUT"; fi
+if grep -q '^-# stale again$' <<<"$OUT"; then pass 'the diff removes the stale line'; else fail 'the diff has no `-` line' "$OUT"; fi
+if grep -q '^+' <<<"$OUT"; then pass 'the diff adds the rendered line'; else fail 'the diff has no `+` line' "$OUT"; fi
 if cmp -s "$WORK/before.md" "$SD/harness/space-rules.md"; then pass 'the file is byte-identical'; else fail 'dry-run changed the file'; fi
 new_case 'rules --render --all renders every record'
 printf 'stale\n' >"$SD/other/space-rules.md"
 run "$WORK/proj-harness" harness rules --render --all
 if [ "$RC" -eq 0 ]; then pass '--all exits 0'; else fail '--all failed' "$OUT"; fi
-if printf '%s\n' "$OUT" | grep -qx 'rendered harness' && printf '%s\n' "$OUT" | grep -qx 'rendered other' && printf '%s\n' "$OUT" | grep -qx 'rendered quiet'; then
+if grep -qx 'rendered harness' <<<"$OUT" && grep -qx 'rendered other' <<<"$OUT" && grep -qx 'rendered quiet' <<<"$OUT"; then
 	pass 'every record is rendered'
 else
 	fail 'not every record was rendered' "$OUT"

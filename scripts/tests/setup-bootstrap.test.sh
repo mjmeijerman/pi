@@ -234,16 +234,16 @@ if [ "$STATUS" -ne 0 ]; then
 else
 	bad=0
 	for needle in 'sudo apt-get install -y git' 'sudo apt-get install -y nodejs' 'sudo apt-get install -y npm'; do
-		printf '%s\n' "$ARGV" | grep -qxF -- "$needle" || {
+		grep -qxF -- "$needle" <<<"$ARGV" || {
 			fail "the argv does not carry '$needle'" "$ARGV"
 			bad=1
 		}
 	done
-	printf '%s\n' "$ARGV" | grep -qxF -- 'node '"$ROOT_DIR"'/setup.mjs --dry-run --no-keys' || {
+	grep -qxF -- 'node '"$ROOT_DIR"'/setup.mjs --dry-run --no-keys' <<<"$ARGV" || {
 		fail "the engine was not exec'd with the arguments the bootstrap was given" "$ARGV"
 		bad=1
 	}
-	printf '%s\n' "$OUT" | grep -qF -- 'note: sudo' || {
+	grep -qF -- 'note: sudo' <<<"$OUT" || {
 		fail "sudo ran without a line saying so" "${OUT:-<empty>}"
 		bad=1
 	}
@@ -261,9 +261,9 @@ fake npm 'exit 0'
 run_setup PI_SKIP_PREREQS= "$BASH_BIN" "$SETUP_SH" --dry-run
 if [ "$STATUS" -ne 0 ]; then
 	fail "setup.sh exited $STATUS" "${OUT:-<empty>}" "${ERR:-<empty>}"
-elif printf '%s\n' "$ARGV" | grep -qF -- 'apt-get'; then
+elif grep -qF -- 'apt-get' <<<"$ARGV"; then
 	fail "apt-get was called on a machine that needs nothing" "$ARGV"
-elif ! printf '%s\n' "$ARGV" | grep -qF -- 'setup.mjs --dry-run'; then
+elif ! grep -qF -- 'setup.mjs --dry-run' <<<"$ARGV"; then
 	fail "the engine did not run" "${ARGV:-<empty>}" "${OUT:-<empty>}"
 else
 	stub_ran && pass "nothing installed, engine still ran"
@@ -278,9 +278,9 @@ fake git 'exit 0'
 run_setup PI_SKIP_PREREQS=1 "$BASH_BIN" "$SETUP_SH" --dry-run
 if [ "$STATUS" -eq 0 ]; then
 	fail "setup.sh exited 0 with no node — a CI run would look green and do nothing" "${OUT:-<empty>}"
-elif printf '%s\n' "$ARGV" | grep -qF -- 'apt-get'; then
+elif grep -qF -- 'apt-get' <<<"$ARGV"; then
 	fail "PI_SKIP_PREREQS=1 still reached a package manager" "$ARGV"
-elif ! printf '%s\n' "$ERR" | grep -qF -- 'node is still not on PATH'; then
+elif ! grep -qF -- 'node is still not on PATH' <<<"$ERR"; then
 	fail "the failure does not say what to do" "${ERR:-<empty>}"
 else
 	pass "nothing installed, exit $STATUS, and the manual lines are named"
@@ -295,7 +295,7 @@ fake npm 'exit 0'
 run_setup PI_SKIP_PREREQS= "$BASH_BIN" "$SETUP_SH" --dry-run
 if [ "$STATUS" -ne 0 ]; then
 	fail "setup.sh exited $STATUS" "${OUT:-<empty>}" "${ERR:-<empty>}"
-elif ! printf '%s\n' "$ARGV" | grep -qxF -- 'mise use -g node@24'; then
+elif ! grep -qxF -- 'mise use -g node@24' <<<"$ARGV"; then
 	fail "mise was not asked for the pinned node major" "${ARGV:-<empty>}"
 else
 	stub_ran && pass "mise use -g node@24, then the engine"
@@ -309,9 +309,9 @@ fake git 'exit 0'
 run_setup PI_SKIP_PREREQS= "$BASH_BIN" "$SETUP_SH" --dry-run
 if [ "$STATUS" -ne 0 ]; then
 	fail "setup.sh exited $STATUS" "${OUT:-<empty>}" "${ERR:-<empty>}"
-elif printf '%s\n' "$ARGV" | grep -qxF -- 'brew install npm'; then
+elif grep -qxF -- 'brew install npm' <<<"$ARGV"; then
 	fail "brew was asked to install npm, which brew has no package for" "$ARGV"
-elif ! printf '%s\n' "$OUT" | grep -qF -- 'node carries it'; then
+elif ! grep -qF -- 'node carries it' <<<"$OUT"; then
 	fail "the npm line does not say node brings it" "${OUT:-<empty>}"
 else
 	stub_ran && pass "node installed by brew, npm named as carried by node"

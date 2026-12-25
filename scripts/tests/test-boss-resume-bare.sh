@@ -177,7 +177,7 @@ expect_bare() { # <case label> <expected session>
 	else
 		fail 'the recorded Boss tab does not carry the opened argv' "$(cat "$(record "$1")")"
 	fi
-	if printf '%s\n' "$(herdr)" | grep -qE '"pi"|pisandbox|pi-sandboxed'; then
+	if grep -qE '"pi"|pisandbox|pi-sandboxed' <<<"$(herdr)"; then
 		fail 'a stale interpreter or sandbox wrapper reached the app' "$(herdr)"
 	else
 		pass 'no stale interpreter and no sandbox in the opened argv'
@@ -220,12 +220,12 @@ clear_log
 run "$GUARD" --once --space flag
 if [ "$RC" -eq 0 ]; then pass 'the pass exits 0'; else fail 'the pass failed' "$OUT"; fi
 expect_bare flag "$NEW"
-if printf '%s\n' "$(herdr)" | grep -qF -- '"--thinking","low"'; then
+if grep -qF -- '"--thinking","low"' <<<"$(herdr)"; then
 	fail 'the entry'"'"'s --thinking low survived into the opened argv' "$(herdr)"
 else
 	pass 'the entry'"'"'s --thinking low is dropped: a flag from an entry is the same stale trust'
 fi
-if printf '%s\n' "$(herdr)" | grep -qF -- '"--thinking","high"'; then
+if grep -qF -- '"--thinking","high"' <<<"$(herdr)"; then
 	pass 'the opened argv carries the default thinking level high, not the entry'"'"'s flag'
 else
 	fail 'the default --thinking high is missing from the opened argv' "$(herdr)"

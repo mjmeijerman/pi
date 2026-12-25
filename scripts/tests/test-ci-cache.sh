@@ -50,10 +50,10 @@ expect_rc() {
 	esac
 }
 out_has() {
-	if printf '%s\n' "$OUT" | grep -Fq -- "$1"; then pass "$2"; else fail "$2" "missing: $1" "$OUT"; fi
+	if grep -Fq -- "$1" <<<"$OUT"; then pass "$2"; else fail "$2" "missing: $1" "$OUT"; fi
 }
 out_lacks() {
-	if printf '%s\n' "$OUT" | grep -Fq -- "$1"; then fail "$2" "unexpectedly present: $1" "$OUT"; else pass "$2"; fi
+	if grep -Fq -- "$1" <<<"$OUT"; then fail "$2" "unexpectedly present: $1" "$OUT"; else pass "$2"; fi
 }
 marker_count() { # <file>
 	if [ -f "$1" ]; then wc -l <"$1" | tr -d ' '; else printf 0; fi

@@ -86,7 +86,7 @@ git -C "$WORK/repo" -c user.email=t@example.invalid -c user.name=t commit -q -m 
 printf 'echo feat\n' >"$WORK/wt/changed.sh"
 
 out_has() {
-	if printf '%s\n' "$OUT" | grep -Fq -- "$1"; then
+	if grep -Fq -- "$1" <<<"$OUT"; then
 		pass "$2"
 	else
 		fail "$2" "missing: $1" "$OUT"

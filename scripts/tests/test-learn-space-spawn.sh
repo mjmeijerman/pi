@@ -77,22 +77,22 @@ if [ "$status" != 0 ]; then
 else
 	ok "spawn --space exits 0"
 fi
-if printf '%s' "$log" | grep -q '^do tab.new '; then
+if grep -q '^do tab.new ' <<<"$log"; then
 	ok "it opens a tab"
 else
 	no "it opens a tab" "herdr-app was asked: ${log:-nothing}"
 fi
-if printf '%s' "$log" | grep -q -- '--space s1'; then
+if grep -q -- '--space s1' <<<"$log"; then
 	ok "the tab is opened in the space's herdr id"
 else
 	no "the tab is opened in the space's herdr id" "asked: ${log:-nothing}"
 fi
-if printf '%s' "$log" | grep -q 'space\.new'; then
+if grep -q 'space\.new' <<<"$log"; then
 	no "space.new is never called for a learner" "asked: $log"
 else
 	ok "space.new is never called for a learner"
 fi
-if printf '%s' "$log" | grep -q -- '--focus false'; then
+if grep -q -- '--focus false' <<<"$log"; then
 	ok "the tab is added without taking the view"
 else
 	no "the tab is added without taking the view" "asked: ${log:-nothing}"
@@ -101,7 +101,7 @@ case $out in
 *'"tab":"tb9"'*'"space":"pi"'*) ok "the report names the tab and the space" ;;
 *) no "the report names the tab and the space" "stdout: ${out:-nothing}" ;;
 esac
-if printf '%s' "$log" | grep -q 'pisandbox'; then
+if grep -q 'pisandbox' <<<"$log"; then
 	ok "the pi inside it runs sandboxed"
 else
 	no "the pi inside it runs sandboxed" "argv sent to tab.new: ${log:-nothing}"
@@ -117,12 +117,12 @@ if [ "$status" = 0 ]; then
 else
 	no "close exits 0" "exit $status: $(cat "$WORK/err.log")"
 fi
-if printf '%s' "$log" | grep -q '^do tab.close --id tb9'; then
+if grep -q '^do tab.close --id tb9' <<<"$log"; then
 	ok "close closes the tab"
 else
 	no "close closes the tab" "asked: ${log:-nothing}"
 fi
-if printf '%s' "$log" | grep -q 'space\.close'; then
+if grep -q 'space\.close' <<<"$log"; then
 	no "close never closes the space it was a tab in" "asked: $log"
 else
 	ok "close never closes the space it was a tab in"
@@ -131,7 +131,7 @@ fi
 # ------------------------------------------------------------- an unknown space -----
 out=$(bash "$SCRIPT" spawn learn-1201 "$WORK/spec.md" --cwd "$WORK/proj" --space nosuch 2>&1)
 status=$?
-if [ "$status" != 0 ] && printf '%s' "$out" | grep -q 'no such space: nosuch'; then
+if [ "$status" != 0 ] && grep -q 'no such space: nosuch' <<<"$out"; then
 	ok "--space naming no record is refused, naming it"
 else
 	no "--space naming no record is refused, naming it" "exit $status: $out"
