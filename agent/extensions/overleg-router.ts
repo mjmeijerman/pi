@@ -657,10 +657,7 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 		};
 		if (await applyModel(pi, ctx, state, DEEPSEEK)) {
 			state.omOverride = null;
-			if (!state.budgetNotified) {
-				state.budgetNotified = true;
-				notify(ctx, budgetNoticeText(plan, limit));
-			}
+			notify(ctx, budgetNoticeText(plan, limit));
 		}
 	});
 

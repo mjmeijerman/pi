@@ -1701,6 +1701,11 @@ describe("the router enforces the 16,000-token limit before every Astra call", (
 		assert.equal(h.notices.length, 1);
 		assert.equal(h.notices[0].level, "info");
 		assert.ok(h.notices[0].message.includes("Observational Memory condensed by"));
+		// A continuation of the same turn is condensed again silently: one notice per turn.
+		await h.turnStart(1);
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.router.state.astraCalls, 2);
+		assert.equal(h.notices.length, 1);
 		assert.ok(h.router.state.omOverride);
 		assert.ok(h.router.state.omOverride!.length < summary.length);
 	});
@@ -1786,17 +1791,18 @@ describe("the router enforces the 16,000-token limit before every Astra call", (
 		assert.equal(h.ctx.model.provider, "deepseek");
 		assert.equal(h.notices.length, 1);
 		assert.ok(h.notices[0].message.includes("Astra deferred"));
+		assert.ok(h.notices[0].message.includes("no Observational Memory summary to condense"));
 
 		// A non-object payload and a DeepSeek payload are ignored by the deferral.
 		await h.payload(undefined);
 		await h.payload({ model: "deepseek-flash", messages: [] });
 		assert.equal(h.notices.length, 1);
 
-		// Back on Astra with the same oversized payload: the turn already reported, so no repeat.
+		// Back on Astra with the same oversized payload: deferred again, visibly.
 		h.ctx.model = ASTRA_MODEL;
 		await h.payload(big);
 		assert.equal(h.ctx.model.provider, "deepseek");
-		assert.equal(h.notices.length, 1);
+		assert.equal(h.notices.length, 2);
 	});
 
 	test("a payload measured over the limit after an override defers the rest of the turn to DeepSeek", async () => {
@@ -1809,7 +1815,9 @@ describe("the router enforces the 16,000-token limit before every Astra call", (
 		await h.payload(big);
 		assert.equal(h.ctx.model.provider, "deepseek");
 		assert.equal(h.router.state.omOverride, null);
-		assert.equal(h.notices.length, 1, "one budget notice per turn");
+		assert.equal(h.notices.length, 2);
+		assert.ok(h.notices[1].message.includes("still"));
+		assert.ok(h.notices[1].message.includes("Astra deferred"));
 	});
 
 	test("the budget gate never counts an Astra call it deferred, and a new human question resets it", async () => {
