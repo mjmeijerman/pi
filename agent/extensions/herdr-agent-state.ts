@@ -16,6 +16,37 @@ const socketEndpoint =
 const paneId = process.env.HERDR_PANE_ID;
 const source = "herdr:pi";
 
+const ROLE_ENV = "PI_SPACE_ROLE";
+const CONTEXT_ROLE_ENV = "PI_CONTEXT_ROLE";
+const OVERLEG_ROLE = "overleg";
+const OVERLEG_SESSION = "overleg.jsonl";
+
+function namedRole(env = process.env) {
+  const raw = env[ROLE_ENV] ?? env[CONTEXT_ROLE_ENV];
+  return typeof raw === "string" ? raw.trim().toLowerCase() : "";
+}
+
+/** Role-bound: only the Overleg role may send pane.report_agent status pings. */
+// Stryker disable BlockStatement: equivalent. An empty catch falls through to undefined, also falsy.
+function detectOverlegRole(ctx?: any): boolean {
+  const named = namedRole();
+  if (named) return named === OVERLEG_ROLE;
+  if (!ctx) return false;
+  const manager = ctx.sessionManager;
+  if (!manager) return false;
+  if (typeof manager.getSessionFile !== "function") return false;
+  let file: unknown;
+  try {
+    file = manager.getSessionFile();
+  } catch {
+    return false;
+  }
+  if (typeof file !== "string") return false;
+  return path.basename(file) === OVERLEG_SESSION;
+}
+
+let overlegRole: boolean | undefined;
+
 function enabled() {
   return HERDR_ENV === "1" && !!socketPath && !!paneId;
 }
@@ -177,10 +208,11 @@ async function drainStateQueue(): Promise<void> {
   }
 }
 
-export default function (pi) {
+export default function (pi: any) {
   if (!enabled()) {
     return;
   }
+  overlegRole = detectOverlegRole();
 
   let agentActive = false;
   let blockedCount = 0;
@@ -200,6 +232,7 @@ export default function (pi) {
   }
 
   function publishState(force = false) {
+    if (!overlegRole) return;
     const next = desiredState();
     if (!force && next.state === lastState && next.message === lastMessage) {
       return;
@@ -234,6 +267,7 @@ export default function (pi) {
       return;
     }
     rootSession = true;
+    overlegRole = detectOverlegRole(ctx);
     updateSessionRef(ctx);
     await reportSession(event?.reason);
     // A reload can replace this extension mid-run without emitting another agent_start.

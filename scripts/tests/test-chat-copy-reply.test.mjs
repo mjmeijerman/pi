@@ -278,7 +278,7 @@ test("a bubble has no click-reply: copy/reply are explicit buttons and reply sta
 	assert.ok(replyAt > end, "reply assignment must be after the bubble action chain");
 });
 
-test("the chat reads the shared read state, shows a fresh valid marker once, and persists it cleared", () => {
+test("the chat reads the shared read state but renders no unread divider", () => {
 	assert.match(MAIN, /home\(\)\}\/\.pi\/state\/chat-read\.json/);
 	assert.match(MAIN, /const READ_FILE = `\$\{home\(\)\}\/\.pi\/state\/chat-read\.json`/);
 	assert.match(MAIN, /parseChatRead\(raw\)/);
@@ -286,28 +286,12 @@ test("the chat reads the shared read state, shows a fresh valid marker once, and
 	assert.match(MAIN, /sessionMessages\(text, this\.lastText, this\.sessionMessages\)/);
 	assert.match(MAIN, /persistReadState\(plan\.reads, raw\)/);
 	assert.match(MAIN, /writeTextFile\(READ_FILE/);
-	assert.match(MAIN, /withUnreadMarker\(baseItems, this\.unreadFrom, messages\.length\)/);
-	assert.match(MAIN, /item\.type === "unread"/);
-	assert.match(MAIN, /chat-unread-/);
-	assert.match(MAIN, /UNREAD_LABEL|\.child\(item\.label\)/);
-
-	// Only a fresh, valid unreadFrom sets the marker; the divider never scrolls the view.
-	assert.match(MAIN, /let marker = plan\.unreadFrom;/);
-	assert.match(MAIN, /if \(marker !== null && consumedKey === this\.unreadConsumedKey\) marker = null;/);
-	assert.match(MAIN, /if \(marker !== null\) \{[\s\S]{0,260}this\.unreadConsumedKey = consumedKey;[\s\S]{0,80}this\.unreadFrom = marker;/);
-	assert.match(MAIN, /\} else if \(this\.unreadFor !== file\) \{[\s\S]{0,60}this\.unreadFrom = null;/);
-	assert.match(MAIN, /const markerChanged = marker !== null \|\| this\.unreadFor !== file;/);
-	// Nothing scrolls to the divider: no pendingUnreadScroll flag, no scroll_to_item(marked.index).
+	assert.doesNotMatch(MAIN, /withUnreadMarker\(baseItems/);
+	assert.doesNotMatch(MAIN, /item\.type === "unread"/);
+	assert.doesNotMatch(MAIN, /chat-unread-/);
+	assert.match(MAIN, /this\.items = baseItems;/);
 	assert.doesNotMatch(MAIN, /pendingUnreadScroll/);
-	assert.doesNotMatch(MAIN, /scroll_to_item\(marked\.index\)/);
-	// The cached items are rebuilt without the stale divider and repainted; scrolling to the
-	// bottom or refocusing clears the marker so returning never shows it again.
-	assert.match(MAIN, /clearUnreadMarker\(cx\) \{[\s\S]{0,420}this\.unreadFrom = null;[\s\S]{0,260}this\.items = baseItems;[\s\S]{0,80}this\.notify\(cx \|\| this\._cx\);/);
-	assert.match(MAIN, /this\.unreadFrom !== null && this\.scrollAtBottom\(\)\) this\.clearUnreadMarker\(cx\)/);
-	assert.match(MAIN, /command === "focus"[\s\S]{0,160}this\.landOnFocus\(cx\)/);
-	assert.match(MAIN, /this\.applySession\(text, messages\);/);
 });
-
 test("clearing the unread marker rebuilds cached items without it and repaints, no new message", () => {
 	const method = extractMethod(MAIN, "clearUnreadMarker(cx) {");
 	const clear = new Function("withOutbox", "buildChatItems", `return ({ ${method} }).clearUnreadMarker;`)(withOutbox, buildChatItems);
@@ -729,7 +713,7 @@ test("an unloaded or failed session shows no endless 'aan het typen…'", () => 
 	// A fresh send still shows typing for its short window even before the first load lands.
 	assert.equal(typingIndicator([], { sentAt, now: sentAt + 1000, working: true, loaded: false }), true);
 	assert.equal(typingIndicator([], { sentAt, now: sentAt + 30000, working: true, loaded: false }), false);
-	assert.match(MAIN, /typingVisible\(\) \{[\s\S]{0,260}loaded: this\.lastText !== null && !this\.error/);
+	assert.match(MAIN, /typingVisible\(\) \{[\s\S]{0,160}return false;/);
 });
 
 test("a large or null session read falls back to a bounded host tail instead of empty chat", async () => {
@@ -898,7 +882,7 @@ test("a large session loads its newest messages and refreshes when the tail grow
 	assert.deepEqual(view.messages.map((m) => m.text), ["een", "twee", "drie"]);
 });
 
-test("poll clears the typing bubble when the terminal goes idle without a new message", async () => {
+test("poll stays quiet: no typing bubble state or repaint is driven by agent status", async () => {
 	const pollMethod = extractMethod(MAIN, "async poll(cx) {");
 	const poll = new Function(
 		"callList",
@@ -916,7 +900,6 @@ test("poll clears the typing bubble when the terminal goes idle without a new me
 		async () => [],
 		paneVisible,
 	);
-	// Loader that applies nothing: the session text is unchanged for the whole poll.
 	let loadCalls = 0;
 	const view = {
 		session: "/tmp/big.jsonl",
@@ -933,41 +916,24 @@ test("poll clears the typing bubble when the terminal goes idle without a new me
 		async loadSession() {
 			loadCalls += 1;
 		},
-		agentWorking: () => false,
-		typingVisible() {
-			return typingIndicator(this.messages, {
-				sentAt: this.sentAt,
-				working: this.agentWorking(),
-				loaded: this.lastText !== null && !this.error,
-			});
-		},
+		agentWorking: () => true,
 		lastText: "loaded",
 		error: "",
 	};
 	let notifies = 0;
 	const cx = { notify() { notifies += 1; } };
-
-	// Agent was working from a stale render with a fresh send: one poll sees it idle.
 	view.sentAt = Date.parse("2026-12-21T14:35:01Z");
-	view.typingShown = true;
-	view.agentWorking = () => true;
 	await poll.call(view, cx);
 	assert.equal(loadCalls, 1);
-	assert.equal(view.typingShown, true);
-	assert.equal(notifies, 0, "a still-working agent with no change needs no repaint");
-	// The turn ends without any new assistant message in the file: typing clears, sentAt is
-	// dropped (no 120 s wait), and the view repaints.
+	assert.equal(view.typing, false, "poll never starts a typing bubble");
+	assert.equal(view.typingShown, false);
+	assert.equal(notifies, 0, "a working agent with no session change causes no repaint");
 	view.agentWorking = () => false;
 	await poll.call(view, cx);
-	assert.equal(view.sentAt, 0);
-	assert.equal(view.typingShown, false);
 	assert.equal(view.typing, false);
-	assert.equal(notifies, 1);
-	// A second idle poll is quiet again.
-	await poll.call(view, cx);
-	assert.equal(notifies, 1);
+	assert.equal(view.typingShown, false);
+	assert.equal(notifies, 0, "going idle causes no typing state or repaint");
 });
-
 
 test("a sent own message stops saying 'aan het verzenden' once it is in the session", () => {
 	const messages = [{ role: "user", text: "die is afgerond?", timestamp: "2026-12-21T12:10:00.500Z" }];
@@ -1076,7 +1042,7 @@ test("one session message never gets a duplicate outbox bubble, with normalized 
 	assert.match(MAIN, /this\.outbox = dropMatchedOutbox\(reconciled, messages\);/);
 });
 
-test("herdr agent state leaves working on settle even when isIdle is missing or briefly false", async () => {
+test("herdr agent state emits no report_agent statuses on lifecycle events or errors", async () => {
 	const net = await import("node:net");
 	const os = await import("node:os");
 	const path = await import("node:path");
@@ -1096,43 +1062,27 @@ test("herdr agent state leaves working on settle even when isIdle is missing or 
 		});
 	});
 	await new Promise((resolve) => server.listen(socketPath, resolve));
-	const prev = { env: process.env.HERDR_ENV, sock: process.env.HERDR_SOCKET_PATH, pane: process.env.HERDR_PANE_ID };
+	const prev = { env: process.env.HERDR_ENV, sock: process.env.HERDR_SOCKET_PATH, pane: process.env.HERDR_PANE_ID, role: process.env.PI_CONTEXT_ROLE };
 	process.env.HERDR_ENV = "1";
 	process.env.HERDR_SOCKET_PATH = socketPath;
 	process.env.HERDR_PANE_ID = "pane-1";
+	process.env.PI_CONTEXT_ROLE = "boss";
 	try {
 		const mod = await import(`../../agent/extensions/herdr-agent-state.ts?chat-test=${Date.now()}`);
 		const fake = createFakePi();
 		mod.default(fake.pi);
-		await tick();
-		const states = () => messages.filter((m) => m.method === "pane.report_agent").map((m) => m.params.state);
-		const ctx = (idle) => ({
+		const ctx = {
 			mode: "tui",
 			sessionManager: { getSessionFile: () => "/tmp/s.jsonl", getSessionId: () => "s" },
-			...(idle === undefined ? {} : { isIdle: () => idle }),
-		});
-		await fake.emit("session_start", { reason: "startup" }, ctx(true));
-		await waitFor(() => states().length >= 1);
-		await fake.emit("agent_start", {}, ctx(true));
-		await waitFor(() => states().length >= 2);
-		assert.deepEqual(states(), ["idle", "working"]);
-		// A context without isIdle (older pi) must not leave the pane stuck on working.
-		await fake.emit("agent_settled", { aborted: false }, ctx(undefined));
-		await waitFor(() => states().length >= 3);
-		assert.equal(states()[2], "idle");
-		// A settle while a compaction or retry still holds the session busy stays working...
-		await fake.emit("agent_start", {}, ctx(false));
-		await waitFor(() => states().length >= 4);
-		await fake.emit("agent_settled", { aborted: false }, ctx(false));
+		};
+		await fake.emit("session_start", { reason: "startup" }, ctx);
+		await waitFor(() => messages.some((m) => m.method === "pane.report_agent_session"));
+		for (const ev of ["agent_start", "agent_end", "agent_settled", "herdr:blocked", "error"]) {
+			await fake.emit(ev, { aborted: false, message: "blocked", error: "boom" }, ctx);
+		}
 		await tick(3);
-		assert.equal(states().length, 4, "not idle yet -> still working");
-		// ...and clears as soon as the session reports idle again (agent_end sees isIdle true).
-		let nowIdle = false;
-		const flipping = { ...ctx(true), isIdle: () => nowIdle };
-		nowIdle = true;
-		await fake.emit("agent_end", {}, flipping);
-		await waitFor(() => states().length >= 5);
-		assert.equal(states()[4], "idle");
+		assert.equal(messages.some((m) => m.method === "pane.report_agent"), false, "never sends pane.report_agent");
+		assert.ok(messages.some((m) => m.method === "pane.report_agent_session"), "still reports session identity for resume");
 	} finally {
 		if (prev.env === undefined) delete process.env.HERDR_ENV;
 		else process.env.HERDR_ENV = prev.env;
@@ -1140,12 +1090,13 @@ test("herdr agent state leaves working on settle even when isIdle is missing or 
 		else process.env.HERDR_SOCKET_PATH = prev.sock;
 		if (prev.pane === undefined) delete process.env.HERDR_PANE_ID;
 		else process.env.HERDR_PANE_ID = prev.pane;
+		if (prev.role === undefined) delete process.env.PI_CONTEXT_ROLE;
+		else process.env.PI_CONTEXT_ROLE = prev.role;
 		for (const socket of sockets) socket.destroy();
 		await new Promise((resolve) => server.close(() => resolve()));
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });
-
 test("the host extractor compacts a huge tail: newest messages survive, huge tool lines do not", () => {
 	const dir = mkdtempSync(join(tmpdir(), "chat-compact-"));
 	try {
@@ -1339,7 +1290,7 @@ test("refocus/opening lands at the bottom even when the scroll handle resets to 
 	assert.equal(itemScrolls.length, 0, "the view is never scrolled up to the divider");
 	assert.equal(unread.followTail, true);
 	assert.equal(unread.forceBottom, false);
-	assert.equal(unread.items.some((item) => item.type === "unread"), true, "the divider is still shown as a visual marker");
+	assert.equal(unread.items.some((item) => item.type === "unread"), false, "silent: no unread divider renders");
 
 	// Sticky-bottom: new messages while scrolled up do not yank the viewport down.
 	bottoms = 0;

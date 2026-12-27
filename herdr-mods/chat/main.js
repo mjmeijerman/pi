@@ -64,11 +64,9 @@ import {
 	todoSpaceForChat,
 	todoSpaceSlug,
 	todosForSpace,
-	typingIndicator,
 	TYPING_SEND_WINDOW_MS,
 	usableSessionText,
 	withOutbox,
-	withUnreadMarker,
 } from "./chat.mjs";
 
 const REFRESH_MS = 1500;
@@ -177,6 +175,9 @@ async function callList(fn) {
 	}
 }
 
+// Silent agents: no unread divider and no typing bubble are rendered. The message
+// list, composer, sending and polling stay; date/message dividers inside an opened
+// chat remain because they only appear on the person's own initiative.
 export default class Chat extends View {
 	init(_props, cx) {
 		this.handle = cx.focus_handle();
@@ -561,12 +562,9 @@ export default class Chat extends View {
 		// A send that was never answered (aborted, failed poll, dropped) does not keep the
 		// indicator or the forced bottom scroll alive past the short send window.
 		if (this.sentAt && Date.now() - this.sentAt > TYPING_SEND_WINDOW_MS) this.sentAt = 0;
-		this.typing = typingIndicator(messages, {
-			sentAt: this.sentAt,
-			working: this.agentWorking(),
-			loaded: this.lastText !== null && !this.error,
-		});
-		this.typingShown = this.typing;
+		// Agent-caused typing signal is permanently silenced (silent-agents): no bubble.
+		this.typing = false;
+		this.typingShown = false;
 		const previous = this.items.length;
 		const wasAtBottom = this.scrollAtBottom();
 		const reconciled = reconcileOutbox([...this.outboxSettled, ...this.outbox], messages);
@@ -576,8 +574,8 @@ export default class Chat extends View {
 		this.outbox = dropMatchedOutbox(reconciled, messages);
 		const pendingIds = new Set(this.outbox.map((entry) => entry.id));
 		this.outboxSettled = reconciled.filter((entry) => !pendingIds.has(entry.id));
-		const marked = withUnreadMarker(baseItems, this.unreadFrom, messages.length);
-		this.items = marked.items;
+		// No unread divider: opening a chat shows the plain message list.
+		this.items = baseItems;
 		const next = this.items.length;
 		// The unread divider is a visual marker only: opening, refocusing and sending always
 		// land at the bottom and never scroll up to the first unread message.
@@ -794,16 +792,6 @@ export default class Chat extends View {
 		// re-renders the whole chat (twenty tabs doing that pegged the app's CPU).
 		await this.loadSession(cx, force);
 		if (typeof this.loadTodos === "function") await this.loadTodos();
-		// Typing follows the live terminal status on every poll: a turn that goes idle without
-		// a new session message clears the bubble and repaints instead of lingering.
-		const lastMessage = this.messages[this.messages.length - 1];
-		if (this.sentAt && !this.agentWorking() && lastMessage?.role !== "assistant") this.sentAt = 0;
-		const typingNow = this.typingVisible();
-		if (typingNow !== this.typingShown) {
-			this.typingShown = typingNow;
-			this.typing = typingNow;
-			cx.notify();
-		}
 	}
 
 	openCandidate(row, cx) {
@@ -937,11 +925,8 @@ export default class Chat extends View {
 	}
 
 	typingVisible() {
-		return typingIndicator(this.messages, {
-			sentAt: this.sentAt,
-			working: this.agentWorking(),
-			loaded: this.lastText !== null && !this.error,
-		});
+		// Silent agents: no automatic typing bubble.
+		return false;
 	}
 
 	containment() {
@@ -1003,17 +988,6 @@ export default class Chat extends View {
 	}
 
 	itemView(item, t, cx, at) {
-		if (item.type === "unread") {
-			return h_flex()
-				.id(`chat-unread-${at}`)
-				.w_full()
-				.items_center()
-				.gap(6)
-				.py(6)
-				.child(div().flex_1().h(1).bg(t.border))
-				.child(div().px(8).py(2).rounded(7).bg(t.selected).text_size(10.5).text_color(t.foreground).child(item.label))
-				.child(div().flex_1().h(1).bg(t.border));
-		}
 		if (item.type === "date") {
 			return h_flex()
 				.id(`chat-date-${item.key}`)
@@ -1347,30 +1321,7 @@ export default class Chat extends View {
 							e.child(div().p(10).text_color(t.muted).child("nog geen berichten")),
 						)
 						.children(this.items.map((item, at) => this.itemView(item, t, cx, at)))
-						.when(this.typingVisible(), (e) =>
-							e.child(
-								h_flex()
-									.id("chat-typing")
-									.w_full()
-									.pl(8)
-									.pr(40)
-									.py(4)
-									.child(
-										h_flex()
-											.gap(6)
-											.items_center()
-											.px(12)
-											.py(8)
-											.rounded(11)
-											.bg(t.raised)
-											.border_1()
-											.border_color(t.border)
-											.child(div().w(7).h(7).flex_none().rounded(4).bg(t.muted))
-											.child(div().text_size(11.5).text_color(t.muted).child("aan het typen…")),
-									),
-							),
-						),
-				),
+					),
 			)
 			.when(todoRows.length > 0, (el) => el.child(this.todoPanel(t, cx, todoRows)))
 			.when(Boolean(this.error), (el) => el.child(div().px(12).py(4).text_size(11).text_color(t.blocked).child(this.error)))

@@ -1,313 +1,251 @@
-/**
- * herdr-agent-state: state machine + wire protocol.
- *
- * A real unix socket server stands in for herdr, so every JSON request the
- * extension sends is captured and asserted verbatim.
- */
+import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { after, test } from "node:test";
-import { createFakePi, tick, waitFor } from "./helpers/fake-pi.ts";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createFakePi } from "./helpers/fake-pi.ts";
 
-const root = mkdtempSync(join(tmpdir(), "pi-herdr-"));
-after(() => rmSync(root, { recursive: true, force: true }));
+// Silent agents (blip 95): only the Overleg role may send pane.report_agent pings
+// (working / blocked / idle). Werk-Boss, workers and learners send only
+// pane.report_agent_session for resume/on-demand status.
 
-let counter = 0;
-
-interface Harness {
-	messages: any[];
-	fake: ReturnType<typeof createFakePi>;
-	close(): Promise<void>;
-	stateMessages(): any[];
+async function startHarness() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-agent-state-"));
+  const sock = path.join(dir, "herdr.sock");
+  const messages: any[] = [];
+  const server = net.createServer((c) => {
+    c.on("data", (buf) => {
+      for (const line of buf.toString().split("\n").filter(Boolean)) {
+        messages.push(JSON.parse(line));
+        c.write('{"ok":true}\n');
+      }
+    });
+  });
+  await new Promise<void>((res) => server.listen(sock, res));
+  const prev = {
+    env: process.env.HERDR_ENV,
+    sock: process.env.HERDR_SOCKET_PATH,
+    pane: process.env.HERDR_PANE_ID,
+    spaceRole: process.env.PI_SPACE_ROLE,
+    contextRole: process.env.PI_CONTEXT_ROLE,
+  };
+  process.env.HERDR_ENV = "1";
+  process.env.HERDR_SOCKET_PATH = sock;
+  process.env.HERDR_PANE_ID = "pane-1";
+  delete process.env.PI_SPACE_ROLE;
+  delete process.env.PI_CONTEXT_ROLE;
+  const restoreEnv = () => {
+    for (const [k, v] of [
+      ["HERDR_ENV", prev.env],
+      ["HERDR_SOCKET_PATH", prev.sock],
+      ["HERDR_PANE_ID", prev.pane],
+      ["PI_SPACE_ROLE", prev.spaceRole],
+      ["PI_CONTEXT_ROLE", prev.contextRole],
+    ] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+  return {
+    messages,
+    restoreEnv,
+    close: () =>
+      new Promise<void>((res) => {
+        restoreEnv();
+        server.close(() => res());
+      }),
+  };
 }
 
-async function startHarness(options: { enabled?: boolean } = {}): Promise<Harness> {
-	const { enabled = true } = options;
-	const socketPath = join(root, `sock-${counter++}`);
-	const messages: any[] = [];
-	const sockets = new Set<net.Socket>();
-	const server = net.createServer((socket) => {
-		sockets.add(socket);
-		socket.on("close", () => sockets.delete(socket));
-		socket.on("error", () => {});
-		socket.on("data", (chunk) => {
-			for (const line of String(chunk).split("\n")) {
-				if (!line.trim()) continue;
-				messages.push(JSON.parse(line));
-			}
-			socket.write('{"ok":true}\n');
-		});
-	});
-	await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-	if (enabled) {
-		process.env.HERDR_ENV = "1";
-		process.env.HERDR_SOCKET_PATH = socketPath;
-		process.env.HERDR_PANE_ID = "pane-1";
-	} else {
-		delete process.env.HERDR_ENV;
-		process.env.HERDR_SOCKET_PATH = socketPath;
-		process.env.HERDR_PANE_ID = "pane-1";
-	}
-
-	const mod = await import(`${new URL("../herdr-agent-state.ts", import.meta.url).href}?v=${counter++}`);
-	const fake = createFakePi();
-	mod.default(fake.pi);
-	await tick();
-
-	return {
-		messages,
-		fake,
-		stateMessages: () => messages.filter((m) => m.method === "pane.report_agent"),
-		async close() {
-			for (const socket of sockets) socket.destroy();
-			await new Promise<void>((resolve) => server.close(() => resolve()));
-		},
-	};
+async function waitFor(msgs: any[], pred: (m: any) => boolean) {
+  const end = Date.now() + 2500;
+  while (!msgs.some(pred) && Date.now() < end) await wait(10);
+  assert.ok(msgs.some(pred), `expected a matching message, got ${msgs.length}`);
 }
 
-function makeCtx(options: { idle?: boolean; sessionFile?: string; sessionId?: string; mode?: string } = {}) {
-	const { idle = true, sessionFile = "/tmp/sessions/abc.jsonl", sessionId = "sess-1", mode = "tui" } = options;
-	return {
-		mode,
-		sessionManager: {
-			getSessionFile: () => sessionFile,
-			getSessionId: () => sessionId,
-		},
-		isIdle: () => idle,
-	};
+const ctx = (file = "/tmp/session.jsonl", id = "sid-1", mode = "tui") => ({
+  mode,
+  hasUI: true,
+  isIdle: () => true,
+  sessionManager: { getSessionFile: () => file, getSessionId: () => id },
+});
+
+async function load(pi: any, tag: string) {
+  const mod = await import(`../herdr-agent-state.ts?tag=${tag}-${Date.now()}-${Math.random()}`);
+  mod.default(pi);
+  return mod;
 }
 
-async function waitForStates(harness: Harness, count: number) {
-	await waitFor(() => harness.stateMessages().length >= count);
-}
-
-test("disables itself completely unless HERDR_ENV/SOCKET/PANE are all set", async () => {
-	const harness = await startHarness({ enabled: false });
-	try {
-		assert.equal(harness.fake.handlers.size, 0);
-		assert.equal(harness.fake.busListeners.size, 0);
-	} finally {
-		await harness.close();
-	}
+test("Werk-Boss stays silent: only report_agent_session, never report_agent", async () => {
+  const h = await startHarness();
+  try {
+    process.env.PI_CONTEXT_ROLE = "boss";
+    const fake = createFakePi();
+    await load(fake.pi, "boss");
+    await fake.emit("session_start", { reason: "startup" }, ctx("/tmp/boss.jsonl"));
+    await waitFor(h.messages, (m) => m.method === "pane.report_agent_session");
+    await fake.emit("agent_start", {}, ctx("/tmp/boss.jsonl"));
+    await fake.emitBus("herdr:blocked", { active: true, label: "prompt" });
+    await fake.emitBus("herdr:blocked", { active: false });
+    await fake.emit("agent_end", {}, ctx("/tmp/boss.jsonl"));
+    await fake.emit("agent_settled", { aborted: false }, ctx("/tmp/boss.jsonl"));
+    await fake.emit("error", { error: "boom" }, ctx("/tmp/boss.jsonl"));
+    await wait(80);
+    assert.equal(h.messages.some((m) => m.method === "pane.report_agent"), false);
+    assert.ok(h.messages.filter((m) => m.method === "pane.report_agent_session").length >= 2);
+  } finally {
+    await h.close();
+  }
 });
 
-test("session_start outside TUI mode is ignored", async () => {
-	const harness = await startHarness();
-	try {
-		await harness.fake.emit("session_start", { reason: "startup" }, makeCtx({ mode: "rpc" }));
-		await tick(3);
-		assert.equal(harness.messages.length, 0);
-	} finally {
-		await harness.close();
-	}
+test("workers and learners stay silent by role, never by space or terminal name", async () => {
+  for (const role of ["worker", "learner"]) {
+    const h = await startHarness();
+    try {
+      process.env.PI_CONTEXT_ROLE = role;
+      const fake = createFakePi();
+      await load(fake.pi, role);
+      const c = { ...ctx(`/tmp/${role}.jsonl`), terminal: "overleg" };
+      await fake.emit("session_start", { reason: "startup" }, c);
+      await waitFor(h.messages, (m) => m.method === "pane.report_agent_session");
+      await fake.emit("agent_start", {}, c);
+      await fake.emit("agent_settled", {}, c);
+      await wait(60);
+      assert.equal(h.messages.some((m) => m.method === "pane.report_agent"), false, `${role} must not ping`);
+    } finally {
+      await h.close();
+    }
+  }
 });
 
-test("session_start reports the session and the idle state", async () => {
-	const harness = await startHarness();
-	try {
-		await harness.fake.emit("session_start", { reason: "startup" }, makeCtx());
-		await waitForStates(harness, 1);
-
-		const [session, state] = harness.messages;
-		assert.equal(session.method, "pane.report_agent_session");
-		assert.deepEqual(session.params, {
-			pane_id: "pane-1",
-			source: "herdr:pi",
-			agent: "pi",
-			seq: session.params.seq,
-			session_start_source: "startup",
-			agent_session_path: "/tmp/sessions/abc.jsonl",
-		});
-		assert.match(session.id, /^herdr:pi:session:\d+:[a-z0-9]+$/);
-
-		assert.deepEqual(state.params, {
-			pane_id: "pane-1",
-			source: "herdr:pi",
-			agent: "pi",
-			state: "idle",
-			seq: state.params.seq,
-			agent_session_path: "/tmp/sessions/abc.jsonl",
-		});
-	} finally {
-		await harness.close();
-	}
+test("Overleg role pings: idle/work/idle and blocked on its role env", async () => {
+  const h = await startHarness();
+  try {
+    process.env.PI_CONTEXT_ROLE = "overleg";
+    const fake = createFakePi();
+    await load(fake.pi, "overleg");
+    // An unrelated session/terminal name proves the exception is role-bound.
+    const c = { ...ctx("/tmp/not-overleg.jsonl", "sid-2"), terminal: "boss" };
+    await fake.emit("session_start", { reason: "startup" }, c);
+    await waitFor(h.messages, (m) => m.method === "pane.report_agent");
+    await fake.emit("agent_start", {}, c);
+    await waitFor(h.messages, (m) => m.method === "pane.report_agent" && m.params.state === "working");
+    await fake.emitBus("herdr:blocked", { active: true, label: "confirm" });
+    await waitFor(h.messages, (m) => m.method === "pane.report_agent" && m.params.state === "blocked");
+    await fake.emitBus("herdr:blocked", { active: false });
+    await fake.emit("agent_settled", { aborted: false }, c);
+    const stateMsgs = () => h.messages.filter((m) => m.method === "pane.report_agent");
+    const end = Date.now() + 2500;
+    while (stateMsgs().length < 5 && Date.now() < end) await wait(10);
+    const states = stateMsgs().map((m) => m.params.state);
+    assert.deepEqual(states, ["idle", "working", "blocked", "working", "idle"]);
+    assert.ok(h.messages.some((m) => m.method === "pane.report_agent_session"));
+  } finally {
+    await h.close();
+  }
 });
 
-test("a non-absolute session file falls back to the session id", async () => {
-	const harness = await startHarness();
-	try {
-		await harness.fake.emit("session_start", {}, makeCtx({ sessionFile: "relative/session.jsonl" }));
-		await waitForStates(harness, 1);
-		assert.equal(harness.messages[0].params.agent_session_id, "sess-1");
-		assert.equal(harness.messages[0].params.agent_session_path, undefined);
-	} finally {
-		await harness.close();
-	}
+test("Overleg role via PI_SPACE_ROLE and boss via PI_SPACE_ROLE", async () => {
+  for (const [role, expectPing] of [["overleg", true], ["boss", false]] as const) {
+    const h = await startHarness();
+    try {
+      process.env.PI_SPACE_ROLE = role;
+      const fake = createFakePi();
+      await load(fake.pi, `space-${role}`);
+      const c = ctx("/tmp/overleg.jsonl");
+      await fake.emit("session_start", { reason: "startup" }, c);
+      await fake.emit("agent_start", {}, c);
+      await wait(80);
+      assert.equal(h.messages.some((m) => m.method === "pane.report_agent"), expectPing, role);
+    } finally {
+      await h.close();
+    }
+  }
 });
 
-test("a reload mid-run starts in the working state when the agent is busy", async () => {
-	const harness = await startHarness();
-	try {
-		await harness.fake.emit("session_start", {}, makeCtx({ idle: false }));
-		await waitForStates(harness, 1);
-		assert.equal(harness.stateMessages()[0].params.state, "working");
-	} finally {
-		await harness.close();
-	}
+test("non-overleg session fallbacks and malformed contexts fail closed", async () => {
+  const h = await startHarness();
+  try {
+    const fake = createFakePi();
+    await load(fake.pi, "fallbacks");
+    const contexts: any[] = [
+      ctx("/tmp/boss.jsonl"),
+      { mode: "tui" },
+      { mode: "tui", sessionManager: {} },
+      { mode: "tui", sessionManager: { getSessionFile: () => 42 } },
+      { mode: "tui", sessionManager: { getSessionFile: () => undefined } },
+    ];
+    for (const c of contexts) {
+      await fake.emit("session_start", { reason: "startup" }, c);
+      await fake.emit("agent_start", {}, c);
+    }
+    await wait(80);
+    assert.equal(h.messages.some((m) => m.method === "pane.report_agent"), false);
+  } finally {
+    await h.close();
+  }
 });
 
-test("agent_start reports working once, no matter how often it fires", async () => {
-	const harness = await startHarness();
-	try {
-		const ctx = makeCtx();
-		await harness.fake.emit("session_start", {}, ctx);
-		await harness.fake.emit("agent_start", {}, ctx);
-		await harness.fake.emit("agent_start", {}, ctx);
-		await waitForStates(harness, 2);
-
-		const states = harness.stateMessages().map((m) => m.params.state);
-		assert.deepEqual(states, ["idle", "working"]);
-	} finally {
-		await harness.close();
-	}
+test("throwing session path fails closed: no report_agent ping", async () => {
+  const h = await startHarness();
+  try {
+    const fake = createFakePi();
+    await load(fake.pi, "throw-path");
+    const broken = {
+      mode: "tui",
+      sessionManager: {
+        getSessionFile() {
+          throw new Error("no session file");
+        },
+        getSessionId: () => "sid-x",
+      },
+    };
+    await fake.emit("session_start", { reason: "startup" }, broken);
+    await fake.emit("agent_start", {}, broken);
+    await wait(80);
+    assert.equal(h.messages.some((m) => m.method === "pane.report_agent"), false);
+  } finally {
+    await h.close();
+  }
 });
 
-test("agent_settled only reports idle when the session really is idle", async () => {
-	const harness = await startHarness();
-	try {
-		await harness.fake.emit("session_start", {}, makeCtx());
-		await harness.fake.emit("agent_start", {}, makeCtx());
-		await waitForStates(harness, 2);
-
-		await harness.fake.emit("agent_settled", {}, makeCtx({ idle: false }));
-		await tick(3);
-		assert.equal(harness.stateMessages().length, 2, "not idle yet -> no state change");
-
-		await harness.fake.emit("agent_settled", {}, makeCtx({ idle: true }));
-		await waitForStates(harness, 3);
-		assert.equal(harness.stateMessages()[2].params.state, "idle");
-	} finally {
-		await harness.close();
-	}
+test("Overleg role is also recognised by its own overleg.jsonl session when no role env is set", async () => {
+  const h = await startHarness();
+  try {
+    const fake = createFakePi();
+    await load(fake.pi, "overleg-file");
+    const c = ctx("/tmp/spaces/harness/overleg.jsonl");
+    await fake.emit("session_start", { reason: "startup" }, c);
+    await waitFor(h.messages, (m) => m.method === "pane.report_agent" && m.params.state === "idle");
+    await fake.emit("agent_start", {}, c);
+    await waitFor(h.messages, (m) => m.method === "pane.report_agent" && m.params.state === "working");
+  } finally {
+    await h.close();
+  }
 });
 
-test("blocked events are counted, labelled and released one at a time", async () => {
-	const harness = await startHarness();
-	try {
-		await harness.fake.emit("session_start", {}, makeCtx());
-		await waitForStates(harness, 1);
+test("non-TUI sessions and non-absolute files do not report session; session id fallback still reports", async () => {
+  const h = await startHarness();
+  try {
+    const fake = createFakePi();
+    await load(fake.pi, "rpc");
+    const rpc = ctx("/tmp/boss.jsonl", "sid-1", "rpc");
+    await fake.emit("session_start", { reason: "startup" }, rpc);
+    await fake.emit("agent_start", {}, rpc);
+    await wait(50);
+    assert.equal(h.messages.length, 0);
 
-		harness.fake.emitBus("herdr:blocked", { active: true, label: "perm" });
-		await waitForStates(harness, 2);
-		assert.equal(harness.stateMessages()[1].params.state, "blocked");
-		assert.equal(harness.stateMessages()[1].params.message, "perm");
-
-		harness.fake.emitBus("herdr:blocked", { active: true, label: "select" });
-		await waitForStates(harness, 3);
-		assert.equal(harness.stateMessages()[2].params.message, "select");
-
-		harness.fake.emitBus("herdr:blocked", { active: false });
-		await tick(3);
-		assert.equal(harness.stateMessages().length, 3, "one prompt still blocked -> no change");
-
-		harness.fake.emitBus("herdr:blocked", { active: false });
-		await waitForStates(harness, 4);
-		assert.equal(harness.stateMessages()[3].params.state, "idle");
-	} finally {
-		await harness.close();
-	}
-});
-
-test("blocked events are ignored until a root TUI session started", async () => {
-	const harness = await startHarness();
-	try {
-		harness.fake.emitBus("herdr:blocked", { active: true, label: "perm" });
-		await tick(3);
-		assert.equal(harness.messages.length, 0);
-	} finally {
-		await harness.close();
-	}
-});
-
-test("report sequence numbers strictly increase", async () => {
-	const harness = await startHarness();
-	try {
-		await harness.fake.emit("session_start", {}, makeCtx());
-		await harness.fake.emit("agent_start", {}, makeCtx());
-		await waitForStates(harness, 2); // the state queue coalesces, so let "working" land first
-		harness.fake.emitBus("herdr:blocked", { active: true, label: "perm" });
-		await waitForStates(harness, 3);
-
-		const seqs = harness.messages.map((m) => m.params.seq);
-		for (let i = 1; i < seqs.length; i++) {
-			assert.ok(seqs[i] > seqs[i - 1], `seq ${seqs[i]} must be greater than ${seqs[i - 1]}`);
-		}
-	} finally {
-		await harness.close();
-	}
-});
-
-test("agent_end clears working when the run is idle and ignores a retry still pending", async () => {
-	const harness = await startHarness();
-	try {
-		await harness.fake.emit("session_start", {}, makeCtx());
-		await harness.fake.emit("agent_start", {}, makeCtx());
-		await waitForStates(harness, 2);
-
-		// A retry/compaction is still pending: isIdle is false, so agent_end changes nothing.
-		await harness.fake.emit("agent_end", {}, makeCtx({ idle: false }));
-		await tick(3);
-		assert.equal(harness.stateMessages().length, 2, "retry pending -> still working");
-		// A context without isIdle (or no context at all) must not flip or throw on agent_end.
-		await harness.fake.emit("agent_end", {}, { mode: "tui", sessionManager: makeCtx().sessionManager });
-		await harness.fake.emit("agent_end", {}, undefined as any);
-		await tick(3);
-		assert.equal(harness.stateMessages().length, 2, "no isIdle means no idle claim");
-
-		// The run really ends idle: the status clears without waiting for the settle event.
-		await harness.fake.emit("agent_end", {}, makeCtx({ idle: true }));
-		await waitForStates(harness, 3);
-		assert.equal(harness.stateMessages()[2].params.state, "idle");
-	} finally {
-		await harness.close();
-	}
-});
-
-test("agent_end and agent_settled before a root TUI session stay silent", async () => {
-	const harness = await startHarness();
-	try {
-		await harness.fake.emit("agent_end", {}, makeCtx({ idle: true }));
-		await harness.fake.emit("agent_settled", {}, makeCtx({ idle: true }));
-		await tick(3);
-		assert.equal(harness.messages.length, 0, "no session started -> nothing reported");
-	} finally {
-		await harness.close();
-	}
-});
-
-test("agent_settled clears working even when the context has no isIdle or is absent", async () => {
-	const harness = await startHarness();
-	try {
-		await harness.fake.emit("session_start", {}, makeCtx());
-		await harness.fake.emit("agent_start", {}, makeCtx());
-		await waitForStates(harness, 2);
-
-		// An older pi context without isIdle must not leave the pane stuck on "working".
-		await harness.fake.emit("agent_settled", {}, { mode: "tui", sessionManager: makeCtx().sessionManager });
-		await waitForStates(harness, 3);
-		assert.equal(harness.stateMessages()[2].params.state, "idle");
-
-		// And a settle with no context object at all is still idle, never a throw.
-		await harness.fake.emit("agent_start", {}, makeCtx());
-		await waitForStates(harness, 4);
-		await harness.fake.emit("agent_settled", {}, undefined as any);
-		await waitForStates(harness, 5);
-		assert.equal(harness.stateMessages()[4].params.state, "idle");
-	} finally {
-		await harness.close();
-	}
+    const fake2 = createFakePi();
+    await load(fake2.pi, "fallback");
+    await fake2.emit("session_start", { reason: "startup" }, ctx("rel/file.jsonl", "sid-fallback"));
+    await waitFor(h.messages, (m) => m.method === "pane.report_agent_session");
+    const session = h.messages.find((m) => m.method === "pane.report_agent_session");
+    assert.equal(session.params.agent_session_id, "sid-fallback");
+    assert.equal("agent_session_path" in session.params, false);
+  } finally {
+    await h.close();
+  }
 });

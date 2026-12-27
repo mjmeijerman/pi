@@ -411,53 +411,31 @@ test("unread survives a hidden chat tab: the sidebar's own seen count drives bad
 	assert.deepEqual(parseChatSeen({ " t-x ": 3, bad: -1, worse: "x" }), { "t-x": 3 });
 });
 
-test("the Nieuw section and the seen file are pinned in the mod source", () => {
+test("silent: the sidebar renders no Nieuw section, badge or spinner; rows and read state stay", () => {
 	assert.match(MAIN, /chats-seen\.json/);
-	assert.match(MAIN, /unreadRows\(/);
-	assert.match(MAIN, /chats-new-section/);
-	assert.match(MAIN, /child\("Nieuw"\)/);
-	assert.match(MAIN, /\.when\(fresh\.length > 0/);
-	assert.match(MAIN, /chats-new-row-|\$\{prefix\}-row-/);
-	assert.match(MAIN, /openReadPlan\(/);
 	assert.match(MAIN, /SEEN_FILE/);
 	assert.match(MAIN, /syncSeen\(/);
 	assert.match(MAIN, /persistSeen\(/);
+	assert.match(MAIN, /openReadPlan\(/);
+	assert.doesNotMatch(MAIN, /unreadRows\(/);
+	assert.doesNotMatch(MAIN, /chats-new-section/);
+	assert.doesNotMatch(MAIN, /child\("Nieuw"\)/);
+	assert.doesNotMatch(MAIN, /-activity-|-unread-|-error-/);
 	const openStart = MAIN.indexOf("open(row, cx)");
 	const openBody = MAIN.slice(openStart, MAIN.indexOf("run(command.name", openStart));
-	assert.ok(openBody.includes("this.markRead(row, cx"), "clicking a Nieuw row clears the badge before opening");
+	assert.ok(openBody.includes("this.markRead(row, cx"), "opening still records read state");
 });
 
-test("errors: a space with an errored worker shows a red error badge, live, and loses it when fixed", () => {
+test("silent: an errored worker is classified but no red error badge is rendered", () => {
 	assert.equal(isErrored({ status: "error" }), true);
 	assert.equal(isErrored({ status: "blocked" }), true);
 	assert.equal(isErrored({ state: "failed" }), true);
-	assert.equal(isErrored({ status: "working" }), false, "working is the spinner, not an error");
+	assert.equal(isErrored({ status: "working" }), false);
 	assert.equal(isErrored({}), false);
 	assert.equal(isErrored(null), false);
-
-	const sp = space("sp-jury", "jurysysteem", [tab("tb-boss", "Boss")]);
-	const rec = record("sp-jury", "jurysysteem", { terminals: ["t-boss"] });
-	const other = space("sp-harness", "harness", [tab("tb-2", "Boss")]);
-	const panes = [
-		{ pane: "p1", terminal: "t-boss", tab: "tb-boss" },
-		{ pane: "p2", terminal: "t-worker", tab: "tb-boss" },
-	];
-	const agents = [{ terminal: "t-worker", status: "error" }];
-	assert.equal(spaceErrored(sp, rec, panes, agents, []), true, "an errored worker in the space marks the row");
-	assert.equal(spaceErrored(other, null, panes, agents, []), false, "another space keeps no error badge");
-	assert.equal(spaceErrored(sp, rec, panes, [{ terminal: "t-worker", status: "working" }], []), false);
-	assert.equal(
-		spaceErrored(sp, rec, panes, [{ terminal: "t-worker", status: "error" }, { terminal: "t-worker", status: "done" }], []),
-		true,
-		"one errored item still counts when another recovered",
-	);
-	assert.equal(spaceErrored(null, rec, panes, agents, []), false);
-
-	// The row renders the error badge, and the mod reads errored status live on every refresh.
-	assert.match(MAIN, /spaceErrored\(/);
-	assert.match(MAIN, /-error-/);
-	assert.match(MAIN, /\.bg\(t\.blocked\)/);
-	assert.match(MAIN, /child\("error"\)/);
+	assert.doesNotMatch(MAIN, /spaceErrored\(/);
+	assert.doesNotMatch(MAIN, /-error-/);
+	assert.doesNotMatch(MAIN, /child\("error"\)/);
 });
 
 test("incremental reads: byte offsets, folders and the mod's live follow hooks", () => {
@@ -480,29 +458,19 @@ test("incremental reads: byte offsets, folders and the mod's live follow hooks",
 	assert.deepEqual(parseScanFile(JSON.stringify({ "t-a": base })), { version: null, states: {} }, "a versionless file is ignored");
 });
 
-test("spinner: frames cycle while a space is working and animate only then", () => {
-	assert.ok(SPINNER_FRAMES.length >= 4);
-	const seen = new Set();
-	for (let tick = 0; tick < SPINNER_FRAMES.length; tick++) seen.add(spinnerFrame(tick));
-	assert.equal(seen.size, SPINNER_FRAMES.length, "every tick shows a different frame");
-	assert.equal(spinnerFrame(SPINNER_FRAMES.length), SPINNER_FRAMES[0], "the frames wrap around");
-	assert.equal(spinnerFrame(-1), SPINNER_FRAMES[SPINNER_FRAMES.length - 1]);
-	assert.match(MAIN, /cx\.timer\.every\(SPIN_MS/);
-	assert.match(MAIN, /if \(!this\.anyWorking\(\)\) return;/);
-	assert.match(MAIN, /this\.spinTick = \(this\.spinTick \+ 1\) % SPINNER_FRAMES\.length/);
-	assert.match(MAIN, /spinnerFrame\(this\.spinTick\)/);
-	assert.match(MAIN, /anyWorking\(\)/);
-	assert.doesNotMatch(MAIN, /\.rounded\(4\)\.bg\(t\.working\)/, "the static yellow dot is gone");
+test("silent: the sidebar has no worker spinner or animation timer", () => {
+	assert.doesNotMatch(MAIN, /SPIN_MS/);
+	assert.doesNotMatch(MAIN, /spinTick/);
+	assert.doesNotMatch(MAIN, /anyWorking\(/);
+	assert.doesNotMatch(MAIN, /spinnerFrame\(/);
+	assert.doesNotMatch(MAIN, /chats-activity-/);
 });
 
-test("the mod: rows show a spinner and an unread badge, share chat-read.json, and persist reads on click", () => {
+test("the mod: rows and chat clicks stay, without spinner, badges or Nieuw", () => {
 	assert.match(MAIN, /\bagents\b/);
 	assert.match(MAIN, /\bterminals\b/);
-	assert.match(MAIN, /spaceWorking\(/);
-	assert.match(MAIN, /unreadCount\(/);
-	assert.match(MAIN, /seenCountOf\(/);
-	assert.match(MAIN, /-activity-/);
-	assert.match(MAIN, /-unread-/);
+	assert.match(MAIN, /chatRows\(this\.spaces, this\.records\)/);
+	assert.match(MAIN, /clickPlan\(/);
 	assert.match(MAIN, /chat-read\.json/);
 	assert.match(MAIN, /writeTextFile\(READ_FILE/);
 	assert.match(MAIN, /parseChatRead\(/);
@@ -515,11 +483,10 @@ test("the mod: rows show a spinner and an unread badge, share chat-read.json, an
 	assert.match(MAIN, /refreshLater\(/);
 	assert.match(MAIN, /dirnameOf\(/);
 	assert.match(MAIN, /markRead\(row, cx\)/);
-	const openStart = MAIN.indexOf("open(row, cx)");
-	const openBody = MAIN.slice(openStart, MAIN.indexOf("run(command.name", openStart));
-	assert.ok(openBody.includes("this.markRead(row, cx"), "the badge clears before the open command runs");
+	assert.doesNotMatch(MAIN, /spaceWorking\(|spaceWorkingCount|spaceErrored\(|unreadRows\(|spinnerFrame\(|-activity-|-unread-|-error-|chats-new-section|child\("Nieuw"\)/);
 	assert.doesNotMatch(MAIN, /"Agents"/, "the panel is Chats, never a second heading");
 });
+
 
 
 // ---------------------------------------------------------------------------
@@ -857,69 +824,37 @@ const readJson = (file) => JSON.parse(readFileSync(file, "utf8"));
 const rows = (view) => chatRows(view.spaces, view.records);
 const rowOf = (view, id) => rows(view).find((row) => row.id === id);
 
-test("functional: new message in another space raises the badge and the top Nieuw section; opening clears both at once", async () => {
+test("functional: a new message raises no sidebar badge or Nieuw section; opening the row still works", async () => {
 	const { sessionB } = twoSpaceEnv();
 	const cx = makeContext();
 	const view = makeView(cx);
 	view.refresh(cx);
 	await cx.settle();
+	assert.ok(!treeIds(view.render(cx)).includes("chats-new-section"), "no unread messages: no Nieuw section");
 
-	// First visit: history is caught up, no badge anywhere, no Nieuw section in the tree.
-	assert.equal(view.unreadFor(rowOf(view, "sp-a")), 0);
-	assert.equal(view.unreadFor(rowOf(view, "sp-b")), 0);
-	let tree = view.render(cx);
-	assert.ok(!treeIds(tree).includes("chats-new-section"), "no unread messages: the Nieuw section is absent");
-
-	// The message count matches the chat mod's own visible-message indexing.
 	const full = readFileSync(sessionB, "utf8");
 	assert.equal(view.counts["sp-b"], extractSessionMessages(full).length);
 
-	// A new visible message lands in jury's Boss session while the window is on harness.
 	appendFileSync(sessionB, `${msg("assistant", "nieuw bericht")}\n`);
 	view.refresh(cx);
 	await cx.settle();
-
-	assert.equal(view.unreadFor(rowOf(view, "sp-b")), 1, "the badge rises live without a reload");
-	assert.equal(view.unreadFor(rowOf(view, "sp-a")), 0, "another space stays at zero");
 	assert.equal(view.counts["sp-b"], extractSessionMessages(readFileSync(sessionB, "utf8")).length);
 
-	// The rendered sidebar shows the Nieuw section above the Chats list with only jury.
-	tree = view.render(cx);
+	const tree = view.render(cx);
 	const ids = treeIds(tree);
-	assert.ok(ids.includes("chats-new-section"), "the top unread section is in the rendered sidebar");
-	assert.ok(ids.indexOf("chats-new-section") < ids.indexOf("chats-list"), "the Nieuw section sits above the Chats list");
-	assert.ok(ids.includes("chats-new-row-0"), "the unread space has a row in the Nieuw section");
-	assert.ok(treeTexts(tree).includes("Nieuw"), "the section has its own heading");
-	assert.equal(ids.filter((id) => id.startsWith("chats-new-row-")).length, 1, "only unread spaces appear in the Nieuw section");
-	const badge = byId(tree, "chats-new-unread-0");
-	assert.ok(badge && treeTexts(badge).includes("1"), "the Nieuw row carries the badge");
+	for (const prefix of ["chats-new-section", "chats-activity-", "chats-unread-", "chats-error-"]) {
+		assert.equal(ids.some((id) => id === prefix || id.startsWith(prefix)), false, `${prefix} stays absent`);
+	}
+	assert.ok(ids.includes("chats-row-0") && ids.includes("chats-row-1"), "space rows stay visible");
+	assert.ok(treeTexts(tree).includes("harness") && treeTexts(tree).includes("jury"));
 
-	// A tool/thinking-only entry is not a visible message and does not raise the badge.
-	appendFileSync(sessionB, `${toolNoise()}\n`);
-	view.refresh(cx);
-	await cx.settle();
-	assert.equal(view.unreadFor(rowOf(view, "sp-b")), 1, "tool noise does not count as unread");
-
-	// Clicking the row clears the badge synchronously and leaves a correct read record.
 	const rowB = rowOf(view, "sp-b");
 	view.open(rowB, cx);
-	assert.equal(view.unreadFor(rowB), 0, "the badge is 0 the moment the row opens");
 	await cx.settle();
-	const reads = readJson(READ_PATH);
-	assert.deepEqual(reads["t-b"], { lastReadCount: 2, unreadFrom: 1 }, "unreadFrom marks the first message that was unread");
-	const seen = readJson(SEEN_PATH);
-	assert.equal(seen.__version, SEEN_VERSION);
-	assert.equal(seen["t-b"], 2);
 	assert.ok(stub.runs.some((call) => call.name === "space.select" && call.args.id === "sp-b"), "the click selects the space");
-
-	tree = view.render(cx);
-	assert.ok(!treeIds(tree).includes("chats-new-section"), "the Nieuw section disappears when nothing is unread");
 	assert.ok(stub.watched.length > 0, "session folders are watched for live updates");
-
-	// Opening the same chat again with nothing new clears the marker to null.
-	view.open(rowB, cx);
-	await cx.settle();
-	assert.deepEqual(readJson(READ_PATH)["t-b"], { lastReadCount: 2, unreadFrom: null });
+	assert.equal(readJson(SEEN_PATH).__version, SEEN_VERSION);
+	assert.ok(readJson(READ_PATH), "clicking still records read state");
 });
 
 test("functional: lastReadCount is not rewritten while a chat is not opened, and an active space reads new messages at once", async () => {
@@ -1039,7 +974,7 @@ test("functional: a big session gets its baseline from one host exec on the firs
 	assert.equal(stub.baselineCalls, 1, "no second baseline exec for an unchanged history");
 
 	const tree = view.render(cx);
-	assert.ok(treeIds(tree).includes("chats-new-section"), "the Nieuw section appears with one unread message");
+	assert.ok(!treeIds(tree).includes("chats-new-section"), "silent: no Nieuw section renders");
 });
 
 test("functional: without a working host runtime the baseline falls back to bounded chunks in a bounded number of polls", async () => {
@@ -1346,14 +1281,13 @@ test("helpers: versioned seen file, stale reads, chunk math and baseline boundar
 });
 
 
-test("workers: the sidebar shows how many workers are busy in a space, wrapped in spinner frames, and nothing at 0", async () => {
+test("workers: busy status is counted internally but the sidebar renders no spinner", async () => {
 	twoSpaceEnv();
 	const cx = makeContext();
 	const view = makeView(cx);
 	view.refresh(cx);
 	await cx.settle();
 
-	// Space A has two busy workers, space B one idle agent.
 	stub.panes = [
 		{ pane: "pa", terminal: "t-a", tab: "tb-a" },
 		{ pane: "pa2", terminal: "t-extra", tab: "tb-a" },
@@ -1370,42 +1304,15 @@ test("workers: the sidebar shows how many workers are busy in a space, wrapped i
 
 	const rowA = rowOf(view, "sp-a");
 	const rowB = rowOf(view, "sp-b");
-	assert.equal(spaceWorkingCount(rowA.space, rowA.record, stub.panes, stub.agents, stub.terminals), 2, "two busy workers in space A");
-	assert.equal(spaceWorkingCount(rowB.space, rowB.record, stub.panes, stub.agents, stub.terminals), 0, "an idle agent is not counted");
-	// One worker listed as both agent and terminal counts once.
+	assert.equal(spaceWorkingCount(rowA.space, rowA.record, stub.panes, stub.agents, stub.terminals), 2);
+	assert.equal(spaceWorkingCount(rowB.space, rowB.record, stub.panes, stub.agents, stub.terminals), 0);
 	assert.equal(
 		spaceWorkingCount(rowA.space, rowA.record, stub.panes, [{ terminal: "t-a", status: "working" }], [{ terminal: "t-a", status: "working" }]),
 		1,
-		"agent and terminal entries for the same terminal are one worker",
 	);
-
 	const tree = view.render(cx);
-	const activityA = byId(tree, "chats-activity-0");
-	assert.ok(activityA, "the busy row shows the worker count");
-	const textA = treeTexts(activityA).join("");
-	assert.ok(textA.includes("2"), "the rendered indicator contains the busy worker count");
-	const frames = [...textA].filter((ch) => SPINNER_FRAMES.includes(ch));
-	assert.ok(frames.length >= 2, "the count is wrapped in spinner frames");
-	assert.ok(/^\S+ 2 \S+$/.test(textA.trim()), "the text is spinner-count-spinner, never a separate dot");
-	const idleRow = rows(view).findIndex((row) => row.id === "sp-b");
-	assert.equal(byId(tree, `chats-activity-${idleRow}`), null, "a space with 0 busy workers shows no indicator");
-
-	// Turning everything idle removes the indicator entirely.
-	stub.agents = [{ terminal: "t-a", status: "idle" }, { terminal: "t-extra", status: "done" }];
-	view.refresh(cx);
-	await cx.settle();
-	const idleTree = view.render(cx);
-	assert.ok(!treeIds(idleTree).some((id) => id.startsWith("chats-activity-")), "no indicator when nothing is working");
-
-	// One busy worker renders as 1, and the spinner frame changes with the tick.
-	stub.agents = [{ terminal: "t-extra", status: "working" }];
-	view.refresh(cx);
-	await cx.settle();
-	view.spinTick = 3;
-	const oneTree = view.render(cx);
-	const one = treeTexts(byId(oneTree, "chats-activity-0")).join("");
-	assert.ok(one.includes("1"), "a single busy worker renders its count");
-	assert.ok(one.includes(spinnerFrame(3)) && one.includes(spinnerFrame(4)), "the frame follows the spin tick");
+	assert.ok(!treeIds(tree).some((id) => id.startsWith("chats-activity-")), "no spinner count renders");
+	assert.equal(byId(tree, "chats-activity-0"), null);
 });
 
 test("the Chats root stays transparent so the layout gradient runs through the sidebar", async () => {
@@ -1423,11 +1330,10 @@ test("the Chats root stays transparent so the layout gradient runs through the s
 	assert.ok(root, "the Chats root renders");
 	assert.equal(root.props.bg, undefined, "the root paints no own background over the layout gradient");
 	assert.equal(root.props.text_color, "foreground", "text contrast stays readable against the gradient");
-	for (const id of ["chats-new-section", "chats-list"]) {
-		const section = byId(tree, id);
-		assert.ok(section, `${id} renders`);
-		assert.equal(section.props.bg, undefined, `${id} does not cover the gradient with its own background`);
-	}
+	assert.equal(byId(tree, "chats-new-section"), null, "silent: no Nieuw section renders");
+	const section = byId(tree, "chats-list");
+	assert.ok(section, "chats-list renders");
+	assert.equal(section.props.bg, undefined, "chats-list does not cover the gradient with its own background");
 	// Source pin: the root builder in render() never sets a bg, and no source line re-adds one.
 	assert.doesNotMatch(MAIN, /\.id\("chats-root"\)[\s\S]{0,300}?\.bg\(/, "render() sets no bg on #chats-root");
 });
@@ -1482,9 +1388,9 @@ test("functional: only the active space's chat is viewed; background spaces keep
 	assert.equal(readJson(SEEN_PATH)["t-bg-b"], 1, "seen of the other background space does not advance on refresh");
 	assert.equal(readJson(SEEN_PATH)["t-active"], 2, "seen follows the total only for the active viewed chat");
 	const ids = treeIds(view.render(cx));
-	assert.ok(ids.includes("chats-new-section"), "the background spaces enter the Nieuw section");
-	assert.equal(ids.filter((id) => id.startsWith("chats-new-row-")).length, 2, "only the two background unread spaces are in Nieuw");
-	assert.ok(treeTexts(view.render(cx)).includes("bg-a") && treeTexts(view.render(cx)).includes("bg-b"), "the unread background spaces are named in Nieuw");
+	assert.ok(!ids.includes("chats-new-section"), "silent: no Nieuw section renders");
+	assert.equal(ids.filter((id) => id.startsWith("chats-new-row-") || id.startsWith("chats-unread-")).length, 0, "no unread rows or badges render");
+	assert.ok(treeTexts(view.render(cx)).includes("bg-a") && treeTexts(view.render(cx)).includes("bg-b"), "the background spaces stay listed");
 
 	// A hidden chat tab inside the active space is not viewed either.
 	assert.equal(chatViewed({ ...stub.spaces[0], tabs: [{ id: "tb-active", name: "Boss", active: false }] }, stub.panes), false, "a hidden chat tab is not viewed");
