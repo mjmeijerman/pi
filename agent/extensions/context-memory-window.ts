@@ -33,15 +33,17 @@
  *     to disk, no original ledger or session entry is edited, no network call is made.
  *   - Only OM summaries are touched: a summary that does not start with OM's instructions
  *     header (for example Pi's built-in Goal/Progress summary) stays exactly as it was.
- *   - Protected lines are kept verbatim in every section, and only real protected items
- *     match: structural labels at the start of a line (after an observation timestamp, a
- *     bullet, a checkbox or bold emphasis) such as "Decision:", "Approved:", "Open task:",
- *     "TODO:", "Next step:", "Agreement:", "DECISION NEEDED:" and their Dutch forms, plus
- *     explicit strong rule phrases anywhere ("hard rule", "non-negotiable", "must never",
- *     "must not", "do not", "never", "always", "nooit", "mag niet", …). Bare words like
- *     "task", "todo", "decision", "approved" or "must" inside narrative prose no longer
- *     protect the line. The newest facts survive too: the newest
- *     memory-map topics (by `updated` date) and the newest observation and Journey lines.
+ *   - Protected lines are kept verbatim in every section when they fit the budget, and only
+ *     real protected items match: structural labels at the start of a line (after an
+ *     observation timestamp, a bullet, a checkbox or bold emphasis) such as "Decision:",
+ *     "Approved:", "Open task:", "TODO:", "Next step:", "Agreement:", "DECISION NEEDED:" and
+ *     their Dutch forms, plus explicit strong rule phrases anywhere ("hard rule",
+ *     "non-negotiable", "must never", "must not", "do not", "never", "always", "nooit",
+ *     "mag niet", …). Bare words like "task", "todo", "decision", "approved" or "must"
+ *     inside narrative prose no longer protect the line. When protected lines together exceed
+ *     the budget they are omitted with the marker and original pointer instead of falling back
+ *     to the whole summary. The newest facts survive too: the newest memory-map topics (by
+ *     `updated` date) and the newest observation and Journey lines.
  *   - Explicit warning: a bounded summary starts with a marker naming the exact original
  *     and kept character counts (measured), the estimated token counts (OM's own
  *     `ceil(chars/4)` heuristic — an estimate, never a claim about real model tokens), the
@@ -49,9 +51,9 @@
  *     the untouched original lives (the session ledger compaction entry and the `.memory`
  *     files referenced by the map).
  *   - Safe fallback: an unrecognised, malformed, out-of-order or duplicate-section summary,
- *     or a budget too small to hold the header plus every protected line, leaves the
- *     summary and the transcript unchanged and reports the reason once per distinct
- *     warning through `ctx.ui.notify` (when a UI exists).
+ *     or a budget too small to hold the header and marker, leaves the summary and the
+ *     transcript unchanged and reports the reason once per distinct warning through
+ *     `ctx.ui.notify` (when a UI exists).
  *   - Deterministic and idempotent: no clock, no randomness, no environment read beyond the
  *     opt-in flag and budget; the same input always yields byte-identical output, and a
  *     bounded summary (no longer starting with the OM header) is returned unchanged when
@@ -404,6 +406,15 @@ function keepProtected(lines: LineInfo[] | null, kept: Set<number>): void {
 	});
 }
 
+function countKeptProtected(lines: LineInfo[] | null, kept: Set<number>): number {
+	if (lines === null) return 0;
+	let total = 0;
+	lines.forEach((line, index) => {
+		if (line.protected && kept.has(index)) total += 1;
+	});
+	return total;
+}
+
 /**
  * Bound one OM summary string to the budget. Pure and deterministic: no disk, no clock, no
  * model call. Returns the original string unchanged (status "unchanged") when it already fits
@@ -476,28 +487,35 @@ export function boundSummary(summary: string, budget: WindowBudget, duplicateTex
 	if (observations !== null) {
 		structural += 2 + OBSERVATIONS_HEADING.length + 1 + omissionLine("observation", observations.length).length + 1;
 	}
-	const mandatory =
-		markerReserve +
-		1 +
-		structural +
-		protectedCost(journey) +
-		protectedCost(map === null ? null : map.entries) +
-		protectedCost(observations);
-	if (mandatory > budget.maxChars) {
+	// Stryker disable next-line ArithmeticOperator: markerReserve reserves every digit at its
+	// maximum, so its slack is far larger than the 1-char separator and the bound stays safe.
+	const base = markerReserve + 1 + structural;
+	if (base > budget.maxChars) {
 		return unchanged(
 			"fallback",
-			`budget too small to keep the OM header and ${protectedCount} protected line(s): needs ${mandatory} chars, budget is ${budget.maxChars}`,
-			mandatory,
+			`budget too small to keep the OM header and marker: needs ${base} chars, budget is ${budget.maxChars}`,
+			base,
 		);
 	}
-	let remaining = budget.maxChars - mandatory;
+	let remaining = budget.maxChars - base;
 
 	const keptJourney = new Set<number>();
 	const keptMap = new Set<number>();
 	const keptObservations = new Set<number>();
-	keepProtected(journey, keptJourney);
-	keepProtected(map === null ? null : map.entries, keptMap);
-	keepProtected(observations, keptObservations);
+	// Keep every protected line only when they all fit; when they do not, protected lines are
+	// omitted with the marker and original pointer instead of falling back to the whole summary.
+	const protectedTotal =
+		protectedCost(journey) + protectedCost(map === null ? null : map.entries) + protectedCost(observations);
+	if (protectedTotal <= remaining) {
+		keepProtected(journey, keptJourney);
+		keepProtected(map === null ? null : map.entries, keptMap);
+		keepProtected(observations, keptObservations);
+		remaining -= protectedTotal;
+	}
+	const keptProtectedCount =
+		countKeptProtected(journey, keptJourney) +
+		countKeptProtected(map === null ? null : map.entries, keptMap) +
+		countKeptProtected(observations, keptObservations);
 
 	// Priority 1: the newest observations — a contiguous suffix, so the latest facts survive
 	// and no older line is kept while a newer one is dropped. Observations outrank the map
@@ -581,7 +599,7 @@ export function boundSummary(summary: string, budget: WindowBudget, duplicateTex
 		originalChars,
 		keptChars: content.length,
 		maxTokens: budget.maxTokens,
-		keptProtected: protectedCount,
+		keptProtected: keptProtectedCount,
 		droppedJourney: droppedJourneyLines,
 		droppedMap: droppedMapEntries,
 		droppedObservations: droppedObservationLines,
@@ -597,7 +615,7 @@ export function boundSummary(summary: string, budget: WindowBudget, duplicateTex
 		shownChars,
 		estimatedOriginalTokens: estimateTokens(originalChars),
 		estimatedShownTokens: estimateTokens(shownChars),
-		keptProtectedLines: protectedCount,
+		keptProtectedLines: keptProtectedCount,
 		droppedJourneyLines,
 		droppedMapEntries,
 		droppedObservationLines,
