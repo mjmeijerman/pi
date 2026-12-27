@@ -20,6 +20,7 @@ const {
 	TOOL_DESCRIPTION_MAX_CHARS,
 	applyOmOverride,
 	calibrateTokens,
+	clipForRequest,
 	budgetReasonText: _unused = undefined,
 	condenseOm,
 	estimateTokens,
@@ -596,7 +597,7 @@ describe("overleg budget repair: tools, system and notices", () => {
 		const content = [
 			null,
 			5,
-			{ type: "image" },
+			{ type: "image", text: "ignored image text" },
 			{ type: "text", text: 7 },
 			{ type: "text", text: "ok" },
 			{ type: "text", text: "second" },
@@ -611,6 +612,7 @@ describe("overleg budget repair: tools, system and notices", () => {
 		assert.ok(toolRetrievalReference({ type: "message", message: 5 }).includes("original=0 chars"));
 		assert.ok(toolRetrievalReference("text entry").includes("original=0 chars"));
 		assert.ok(toolRetrievalReference(null).includes("original=0 chars"));
+		assert.ok(toolRetrievalReference({ message: { role: "toolResult", content: "hi" } }).includes("original=0 chars"));
 	});
 
 	test("replace tool output blocks: first text block is replaced, extras dropped, images kept, new text added when none", () => {
@@ -621,7 +623,8 @@ describe("overleg budget repair: tools, system and notices", () => {
 			content: [
 				null,
 				5,
-				{ type: "image", source: "img" },
+				{ type: "image", source: "img", text: "not a text block" },
+				{ type: "text", text: 7 },
 				{ type: "text", text: "old one" },
 				{ type: "text", text: "old two" },
 				{ type: "text", text: "old three" },
@@ -631,7 +634,7 @@ describe("overleg budget repair: tools, system and notices", () => {
 		const out = trimMessagesToBudget([{ role: "user", content: "go" }, hugeOld, mixed, newer], 600).messages as any[];
 		const oldOut = out.find((m: any) => m.toolName === "read");
 		assert.deepEqual(oldOut.content, [
-			{ type: "image", source: "img" },
+			{ type: "image", source: "img", text: "not a text block" },
 			{ type: "text", text: oldOut.content[1].text },
 		]);
 		assert.ok(oldOut.content[1].text.includes("retrieval reference"));
@@ -651,6 +654,36 @@ describe("overleg budget repair: tools, system and notices", () => {
 		assert.match(refs[0].content, /original=2000 chars/);
 		assert.match(refs[1].content, /original=3 chars/);
 		assert.match(refs[2].content, /original=0 chars/);
+	});
+
+	test("summary recognition keeps role and raw compaction entries and ignores a numeric summary", () => {
+		const summary = "s".repeat(200);
+		const messages = [
+			null,
+			{ role: "compactionSummary", summary },
+			{ type: "compaction", summary },
+			{ type: "compaction", summary: 5 },
+			{ role: "user", content: "hi" },
+		];
+		const out = trimMessagesToBudget(messages, 100, 400).messages as any[];
+		assert.equal(out.filter((m: any) => m && m.summary === summary).length, 2);
+		assert.equal(out.some((m: any) => m && m.summary === 5), false);
+		const malformed = trimMessagesToBudget([{ type: "compaction", summary: 5 }, { role: "user", content: "hi" }], 20);
+		assert.equal(malformed.messages.some((m: any) => m && m.summary === 5), false);
+	});
+
+	test("clipForRequest respects the exact boundary, marker budget and empty slice", () => {
+		assert.equal(clipForRequest("abcd", 4, "note;"), "abcd");
+		assert.equal(clipForRequest("abcde", 20, "note;"), "abcde");
+		const clipped = clipForRequest("abcdefghij", 8, "note;");
+		assert.equal(clipped.length <= 8, true);
+		assert.equal(clipped, "abcdefgh");
+		const marked = clipForRequest("x".repeat(300), 200, "note;");
+		assert.equal(marked.length <= 200, true);
+		assert.ok(marked.includes("[overleg-budget] note; original=300 chars"));
+		const noMarker = clipForRequest("x".repeat(300), 20, "note;");
+		assert.equal(noMarker, "x".repeat(20));
+		assert.equal(clipForRequest("x", 0, "note;"), "");
 	});
 
 	test("malformed entries are tolerated and a budget of zero can drop them", () => {
