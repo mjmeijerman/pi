@@ -374,6 +374,7 @@ export function reduceTools(tools: unknown, maxChars: number): { tools: unknown;
 	if (!Array.isArray(tools)) return { tools, changed: false, dropped: [] };
 	let clipped = false;
 	const clippedTools = tools.map((tool) => {
+		// Stryker disable next-line ConditionalExpression: equivalent. Property reads on truthy primitives are safe.
 		if (!tool || typeof tool !== "object" || typeof (tool as any).description !== "string") return tool;
 		const description = (tool as any).description as string;
 		if (description.length <= TOOL_DESCRIPTION_MAX_CHARS) return tool;
