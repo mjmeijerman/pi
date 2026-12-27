@@ -34,6 +34,7 @@
  * "not allowed": the call is stopped before dispatch on every model with one clear visible
  * notice, with no model switch and no retry/fallback loop.
  */
+import { RETENTION_MARKER_PREFIX, extractPaths, findRetentionState } from "./context-limits.ts";
 
 /** Hard per-request token ceiling for an Overleg Astra call: tools + system prompt + transcript. */
 export const ASTRA_MAX_TOKENS = 16_000;
@@ -203,14 +204,25 @@ export function applyOmOverride(messages: unknown, text: string | null): any[] |
 	let changed = false;
 	const next = messages.map((message) => {
 		if (!message || typeof message !== "object") return message;
-		if (message.role !== "compactionSummary" || typeof message.summary !== "string") return message;
+		if (typeof message.summary !== "string") return message;
+		const visible = message.role === "compactionSummary";
+		const raw = message.type === "compaction";
+		if (!visible && !raw) return message;
 		changed = true;
 		return { ...message, summary: text };
 	});
 	return changed ? next : undefined;
 }
 
-export type BudgetReason = "fits" | "summarized" | "no-om" | "insufficient-space" | "summarize-failed" | "still-over";
+export type BudgetReason =
+	| "fits"
+	| "summarized"
+	| "trimmed"
+	| "no-om"
+	| "insufficient-space"
+	| "summarize-failed"
+	| "still-over"
+	| "request-too-large";
 
 export interface BudgetPlan {
 	allowed: boolean;
@@ -262,3 +274,401 @@ export function planAstraBudget(input: {
 	return { ...deferredPlan("still-over", projectedTokens), finalTokens, condensed };
 }
 
+
+/** Tool declarations whose definitions we clip before dropping the tool itself. */
+export const TOOL_DESCRIPTION_MAX_CHARS = 240;
+const TOOL_DESCRIPTION_MARKER = " …[tool description shortened for this request]";
+const SYSTEM_MAX_SHARE = 0.35;
+const TOOLS_TRIGGER_SHARE = 0.75;
+const MESSAGES_RESERVE_SHARE = 0.25;
+const CORE_TOOL_NAMES = ["read", "bash", "edit", "write", "grep", "glob", "context_retrieval"];
+
+/** Text of a message or raw session entry, without provider-only metadata. */
+function budgetBase(entry: any): any {
+	// Stryker disable next-line ConditionalExpression: equivalent. The next check tolerates every primitive; only !entry matters.
+	if (!entry || typeof entry !== "object") return entry;
+	if (entry.type !== "message") return entry;
+	const inner = entry.message;
+	// Stryker disable next-line ConditionalExpression,LogicalOperator: equivalent. Primitives have no provider fields.
+	return inner && typeof inner === "object" ? inner : entry;
+}
+
+function budgetEntryText(entry: any): string {
+	const base = budgetBase(entry);
+	// Stryker disable next-line ConditionalExpression: equivalent. Primitive property reads safely yield undefined.
+	if (!base || typeof base !== "object") return "";
+	if (typeof base.content === "string") return base.content;
+	if (Array.isArray(base.content)) {
+		const parts: string[] = [];
+		for (const block of base.content) {
+			// Stryker disable next-line ConditionalExpression: equivalent. Property reads on truthy primitives are safe.
+			if (block && typeof block === "object" && block.type === "text" && typeof block.text === "string") parts.push(block.text);
+		}
+		return parts.join("\n");
+	}
+	return typeof base.summary === "string" ? base.summary : "";
+}
+
+function withBudgetEntryText(entry: any, text: string): any {
+	if (entry.type === "message") return { ...entry, message: withBudgetEntryText(entry.message, text) };
+	// Stryker disable next-line ConditionalExpression,StringLiteral: equivalent. The fallback below sets the same content.
+	if (typeof entry.content === "string") return { ...entry, content: text };
+	if (Array.isArray(entry.content)) {
+		let replaced = false;
+		const blocks: any[] = [];
+		for (const block of entry.content) {
+			if (!block || typeof block !== "object") continue;
+			if (block.type === "text") {
+				if (!replaced && typeof block.text === "string") {
+					blocks.push({ ...block, text });
+					replaced = true;
+				}
+				continue;
+			}
+			blocks.push(block);
+		}
+		if (!replaced) blocks.push({ type: "text", text });
+		return { ...entry, content: blocks };
+	}
+	return { ...entry, content: text };
+}
+
+function budgetEntryRole(entry: any): string | undefined {
+	const base = budgetBase(entry);
+	// Stryker disable next-line ConditionalExpression: equivalent. Primitive property reads safely yield undefined.
+	return base && typeof base === "object" && typeof base.role === "string" ? base.role : undefined;
+}
+
+function isBudgetSummary(entry: any): boolean {
+	const base = budgetBase(entry);
+	// Stryker disable next-line ConditionalExpression: equivalent. Property reads on truthy primitives are safe.
+	if (!base || typeof base !== "object" || typeof base.summary !== "string") return false;
+	return base.role === "compactionSummary" || base.type === "compaction";
+}
+
+function isBudgetToolResult(entry: any): boolean {
+	const role = budgetEntryRole(entry);
+	return role === "toolResult" || role === "tool_result";
+}
+
+export function clipForRequest(text: string, maxChars: number, note: string): string {
+	if (text.length <= maxChars) return text;
+	const marker = ` …${BUDGET_MARKER} ${note} original=${text.length} chars; full original stays in the session history (read offset/limit or context_retrieval).`;
+	if (maxChars <= marker.length) return text.slice(0, Math.max(0, maxChars));
+	return `${text.slice(0, maxChars - marker.length)}${marker}`;
+}
+
+/** The visible retrieval reference that replaces an old tool output in the model-facing copy. */
+export function toolRetrievalReference(entry: any): string {
+	const base = budgetBase(entry);
+	const originalChars = budgetEntryText(entry).length;
+	const who = typeof base?.toolName === "string" ? ` tool=${base.toolName}` : "";
+	const call = typeof base?.toolCallId === "string" ? ` call=${base.toolCallId}` : "";
+	const path = extractPaths(budgetEntryText(entry))[0];
+	const at = path === undefined ? "" : ` path=${path}`;
+	return `${BUDGET_MARKER} old tool output replaced by retrieval reference:${who}${call}${at} original=${originalChars} chars. Full original stays in the session history; retrieve with read offset/limit or context_retrieval.`;
+}
+
+/** Replace oversized tool descriptions and drop the lowest-priority tools to fit `maxChars`. */
+export function reduceTools(tools: unknown, maxChars: number): { tools: unknown; changed: boolean; dropped: string[] } {
+	if (!Array.isArray(tools)) return { tools, changed: false, dropped: [] };
+	let clipped = false;
+	const clippedTools = tools.map((tool) => {
+		// Stryker disable next-line ConditionalExpression: equivalent. Property reads on truthy primitives are safe.
+		if (!tool || typeof tool !== "object" || typeof (tool as any).description !== "string") return tool;
+		const description = (tool as any).description as string;
+		if (description.length <= TOOL_DESCRIPTION_MAX_CHARS) return tool;
+		clipped = true;
+		const head = TOOL_DESCRIPTION_MAX_CHARS - TOOL_DESCRIPTION_MARKER.length;
+		return { ...tool, description: `${description.slice(0, head)}${TOOL_DESCRIPTION_MARKER}` };
+	});
+	const ranked = clippedTools
+		.map((tool, index) => {
+			const name = typeof (tool as any)?.name === "string" ? ((tool as any).name as string) : "";
+			const core = CORE_TOOL_NAMES.indexOf(name);
+			return { tool, index, name, rank: core >= 0 ? core : CORE_TOOL_NAMES.length + index };
+		})
+		.sort((a, b) => a.rank - b.rank);
+	const kept = new Set<number>();
+	const dropped: string[] = [];
+	let used = 0;
+	for (const item of ranked) {
+		const itemChars = charCount(item.tool);
+		const nextUsed = used + itemChars + (kept.size > 0 ? 1 : 0);
+		if (2 + nextUsed <= maxChars) {
+			kept.add(item.index);
+			used = nextUsed;
+		} else {
+			dropped.push(item.name || `#${item.index}`);
+		}
+	}
+	const reduced = clippedTools.filter((_, index) => kept.has(index));
+	return { tools: reduced, changed: clipped || reduced.length !== tools.length, dropped };
+}
+
+/** Shorten an oversized system prompt with a visible marker, never returning more than maxChars. */
+export function shrinkSystem(system: unknown, maxChars: number): { system: unknown; changed: boolean } {
+	if (typeof system !== "string" || system.length <= maxChars) return { system, changed: false };
+	return {
+		system: clipForRequest(system, maxChars, "system prompt shortened for this request;"),
+		changed: true,
+	};
+}
+
+export interface TrimmedMessages {
+	messages: unknown;
+	changed: boolean;
+	trimmedToolResults: number;
+}
+
+/** Trim a model-facing transcript to `maxChars` (excluding the summary's raw characters). */
+export function trimMessagesToBudget(messages: unknown, maxChars: number, summaryChars = 0): TrimmedMessages {
+	if (!Array.isArray(messages)) return { messages, changed: false, trimmedToolResults: 0 };
+	const entries = messages as any[];
+	const nonSummaryChars = (list: any[]): number => Math.max(0, charCount(list) - summaryChars);
+	if (nonSummaryChars(entries) <= maxChars) return { messages, changed: false, trimmedToolResults: 0 };
+	const state = findRetentionState(
+		entries
+			.filter((entry) => !isBudgetSummary(entry))
+			.map((entry) => budgetEntryText(entry))
+			.join("\n"),
+	);
+	const criticalLines = [
+		...new Set([...state.intent, ...state.agreements, ...state.constraints, ...state["open-work"], ...state["follow-up"]]),
+	];
+	const lastUserIndex = entries.findLastIndex((entry) => budgetEntryRole(entry) === "user");
+	const tailStart = lastUserIndex >= 0 ? lastUserIndex : Math.max(0, entries.length - 2);
+	let keepToolIndex = -1;
+	let errorIndex = -1;
+	// Stryker disable next-line EqualityOperator: equivalent. entries[entries.length] is undefined and isBudgetToolResult(undefined) is false.
+	for (let i = 0; i < entries.length; i += 1) {
+		if (!isBudgetToolResult(entries[i])) continue;
+		keepToolIndex = i;
+		const base = budgetBase(entries[i]);
+		if (
+			base.isError === true ||
+			/\b(?:error|failed|fail|exception|assertionerror|not ok)\b/i.test(budgetEntryText(entries[i]))
+		) {
+			errorIndex = i;
+		}
+	}
+	if (errorIndex >= 0) keepToolIndex = errorIndex;
+	const out: any[] = [];
+	const protectedStubs = new Set<any>();
+	let trimmedToolResults = 0;
+	let insertedState = false;
+	let stateNote: any = null;
+	const insertState = (): void => {
+		if (insertedState || criticalLines.length === 0) return;
+		insertedState = true;
+		stateNote = {
+			role: "user",
+			content:
+				`${RETENTION_MARKER_PREFIX} retained state: agreements, open work and decisions kept for this request ` +
+				`(full text stays in the session history; fetch with read offset/limit or context_retrieval).\n` +
+				criticalLines.map((line) => `- ${line}`).join("\n"),
+		};
+		out.push(stateNote);
+	};
+	for (let i = 0; i < entries.length; i += 1) {
+		const entry = entries[i];
+		if (isBudgetSummary(entry)) {
+			out.push(entry);
+			continue;
+		}
+		insertState();
+		const recent = i >= tailStart;
+		if (!recent) {
+			if (isBudgetToolResult(entry)) {
+				if (i === keepToolIndex) out.push(entry);
+				else {
+					const stub = withBudgetEntryText(entry, toolRetrievalReference(entry));
+					protectedStubs.add(stub);
+					out.push(stub);
+					trimmedToolResults += 1;
+				}
+			}
+			continue;
+		}
+		if (isBudgetToolResult(entry) && i !== keepToolIndex) {
+			const stub = withBudgetEntryText(entry, toolRetrievalReference(entry));
+			protectedStubs.add(stub);
+			out.push(stub);
+			trimmedToolResults += 1;
+			continue;
+		}
+		out.push(entry);
+	}
+	// Stryker disable next-line ConditionalExpression: equivalent. Treating the synthetic state note as the last user only duplicates its own protection and clipping update.
+	let lastUserEntry = out.findLast((entry) => budgetEntryRole(entry) === "user" && entry !== stateNote);
+	let keptToolEntry = keepToolIndex >= 0 ? entries[keepToolIndex] : null;
+	const protectedEntry = (entry: any): boolean =>
+		isBudgetSummary(entry) ||
+		entry === stateNote ||
+		entry === lastUserEntry ||
+		protectedStubs.has(entry) ||
+		(keptToolEntry !== null && budgetBase(entry) === budgetBase(keptToolEntry));
+	while (nonSummaryChars(out) > maxChars) {
+		const dropIndex = out.findIndex((entry) => !protectedEntry(entry));
+		if (dropIndex >= 0) {
+			out.splice(dropIndex, 1);
+			continue;
+		}
+		let target = -1;
+		let longest = 0;
+		// Stryker disable next-line EqualityOperator: equivalent. out[out.length] is undefined with text length 0.
+		for (let i = 0; i < out.length; i += 1) {
+			if (isBudgetSummary(out[i])) continue;
+			const length = budgetEntryText(out[i]).length;
+			if (length > longest) {
+				longest = length;
+				target = i;
+			}
+		}
+		if (target < 0) break;
+		const previous = out[target];
+		const text = budgetEntryText(previous);
+		const keep = text.length - (nonSummaryChars(out) - maxChars);
+		const clipped = withBudgetEntryText(previous, clipForRequest(text, Math.max(0, keep), "message shortened for this request;"));
+		// Clipping only runs when every remaining entry is protected; keep the clipped copy protected too.
+		protectedStubs.add(clipped);
+		out[target] = clipped;
+	}
+	return { messages: out, changed: true, trimmedToolResults };
+}
+
+export interface FitResult {
+	allowed: boolean;
+	reason: BudgetReason;
+	projectedTokens: number;
+	finalTokens: number;
+	condensed: Condensed | null;
+	messages: unknown;
+	tools: unknown;
+	system: unknown;
+	changedMessages: boolean;
+	trimmedMessages: boolean;
+	changedTools: boolean;
+	changedSystem: boolean;
+	trimmedToolResults: number;
+	droppedTools: string[];
+}
+
+/**
+ * Fit one model-facing Overleg request inside the hard token limit: reduce system/tools when
+ * they themselves are oversized, trim old tool outputs to retrieval references while keeping the
+ * latest relevant error/tool result and the explicit critical state, then condense OM if needed.
+ */
+/** Scale an estimate by the observed provider/estimate ratio; 1 means no calibration. */
+export function calibrateTokens(tokens: number, calibration: number = 1): number {
+	return Math.ceil(tokens * calibration);
+}
+
+export function fitAstraRequest(input: {
+	parts: { system?: unknown; tools?: unknown; messages?: unknown };
+	omSummary?: unknown;
+	limitTokens: number;
+	calibration?: number;
+	summarize: (summary: unknown, targetChars: number) => Condensed | null;
+}): FitResult {
+	const { parts, omSummary, limitTokens, summarize } = input;
+	const calibration = Number.isFinite(input.calibration) && (input.calibration as number) > 0 ? (input.calibration as number) : 1;
+	const scale = (tokens: number): number => calibrateTokens(tokens, calibration);
+	const initial = measureParts(parts);
+	const initialTokens = scale(initial.tokens);
+	if (initialTokens <= limitTokens) {
+		return {
+			allowed: true,
+			reason: "fits",
+			projectedTokens: initialTokens,
+			finalTokens: initialTokens,
+			condensed: null,
+			messages: parts.messages,
+			tools: parts.tools,
+			system: parts.system,
+			changedMessages: false,
+			trimmedMessages: false,
+			changedTools: false,
+			changedSystem: false,
+			trimmedToolResults: 0,
+			droppedTools: [] as string[],
+		};
+	}
+	const limitChars = Math.floor((limitTokens * 4) / calibration);
+	const planLimit = Math.floor(limitTokens / calibration);
+	let system = parts.system;
+	let tools = parts.tools;
+	let messages = parts.messages;
+	let changedMessages = false;
+	let trimmedMessages = false;
+	let trimmedToolResults = 0;
+	const firstSystem = shrinkSystem(system, Math.floor(limitChars * SYSTEM_MAX_SHARE));
+	system = firstSystem.system;
+	let changedSystem = firstSystem.changed;
+	const systemChars = charCount(system);
+	const cap = Math.max(0, limitChars - systemChars - Math.floor(limitChars * MESSAGES_RESERVE_SHARE));
+	const reduced = reduceTools(tools, cap);
+	tools = reduced.tools;
+	const changedTools = reduced.changed;
+	const droppedTools = reduced.dropped;
+	const summaryText = omSummaryOf(messages) ?? (typeof omSummary === "string" ? omSummary : "");
+	const summaryReserve = summaryText.length > 0 ? MIN_KEEP_CHARS + omMarker(summaryText.length).length + 1 : 0;
+	const capped = shrinkSystem(system, Math.max(0, limitChars - charCount(tools) - summaryReserve));
+	system = capped.system;
+	changedSystem = changedSystem || capped.changed;
+	const msgBudget = Math.max(0, limitChars - charCount(system) - charCount(tools) - summaryReserve);
+	const trimmed = trimMessagesToBudget(messages, msgBudget, summaryText.length);
+	if (trimmed.changed) {
+		messages = trimmed.messages;
+		trimmedMessages = true;
+		changedMessages = true;
+		trimmedToolResults = trimmed.trimmedToolResults;
+	}
+	const projection = measureParts({ system, tools, messages });
+	const finalSummary = omSummaryOf(messages) ?? omSummary;
+	let plan = planAstraBudget({ projection, omSummary: finalSummary, limitTokens: planLimit, summarize });
+	if (plan.allowed && plan.condensed) {
+		const applied = applyOmOverride(messages, plan.condensed.text);
+		if (applied) {
+			messages = applied;
+			changedMessages = true;
+		}
+	}
+	if (plan.allowed) {
+		const reason: BudgetReason = plan.reason === "summarized" ? "summarized" : "trimmed";
+		return {
+			allowed: true,
+			reason,
+			projectedTokens: initialTokens,
+			finalTokens: scale(plan.finalTokens),
+			condensed: plan.condensed,
+			messages,
+			tools,
+			system,
+			changedMessages,
+			trimmedMessages,
+			changedTools,
+			changedSystem,
+			trimmedToolResults,
+			droppedTools,
+		};
+	}
+	const nonSummaryChars = projection.chars - (typeof finalSummary === "string" ? finalSummary.length : 0);
+	const reason: BudgetReason = nonSummaryChars >= limitChars ? "request-too-large" : plan.reason;
+	return {
+		allowed: false,
+		reason,
+		projectedTokens: initialTokens,
+		finalTokens: scale(plan.finalTokens),
+		condensed: plan.condensed,
+		messages,
+		tools,
+		system,
+		changedMessages,
+		trimmedMessages,
+		changedTools,
+		changedSystem,
+		trimmedToolResults,
+		droppedTools,
+	};
+}

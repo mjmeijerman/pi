@@ -106,12 +106,14 @@ import {
 	measurePayload,
 	measurePayloadChars,
 	modelVisibleMessages,
+	fitAstraRequest,
 	omSummaryOf,
 	planAstraBudget,
 	providerTools,
 	tokenLimit,
 	type BudgetPlan,
 	type Condensed,
+	type FitResult,
 	type Projection,
 } from "./lib/overleg-budget.ts";
 import {
@@ -202,6 +204,12 @@ export interface RouterState {
 	budgetNotified: boolean;
 	/** Has the stop notice for an over-limit request shown for this turn? */
 	blockedNotified: boolean;
+	/** Trimmed model-facing messages prepared for this request, when structural trimming applied. */
+	requestMessages: any[] | null;
+	/** Reduced provider tool declarations prepared for this request, or null when unchanged. */
+	requestTools: unknown;
+	/** Shortened system prompt prepared for this request, or null when unchanged. */
+	requestSystem: string | null;
 }
 
 export function createRouterState(): RouterState {
@@ -224,6 +232,9 @@ export function createRouterState(): RouterState {
 		blockedNotified: false,
 		applying: 0,
 		manual: null,
+		requestMessages: null,
+		requestTools: null,
+		requestSystem: null,
 	};
 }
 
@@ -541,9 +552,18 @@ export interface RouterOptions {
  * entries). A host without one of those hooks contributes zero, so the gate never throws and
  * never silently skips a part it can read.
  */
+/** Ratio between provider-grounded context usage and this gate's chars/4 estimate; 1 when unavailable. */
+export function contextCalibration(ctx: any, estimatedTokens: number): number {
+	if (!(estimatedTokens > 0)) return 1;
+	const usage = safeCall(() => ctx.getContextUsage(), undefined);
+	const tokens = usage?.tokens;
+	if (!Number.isFinite(tokens) || tokens <= 0) return 1;
+	return tokens / estimatedTokens;
+}
+
 export function projectedParts(ctx: any, pi: any): { system: unknown; tools: unknown; messages: unknown } {
-	const system = typeof ctx?.getSystemPrompt === "function" ? safeCall(() => ctx.getSystemPrompt(), undefined) : undefined;
-	const tools = typeof pi?.getAllTools === "function" ? providerTools(safeCall(() => pi.getAllTools(), undefined)) : undefined;
+	const system = safeCall(() => ctx.getSystemPrompt(), undefined);
+	const tools = providerTools(safeCall(() => pi.getAllTools(), undefined));
 	const messages = modelVisibleMessages(ctx?.sessionManager);
 	return { system, tools, messages };
 }
@@ -584,25 +604,32 @@ function safeCall(read: () => any, fallback: any): any {
 
 /** Why a plan was not allowed; shared by the automatic and the manual-Astra notices. */
 function planWhy(plan: BudgetPlan): string {
-	return plan.reason === "no-om"
-		? "no Observational Memory summary to condense"
-		: plan.reason === "insufficient-space"
-			? "not enough room to condense Observational Memory"
-			: plan.reason === "summarize-failed"
-				? "Observational Memory could not be condensed"
-				: plan.reason === "still-over"
-					? `still ${fmtEstimateTokens(plan.finalTokens)} after condensing Observational Memory`
-					: `unexpected budget state ${plan.reason}`;
+	return plan.reason === "trimmed"
+		? "request trimmed to fit the limit"
+		: plan.reason === "request-too-large"
+			? "system prompt, tools and transcript exceed the limit after trimming"
+			: plan.reason === "no-om"
+				? "no Observational Memory summary to condense"
+				: plan.reason === "insufficient-space"
+					? "not enough room to condense Observational Memory"
+					: plan.reason === "summarize-failed"
+						? "Observational Memory could not be condensed"
+						: plan.reason === "still-over"
+							? `still ${fmtEstimateTokens(plan.finalTokens)} after condensing Observational Memory`
+							: `unexpected budget state ${plan.reason}`;
 }
 
 /**
  * One notice when an explicitly chosen Astra request is over the budget: Astra stays selected,
  * the call is not sent (aborted before dispatch), and nothing is dropped.
  */
+export const BUDGET_RECOVERY_TEXT =
+	"Recovery: your session is intact — shorten the request or run /new for a fresh Overleg session; Astra is tried again on the next message.";
+
 export function manualBudgetNoticeText(plan: BudgetPlan, limitTokens: number = ASTRA_MAX_TOKENS): string {
 	return (
 		`${BUDGET_MARKER} request ${fmtEstimateTokens(plan.projectedTokens)}, limit ${limitTokens}: ${planWhy(plan)} — ` +
-		"not sent; keeping Astra because you chose it, nothing dropped."
+		`not sent; keeping Astra because you chose it, nothing dropped. ${BUDGET_RECOVERY_TEXT}`
 	);
 }
 
@@ -614,7 +641,17 @@ export function budgetBlockedNoticeText(
 ): string {
 	return (
 		`${BUDGET_MARKER} request ${fmtEstimateTokens(plan.projectedTokens)}, limit ${limitTokens} on ${modelName}: ${planWhy(plan)} — ` +
-		"not sent before dispatch; nothing dropped and no other model sent."
+		`not sent before dispatch; nothing dropped and no other model sent. ${BUDGET_RECOVERY_TEXT}`
+	);
+}
+
+/** One short notice for a trimmed request that stays on the chosen model. */
+export function budgetTrimmedNoticeText(fit: FitResult, limitTokens: number = ASTRA_MAX_TOKENS): string {
+	const tools = fit.droppedTools.length > 0 ? `; reduced tools: ${fit.droppedTools.join(", ")}` : "";
+	const stubs = fit.trimmedToolResults > 0 ? `; ${fit.trimmedToolResults} old tool output(s) became retrieval references` : "";
+	return (
+		`${BUDGET_MARKER} request trimmed to ${fmtEstimateTokens(fit.finalTokens)} of limit ${limitTokens} ` +
+		`(critical state kept${stubs}${tools}); the session stays unchanged.`
 	);
 }
 
@@ -627,6 +664,31 @@ export function budgetNoticeText(plan: BudgetPlan, limitTokens: number = ASTRA_M
 		);
 	}
 	return budgetBlockedNoticeText(plan, limitTokens);
+}
+
+/** Apply the turn's trimmed tools/system to the provider payload without mutating the input. */
+export function applyRequestOverrides(payload: unknown, state: RouterState): { payload: unknown; changed: boolean } {
+	if (!payload || typeof payload !== "object") return { payload, changed: false };
+	let next: any = payload;
+	let changed = false;
+	const copy = (): any => {
+		if (next === payload) next = { ...(payload as any) };
+		return next;
+	};
+	if (state.requestTools !== null && Array.isArray((payload as any).tools)) {
+		copy().tools = state.requestTools;
+		changed = true;
+	}
+	if (typeof state.requestSystem === "string") {
+		if (typeof (payload as any).system === "string") {
+			copy().system = state.requestSystem;
+			changed = true;
+		} else if (typeof (payload as any).instructions === "string") {
+			copy().instructions = state.requestSystem;
+			changed = true;
+		}
+	}
+	return { payload: next, changed };
 }
 
 /** Install the handlers on one pi instance and return the breaker state they share. */
@@ -775,6 +837,9 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 		state.omOverride = null;
 		state.budgetNotified = false;
 		state.blockedNotified = false;
+		state.requestMessages = null;
+		state.requestTools = null;
+		state.requestSystem = null;
 		state.humanTurn = !isAutomatedInput(event);
 		await selectTurnModel(ctx);
 	});
@@ -793,12 +858,20 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 		state.pendingTrace = trace;
 		const view = facingView(ctx, pi, env);
 		const measured = measureParts(view.parts);
-		let plan = planAstraBudget({
-			projection: measured,
+		const fit = fitAstraRequest({
+			parts: view.parts,
 			omSummary: omSummaryOf(view.parts.messages),
 			limitTokens: limit,
+			calibration: contextCalibration(ctx, measured.tokens),
 			summarize: summarizeOm,
 		});
+		let plan: BudgetPlan = {
+			allowed: fit.allowed,
+			reason: fit.reason,
+			projectedTokens: fit.projectedTokens,
+			finalTokens: fit.finalTokens,
+			condensed: fit.condensed,
+		};
 		// A deterministic retention view that already reports BLOCKED is never rescued by a
 		// further condensation: the request is stopped instead of sent with a false status.
 		if (view.blocked && plan.allowed) {
@@ -806,16 +879,25 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 		}
 		state.projectedTokens = plan.projectedTokens;
 		state.omOverride = plan.allowed && plan.condensed ? plan.condensed.text : null;
+		state.requestMessages = plan.allowed && fit.trimmedMessages ? (fit.messages as any[]) : null;
+		state.requestTools = plan.allowed && fit.changedTools ? fit.tools : null;
+		state.requestSystem = plan.allowed && fit.changedSystem ? String(fit.system) : null;
 		if (plan.allowed) {
-			if (plan.reason === "summarized" && !state.budgetNotified) {
+			if (!state.budgetNotified && plan.reason === "summarized") {
 				state.budgetNotified = true;
 				notify(ctx, budgetNoticeText(plan, limit), "info");
+			} else if (!state.budgetNotified && plan.reason === "trimmed") {
+				state.budgetNotified = true;
+				notify(ctx, budgetTrimmedNoticeText(fit, limit), "info");
 			}
 			return true;
 		}
 		trace.deferred = true;
 		state.pendingTrace = null;
 		state.omOverride = null;
+		state.requestMessages = null;
+		state.requestTools = null;
+		state.requestSystem = null;
 		notifyBlocked(ctx, plan, limit);
 		stopRequest(ctx);
 		return false;
@@ -829,9 +911,10 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 		if (isAstra(chosen)) state.astraCalls += 1;
 	});
 
-	// The condensed OM summary reaches the provider only; the session keeps the original.
+	// Trimmed/condensed model-facing messages reach the provider only; the session keeps the original.
 	pi.on("context", async (event: any, ctx: any) => {
 		if (!active(ctx)) return;
+		if (state.requestMessages) return { messages: state.requestMessages };
 		if (!state.omOverride) return;
 		const messages = applyOmOverride(event?.messages, state.omOverride);
 		if (messages) return { messages };
@@ -841,12 +924,14 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 	// content-free trace, and a payload over the hard limit is never sent on any model.
 	pi.on("before_provider_request", async (event: any, ctx: any) => {
 		if (!active(ctx)) return;
-		const payload = event?.payload;
-		if (!payload || typeof payload !== "object") return;
+		const raw = event?.payload;
+		if (!raw || typeof raw !== "object") return;
+		const override = applyRequestOverrides(raw, state);
+		const payload = override.payload;
 		state.payloadTokens = measurePayload(payload);
 		recordPayload(state.pendingTrace, measurePayloadChars(payload));
 		const limit = tokenLimit(env);
-		if (state.payloadTokens <= limit) return;
+		if (state.payloadTokens <= limit) return override.changed ? payload : undefined;
 		state.projectedTokens = state.payloadTokens;
 		const plan = deferredPlan(state.omOverride ? "still-over" : "no-om", state.payloadTokens);
 		if (state.pendingTrace) state.pendingTrace.deferred = true;
