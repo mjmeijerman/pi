@@ -469,6 +469,97 @@ describe("overleg budget repair: tools, system and notices", () => {
 		assert.equal(tiny.system, "yyyyy");
 	});
 
+	test("core tool priority covers every core name", () => {
+		for (const name of ["read", "bash", "edit", "write", "grep", "glob", "context_retrieval"]) {
+			const res = reduceTools([tool("custom"), tool(name)], 120);
+			assert.equal(res.changed, true);
+			assert.deepEqual((res.tools as any[]).map((t) => t.name), [name], name);
+		}
+	});
+
+	test("applyOmOverride rewrites visible and raw summaries only, leaving other messages untouched", () => {
+		const other = { role: "user", summary: "untouched", content: "x" };
+		const visible = { role: "compactionSummary", summary: "old visible" };
+		const raw = { type: "compaction", summary: "old raw" };
+		const out = applyOmOverride([other, visible, raw], "new") as any[];
+		assert.equal(out[0], other);
+		assert.equal(out[1].summary, "new");
+		assert.equal(out[2].summary, "new");
+		assert.equal(visible.summary, "old visible");
+		assert.equal(applyOmOverride([other, null, 5], "new"), undefined);
+		assert.equal(applyOmOverride([], "new"), undefined);
+		assert.equal(applyOmOverride([visible], ""), undefined);
+		assert.equal(applyOmOverride([visible], null), undefined);
+		assert.equal(applyOmOverride("not-array", "new"), undefined);
+	});
+
+	test("entry text reads nested blocks and summaries and ignores malformed blocks", () => {
+		const content = [
+			null,
+			5,
+			{ type: "image" },
+			{ type: "text", text: 7 },
+			{ type: "text", text: "ok" },
+			{ type: "text", text: "second" },
+		];
+		const direct = toolRetrievalReference({ role: "toolResult", content });
+		assert.ok(direct.includes("original=9 chars"));
+		const wrapped = toolRetrievalReference({ type: "message", message: { role: "tool_result", content } });
+		assert.ok(wrapped.includes("original=9 chars"));
+		const summary = toolRetrievalReference({ role: "compactionSummary", summary: "abcd" });
+		assert.ok(summary.includes("original=4 chars"));
+		assert.ok(toolRetrievalReference({ role: "compactionSummary", summary: 42 }).includes("original=0 chars"));
+		assert.ok(toolRetrievalReference({ type: "message", message: 5 }).includes("original=0 chars"));
+		assert.ok(toolRetrievalReference("text entry").includes("original=0 chars"));
+		assert.ok(toolRetrievalReference(null).includes("original=0 chars"));
+	});
+
+	test("replace tool output blocks: first text block is replaced, extras dropped, images kept, new text added when none", () => {
+		const newer = { role: "toolResult", toolName: "bash", content: "latest ok" };
+		const mixed = {
+			role: "toolResult",
+			toolName: "read",
+			content: [
+				null,
+				5,
+				{ type: "image", source: "img" },
+				{ type: "text", text: "old one" },
+				{ type: "text", text: "old two" },
+				{ type: "text", text: "old three" },
+			],
+		};
+		const hugeOld = { role: "toolResult", toolName: "bash", content: "z".repeat(2000) };
+		const out = trimMessagesToBudget([{ role: "user", content: "go" }, hugeOld, mixed, newer], 600).messages as any[];
+		const oldOut = out.find((m: any) => m.toolName === "read");
+		assert.deepEqual(oldOut.content, [
+			{ type: "image", source: "img" },
+			{ type: "text", text: oldOut.content[1].text },
+		]);
+		assert.ok(oldOut.content[1].text.includes("retrieval reference"));
+	});
+
+	test("withBudgetEntryText adds content when a stubbed tool result has only summary or no content", () => {
+		const newer = { role: "toolResult", toolName: "bash", content: "latest ok" };
+		const summaryOnly = { role: "toolResult", toolName: "read", summary: "old" };
+		const empty = { role: "toolResult", toolName: "read" };
+		const hugeOld = { role: "toolResult", toolName: "bash", content: "z".repeat(2000) };
+		const out = trimMessagesToBudget(
+			[{ role: "user", content: "go" }, hugeOld, summaryOnly, empty, newer],
+			1000,
+		).messages as any[];
+		const refs = out.filter((m: any) => m.role === "toolResult" && String(m.content).includes("retrieval reference"));
+		assert.equal(refs.length, 3);
+		assert.match(refs[0].content, /original=2000 chars/);
+		assert.match(refs[1].content, /original=3 chars/);
+		assert.match(refs[2].content, /original=0 chars/);
+	});
+
+	test("malformed entries are tolerated and a budget of zero can drop them", () => {
+		const trimmed = trimMessagesToBudget([null, 5, { type: "message" }, { type: "message", message: null }, {}], 0);
+		assert.equal(trimmed.changed, true);
+		assert.deepEqual(trimmed.messages, []);
+	});
+
 	test("toolRetrievalReference includes all available metadata", () => {
 		const ref = toolRetrievalReference({
 			role: "toolResult",
@@ -566,6 +657,83 @@ describe("overleg budget repair: tools, system and notices", () => {
 		state.requestSystem = "new";
 		const noTools = applyRequestOverrides({ tools: "not-array" }, state);
 		assert.equal(noTools.changed, false);
+	});
+
+	test("post-compaction 70,887-char summary fits under 16k on Astra and on DeepSeek, with no silent fallback", async () => {
+		const summary = "These are condensed memories from earlier in this session.\n" + "OM fact line about agreements.\n".repeat(2400);
+		assert.ok(summary.length > 70_000);
+		for (const limit of [8000, 12_000, 16_000]) {
+			const fit = fitAstraRequest({
+				parts: {
+					system: "system prompt",
+					tools: [tool("read")],
+					messages: [
+						{ type: "compaction", summary, id: "c1" },
+						{ type: "message", message: { role: "tool_result", content: "z".repeat(120_000) } },
+						{ type: "message", message: { role: "user", content: "Agreement: keep Astra" } },
+					],
+				},
+				limitTokens: limit,
+				summarize: condenseOm,
+			});
+			assert.equal(fit.allowed, true, `limit ${limit}`);
+			assert.ok(fit.finalTokens <= limit);
+			assert.ok(JSON.stringify(fit.messages).includes("Agreement: keep Astra"));
+			assert.equal(JSON.stringify(fit.messages).includes(summary), false);
+		}
+		const model = { provider: "openai", id: "gpt-6.3-astra" };
+		const deepseek = { provider: "deepseek", id: "deepseek-flash" };
+		const models = new Map<string, any>([
+			["openai/gpt-6.3-astra", model],
+			["deepseek/deepseek-flash", deepseek],
+		]);
+		let aborts = 0;
+		const entries = [
+			{ type: "compaction", summary, id: "c1" },
+			{ type: "message", message: { role: "tool_result", content: "z".repeat(120_000) } },
+			{ type: "message", message: { role: "user", content: "Agreement: keep Astra" } },
+		];
+		const bundle = fake.createFakeCtx({
+			model: deepseek,
+			thinkingLevel: "high",
+			getSystemPrompt: () => "system prompt",
+			abort: () => {
+				aborts += 1;
+			},
+			sessionManager: {
+				getSessionFile: () => "/home/mark/.pi/agent/sessions/--proj--/overleg.jsonl",
+				buildContextEntries: () => entries,
+			},
+			modelRegistry: {
+				find: (p: string, id: string) => models.get(`${p}/${id}`),
+				getProviderAuthStatus: () => ({ configured: true }),
+				isUsingOAuth: () => true,
+			},
+		});
+		const fakePi = fake.createFakePi({
+			async setModel(m: any) {
+				bundle.ctx.model = m;
+				return true;
+			},
+			setThinkingLevel(level: string) {
+				bundle.ctx.thinkingLevel = level;
+			},
+			getThinkingLevel: () => bundle.ctx.thinkingLevel,
+			getAllTools: () => [tool("read")],
+		});
+		const r = createOverlegRouter(fakePi.pi, { env: { PI_SPACE_ROOT: "/nonexistent" } as any, now: () => 1_000_000 });
+		await fakePi.emit("input", { text: "hoi", source: "interactive" }, bundle.ctx);
+		await fakePi.emit("model_select", { model: deepseek, source: "set" }, bundle.ctx);
+		await fakePi.emit("input", { text: "weer", source: "interactive" }, bundle.ctx);
+		await fakePi.emit("turn_start", { turnIndex: 0 }, bundle.ctx);
+		assert.equal(bundle.ctx.model.provider, "deepseek");
+		assert.equal(aborts, 0, "the trimmed DeepSeek request fits, no blocked/fallback loop");
+		const applied = (await fakePi.emit("context", { messages: entries }, bundle.ctx)).find((x: any) => x);
+		assert.ok(applied);
+		assert.ok(measureParts({ system: "system prompt", tools: [tool("read")], messages: applied.messages }).tokens <= 16_000);
+		assert.ok(JSON.stringify(applied.messages).includes("Agreement: keep Astra"));
+		assert.equal(JSON.stringify(applied.messages).includes(summary), false);
+		assert.equal(r.state.manual, "deepseek");
 	});
 
 	test("router records tool/system overrides and applies only tools to payloads; empty payload events are ignored", async () => {

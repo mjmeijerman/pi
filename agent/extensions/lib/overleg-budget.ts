@@ -276,32 +276,36 @@ const MESSAGES_RESERVE_SHARE = 0.25;
 const CORE_TOOL_NAMES = ["read", "bash", "edit", "write", "grep", "glob", "context_retrieval"];
 
 /** Text of a message or raw session entry, without provider-only metadata. */
+function budgetBase(entry: any): any {
+	if (!entry || typeof entry !== "object") return entry;
+	if (entry.type !== "message") return entry;
+	const inner = entry.message;
+	return inner && typeof inner === "object" ? inner : entry;
+}
+
 function budgetEntryText(entry: any): string {
-	if (!entry || typeof entry !== "object") return "";
-	if (entry.type === "message" && entry.message && typeof entry.message === "object") return budgetEntryText(entry.message);
-	if (typeof entry.content === "string") return entry.content;
-	if (Array.isArray(entry.content)) {
+	const base = budgetBase(entry);
+	if (!base || typeof base !== "object") return "";
+	if (typeof base.content === "string") return base.content;
+	if (Array.isArray(base.content)) {
 		const parts: string[] = [];
-		for (const block of entry.content) {
+		for (const block of base.content) {
 			if (block && typeof block === "object" && block.type === "text" && typeof block.text === "string") parts.push(block.text);
 		}
 		return parts.join("\n");
 	}
-	if (typeof entry.summary === "string") return entry.summary;
-	return "";
+	return typeof base.summary === "string" ? base.summary : "";
 }
 
 function withBudgetEntryText(entry: any, text: string): any {
-	if (!entry || typeof entry !== "object") return entry;
-	if (entry.type === "message" && entry.message && typeof entry.message === "object") {
-		return { ...entry, message: withBudgetEntryText(entry.message, text) };
-	}
+	if (entry.type === "message") return { ...entry, message: withBudgetEntryText(entry.message, text) };
 	if (typeof entry.content === "string") return { ...entry, content: text };
 	if (Array.isArray(entry.content)) {
 		let replaced = false;
 		const blocks: any[] = [];
 		for (const block of entry.content) {
-			if (block && typeof block === "object" && block.type === "text" && typeof block.text === "string") {
+			if (!block || typeof block !== "object") continue;
+			if (block.type === "text" && typeof block.text === "string") {
 				if (!replaced) {
 					blocks.push({ ...block, text });
 					replaced = true;
@@ -313,29 +317,18 @@ function withBudgetEntryText(entry: any, text: string): any {
 		if (!replaced) blocks.push({ type: "text", text });
 		return { ...entry, content: blocks };
 	}
-	if (typeof entry.summary === "string") return { ...entry, summary: text };
-	return entry;
+	return { ...entry, content: text };
 }
 
 function budgetEntryRole(entry: any): string | undefined {
-	if (!entry || typeof entry !== "object") return undefined;
-	if (entry.type === "message" && entry.message && typeof entry.message === "object") return budgetEntryRole(entry.message);
-	return typeof entry.role === "string" ? entry.role : undefined;
-}
-
-function budgetBase(entry: any): any {
-	return entry && typeof entry === "object" && entry.type === "message" && entry.message && typeof entry.message === "object"
-		? entry.message
-		: entry;
+	const base = budgetBase(entry);
+	return base && typeof base === "object" && typeof base.role === "string" ? base.role : undefined;
 }
 
 function isBudgetSummary(entry: any): boolean {
-	return Boolean(
-		entry &&
-			typeof entry === "object" &&
-			typeof entry.summary === "string" &&
-			(entry.role === "compactionSummary" || entry.type === "compaction"),
-	);
+	const base = budgetBase(entry);
+	if (!base || typeof base !== "object" || typeof base.summary !== "string") return false;
+	return base.role === "compactionSummary" || base.type === "compaction";
 }
 
 function isBudgetToolResult(entry: any): boolean {
