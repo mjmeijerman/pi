@@ -214,7 +214,15 @@ export function applyOmOverride(messages: unknown, text: string | null): any[] |
 	return changed ? next : undefined;
 }
 
-export type BudgetReason = "fits" | "summarized" | "trimmed" | "no-om" | "insufficient-space" | "summarize-failed" | "still-over";
+export type BudgetReason =
+	| "fits"
+	| "summarized"
+	| "trimmed"
+	| "no-om"
+	| "insufficient-space"
+	| "summarize-failed"
+	| "still-over"
+	| "request-too-large";
 
 export interface BudgetPlan {
 	allowed: boolean;
@@ -547,32 +555,46 @@ export interface FitResult {
  * they themselves are oversized, trim old tool outputs to retrieval references while keeping the
  * latest relevant error/tool result and the explicit critical state, then condense OM if needed.
  */
+/** Scale an estimate by the observed provider/estimate ratio; 1 means no calibration. */
+export function calibrateTokens(tokens: number, calibration: number = 1): number {
+	return Math.ceil(tokens * calibration);
+}
+
 export function fitAstraRequest(input: {
 	parts: { system?: unknown; tools?: unknown; messages?: unknown };
 	omSummary?: unknown;
 	limitTokens: number;
+	calibration?: number;
 	summarize: (summary: unknown, targetChars: number) => Condensed | null;
 }): FitResult {
 	const { parts, omSummary, limitTokens, summarize } = input;
+	const calibration =
+		typeof input.calibration === "number" && Number.isFinite(input.calibration) && input.calibration > 0
+			? input.calibration
+			: 1;
+	const scale = (tokens: number): number => calibrateTokens(tokens, calibration);
 	const initial = measureParts(parts);
-	const empty = {
-		allowed: initial.tokens <= limitTokens,
-		reason: (initial.tokens <= limitTokens ? "fits" : "still-over") as BudgetReason,
-		projectedTokens: initial.tokens,
-		finalTokens: initial.tokens,
-		condensed: null,
-		messages: parts.messages,
-		tools: parts.tools,
-		system: parts.system,
-		changedMessages: false,
-		trimmedMessages: false,
-		changedTools: false,
-		changedSystem: false,
-		trimmedToolResults: 0,
-		droppedTools: [] as string[],
-	};
-	if (initial.tokens <= limitTokens) return empty;
-	const limitChars = limitTokens * 4;
+	const initialTokens = scale(initial.tokens);
+	if (initialTokens <= limitTokens) {
+		return {
+			allowed: true,
+			reason: "fits",
+			projectedTokens: initialTokens,
+			finalTokens: initialTokens,
+			condensed: null,
+			messages: parts.messages,
+			tools: parts.tools,
+			system: parts.system,
+			changedMessages: false,
+			trimmedMessages: false,
+			changedTools: false,
+			changedSystem: false,
+			trimmedToolResults: 0,
+			droppedTools: [] as string[],
+		};
+	}
+	const limitChars = calibration === 1 ? limitTokens * 4 : Math.floor((limitTokens * 4) / calibration);
+	const planLimit = calibration === 1 ? limitTokens : Math.floor(limitTokens / calibration);
 	let system = parts.system;
 	let tools = parts.tools;
 	let messages = parts.messages;
@@ -618,7 +640,7 @@ export function fitAstraRequest(input: {
 	}
 	const projection = measureParts({ system, tools, messages });
 	const finalSummary = omSummaryOf(messages) ?? omSummary;
-	let plan = planAstraBudget({ projection, omSummary: finalSummary, limitTokens, summarize });
+	let plan = planAstraBudget({ projection, omSummary: finalSummary, limitTokens: planLimit, summarize });
 	if (plan.allowed && plan.reason === "summarized" && plan.condensed && Array.isArray(messages)) {
 		const applied = applyOmOverride(messages, plan.condensed.text);
 		if (applied) {
@@ -632,8 +654,8 @@ export function fitAstraRequest(input: {
 		return {
 			allowed: true,
 			reason,
-			projectedTokens: initial.tokens,
-			finalTokens: plan.finalTokens,
+			projectedTokens: initialTokens,
+			finalTokens: scale(plan.finalTokens),
 			condensed: plan.condensed,
 			messages,
 			tools,
@@ -646,11 +668,13 @@ export function fitAstraRequest(input: {
 			droppedTools,
 		};
 	}
+	const nonSummaryChars = projection.chars - (finalSummary && typeof finalSummary === "string" ? finalSummary.length : 0);
+	const reason: BudgetReason = nonSummaryChars >= limitChars && plan.reason !== "summarized" ? "request-too-large" : plan.reason;
 	return {
 		allowed: false,
-		reason: plan.reason,
-		projectedTokens: initial.tokens,
-		finalTokens: plan.finalTokens,
+		reason,
+		projectedTokens: initialTokens,
+		finalTokens: scale(plan.finalTokens),
 		condensed: plan.condensed,
 		messages,
 		tools,

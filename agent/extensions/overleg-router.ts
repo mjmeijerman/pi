@@ -552,6 +552,20 @@ export interface RouterOptions {
  * entries). A host without one of those hooks contributes zero, so the gate never throws and
  * never silently skips a part it can read.
  */
+/** Ratio between provider-grounded context usage and this gate's chars/4 estimate; 1 when unavailable. */
+export function contextCalibration(ctx: any, estimatedTokens: number): number {
+	if (!(estimatedTokens > 0) || typeof ctx?.getContextUsage !== "function") return 1;
+	let usage: any;
+	try {
+		usage = ctx.getContextUsage();
+	} catch {
+		return 1;
+	}
+	const tokens = usage?.tokens;
+	if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens <= 0) return 1;
+	return tokens / estimatedTokens;
+}
+
 export function projectedParts(ctx: any, pi: any): { system: unknown; tools: unknown; messages: unknown } {
 	const system = typeof ctx?.getSystemPrompt === "function" ? safeCall(() => ctx.getSystemPrompt(), undefined) : undefined;
 	const tools = typeof pi?.getAllTools === "function" ? providerTools(safeCall(() => pi.getAllTools(), undefined)) : undefined;
@@ -597,15 +611,17 @@ function safeCall(read: () => any, fallback: any): any {
 function planWhy(plan: BudgetPlan): string {
 	return plan.reason === "trimmed"
 		? "request trimmed to fit the limit"
-		: plan.reason === "no-om"
-		? "no Observational Memory summary to condense"
-		: plan.reason === "insufficient-space"
-			? "not enough room to condense Observational Memory"
-			: plan.reason === "summarize-failed"
-				? "Observational Memory could not be condensed"
-				: plan.reason === "still-over"
-					? `still ${fmtEstimateTokens(plan.finalTokens)} after condensing Observational Memory`
-					: `unexpected budget state ${plan.reason}`;
+		: plan.reason === "request-too-large"
+			? "system prompt, tools and transcript exceed the limit after trimming"
+			: plan.reason === "no-om"
+				? "no Observational Memory summary to condense"
+				: plan.reason === "insufficient-space"
+					? "not enough room to condense Observational Memory"
+					: plan.reason === "summarize-failed"
+						? "Observational Memory could not be condensed"
+						: plan.reason === "still-over"
+							? `still ${fmtEstimateTokens(plan.finalTokens)} after condensing Observational Memory`
+							: `unexpected budget state ${plan.reason}`;
 }
 
 /**
@@ -851,6 +867,7 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 			parts: view.parts,
 			omSummary: omSummaryOf(view.parts.messages),
 			limitTokens: limit,
+			calibration: contextCalibration(ctx, measured.tokens),
 			summarize: summarizeOm,
 		});
 		let plan: BudgetPlan = {

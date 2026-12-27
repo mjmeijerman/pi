@@ -11,12 +11,14 @@ const {
 	MIN_KEEP_CHARS,
 	TOOL_DESCRIPTION_MAX_CHARS,
 	applyOmOverride,
+	calibrateTokens,
 	budgetReasonText: _unused = undefined,
 	condenseOm,
 	estimateTokens,
 	fitAstraRequest,
 	measureParts,
 	omMarker,
+	planAstraBudget,
 	reduceTools,
 	shrinkSystem,
 	toolRetrievalReference,
@@ -29,6 +31,7 @@ const {
 	budgetBlockedNoticeText,
 	budgetNoticeText,
 	budgetTrimmedNoticeText,
+	contextCalibration,
 	createOverlegRouter,
 	createRouterState,
 	manualBudgetNoticeText,
@@ -124,7 +127,7 @@ describe("overleg budget repair: fitAstraRequest at 8k/12k/16k", () => {
 			summarize: condenseOm,
 		});
 		assert.equal(fit.allowed, false);
-		assert.equal(fit.reason, "no-om");
+		assert.equal(fit.reason, "request-too-large");
 		assert.ok(fit.finalTokens > 100);
 	});
 
@@ -215,7 +218,7 @@ describe("overleg budget repair: fitAstraRequest at 8k/12k/16k", () => {
 			summarize: condenseOm,
 		});
 		assert.equal(fit.allowed, false);
-		assert.equal(fit.reason, "no-om");
+		assert.equal(fit.reason, "request-too-large");
 		assert.equal(fit.condensed, null);
 		assert.ok(fit.finalTokens > 0);
 	});
@@ -467,6 +470,94 @@ describe("overleg budget repair: tools, system and notices", () => {
 		const tiny = shrinkSystem("y".repeat(1000), 5);
 		assert.equal(tiny.changed, true);
 		assert.equal(tiny.system, "yyyyy");
+	});
+
+	test("calibrateTokens and fitAstraRequest use the provider/estimate calibration ratio", () => {
+		assert.equal(calibrateTokens(17_769, 11_908 / 17_769), 11_908);
+		assert.equal(calibrateTokens(100, 1), 100);
+		const big = {
+			system: "system prompt",
+			tools: [tool("read")],
+			messages: [
+				{ type: "compaction", summary: "s".repeat(6000) },
+				{ type: "message", message: { role: "user", content: "x".repeat(68_000) } },
+			],
+		};
+		const estimate = measureParts(big).tokens;
+		assert.ok(estimate > ASTRA_MAX_TOKENS);
+		const fit = fitAstraRequest({
+			parts: big,
+			omSummary: "s".repeat(6000),
+			limitTokens: ASTRA_MAX_TOKENS,
+			calibration: 11_908 / estimate,
+			summarize: condenseOm,
+		});
+		assert.equal(fit.allowed, true);
+		assert.equal(fit.reason, "fits", "a calibrated provider count under 16k is allowed untouched");
+		assert.equal(fit.changedMessages, false);
+		assert.equal(fit.changedTools, false);
+		assert.equal(fit.changedSystem, false);
+		assert.equal(fit.finalTokens, 11_908);
+		// A calibration of zero, NaN or negative falls back to no calibration.
+		for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+			const uncalibrated = fitAstraRequest({
+				parts: big,
+				omSummary: "s".repeat(6000),
+				limitTokens: ASTRA_MAX_TOKENS,
+				calibration: bad,
+				summarize: condenseOm,
+			});
+			assert.equal(uncalibrated.projectedTokens, estimate, String(bad));
+		}
+	});
+
+	test("contextCalibration returns the provider ratio and falls back to 1 on missing or bad usage", () => {
+		assert.equal(contextCalibration({}, 17_000), 1);
+		assert.equal(contextCalibration({ getContextUsage: () => ({ tokens: 12_000 }) }, 0), 1);
+		assert.equal(contextCalibration({ getContextUsage: () => ({ tokens: 12_000 }) }, 24_000), 0.5);
+		assert.equal(
+			contextCalibration(
+				{
+					getContextUsage: () => {
+						throw new Error("boom");
+					},
+				},
+				1000,
+			),
+			1,
+		);
+		for (const tokens of [undefined, null, "5", Number.NaN, 0, -4]) {
+			assert.equal(contextCalibration({ getContextUsage: () => ({ tokens }) }, 1000), 1, String(tokens));
+		}
+	});
+
+	test("a blocked request names the real blocker, not Observational Memory when OM is not the limit", () => {
+		const base = { allowed: false, projectedTokens: 17_593, finalTokens: 17_593, condensed: null };
+		const tooLarge = budgetNoticeText({ ...base, reason: "request-too-large" } as any, 16_000);
+		assert.ok(tooLarge.includes("system prompt, tools and transcript exceed the limit after trimming"));
+		assert.equal(tooLarge.includes("not enough room to condense Observational Memory"), false);
+		assert.equal(tooLarge.includes("no Observational Memory summary to condense"), false);
+		// The old-chars/4 false positive: a summary of 6000 chars plus the rest estimates >16k,
+		// but the provider-grounded context usage 11.3k tokens says it fits.
+		const summary = "s".repeat(6000);
+		const parts = {
+			system: "system prompt",
+			tools: [tool("read")],
+			messages: [
+				{ type: "compaction", summary },
+				{ type: "message", message: { role: "user", content: "x".repeat(68_000) } },
+			],
+		};
+		const measured = measureParts(parts);
+		assert.ok(measured.tokens > ASTRA_MAX_TOKENS);
+		const oldPlan = planAstraBudget({
+			projection: measured,
+			omSummary: summary,
+			limitTokens: ASTRA_MAX_TOKENS,
+			summarize: condenseOm,
+		});
+		assert.equal(oldPlan.reason, "insufficient-space");
+		assert.equal(oldPlan.allowed, false);
 	});
 
 	test("core tool priority covers every core name", () => {
@@ -736,6 +827,64 @@ describe("overleg budget repair: tools, system and notices", () => {
 		assert.equal(r.state.manual, "deepseek");
 	});
 
+	test("router uses provider context usage to avoid the false 17.7k-vs-11.9k block on Astra and DeepSeek", async () => {
+		const model = { provider: "openai", id: "gpt-6.3-astra" };
+		const deepseek = { provider: "deepseek", id: "deepseek-flash" };
+		const models = new Map<string, any>([
+			["openai/gpt-6.3-astra", model],
+			["deepseek/deepseek-flash", deepseek],
+		]);
+		const entries = [
+			{ type: "compaction", summary: "s".repeat(6000), id: "c1" },
+			{ type: "message", message: { role: "user", content: "x".repeat(68_000) } },
+		];
+		let aborts = 0;
+		const bundle = fake.createFakeCtx({
+			model: deepseek,
+			thinkingLevel: "high",
+			getSystemPrompt: () => "system prompt",
+			abort: () => {
+				aborts += 1;
+			},
+			getContextUsage: () => ({ tokens: 11_908, contextWindow: 120_000, percent: 9.9 }),
+			sessionManager: {
+				getSessionFile: () => "/sessions/x/overleg.jsonl",
+				buildContextEntries: () => entries,
+			},
+			modelRegistry: {
+				find: (p: string, id: string) => models.get(`${p}/${id}`),
+				getProviderAuthStatus: () => ({ configured: true }),
+				isUsingOAuth: () => true,
+			},
+		});
+		const fakePi = fake.createFakePi({
+			async setModel(m: any) {
+				bundle.ctx.model = m;
+				return true;
+			},
+			setThinkingLevel(level: string) {
+				bundle.ctx.thinkingLevel = level;
+			},
+			getThinkingLevel: () => bundle.ctx.thinkingLevel,
+			getAllTools: () => [tool("read")],
+		});
+		const r = createOverlegRouter(fakePi.pi, { env: { PI_SPACE_ROOT: "/nonexistent" } as any, now: () => 1_000_000 });
+		await fakePi.emit("input", { text: "hoi", source: "interactive" }, bundle.ctx);
+		await fakePi.emit("turn_start", { turnIndex: 0 }, bundle.ctx);
+		assert.equal(bundle.ctx.model.provider, "openai");
+		assert.equal(r.state.astraCalls, 1);
+		assert.equal(aborts, 0);
+		assert.equal(bundle.notices.length, 0, "no false insufficient-space warning");
+		assert.equal(r.state.requestMessages, null);
+		// The same calibrated 11.9k request on DeepSeek is allowed without trimming or blocking.
+		await fakePi.emit("input", { text: "weer", source: "interactive" }, bundle.ctx);
+		await fakePi.emit("model_select", { model: deepseek, source: "set" }, bundle.ctx);
+		await fakePi.emit("turn_start", { turnIndex: 1 }, bundle.ctx);
+		assert.equal(bundle.ctx.model.provider, "deepseek");
+		assert.equal(aborts, 0);
+		assert.equal(bundle.notices.length, 0);
+	});
+
 	test("router records tool/system overrides and applies only tools to payloads; empty payload events are ignored", async () => {
 		const model = { provider: "openai", id: "gpt-6.3-astra" };
 		const deepseek = { provider: "deepseek", id: "deepseek-flash" };
@@ -910,6 +1059,8 @@ describe("overleg budget repair: tools, system and notices", () => {
 		const notice = bundle.notices.find((n: any) => n.message.includes("Recovery:"));
 		assert.ok(notice);
 		assert.ok(notice.message.includes("Astra is tried again on the next message"));
+		assert.ok(notice.message.includes("system prompt, tools and transcript exceed the limit after trimming"));
+		assert.equal(notice.message.includes("not enough room to condense Observational Memory"), false);
 		// Next message tries Astra again and still gets the clear stop, not a switched model.
 		await fakePi.emit("input", { text: "nogmaals", source: "interactive" }, bundle.ctx);
 		await fakePi.emit("turn_start", { turnIndex: 1 }, bundle.ctx);
