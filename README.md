@@ -89,8 +89,8 @@ offers, both defaulting to no, are the local ollama model (`qwen3.8:27b`, ~17 GB
 and the faster-whisper venv for dictation (~2.5 GB).
 
 `./setup.sh -y --no-keys --no-apt --no-verify` is the CI-shaped run: it is what
-`.github/workflows/install-matrix.yml` executes on `ubuntu-latest`,
-`macos-latest` and `windows-latest`, twice, with a throwaway `HOME` and
+`.github/workflows/install-matrix.yml` executes on `ubuntu-latest`
+and `windows-latest`, twice, with a throwaway `HOME` and
 `PI_SKIP_NETWORK=1`, then asserts the manifest and that the second run changed
 nothing (`scripts/verify-install.mjs`).
 
