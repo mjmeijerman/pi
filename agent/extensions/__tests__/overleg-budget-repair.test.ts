@@ -763,6 +763,13 @@ describe("overleg budget repair: tools, system and notices", () => {
 		assert.deepEqual(applyRequestOverrides(null, state), { payload: null, changed: false });
 		assert.deepEqual(applyRequestOverrides("x", state), { payload: "x", changed: false });
 		assert.deepEqual(applyRequestOverrides([], state), { payload: [], changed: false });
+		const active = createRouterState();
+		active.requestTools = [tool("read")];
+		active.requestSystem = "new";
+		assert.deepEqual(applyRequestOverrides(undefined, active), { payload: undefined, changed: false });
+		assert.deepEqual(applyRequestOverrides(null, active), { payload: null, changed: false });
+		const nonObject: any = Object.assign(() => {}, { tools: [tool("a")], system: "old", instructions: "inst" });
+		assert.deepEqual(applyRequestOverrides(nonObject, active), { payload: nonObject, changed: false });
 		const payload: any = { tools: [tool("a")], system: "old", instructions: "inst", messages: [] };
 		assert.deepEqual(applyRequestOverrides(payload, state), { payload, changed: false });
 
@@ -925,6 +932,8 @@ describe("overleg budget repair: tools, system and notices", () => {
 		assert.equal(aborts, 0);
 		assert.equal(bundle.notices.length, 0, "no false insufficient-space warning");
 		assert.equal(r.state.requestMessages, null);
+		assert.equal(r.state.requestTools, null, "untouched allowed tools stay unset");
+		assert.equal(r.state.requestSystem, null, "untouched allowed system stays unset");
 		// The same calibrated 11.9k request on DeepSeek is allowed without trimming or blocking.
 		await fakePi.emit("input", { text: "weer", source: "interactive" }, bundle.ctx);
 		await fakePi.emit("model_select", { model: deepseek, source: "set" }, bundle.ctx);
@@ -986,12 +995,17 @@ describe("overleg budget repair: tools, system and notices", () => {
 		assert.ok(out);
 		assert.equal(out.system, r.state.requestSystem);
 		assert.equal(out.tools.length, r.state.requestTools.length);
+		const measuredPayloadTokens = r.state.payloadTokens;
+		assert.ok(measuredPayloadTokens > 0);
 		const undef = await fakePi.emit("before_provider_request", undefined, bundle.ctx);
 		assert.equal(undef.some((x: any) => x !== undefined), false);
+		assert.equal(r.state.payloadTokens, measuredPayloadTokens, "undefined payload event is ignored");
 		const nullPayload = await fakePi.emit("before_provider_request", { payload: null }, bundle.ctx);
 		assert.equal(nullPayload.some((x: any) => x !== undefined), false);
+		assert.equal(r.state.payloadTokens, measuredPayloadTokens, "null payload event is ignored");
 		const stringPayload = await fakePi.emit("before_provider_request", { payload: "x" }, bundle.ctx);
 		assert.equal(stringPayload.some((x: any) => x !== undefined), false);
+		assert.equal(r.state.payloadTokens, measuredPayloadTokens, "string payload event is ignored");
 		r.state.omOverride = "condensed";
 		const noEvent = await fakePi.emit("context", undefined, bundle.ctx);
 		assert.equal(noEvent.some((x: any) => x !== undefined), false);
