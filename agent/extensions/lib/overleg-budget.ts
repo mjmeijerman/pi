@@ -382,7 +382,6 @@ export function reduceTools(tools: unknown, maxChars: number): { tools: unknown;
 		const head = TOOL_DESCRIPTION_MAX_CHARS - TOOL_DESCRIPTION_MARKER.length;
 		return { ...tool, description: `${description.slice(0, head)}${TOOL_DESCRIPTION_MARKER}` };
 	});
-	if (charCount(clippedTools) <= maxChars) return { tools: clippedTools, changed: clipped, dropped: [] };
 	const ranked = clippedTools
 		.map((tool, index) => {
 			const name = typeof (tool as any)?.name === "string" ? ((tool as any).name as string) : "";
@@ -441,12 +440,13 @@ export function trimMessagesToBudget(messages: unknown, maxChars: number, summar
 	const tailStart = lastUserIndex >= 0 ? lastUserIndex : Math.max(0, entries.length - 2);
 	let keepToolIndex = -1;
 	let errorIndex = -1;
+	// Stryker disable next-line EqualityOperator: equivalent. entries[entries.length] is undefined and isBudgetToolResult(undefined) is false.
 	for (let i = 0; i < entries.length; i += 1) {
 		if (!isBudgetToolResult(entries[i])) continue;
 		keepToolIndex = i;
 		const base = budgetBase(entries[i]);
 		if (
-			base?.isError === true ||
+			base.isError === true ||
 			/\b(?:error|failed|fail|exception|assertionerror|not ok)\b/i.test(budgetEntryText(entries[i]))
 		) {
 			errorIndex = i;
@@ -499,7 +499,7 @@ export function trimMessagesToBudget(messages: unknown, maxChars: number, summar
 		}
 		out.push(entry);
 	}
-	insertState();
+	// Stryker disable next-line ConditionalExpression: equivalent. Treating the synthetic state note as the last user only duplicates its own protection and clipping update.
 	let lastUserEntry = out.findLast((entry) => budgetEntryRole(entry) === "user" && entry !== stateNote);
 	let keptToolEntry = keepToolIndex >= 0 ? entries[keepToolIndex] : null;
 	const protectedEntry = (entry: any): boolean =>
@@ -516,6 +516,7 @@ export function trimMessagesToBudget(messages: unknown, maxChars: number, summar
 		}
 		let target = -1;
 		let longest = 0;
+		// Stryker disable next-line EqualityOperator: equivalent. out[out.length] is undefined with text length 0.
 		for (let i = 0; i < out.length; i += 1) {
 			if (isBudgetSummary(out[i])) continue;
 			const length = budgetEntryText(out[i]).length;
@@ -524,18 +525,13 @@ export function trimMessagesToBudget(messages: unknown, maxChars: number, summar
 				target = i;
 			}
 		}
-		if (target < 0 || longest === 0) break;
+		if (target < 0) break;
 		const previous = out[target];
 		const text = budgetEntryText(previous);
 		const keep = text.length - (nonSummaryChars(out) - maxChars);
 		const clipped = withBudgetEntryText(previous, clipForRequest(text, Math.max(0, keep), "message shortened for this request;"));
-		if (previous === stateNote) stateNote = clipped;
-		if (previous === lastUserEntry) lastUserEntry = clipped;
-		if (protectedStubs.has(previous)) {
-			protectedStubs.delete(previous);
-			protectedStubs.add(clipped);
-		}
-		if (keptToolEntry !== null && budgetBase(previous) === budgetBase(keptToolEntry)) keptToolEntry = clipped;
+		// Clipping only runs when every remaining entry is protected; keep the clipped copy protected too.
+		protectedStubs.add(clipped);
 		out[target] = clipped;
 	}
 	return { messages: out, changed: true, trimmedToolResults };
@@ -576,10 +572,7 @@ export function fitAstraRequest(input: {
 	summarize: (summary: unknown, targetChars: number) => Condensed | null;
 }): FitResult {
 	const { parts, omSummary, limitTokens, summarize } = input;
-	const calibration =
-		typeof input.calibration === "number" && Number.isFinite(input.calibration) && input.calibration > 0
-			? input.calibration
-			: 1;
+	const calibration = Number.isFinite(input.calibration) && (input.calibration as number) > 0 ? (input.calibration as number) : 1;
 	const scale = (tokens: number): number => calibrateTokens(tokens, calibration);
 	const initial = measureParts(parts);
 	const initialTokens = scale(initial.tokens);
@@ -601,55 +594,40 @@ export function fitAstraRequest(input: {
 			droppedTools: [] as string[],
 		};
 	}
-	const limitChars = calibration === 1 ? limitTokens * 4 : Math.floor((limitTokens * 4) / calibration);
-	const planLimit = calibration === 1 ? limitTokens : Math.floor(limitTokens / calibration);
+	const limitChars = Math.floor((limitTokens * 4) / calibration);
+	const planLimit = Math.floor(limitTokens / calibration);
 	let system = parts.system;
 	let tools = parts.tools;
 	let messages = parts.messages;
 	let changedMessages = false;
 	let trimmedMessages = false;
-	let changedTools = false;
-	let changedSystem = false;
 	let trimmedToolResults = 0;
-	let droppedTools: string[] = [];
-	if (typeof system === "string" && system.length > Math.floor(limitChars * SYSTEM_MAX_SHARE)) {
-		const clipped = shrinkSystem(system, Math.floor(limitChars * SYSTEM_MAX_SHARE));
-		system = clipped.system;
-		changedSystem = clipped.changed;
-	}
-	if (Array.isArray(tools)) {
-		const systemChars = charCount(system);
-		const toolsChars = charCount(tools);
-		if (systemChars + toolsChars > Math.floor(limitChars * TOOLS_TRIGGER_SHARE)) {
-			const cap = Math.max(0, limitChars - systemChars - Math.floor(limitChars * MESSAGES_RESERVE_SHARE));
-			const reduced = reduceTools(tools, cap);
-			tools = reduced.tools;
-			changedTools = reduced.changed;
-			droppedTools = reduced.dropped;
-		}
-	}
+	const firstSystem = shrinkSystem(system, Math.floor(limitChars * SYSTEM_MAX_SHARE));
+	system = firstSystem.system;
+	let changedSystem = firstSystem.changed;
+	const systemChars = charCount(system);
+	const cap = Math.max(0, limitChars - systemChars - Math.floor(limitChars * MESSAGES_RESERVE_SHARE));
+	const reduced = reduceTools(tools, cap);
+	tools = reduced.tools;
+	const changedTools = reduced.changed;
+	const droppedTools = reduced.dropped;
 	const summaryText = omSummaryOf(messages) ?? (typeof omSummary === "string" ? omSummary : "");
 	const summaryReserve = summaryText.length > 0 ? MIN_KEEP_CHARS + omMarker(summaryText.length).length + 1 : 0;
-	const baseChars = charCount(system) + charCount(tools);
-	if (typeof system === "string" && baseChars + summaryReserve > limitChars) {
-		const capped = shrinkSystem(system, Math.max(0, limitChars - charCount(tools) - summaryReserve));
-		system = capped.system;
-		changedSystem = changedSystem || capped.changed;
-	}
+	const capped = shrinkSystem(system, Math.max(0, limitChars - charCount(tools) - summaryReserve));
+	system = capped.system;
+	changedSystem = changedSystem || capped.changed;
 	const msgBudget = Math.max(0, limitChars - charCount(system) - charCount(tools) - summaryReserve);
-	if (Array.isArray(messages)) {
-		const trimmed = trimMessagesToBudget(messages, msgBudget, summaryText.length);
-		if (trimmed.changed) {
-			messages = trimmed.messages;
-			trimmedMessages = true;
-			changedMessages = true;
-			trimmedToolResults = trimmed.trimmedToolResults;
-		}
+	const trimmed = trimMessagesToBudget(messages, msgBudget, summaryText.length);
+	if (trimmed.changed) {
+		messages = trimmed.messages;
+		trimmedMessages = true;
+		changedMessages = true;
+		trimmedToolResults = trimmed.trimmedToolResults;
 	}
 	const projection = measureParts({ system, tools, messages });
 	const finalSummary = omSummaryOf(messages) ?? omSummary;
 	let plan = planAstraBudget({ projection, omSummary: finalSummary, limitTokens: planLimit, summarize });
-	if (plan.allowed && plan.reason === "summarized" && plan.condensed && Array.isArray(messages)) {
+	if (plan.allowed && plan.condensed) {
 		const applied = applyOmOverride(messages, plan.condensed.text);
 		if (applied) {
 			messages = applied;
@@ -657,8 +635,7 @@ export function fitAstraRequest(input: {
 		}
 	}
 	if (plan.allowed) {
-		const reason: BudgetReason =
-			plan.reason === "summarized" ? "summarized" : changedSystem || changedTools || changedMessages ? "trimmed" : plan.reason;
+		const reason: BudgetReason = plan.reason === "summarized" ? "summarized" : "trimmed";
 		return {
 			allowed: true,
 			reason,
@@ -676,8 +653,8 @@ export function fitAstraRequest(input: {
 			droppedTools,
 		};
 	}
-	const nonSummaryChars = projection.chars - (finalSummary && typeof finalSummary === "string" ? finalSummary.length : 0);
-	const reason: BudgetReason = nonSummaryChars >= limitChars && plan.reason !== "summarized" ? "request-too-large" : plan.reason;
+	const nonSummaryChars = projection.chars - (typeof finalSummary === "string" ? finalSummary.length : 0);
+	const reason: BudgetReason = nonSummaryChars >= limitChars ? "request-too-large" : plan.reason;
 	return {
 		allowed: false,
 		reason,

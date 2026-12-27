@@ -992,6 +992,10 @@ describe("overleg budget repair: tools, system and notices", () => {
 		assert.equal(nullPayload.some((x: any) => x !== undefined), false);
 		const stringPayload = await fakePi.emit("before_provider_request", { payload: "x" }, bundle.ctx);
 		assert.equal(stringPayload.some((x: any) => x !== undefined), false);
+		r.state.omOverride = "condensed";
+		const noEvent = await fakePi.emit("context", undefined, bundle.ctx);
+		assert.equal(noEvent.some((x: any) => x !== undefined), false);
+		r.state.omOverride = null;
 	});
 
 	test("router trims at 8k/12k/16k, keeps Astra and resumes; a truly unfittable request gets recovery and no fallback", async () => {
@@ -1105,6 +1109,7 @@ describe("overleg budget repair: tools, system and notices", () => {
 		assert.equal(bundle.ctx.model.provider, "openai", "no silent DeepSeek fallback");
 		assert.equal(r.state.astraCalls, 0);
 		assert.equal(aborts, 1);
+		assert.equal(r.state.traces.at(-1).deferred, true);
 		const notice = bundle.notices.find((n: any) => n.message.includes("Recovery:"));
 		assert.ok(notice);
 		assert.ok(notice.message.includes("Astra is tried again on the next message"));
@@ -1116,5 +1121,375 @@ describe("overleg budget repair: tools, system and notices", () => {
 		assert.equal(bundle.ctx.model.provider, "openai");
 		assert.equal(r.state.astraCalls, 0);
 		assert.equal(aborts, 2);
+	});
+});
+
+describe("mutation boundaries: tools, message trimming and fit", () => {
+	test("reduceTools exact description, rank, char and label boundaries", () => {
+		const exactDesc = "d".repeat(TOOL_DESCRIPTION_MAX_CHARS);
+		const exactTool = tool("read", exactDesc);
+		const unchanged = reduceTools([exactTool], 10_000);
+		assert.equal(unchanged.changed, false);
+		assert.deepEqual(unchanged.tools, [exactTool]);
+		const oneMore = reduceTools([tool("read", "d".repeat(TOOL_DESCRIPTION_MAX_CHARS + 1))], 10_000);
+		assert.equal(oneMore.changed, true);
+
+		const one = tool("aaa", "a".repeat(20));
+		const two = tool("bbb", "b".repeat(20));
+		const maxOne = measureParts({ tools: [one] }).toolsChars;
+		const onlyOne = reduceTools([one, two], maxOne);
+		assert.deepEqual(onlyOne.tools, [one]);
+		assert.deepEqual(onlyOne.dropped, ["bbb"]);
+		const maxTwoMinusOne = measureParts({ tools: [one, two] }).toolsChars - 1;
+		const tooSmall = reduceTools([one, two], maxTwoMinusOne);
+		assert.equal((tooSmall.tools as any[]).length, 1);
+		assert.deepEqual(tooSmall.dropped, ["bbb"]);
+
+		const unnamed = { parameters: {} };
+		const labels = reduceTools([unnamed], 0);
+		assert.deepEqual(labels.tools, []);
+		assert.deepEqual(labels.dropped, ["#0"]);
+	});
+
+	test("shrinkSystem exact maxChars boundary and trim non-array/exact budget guards", () => {
+		const exact = "x".repeat(10);
+		assert.deepEqual(shrinkSystem(exact, 10), { system: exact, changed: false });
+		const hugeString = "x".repeat(100);
+		assert.deepEqual(trimMessagesToBudget(hugeString, 10), { messages: hugeString, changed: false, trimmedToolResults: 0 });
+		const small = [{ role: "user", content: "hello" }];
+		const exactChars = measureParts({ messages: small }).messagesChars;
+		assert.equal(trimMessagesToBudget(small, exactChars).changed, false);
+	});
+
+	test("trimMessagesToBudget excludes summary text from state extraction and keeps exact shapes", () => {
+		const summaryText = "Goal: leaked from summary\n" + "s".repeat(200);
+		const msgs = [
+			{ role: "compactionSummary", summary: summaryText },
+			{ role: "user", content: "U".repeat(200) },
+		];
+		const out = trimMessagesToBudget(msgs, 80, summaryText.length).messages as any[];
+		assert.equal(out.length, 2);
+		assert.equal(JSON.stringify(out).includes("retained state"), false);
+		const tiny = trimMessagesToBudget([{ role: "user", content: "U".repeat(500) }], 20);
+		assert.deepEqual(tiny.messages, [{ role: "user", content: "" }]);
+	});
+
+	test("trimMessagesToBudget handles user at index 0, no-user tail fallback and no-tool index init", () => {
+		const firstUser = [
+			{ role: "user", content: "U".repeat(100) },
+			{ role: "assistant", content: "A" },
+			{ role: "assistant", content: "B" },
+		];
+		const out = trimMessagesToBudget(firstUser, 20).messages as any[];
+		assert.equal(out.length, 1);
+		assert.equal(out[0].role, "user");
+
+		const noUser = [
+			{ role: "assistant", content: "A".repeat(100) },
+			{ role: "assistant", content: "B".repeat(30) },
+			{ role: "assistant", content: "C".repeat(40) },
+		];
+		const fallbackOut = trimMessagesToBudget(noUser, 120).messages as any[];
+		assert.equal(fallbackOut.length, 1);
+		assert.equal(fallbackOut[0].content, "C".repeat(40));
+
+		const noTools = [
+			{ role: "user", content: "U".repeat(200) },
+			{ role: "assistant", content: "VICTIM" },
+			{ role: "assistant", content: "other" },
+		];
+		const noToolOut = trimMessagesToBudget(noTools, 20).messages as any[];
+		assert.deepEqual(noToolOut.map((e) => e.role), ["user"]);
+	});
+
+	test("trimMessagesToBudget keeps a protected error result and drops unprotected entries with tight budgets", () => {
+		const msgs = [
+			{ role: "assistant", content: "H".repeat(5000) },
+			{ role: "user", content: "go" },
+			{ role: "toolResult", isError: true, content: "ERRORKEEP" },
+			{ role: "toolResult", content: "LATERNORMAL" },
+		];
+		const stubText = toolRetrievalReference(msgs[3]);
+		const outInitial = [msgs[1], msgs[2], { ...msgs[3], content: stubText }];
+		const maxChars = measureParts({ messages: outInitial }).messagesChars - 1;
+		const trimmed = trimMessagesToBudget(msgs, maxChars);
+		const rendered = JSON.stringify(trimmed.messages);
+		assert.ok(rendered.includes("ERRORKEEP"));
+		assert.equal(rendered.includes("LATERNORMAL"), false);
+		assert.equal(trimmed.trimmedToolResults, 1);
+
+		const early = [
+			{ role: "assistant", content: "H".repeat(5000) },
+			{ role: "toolResult", isError: true, content: "EARLYERR" },
+			{ role: "toolResult", content: "LATERNORMAL" },
+			{ role: "user", content: "go" },
+		];
+		const earlyStub = { ...early[2], content: toolRetrievalReference(early[2]) };
+		const earlyMax = measureParts({ messages: [early[1], earlyStub, early[3]] }).messagesChars - 1;
+		const earlyOut = trimMessagesToBudget(early, earlyMax).messages as any[];
+		assert.equal(earlyOut.length, 3);
+		assert.ok(JSON.stringify(earlyOut).includes("EARLYERR"));
+		assert.equal(JSON.stringify(earlyOut).includes("LATERNORMAL"), false);
+
+		const zeroError = [
+			{ role: "toolResult", isError: true, content: "ZEROERR" },
+			{ role: "toolResult", content: "LATERNORMAL" },
+			{ role: "user", content: "U".repeat(5000) },
+		];
+		const zeroOut = trimMessagesToBudget(zeroError, 700).messages as any[];
+		assert.ok(JSON.stringify(zeroOut).includes("ZEROERR"));
+		assert.equal(JSON.stringify(zeroOut).includes("LATERNORMAL"), false);
+
+		const regexError = [
+			{ role: "assistant", content: "H".repeat(5000) },
+			{ role: "user", content: "go" },
+			{ role: "toolResult", content: "Error: boom" },
+			{ role: "toolResult", content: "quiet" },
+		];
+		const regexOut = trimMessagesToBudget(regexError, 700).messages as any[];
+		assert.ok(JSON.stringify(regexOut).includes("Error: boom"));
+		assert.equal(JSON.stringify(regexOut).includes("quiet"), false);
+	});
+
+	test("trimMessagesToBudget keeps one retained-state note and drops unprotected entries with protected tools", () => {
+		const stateMsgs = [
+			{ role: "assistant", content: "Goal: ship\nAgreement: keep\n" + "A".repeat(5000) },
+			{ role: "user", content: "hi" },
+		];
+		const stateOut = trimMessagesToBudget(stateMsgs, 1000).messages as any[];
+		assert.equal(stateOut.length, 2);
+		const notes = stateOut.filter((m) => String(m.content).startsWith("[pi context-retention] retained state"));
+		assert.equal(notes.length, 1);
+		assert.equal(notes[0].role, "user");
+		assert.ok(notes[0].content.includes("- Goal: ship\n- Agreement: keep"));
+
+		const msgs = [
+			{ role: "toolResult", isError: true, content: "ERR" },
+			{ role: "user", content: "go" },
+			{ role: "assistant", content: "DROP".repeat(20) },
+		];
+		const maxChars = measureParts({ messages: msgs }).messagesChars - 1;
+		const trimmed = trimMessagesToBudget(msgs, maxChars).messages as any[];
+		assert.equal(trimmed.length, 2);
+		assert.ok(JSON.stringify(trimmed).includes("ERR"));
+		assert.equal(JSON.stringify(trimmed).includes("DROP"), false);
+	});
+
+	test("trimMessagesToBudget protects old and recent stubs, counts them, and keeps summaries intact", () => {
+		const oldMsgs = [
+			{ role: "assistant", content: "H".repeat(5000) },
+			{ role: "toolResult", content: "OLDDATA" },
+			{ role: "toolResult", content: "NEWER" },
+			{ role: "user", content: "go" },
+		];
+		const oldStub = { ...oldMsgs[1], content: toolRetrievalReference(oldMsgs[1]) };
+		const oldMax = measureParts({ messages: [oldStub, oldMsgs[2], oldMsgs[3]] }).messagesChars - 1;
+		const oldTrimmed = trimMessagesToBudget(oldMsgs, oldMax);
+		const oldOut = oldTrimmed.messages as any[];
+		assert.equal(oldOut.length, 3);
+		assert.equal(oldTrimmed.trimmedToolResults, 1);
+		assert.ok(String(oldOut[0].content).startsWith(BUDGET_MARKER));
+
+		const recent = [
+			{ role: "assistant", content: "H".repeat(5000) },
+			{ role: "user", content: "go" },
+			{ role: "toolResult", isError: true, content: "ERR" },
+			{ role: "toolResult", content: "RECENTNORMAL" },
+		];
+		const recentStub = { ...recent[3], content: toolRetrievalReference(recent[3]) };
+		const recentMax = measureParts({ messages: [recent[1], recent[2], recentStub] }).messagesChars - 1;
+		const recentTrimmed = trimMessagesToBudget(recent, recentMax);
+		const recentOut = recentTrimmed.messages as any[];
+		assert.equal(recentTrimmed.trimmedToolResults, 1);
+		assert.equal(recentOut.length, 3);
+		assert.ok(String(recentOut[2].content).startsWith(BUDGET_MARKER));
+
+		const summaryText = "S".repeat(500);
+		const summaryMsgs = [
+			{ role: "compactionSummary", summary: summaryText },
+			{ role: "user", content: "U".repeat(80) },
+		];
+		const summaryOut = trimMessagesToBudget(summaryMsgs, 60, summaryText.length).messages as any[];
+		const summaryEntry = summaryOut.find((m) => m.role === "compactionSummary");
+		assert.equal(summaryEntry.summary, summaryText);
+		assert.equal("content" in summaryEntry, false);
+	});
+
+	test("trimMessagesToBudget clips the first of equal longest protected entries and keeps kept-tool identity through repeated clips", () => {
+		const huge = { role: "assistant", content: "H".repeat(5000) };
+		const toolA = { role: "toolResult", toolName: "a", toolCallId: "1", content: "A".repeat(100) };
+		const toolB = { role: "toolResult", toolName: "b", toolCallId: "2", content: "B".repeat(100) };
+		const errorTool = { role: "toolResult", isError: true, content: "E" };
+		const stubA = { ...toolA, content: toolRetrievalReference(toolA) };
+		const stubB = { ...toolB, content: toolRetrievalReference(toolB) };
+		const user = { role: "user", content: "go" };
+		const tieMax = measureParts({ messages: [stubA, stubB, errorTool, user] }).messagesChars - 5;
+		const tieOut = trimMessagesToBudget([huge, toolA, toolB, errorTool, user], tieMax).messages as any[];
+		assert.ok(String(tieOut[0].content).includes("message shortened"));
+		assert.equal(String(tieOut[1].content).includes("message shortened"), false);
+
+		const kept = [
+			{ role: "toolResult", isError: true, content: "E".repeat(200) },
+			{ role: "assistant", content: "Goal: ship" },
+			{ role: "user", content: "U".repeat(200) },
+		];
+		const keptOut = trimMessagesToBudget(kept, 20).messages as any[];
+		assert.equal(keptOut.length, 3);
+		assert.ok(keptOut.some((e) => e.role === "toolResult"));
+
+		const noErrorTool = [
+			{ role: "user", content: "u" },
+			undefined,
+			{ role: "assistant", content: "A".repeat(100) },
+		];
+		const noErrorOut = trimMessagesToBudget(noErrorTool, 20).messages as any[];
+		assert.equal(noErrorOut.length, 1);
+		assert.equal(noErrorOut[0].role, "user");
+		const nullEntryOut = trimMessagesToBudget(
+			[ { role: "assistant", content: "Goal: ship\n" + "A".repeat(5000) }, { role: "user", content: "hi" }, null ],
+			100,
+		).messages as any[];
+		assert.equal(nullEntryOut.some((e) => e === null), false);
+	});
+
+	test("fitAstraRequest calibration edges, exact fits boundary and flags/plan branches", () => {
+		const summarize = () => null;
+		const small = { messages: [{ role: "user", content: "x".repeat(300) }] };
+		for (const bad of [undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY, "2"]) {
+			const r = fitAstraRequest({ parts: small, limitTokens: 1000, calibration: bad as any, summarize });
+			assert.equal(r.allowed, true, String(bad));
+			assert.equal(r.reason, "fits", String(bad));
+		}
+		const scaled = fitAstraRequest({ parts: { messages: [{ role: "user", content: "U".repeat(300) }] }, limitTokens: 100, calibration: 2, summarize });
+		assert.equal(scaled.allowed, true);
+		assert.equal(scaled.reason, "trimmed");
+		assert.equal(measureParts({ messages: scaled.messages }).chars <= 200, true);
+		const halfCal = fitAstraRequest({ parts: { messages: [{ role: "user", content: "U".repeat(5000) }] }, limitTokens: 100, calibration: 0.5, summarize });
+		assert.equal(halfCal.allowed, true);
+		assert.equal(halfCal.reason, "trimmed");
+
+		const tools = [tool("read", "x", { pad: "a".repeat(3000) })];
+		const toolsChars = measureParts({ tools }).toolsChars;
+		const msgOverhead = measureParts({ messages: [{ role: "user", content: "" }] }).messagesChars;
+		const contentLen = 4000 - toolsChars - msgOverhead;
+		const msgs = [{ role: "user", content: "u".repeat(contentLen) }];
+		const exact = fitAstraRequest({ parts: { tools, messages: msgs }, limitTokens: 1000, summarize });
+		assert.equal(measureParts({ tools, messages: msgs }).tokens, 1000);
+		assert.equal(exact.reason, "fits");
+		assert.equal(exact.changedTools, false);
+		assert.deepEqual(exact.tools, tools);
+		assert.equal(exact.changedMessages, false);
+
+		const msgOnly = fitAstraRequest({ parts: { messages: [{ role: "user", content: "M".repeat(2000) }] }, limitTokens: 100, summarize });
+		assert.equal(msgOnly.allowed, true);
+		assert.equal(msgOnly.reason, "trimmed");
+		assert.equal(msgOnly.changedMessages, true);
+		assert.equal(msgOnly.changedTools, false);
+		assert.equal(msgOnly.changedSystem, false);
+		assert.equal(msgOnly.trimmedToolResults, 0);
+		assert.deepEqual(msgOnly.droppedTools, []);
+
+		const blocked = fitAstraRequest({ parts: { system: { blob: "H".repeat(5000) } }, limitTokens: 100, summarize });
+		assert.equal(blocked.allowed, false);
+		assert.equal(blocked.reason, "request-too-large");
+		assert.equal(blocked.changedMessages, false);
+		assert.equal(blocked.trimmedMessages, false);
+		assert.equal(blocked.changedTools, false);
+		assert.equal(blocked.changedSystem, false);
+		assert.deepEqual(blocked.droppedTools, []);
+
+		const coreTool = tool("read", "short", { pad: "c".repeat(1600) });
+		const nonCore = tool("zeta", "short", { pad: "z".repeat(1600) });
+		const reduced = fitAstraRequest({
+			parts: { tools: [coreTool, nonCore], messages: [{ role: "user", content: "M".repeat(1500) }] },
+			limitTokens: 1000,
+			summarize,
+		});
+		assert.equal(reduced.allowed, true);
+		assert.equal(reduced.changedTools, true);
+		assert.equal((reduced.tools as any[]).length, 1);
+		assert.equal((reduced.tools as any[])[0].name, "read");
+		assert.deepEqual(reduced.droppedTools, ["zeta"]);
+	});
+
+	test("fitAstraRequest summary fallback, reserve, system cap and condensed branches", () => {
+		const summarize = () => null;
+		const omit = "s".repeat(1000);
+		const parts = { messages: [{ role: "user", content: "U".repeat(3000) }] };
+		const reserve = MIN_KEEP_CHARS + omMarker(omit.length).length + 1;
+		const withOmit = fitAstraRequest({ parts, omSummary: omit, limitTokens: 200, summarize });
+		assert.deepEqual(withOmit.messages, trimMessagesToBudget(parts.messages, 800 - reserve, omit.length).messages);
+		const nonString = fitAstraRequest({ parts, omSummary: { not: "a string" }, limitTokens: 200, summarize });
+		assert.deepEqual(nonString.messages, trimMessagesToBudget(parts.messages, 800, 0).messages);
+
+		const summaryText = "S".repeat(100);
+		const capReserve = MIN_KEEP_CHARS + omMarker(summaryText.length).length + 1;
+		const capped = fitAstraRequest({
+			parts: { system: "S".repeat(500), tools: "T".repeat(300), messages: [{ role: "compactionSummary", summary: summaryText }] },
+			limitTokens: 200,
+			summarize,
+		});
+		assert.equal(capped.allowed, true);
+		assert.equal(capped.changedSystem, true);
+		assert.equal(String(capped.system).length, Math.max(0, 800 - 300 - capReserve));
+
+		const firstOnly = fitAstraRequest({ parts: { system: "S".repeat(500), messages: [{ role: "user", content: "u" }] }, limitTokens: 100, summarize });
+		assert.equal(firstOnly.changedSystem, true);
+
+		const summary = "s".repeat(2000);
+		const condensed = fitAstraRequest({
+			parts: { messages: [{ role: "compactionSummary", summary }] },
+			limitTokens: 200,
+			summarize: () => ({ text: "condensed", omittedChars: summary.length - 9 }),
+		});
+		assert.equal(condensed.allowed, true);
+		assert.equal(condensed.changedMessages, true);
+		assert.equal((condensed.messages as any[])[0].summary, "condensed");
+
+		const noSummaryMessages = fitAstraRequest({
+			parts: { messages: "U".repeat(1000) },
+			omSummary: "S".repeat(5000),
+			limitTokens: 100,
+			summarize: () => ({ text: "x".repeat(100), omittedChars: 4900 }),
+		});
+		assert.equal(noSummaryMessages.allowed, true);
+		assert.equal(noSummaryMessages.changedMessages, false);
+		assert.equal(noSummaryMessages.messages, "U".repeat(1000));
+
+		const stillOver = fitAstraRequest({
+			parts: { messages: [{ role: "compactionSummary", summary: "s".repeat(5000) }] },
+			limitTokens: 500,
+			summarize: () => ({ text: "x".repeat(3000), omittedChars: 2000 }),
+		});
+		assert.equal(stillOver.allowed, false);
+		assert.equal(stillOver.changedMessages, false);
+		assert.equal((stillOver.messages as any[])[0].summary, "s".repeat(5000));
+
+		const exactSystem = { pad: "x".repeat(192) };
+		assert.equal(measureParts({ system: exactSystem }).chars, 202);
+		const equalChars = fitAstraRequest({
+			parts: { system: exactSystem },
+			limitTokens: 101,
+			calibration: 2,
+			summarize,
+		});
+		assert.equal(equalChars.allowed, false);
+		assert.equal(equalChars.reason, "request-too-large");
+	});
+
+	test("contextCalibration and projectedParts tolerate missing or broken host hooks", () => {
+		assert.equal(contextCalibration(undefined, 1000), 1);
+		assert.equal(contextCalibration(null, 1000), 1);
+		assert.equal(contextCalibration({}, 1000), 1);
+		assert.deepEqual(router.projectedParts({}, {}), { system: undefined, tools: undefined, messages: undefined });
+		const throwing = {
+			getSystemPrompt: () => {
+				throw new Error("system");
+			},
+			getAllTools: () => {
+				throw new Error("tools");
+			},
+		};
+		assert.deepEqual(router.projectedParts(throwing, throwing), { system: undefined, tools: undefined, messages: undefined });
 	});
 });

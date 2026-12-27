@@ -554,21 +554,16 @@ export interface RouterOptions {
  */
 /** Ratio between provider-grounded context usage and this gate's chars/4 estimate; 1 when unavailable. */
 export function contextCalibration(ctx: any, estimatedTokens: number): number {
-	if (!(estimatedTokens > 0) || typeof ctx?.getContextUsage !== "function") return 1;
-	let usage: any;
-	try {
-		usage = ctx.getContextUsage();
-	} catch {
-		return 1;
-	}
+	if (!(estimatedTokens > 0)) return 1;
+	const usage = safeCall(() => ctx.getContextUsage(), undefined);
 	const tokens = usage?.tokens;
-	if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens <= 0) return 1;
+	if (!Number.isFinite(tokens) || tokens <= 0) return 1;
 	return tokens / estimatedTokens;
 }
 
 export function projectedParts(ctx: any, pi: any): { system: unknown; tools: unknown; messages: unknown } {
-	const system = typeof ctx?.getSystemPrompt === "function" ? safeCall(() => ctx.getSystemPrompt(), undefined) : undefined;
-	const tools = typeof pi?.getAllTools === "function" ? providerTools(safeCall(() => pi.getAllTools(), undefined)) : undefined;
+	const system = safeCall(() => ctx.getSystemPrompt(), undefined);
+	const tools = providerTools(safeCall(() => pi.getAllTools(), undefined));
 	const messages = modelVisibleMessages(ctx?.sessionManager);
 	return { system, tools, messages };
 }
