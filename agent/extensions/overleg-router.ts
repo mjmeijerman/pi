@@ -123,6 +123,9 @@ import {
 } from "./lib/overleg-measurement.ts";
 import { fmtEstimateTokens } from "./lib/usage-format.ts";
 import { basename, dirname, join, resolve } from "node:path";
+import { modelFacingMessages } from "./context-memory-window.ts";
+import { sessionFileOf } from "./lib/context-limits.ts";
+export { sessionFileOf };
 import { fileURLToPath } from "node:url";
 
 const TREE = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -299,25 +302,6 @@ export function isOverlegRole(
 	const candidate = sessionFile || argvSession;
 	return candidate ? recordNamesOverleg(candidate, env) : false;
 }
-
-/** The session file a live context carries, or undefined when it has none. */
-// Stryker disable BlockStatement: equivalent. An empty catch falls through to `undefined`, the same
-// answer the catch's own `return undefined` gives, so the function has one outcome either way.
-export function sessionFileOf(ctx: any): string | undefined {
-	const manager = ctx?.sessionManager;
-	if (!manager) return undefined;
-	// Stryker disable next-line ConditionalExpression: equivalent. An absent getSessionFile would
-	// throw on the optional call and return undefined from the catch either way.
-	if (typeof manager.getSessionFile !== "function") return undefined;
-	let file: unknown;
-	try {
-		file = manager.getSessionFile();
-	} catch {
-		return undefined;
-	}
-	return typeof file === "string" && file ? file : undefined;
-}
-// Stryker restore BlockStatement
 
 /** Notice prefixes the harness writes to a role tab; a typed message with one is not the person. */
 export const AUTOMATED_PREFIX = /^\s*(?:delegate|guard|harness|space|notify|worker|overleg-router)\s*:/i;
@@ -560,6 +544,23 @@ export function projectedParts(ctx: any, pi: any): { system: unknown; tools: unk
 	return { system, tools, messages };
 }
 
+/**
+ * The same three parts measured on the deterministic model-facing transcript: the projected
+ * messages without pi's system messages (the context hooks never see those) after the context
+ * hook's own OM summary bound and role-aware retention, with the role from env or the
+ * overleg.jsonl session file. A host whose projection falls back to raw session entries (no
+ * `role` on the items) is measured as-is heading into the gate's own OM condense step.
+ */
+export function facingParts(ctx: any, pi: any, env: NodeJS.ProcessEnv = process.env): { system: unknown; tools: unknown; messages: unknown } {
+	const parts = projectedParts(ctx, pi);
+	const raw = parts.messages;
+	if (!Array.isArray(raw) || !raw.every((message) => message && typeof message.role === "string")) {
+		return parts;
+	}
+	const visible = raw.filter((message) => message.role !== "system");
+	return { ...parts, messages: modelFacingMessages(visible, env, sessionFileOf(ctx)).messages };
+}
+
 function safeCall(read: () => any, fallback: any): any {
 	try {
 		return read();
@@ -739,9 +740,10 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 		const projection = measureParts(parts);
 		const trace = pushTrace(projection, limit);
 		state.pendingTrace = trace;
+		const facing = facingParts(ctx, pi, env);
 		const plan = planAstraBudget({
-			projection,
-			omSummary: omSummaryOf(parts.messages),
+			projection: measureParts(facing),
+			omSummary: omSummaryOf(facing.messages),
 			limitTokens: limit,
 			summarize: summarizeOm,
 		});
