@@ -425,6 +425,8 @@ describe("isAstra", () => {
 describe("breaker state", () => {
 	test("opens in the future, expires at the boundary, and resets the notice latch", () => {
 		const state = createRouterState();
+		assert.equal(state.blockedNotified, false);
+		assert.equal(state.budgetNotified, false);
 		assert.equal(breakerOpen(state, 100), false);
 		assert.equal(expireBreaker(state, 100), false);
 		state.openUntil = 200;
@@ -1297,7 +1299,7 @@ const {
 	safeStart,
 	tokenLimit,
 } = budget;
-const { budgetNoticeText, projectedParts, facingParts } = mod;
+const { budgetBlockedNoticeText, budgetNoticeText, projectedParts, facingParts, facingView } = mod;
 const { formatTraceReport } = await import("../lib/overleg-measurement.ts");
 
 /** A context with a system prompt, tool declarations and a transcript the host would send. */
@@ -1670,9 +1672,16 @@ describe("budget notices", () => {
 		const noOm = budgetNoticeText({ ...base, reason: "no-om" }, 16_000);
 		assert.ok(noOm.includes("20000 tokens"));
 		assert.ok(noOm.includes("limit 16000"));
+		assert.ok(noOm.includes("on the chosen model"));
 		assert.ok(noOm.includes("no Observational Memory summary to condense"));
-		assert.ok(noOm.includes("Astra deferred"));
+		assert.ok(noOm.includes("not sent before dispatch"));
 		assert.ok(noOm.includes("nothing dropped"));
+		assert.ok(noOm.includes("no other model sent"));
+		assert.equal(noOm.includes("Astra deferred"), false);
+		const labelled = budgetBlockedNoticeText({ ...base, reason: "still-over" }, 16_000, "DeepSeek Flash high");
+		assert.ok(labelled.includes("limit 16000 on DeepSeek Flash high"));
+		assert.ok(labelled.includes("still ~18000 tokens (estimate, ceil(chars/4))"));
+		assert.ok(labelled.includes("not sent before dispatch; nothing dropped and no other model sent."));
 
 		const failed = budgetNoticeText({ ...base, reason: "summarize-failed" }, 16_000);
 		assert.ok(failed.includes("Observational Memory could not be condensed"));
@@ -1772,18 +1781,20 @@ describe("the router enforces the 16,000-token limit before every Astra call", (
 		assert.equal(h.router.state.projectedTokens > 0, true);
 	});
 
-	test("an oversized turn with no OM summary is never sent to Astra: DeepSeek with one notice", async () => {
+	test("an oversized turn with no OM summary is stopped before dispatch on Astra with one notice", async () => {
 		const big = { type: "message", message: { role: "tool_result", content: "z".repeat(80_000) } };
 		const h = budgetSetup({ entries: [big] });
 		await h.input("hoi");
 		assert.equal(h.ctx.model.provider, "openai", "the input handler still selects Astra first");
 		await h.turnStart();
-		assert.equal(h.ctx.model.provider, "deepseek");
-		assert.equal(h.ctx.model.id, "deepseek-flash");
-		assert.equal(h.ctx.thinkingLevel, "high");
+		assert.equal(h.ctx.model.provider, "openai", "never switches to another model");
+		assert.equal(h.ctx.model.id, "gpt-6.3-astra");
 		assert.equal(h.router.state.astraCalls, 0, "no Astra call was counted");
+		assert.equal(h.aborts, 1, "the oversized request is aborted before dispatch");
 		assert.equal(h.notices.length, 1);
-		assert.ok(h.notices[0].message.includes("Astra deferred"));
+		assert.ok(h.notices[0].message.includes("not sent before dispatch"));
+		assert.ok(h.notices[0].message.includes("on Astra"));
+		assert.ok(h.notices[0].message.includes("no other model sent"));
 		assert.ok(h.notices[0].message.includes("nothing dropped"));
 		// The transcript is untouched: the tool result is still there in full.
 		assert.equal(big.message.content.length, 80_000);
@@ -1809,21 +1820,23 @@ describe("the router enforces the 16,000-token limit before every Astra call", (
 		assert.ok(h.router.state.omOverride!.length < summary.length);
 	});
 
-	test("not enough room to condense the summary defers to DeepSeek with the visible reason", async () => {
+	test("not enough room to condense the summary stops the request with the visible reason", async () => {
 		const summary = bigOmSummary(200_000);
 		const hugeTool = { type: "message", message: { role: "tool_result", content: "z".repeat(200_000) } };
 		const h = budgetSetup({ entries: [...compactionEntry(summary), hugeTool] });
 		await h.input("hoi");
 		await h.turnStart();
-		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.ctx.model.provider, "openai");
 		assert.equal(h.router.state.astraCalls, 0);
 		assert.equal(h.router.state.omOverride, null);
+		assert.equal(h.aborts, 1);
 		assert.equal(h.notices.length, 1);
 		assert.ok(h.notices[0].message.includes("not enough room"));
+		assert.ok(h.notices[0].message.includes("not sent before dispatch"));
 		assert.ok(h.notices[0].message.includes("nothing dropped"));
 	});
 
-	test("a turnaround that is still over the limit after condensing defers, with the transcript intact", async () => {
+	test("a turnaround still over the limit after condensing stops, with the transcript intact", async () => {
 		const h = budgetSetup({
 			entries: compactionEntry(bigOmSummary(120_000)),
 			// A summarizer that barely shrinks the summary: the request stays over the limit.
@@ -1831,26 +1844,30 @@ describe("the router enforces the 16,000-token limit before every Astra call", (
 		});
 		await h.input("hoi");
 		await h.turnStart();
-		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.ctx.model.provider, "openai");
 		assert.equal(h.router.state.astraCalls, 0);
 		assert.equal(h.router.state.omOverride, null);
+		assert.equal(h.aborts, 1);
 		assert.ok(h.notices[0].message.includes("still"));
+		assert.ok(h.notices[0].message.includes("not sent before dispatch"));
 		assert.ok(h.notices[0].message.includes("nothing dropped"));
 	});
 
-	test("a condensation that fails defers with the failing reason, not an oversized call", async () => {
+	test("a condensation that fails stops with the failing reason, not an oversized call", async () => {
 		const h = budgetSetup({ entries: compactionEntry(bigOmSummary(120_000)), summarizeOm: () => null });
 		await h.input("hoi");
 		await h.turnStart();
-		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.ctx.model.provider, "openai");
 		assert.equal(h.router.state.astraCalls, 0);
 		assert.equal(h.router.state.omOverride, null);
+		assert.equal(h.aborts, 1);
 		const notice = h.notices.find((n) => n.message.includes("could not be condensed"));
 		assert.ok(notice);
+		assert.ok(notice.message.includes("not sent before dispatch"));
 		assert.ok(notice.message.includes("nothing dropped"));
 	});
 
-	test("the condensed summary reaches the provider through the context hook, Astra only", async () => {
+	test("the condensed summary reaches the provider through the context hook for the chosen model", async () => {
 		const summary = bigOmSummary();
 		const h = budgetSetup({ entries: compactionEntry(summary) });
 		await h.input("hoi");
@@ -1864,10 +1881,11 @@ describe("the router enforces the 16,000-token limit before every Astra call", (
 		assert.ok(returned?.messages);
 		assert.equal(returned.messages[1].summary, h.router.state.omOverride);
 		assert.equal(messages[1].summary, summary, "the session copy is untouched");
-		// A DeepSeek turn never gets the condensed copy.
+		// The chosen model owns the override too: DeepSeek does not get a stale or skipped copy.
 		h.ctx.model = DEEPSEEK_MODEL;
-		const skipped = await h.context(messages);
-		assert.deepEqual(skipped, [undefined]);
+		const applied = (await h.context(messages)).find((r) => r);
+		assert.ok(applied?.messages);
+		assert.equal(applied.messages[1].summary, h.router.state.omOverride);
 	});
 
 	test("the context hook does nothing on a turn with no override or no transcript", async () => {
@@ -1875,7 +1893,7 @@ describe("the router enforces the 16,000-token limit before every Astra call", (
 		assert.deepEqual(await h.context([{ role: "compactionSummary", summary: "s" }]), [undefined]);
 	});
 
-	test("before_provider_request measures the real payload and defers an oversized Astra call", async () => {
+	test("before_provider_request measures the real payload and stops an oversized request on any model", async () => {
 		const h = budgetSetup();
 		await h.input("hoi");
 		const small = { model: "gpt-6.3-astra", messages: [{ role: "user", content: "hi" }] };
@@ -1887,21 +1905,26 @@ describe("the router enforces the 16,000-token limit before every Astra call", (
 		const big = { model: "gpt-6.3-astra", messages: [{ role: "user", content: "z".repeat(80_000) }] };
 		await h.payload(big);
 		assert.equal(h.router.state.payloadTokens, measurePayload(big));
-		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.ctx.model.provider, "openai", "the chosen model is kept, never swapped");
+		assert.equal(h.aborts, 1);
 		assert.equal(h.notices.length, 1);
-		assert.ok(h.notices[0].message.includes("Astra deferred"));
+		assert.ok(h.notices[0].message.includes("not sent before dispatch"));
 		assert.ok(h.notices[0].message.includes("no Observational Memory summary to condense"));
+		assert.equal(h.router.state.omOverride, null);
 
-		// A non-object payload and a DeepSeek payload are ignored by the deferral.
+		// A non-object payload and a small DeepSeek payload are ignored.
 		await h.payload(undefined);
 		await h.payload({ model: "deepseek-flash", messages: [] });
 		assert.equal(h.notices.length, 1);
+		assert.equal(h.aborts, 1);
 
-		// Back on Astra with the same oversized payload: deferred again, visibly.
-		h.ctx.model = ASTRA_MODEL;
+		// A new turn on DeepSeek over the limit is stopped as well, with a DeepSeek notice.
+		await h.fake.emit("input", { text: "delegate: w1", source: "interactive" }, h.ctx);
 		await h.payload(big);
 		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.aborts, 2);
 		assert.equal(h.notices.length, 2);
+		assert.ok(h.notices[1].message.includes("on DeepSeek Flash high"));
 	});
 
 	test("the payload gate lets exactly 16,000 tokens through and defers one token over", async () => {
@@ -1922,18 +1945,20 @@ describe("the router enforces the 16,000-token limit before every Astra call", (
 		assert.equal(h.ctx.model.provider, "openai", "exactly 16,000 tokens stays on Astra");
 		assert.equal(h.notices.length, 0);
 
-		// One more character is 16,001 tokens, over the limit: deferred, visibly.
+		// One more character is 16,001 tokens, over the limit: stopped before dispatch.
 		const oneOver = payloadOfChars(64_001);
 		assert.equal(JSON.stringify(oneOver).length, 64_001);
 		assert.equal(measurePayload(oneOver), 16_001);
 		await h.payload(oneOver);
 		assert.equal(h.router.state.payloadTokens, 16_001);
-		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.aborts, 1);
 		assert.equal(h.notices.length, 1);
-		assert.ok(h.notices[0].message.includes("Astra deferred"));
+		assert.ok(h.notices[0].message.includes("not sent before dispatch"));
+		assert.ok(h.notices[0].message.includes("on Astra"));
 	});
 
-	test("a payload measured over the limit after an override defers the rest of the turn to DeepSeek", async () => {
+	test("a payload measured over the limit after an override stops the request and clears the override", async () => {
 		const h = budgetSetup({ entries: compactionEntry(bigOmSummary()) });
 		await h.input("hoi");
 		await h.turnStart();
@@ -1941,26 +1966,29 @@ describe("the router enforces the 16,000-token limit before every Astra call", (
 		assert.equal(h.notices.length, 1, "the condensation notice");
 		const big = { model: "gpt-6.3-astra", messages: [{ role: "user", content: "z".repeat(80_000) }] };
 		await h.payload(big);
-		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.aborts, 1);
 		assert.equal(h.router.state.omOverride, null);
 		assert.equal(h.notices.length, 2);
 		assert.ok(h.notices[1].message.includes("still"));
-		assert.ok(h.notices[1].message.includes("Astra deferred"));
+		assert.ok(h.notices[1].message.includes("not sent before dispatch"));
 	});
 
-	test("the budget gate never counts an Astra call it deferred, and a new human question resets it", async () => {
+	test("the budget gate never counts an unsent Astra call, and a new human question resets it", async () => {
 		const huge = { type: "message", message: { role: "tool_result", content: "z".repeat(80_000) } };
 		const h = budgetSetup({ entries: [huge] });
 		await h.input("hoi");
 		await h.turnStart();
 		assert.equal(h.router.state.astraCalls, 0);
-		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.aborts, 1);
 
-		// The same human turn keeps deferring without a second notice.
+		// The same human turn keeps stopping without a second notice or abort loop.
 		await h.turnStart(1);
 		assert.equal(h.notices.length, 1);
+		assert.equal(h.aborts, 2);
 
-		// A separate new human question is its own turn: it tries Astra again and defers again.
+		// A separate new human question is its own turn: it tries Astra again and stops again.
 		await h.input("tweede vraag");
 		await h.turnStart();
 		assert.equal(h.router.state.humanTurn, true);
@@ -1968,7 +1996,7 @@ describe("the router enforces the 16,000-token limit before every Astra call", (
 		assert.equal(h.notices.length, 2, "one notice per human turn");
 	});
 
-	test("two Astra calls per human turn still hold, and automated turns skip the gate entirely", async () => {
+	test("two Astra calls per human turn still hold, and automated turns are gated on DeepSeek too", async () => {
 		const h = budgetSetup({ entries: [] });
 		await h.input("hoi");
 		for (let i = 0; i < 2; i++) {
@@ -1981,14 +2009,18 @@ describe("the router enforces the 16,000-token limit before every Astra call", (
 		const capNotice = h.notices.find((n) => n.message.includes("Astra calls for this turn reached"));
 		assert.ok(capNotice);
 
-		// An automated notice never touches the budget gate: even a huge transcript stays on DeepSeek.
+		// An automated turn also hits the hard limit on DeepSeek and stops before dispatch.
 		const huge = [{ type: "message", message: { role: "tool_result", content: "z".repeat(80_000) } }];
 		const auto = budgetSetup({ entries: huge });
 		await auto.fake.emit("input", { text: "delegate: w1 is reported", source: "interactive" }, auto.ctx);
 		await auto.turnStart();
 		assert.equal(auto.ctx.model.provider, "deepseek");
-		assert.equal(auto.notices.length, 0);
-		assert.equal(auto.router.state.projectedTokens, 0);
+		assert.equal(auto.router.state.astraCalls, 0);
+		assert.equal(auto.aborts, 1);
+		assert.equal(auto.notices.length, 1);
+		assert.ok(auto.notices[0].message.includes("on DeepSeek Flash high"));
+		assert.ok(auto.notices[0].message.includes("not sent before dispatch"));
+		assert.ok(auto.router.state.projectedTokens > 0);
 	});
 
 	test("PI_OVERLEG_ASTRA_MAX_TOKENS moves the limit the gate measures against", async () => {
@@ -2276,14 +2308,16 @@ describe("an explicit manual model choice is honored by the router and the budge
 		assert.equal(h.notices.length, 0);
 	});
 
-	test("without an explicit choice the 16,000-token hard limit still defers to DeepSeek", async () => {
+	test("without an explicit choice the 16,000-token hard limit stops before dispatch and sends no other model", async () => {
 		const big = { type: "message", message: { role: "tool_result", content: "z".repeat(80_000) } };
 		const h = budgetSetup({ entries: [big] });
 		await h.input("hoi");
 		await h.turnStart();
-		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.ctx.model.id, "gpt-6.3-astra");
+		assert.equal(h.aborts, 1);
 		assert.equal(h.notices.length, 1);
-		assert.match(h.notices[0].message, /Astra deferred/);
+		assert.match(h.notices[0].message, /not sent before dispatch/);
 		assert.equal(h.router.state.manual, null);
 	});
 });
@@ -2395,7 +2429,7 @@ describe("the budget gate measures the deterministic model-facing context after 
 		assert.equal(h.router.state.omOverride, null);
 	});
 
-	test("still defers an automatic over-limit turn to DeepSeek with one notice", async () => {
+	test("still stops an automatic over-limit turn on Astra with one visible notice, no fallback", async () => {
 		const h = budgetSetup({
 			projectionMessages: liveShapedProjection(),
 			system: "s".repeat(80_000),
@@ -2403,11 +2437,14 @@ describe("the budget gate measures the deterministic model-facing context after 
 		});
 		await h.input("hoi");
 		await h.turnStart();
-		assert.equal(h.ctx.model.provider, "deepseek");
-		assert.equal(h.ctx.thinkingLevel, "high");
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.ctx.thinkingLevel, "medium");
 		assert.equal(h.router.state.astraCalls, 0);
+		assert.equal(h.aborts, 1);
 		assert.equal(h.notices.length, 1);
-		assert.ok(h.notices[0].message.includes("Astra deferred"));
+		assert.ok(h.notices[0].message.includes("not sent before dispatch"));
+		assert.ok(h.notices[0].message.includes("on Astra"));
+		assert.ok(h.notices[0].message.includes("no other model sent"));
 	});
 
 	test("applies the Overleg role budgets from overleg.jsonl or env, not Boss budgets", async () => {
@@ -2472,8 +2509,9 @@ describe("the budget gate measures the deterministic model-facing context after 
 		const big = { model: "gpt-6.3-astra", messages: [{ role: "user", content: "z".repeat(80_000) }] };
 		await h.payload(big);
 		assert.equal(h.router.state.payloadTokens, measurePayload(big));
-		assert.equal(h.ctx.model.provider, "deepseek", "the oversized payload is still deferred");
-		assert.ok(h.notices.some((n) => n.message.includes("Astra deferred")));
+		assert.equal(h.ctx.model.provider, "openai", "the chosen model is kept, not swapped");
+		assert.equal(h.aborts, 1);
+		assert.ok(h.notices.some((n) => n.message.includes("not sent before dispatch")));
 
 		const manual = budgetSetup({ projectionMessages: liveShapedProjection(), system: "system prompt", tools: LIVE_FIXTURE_TOOLS });
 		await manual.input("hoi");
@@ -2509,6 +2547,162 @@ describe("the budget gate measures the deterministic model-facing context after 
 		assert.ok(Array.isArray(out.messages));
 		assert.equal((out.messages as any[]).some((m) => m.role === "system"), false, "pi system messages belong to the system part, not to messages");
 		assert.equal((out.messages as any[]).some((m) => m.role === "compactionSummary"), true);
+	});
+});
+
+describe("model choice before the hard 16,000 gate on every model and path", () => {
+	const agreementBlock = () =>
+		Array.from({ length: 120 }, (_, i) => `Agreement: keep item ${i} ${"a".repeat(65)}`).join("\n");
+	const summaryText = () =>
+		"These are condensed memories from earlier in this session.\n\n## Observations\n" +
+		"2026-01-01T00:00:00  plain obs " +
+		"q".repeat(4000);
+
+	test("cap switch happens before the gate: the third continuation is gated on DeepSeek with no stale override", async () => {
+		const entries = compactionEntry(bigOmSummary());
+		const h = budgetSetup({ entries });
+		await h.input("hoi");
+		await h.turnStart(0);
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.ok(h.router.state.omOverride);
+		assert.equal(h.notices.length, 1);
+		await h.turnStart(1);
+		assert.equal(h.router.state.astraCalls, 2);
+		// The third call hits the cap before the gate; replace the transcript with a small one.
+		entries.length = 0;
+		entries.push({ type: "message", message: { role: "user", content: "hi" } });
+		await h.turnStart(2);
+		assert.equal(h.ctx.model.provider, "deepseek", "the cap switch lands before the gate");
+		assert.equal(h.ctx.thinkingLevel, "high");
+		assert.equal(h.ctx.model.id, "deepseek-flash");
+		assert.equal(h.router.state.astraCalls, 2);
+		assert.equal(h.router.state.omOverride, null, "no stale Astra override survives the switch");
+		assert.equal(h.aborts, 0);
+		assert.equal(h.notices.filter((n) => n.message.includes("Observational Memory condensed")).length, 1);
+		assert.ok(h.notices.some((n) => n.message.includes("Astra calls for this turn reached")));
+		const applied = await h.context([{ role: "compactionSummary", summary: bigOmSummary() }]);
+		assert.deepEqual(applied, [undefined]);
+	});
+
+	test("an oversized manual DeepSeek request with tools is stopped on DeepSeek with no Astra fallback", async () => {
+		const h = budgetSetup({
+			system: "s".repeat(70_000),
+			tools: [{ name: "read", description: "x", parameters: { type: "object" } }],
+			entries: [],
+		});
+		await h.input("hoi");
+		await h.modelSelect(DEEPSEEK_MODEL);
+		await h.input("weer");
+		await h.turnStart();
+		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.ctx.model.id, "deepseek-flash");
+		assert.equal(h.router.state.astraCalls, 0);
+		assert.equal(h.aborts, 1, "the oversized DeepSeek payload is aborted before dispatch");
+		assert.equal(h.notices.length, 1);
+		assert.ok(h.notices[0].message.includes("on DeepSeek Flash high"));
+		assert.ok(h.notices[0].message.includes("not sent before dispatch"));
+		assert.ok(h.notices[0].message.includes("no other model sent"));
+		assert.equal(/Astra deferred/.test(h.notices[0].message), false);
+	});
+
+	test("breaker and unavailable model choices happen before the gate and stop on DeepSeek", async () => {
+		const breaker = budgetSetup({ system: "s".repeat(70_000), entries: [] });
+		await breaker.input("hoi");
+		assert.equal(breaker.ctx.model.provider, "openai");
+		await breaker.fake.emit("after_provider_response", { status: 429, headers: {} }, breaker.ctx);
+		assert.equal(breaker.ctx.model.provider, "deepseek");
+		await breaker.turnStart();
+		assert.equal(breaker.ctx.model.provider, "deepseek");
+		assert.equal(breaker.aborts, 1);
+		assert.ok(breaker.notices.some((n) => n.message.includes("on DeepSeek Flash high")));
+
+		const unavailable = budgetSetup({ system: "s".repeat(70_000), entries: [] });
+		unavailable.ctx.modelRegistry.find = (provider: string, id: string) =>
+			provider === "deepseek" ? { provider, id } : undefined;
+		await unavailable.input("hoi");
+		assert.equal(unavailable.ctx.model.provider, "deepseek");
+		assert.equal(unavailable.router.state.reason, "unavailable");
+		await unavailable.turnStart();
+		assert.equal(unavailable.ctx.model.provider, "deepseek");
+		assert.equal(unavailable.aborts, 1);
+		assert.ok(unavailable.notices.some((n) => n.message.includes("on DeepSeek Flash high")));
+	});
+
+	test("a retention BLOCKED view is stopped, while a non-blocked view is summarized, sent and not called BLOCKED", async () => {
+		const blocked = [
+			{ role: "compactionSummary", summary: summaryText(), tokensBefore: 50000, timestamp: 1 },
+			{ role: "user", content: `${agreementBlock()}\n${"z".repeat(52_000)}` },
+			{ role: "assistant", content: "ack" },
+		];
+		const h = budgetSetup({ projectionMessages: blocked });
+		await h.input("hoi");
+		assert.equal(facingView(h.ctx, h.fake.pi, { PI_SPACE_ROOT: NO_RECORDS }).blocked, true);
+		await h.turnStart();
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.router.state.astraCalls, 0);
+		assert.equal(h.aborts, 1);
+		assert.equal(h.router.state.omOverride, null);
+		assert.equal(h.notices.length, 1);
+		assert.ok(h.notices[0].message.includes("not sent before dispatch"));
+		assert.ok(h.notices[0].message.includes("still"));
+		assert.equal(h.notices[0].message.includes("BLOCKED/DEFERRED"), false);
+
+		const allowed = [
+			{ role: "compactionSummary", summary: summaryText(), tokensBefore: 50000, timestamp: 1 },
+			{ role: "user", content: `${agreementBlock()}\n${"z".repeat(49_000)}` },
+			{ role: "assistant", content: "ack" },
+		];
+		const ok = budgetSetup({ projectionMessages: allowed });
+		await ok.input("hoi");
+		assert.equal(facingView(ok.ctx, ok.fake.pi, { PI_SPACE_ROOT: NO_RECORDS }).blocked, false);
+		await ok.turnStart();
+		assert.equal(ok.ctx.model.provider, "openai");
+		assert.equal(ok.router.state.astraCalls, 1);
+		assert.equal(ok.aborts, 0);
+		assert.ok(ok.router.state.omOverride);
+		assert.equal(ok.notices.length, 1);
+		assert.equal(ok.notices[0].level, "info");
+		assert.ok(ok.notices[0].message.includes("Observational Memory condensed by"));
+		assert.equal(ok.notices[0].message.includes("BLOCKED/DEFERRED"), false);
+	});
+
+	test("the 101,734-char / 25-protected-rule summary is bounded out of the model-facing payload", async () => {
+		const rules = Array.from(
+			{ length: 25 },
+			(_, i) => `2026-01-01T00:00:${String(i).padStart(2, "0")}  Agreement: must never drop rule ${i} ${"p".repeat(400)}`,
+		);
+		const header = [
+			"These are condensed memories from earlier in this session.",
+			"",
+			"## Journey",
+			"2026-12-25T12:13:00.05  Earlier work settled the Overleg budget gate.",
+			"",
+			"## Memory map",
+			"- `.memory/abc123/context-budget.md` — Terse summary (updated 2026-12-25)",
+			"",
+			"## Observations",
+			"",
+		].join("\n");
+		const base = `${header}\n${rules.join("\n")}`;
+		const prefix = "\n2026-01-01T00:01:00  filler ";
+		const summary = `${base}${prefix}${"z".repeat(101_734 - base.length - prefix.length)}`;
+		assert.equal(summary.length, 101_734);
+		const msgs = [
+			{ role: "compactionSummary", summary, tokensBefore: 50000, timestamp: 1 },
+			{ role: "user", content: "hi" },
+		];
+		const h = budgetSetup({ projectionMessages: msgs, system: "system prompt", tools: LIVE_FIXTURE_TOOLS });
+		await h.input("hoi");
+		await h.turnStart();
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.aborts, 0);
+		const view = facingView(h.ctx, h.fake.pi, { PI_SPACE_ROOT: NO_RECORDS });
+		const bounded = (view.parts.messages as any[]).find((m) => m.role === "compactionSummary").summary as string;
+		assert.ok(bounded.length <= 6000, `bounded summary ${bounded.length} chars`);
+		assert.notEqual(bounded, summary);
+		assert.ok(bounded.includes("original=101734 chars"));
+		assert.equal(JSON.stringify(view.parts).includes(summary), false, "the full summary is not in the model-facing payload");
+		assert.equal(msgs[0].summary, summary, "the stored original summary stays intact");
 	});
 });
 

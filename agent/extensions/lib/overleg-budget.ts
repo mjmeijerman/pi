@@ -24,15 +24,15 @@
  * (input, cache read, cache write, output) is the exact figure and is recorded per call by
  * `overleg-measurement.ts`.
  *
- * When a request is over the limit the gate first tries Observational Memory: the compaction
- * summary is the one block that is a summary rather than a record, so it is condensed (head and
- * tail kept, a visible `[overleg-budget]` marker in the middle) and the request is measured
- * again. The condensed text is model-facing only: the session, `/session` and the OM ledger keep
- * the original summary, and the marker says how many characters were left out. Nothing is ever
- * dropped silently. When there is no OM summary, when the summary cannot be condensed far
- * enough, or when it is still over the limit after condensing, the gate returns "not allowed":
- * an automatic turn defers the Astra call to DeepSeek Flash high with one visible notice, and a
- * manually chosen Astra keeps Astra selected and the call is visibly not sent.
+ * When a request is over the limit the gate first tries the model-facing OM/retention view: the
+ * compaction summary is the one block that is a summary rather than a record, so it is condensed
+ * (head and tail kept, a visible `[overleg-budget]` marker in the middle, and oversized protected
+ * lines omitted with the original pointer) and the request is measured again. The condensed text
+ * is model-facing only: the session, `/session` and the OM ledger keep the original summary.
+ * Nothing is ever dropped silently. When there is no OM summary, when the summary cannot be
+ * condensed far enough, or when it is still over the limit after condensing, the gate returns
+ * "not allowed": the call is stopped before dispatch on every model with one clear visible
+ * notice, with no model switch and no retry/fallback loop.
  */
 
 /** Hard per-request token ceiling for an Overleg Astra call: tools + system prompt + transcript. */

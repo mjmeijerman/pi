@@ -587,56 +587,70 @@ describe("boundSummary", () => {
 		}
 	});
 
-	test("falls back unchanged when the budget cannot hold header and protected lines", () => {
+	test("omits oversized protected lines instead of falling back to the full summary", () => {
 		const giantProtected = `Agreement: it must never be dropped ${"z".repeat(3500)}`;
 		const summary = renderOm(giantProtected, [PROTECTED_MAP], [PROTECTED_OBS]);
 		const result = boundSummary(summary, budget(MIN_BUDGET_TOKENS));
-		assert.equal(result.status, "fallback");
-		assert.equal(result.changed, false);
-		assert.equal(result.text, summary);
-		assert.equal(result.shownChars, summary.length);
-		assert.equal(result.droppedJourneyLines, 0);
-		assert.match(result.reason ?? "", /budget too small/);
-		assert.ok(result.reason?.includes("protected line(s)"));
-		assert.ok(result.reason?.includes(`needs ${result.requiredChars} chars`));
-		assert.ok((result.requiredChars ?? 0) > MIN_BUDGET_TOKENS * 4);
+		assert.equal(result.status, "bounded");
+		assert.equal(result.changed, true);
+		assert.ok(result.text.length <= MIN_BUDGET_TOKENS * 4);
+		assert.equal(result.text.includes(giantProtected), false, "the oversized protected line is omitted");
+		assert.ok(result.droppedJourneyLines > 0);
+		assert.ok(result.text.includes(`[... ${result.droppedJourneyLines} Journey line(s) omitted by context-memory-window`));
+		assert.ok(result.text.includes(`original=${summary.length} chars`));
+		assert.ok(result.text.includes("Full original: the session ledger compaction entry"));
+		assert.ok(result.keptProtectedLines < 3);
 	});
 
-	test("the budget boundary is inclusive: mandatory equal to the budget still bounds", () => {
-		let boundary: { summary: string; requiredChars: number } | undefined;
-		for (let pad = 0; pad < 4 && boundary === undefined; pad += 1) {
-			const protectedLine = `Agreement must keep ${"z".repeat(2000 + pad)}`;
-			const summary = renderOm(
-				`${protectedLine}\nplain older journey line`,
-				["- `.memory/abc123/plain.md` — plain topic line", PROTECTED_MAP],
-				["2026-01-01T00:00:00  plain older observation", `2026-01-02T00:00:00  ${"q".repeat(6000)}`, PROTECTED_OBS],
-			);
-			const fallback = boundSummary(summary, budget(MIN_BUDGET_TOKENS));
-			assert.equal(fallback.status, "fallback");
-			if (fallback.requiredChars !== undefined && fallback.requiredChars % 4 === 0) {
-				boundary = { summary, requiredChars: fallback.requiredChars };
+	test("falls back only when even the header and marker cannot fit; a slightly larger budget bounds", () => {
+		const protectedLine = `Agreement must keep ${"z".repeat(2000)}`;
+		const summary = renderOm(
+			`${protectedLine}\nplain older journey line`,
+			["- `.memory/abc123/plain.md` — plain topic line", PROTECTED_MAP],
+			["2026-01-01T00:00:00  plain older observation", `2026-01-02T00:00:00  ${"q".repeat(6000)}`, PROTECTED_OBS],
+		);
+		let first: number | undefined;
+		for (let chars = 100; chars <= 4000; chars += 1) {
+			const r = boundSummary(summary, { enabled: true, maxTokens: Math.ceil(chars / 4), maxChars: chars });
+			if (r.status === "bounded") {
+				first = chars;
+				assert.equal(r.text.length, r.shownChars);
+				assert.ok(r.text.length <= chars);
+				assert.ok(r.text.includes(INSTRUCTIONS));
+				assert.ok(r.droppedJourneyLines > 0 && r.droppedMapEntries > 0 && r.droppedObservationLines > 0);
+				break;
 			}
 		}
-		assert.ok(boundary, "one pad length lands the required chars on a budget multiple of 4");
-		const atBudget = boundSummary(boundary.summary, {
-			enabled: true,
-			maxTokens: boundary.requiredChars / 4,
-			maxChars: boundary.requiredChars,
-		});
-		assert.equal(atBudget.status, "bounded");
-		assert.ok(atBudget.text.includes(INSTRUCTIONS));
-		assert.ok(atBudget.text.length <= boundary.requiredChars);
-		assert.ok(atBudget.droppedJourneyLines > 0 && atBudget.droppedMapEntries > 0 && atBudget.droppedObservationLines > 0);
-		assert.ok(atBudget.text.includes("Journey line(s) omitted"));
-		assert.ok(atBudget.text.includes("memory-map line(s) omitted"));
-		assert.ok(atBudget.text.includes("observation line(s) omitted"));
-		const below = boundSummary(boundary.summary, {
-			enabled: true,
-			maxTokens: boundary.requiredChars / 4 - 1,
-			maxChars: boundary.requiredChars - 4,
-		});
+		assert.ok(first !== undefined, "a finite budget bounds every protected line case");
+		const below = boundSummary(summary, { enabled: true, maxTokens: Math.ceil((first! - 1) / 4), maxChars: first! - 1 });
 		assert.equal(below.status, "fallback");
-		assert.equal(below.requiredChars, boundary.requiredChars);
+		assert.equal(below.changed, false);
+		assert.equal(below.text, summary);
+		assert.ok(below.requiredChars !== undefined && below.requiredChars > first! - 1);
+		assert.match(below.reason ?? "", /budget too small to keep the OM header and marker: needs \d+ chars, budget is \d+/);
+	});
+
+	test("keeps a protected line at the exact remaining budget boundary and drops it one char below", () => {
+		const summary = renderOm("", [], [PROTECTED_OBS, `2026-01-01T00:00:00  ${"q".repeat(4000)}`]);
+		let firstBounded: number | undefined;
+		let boundary: number | undefined;
+		for (let chars = 400; chars <= 4000; chars += 1) {
+			const r = boundSummary(summary, { enabled: true, maxTokens: Math.ceil(chars / 4), maxChars: chars });
+			if (r.status === "bounded" && firstBounded === undefined) firstBounded = chars;
+			if (r.status === "bounded" && r.keptProtectedLines === 1) {
+				boundary = chars;
+				assert.ok(r.text.includes(PROTECTED_OBS));
+				assert.ok(r.text.length <= chars);
+				break;
+			}
+		}
+		assert.ok(boundary !== undefined && firstBounded !== undefined);
+		assert.equal(boundary, firstBounded + PROTECTED_OBS.length + 1, "kept exactly at remaining === protected line cost + newline");
+		const below = boundSummary(summary, { enabled: true, maxTokens: Math.ceil((boundary! - 1) / 4), maxChars: boundary! - 1 });
+		assert.equal(below.status, "bounded");
+		assert.equal(below.keptProtectedLines, 0);
+		assert.equal(below.text.includes(PROTECTED_OBS), false);
+		assert.ok(below.text.includes("omitted by context-memory-window"));
 	});
 
 	test("a non-OM summary falls back unchanged with the parse reason", () => {
@@ -836,12 +850,12 @@ describe("boundSummary", () => {
 		for (let chars = 900; chars <= 3000; chars += 1) {
 			const r = boundSummary(summary, { enabled: true, maxTokens: Math.ceil(chars / 4), maxChars: chars });
 			if (r.status !== "bounded") continue;
-			if (r.text.includes("newest plain journey line")) {
+			if (r.text.includes("newest plain journey line") && r.text.includes(protectedJourney)) {
 				found = r.text;
 				break;
 			}
 		}
-		assert.ok(found, "at the tightest budget the plain line still fits");
+		assert.ok(found, "at the tightest budget both protected and plain line fit");
 		assert.ok(found.includes(protectedJourney));
 	});
 
@@ -858,12 +872,12 @@ describe("boundSummary", () => {
 		for (let chars = 900; chars <= 3000; chars += 1) {
 			const r = boundSummary(summary, { enabled: true, maxTokens: Math.ceil(chars / 4), maxChars: chars });
 			if (r.status !== "bounded") continue;
-			if (r.text.includes("oldest plain observation line")) {
+			if (r.text.includes("oldest plain observation line") && r.text.includes(protectedObs)) {
 				found = r.text;
 				break;
 			}
 		}
-		assert.ok(found, "at the tightest budget both plain lines fit");
+		assert.ok(found, "at the tightest budget both plain lines and the protected line fit");
 		assert.ok(found.includes(protectedObs));
 	});
 
@@ -875,12 +889,12 @@ describe("boundSummary", () => {
 		for (let chars = 900; chars <= 3000; chars += 1) {
 			const r = boundSummary(summary, { enabled: true, maxTokens: Math.ceil(chars / 4), maxChars: chars });
 			if (r.status !== "bounded") continue;
-			if (r.text.includes("plain topic")) {
+			if (r.text.includes("plain topic") && r.text.includes(protectedEntry)) {
 				found = r.text;
 				break;
 			}
 		}
-		assert.ok(found, "at the tightest budget the plain map entry still fits");
+		assert.ok(found, "at the tightest budget the plain map entry and protected entry fit");
 		assert.ok(found.includes(protectedEntry));
 	});
 
@@ -932,7 +946,16 @@ describe("budget sweep invariants", () => {
 			assert.equal(result.shownChars, result.text.length);
 			assert.ok(result.shownChars <= result.estimatedShownTokens * 4);
 			for (const line of protectedLines) {
-				assert.ok(result.text.includes(line), `${label} budget ${chars}: lost protected line`);
+				if (result.text.includes(line)) continue;
+				assert.ok(result.status === "bounded");
+				assert.ok(
+					result.text.includes("see the full original pointer above"),
+					`${label} budget ${chars}: omitted protected line must leave the original pointer`,
+				);
+				assert.ok(
+					result.droppedJourneyLines + result.droppedMapEntries + result.droppedObservationLines > 0,
+					`${label} budget ${chars}: omitted protected line must be counted`,
+				);
 			}
 		}
 	}
@@ -975,6 +998,46 @@ describe("budget sweep invariants", () => {
 			PROTECTED_JOURNEY,
 			PROTECTED_MAP,
 		]);
+	});
+});
+
+/** Realistic 101,734-char OM summary with 25 protected rule lines (the live failure shape). */
+function protected101734(target = 101_734): string {
+	const rules = Array.from(
+		{ length: 25 },
+		(_, i) => `2026-01-01T00:00:${String(i).padStart(2, "0")}  Agreement: must never drop rule ${i} ${"p".repeat(400)}`,
+	);
+	const base = renderOm("", [], rules);
+	const prefix = "\n2026-01-01T00:01:00  filler ";
+	return `${base}${prefix}${"z".repeat(target - base.length - prefix.length)}`;
+}
+
+describe("1500-token Overleg OM view with oversized protected lines", () => {
+	test("the 101,734-char / 25-protected-line summary is bounded to 6,000 chars, not sent whole", () => {
+		const summary = protected101734();
+		assert.equal(summary.length, 101_734);
+		const protectedLines = summary.split("\n").filter((line) => line.includes("Agreement: must never drop rule"));
+		assert.equal(protectedLines.length, 25);
+		assert.ok(protectedLines.every((line) => isProtectedLine(line)));
+		assert.ok(protectedLines.reduce((n, line) => n + line.length + 1, 0) > 6000, "protected lines alone exceed the budget");
+
+		const result = boundSummary(summary, { enabled: true, maxTokens: 1500, maxChars: 6000 });
+		assert.equal(result.status, "bounded");
+		assert.ok(result.text.length <= 6000, `shown ${result.text.length} chars`);
+		assert.equal(result.estimatedShownTokens <= 1500, true);
+		assert.ok(result.keptProtectedLines < 25, `kept ${result.keptProtectedLines} of 25`);
+		assert.ok(result.droppedObservationLines > 0);
+		assert.ok(result.text.includes("original=101734 chars"));
+		assert.ok(result.text.includes("Full original: the session ledger compaction entry"));
+		assert.ok(result.text.includes("omitted by context-memory-window"));
+		assert.equal(result.text.includes(summary), false);
+
+		const messages = [{ role: "compactionSummary", summary, tokensBefore: 50000, timestamp: 1 }, { role: "user", content: "hi" }];
+		const facing = modelFacingMessages(messages, { PI_CONTEXT_RETENTION: "1", PI_SPACE_ROLE: "overleg" });
+		const shown = facing.messages.find((m: any) => m.role === "compactionSummary").summary as string;
+		assert.ok(shown.length <= 6000, `model-facing summary ${shown.length} chars`);
+		assert.notEqual(shown, summary);
+		assert.equal(messages[0].summary, summary, "the session copy keeps the full original summary");
 	});
 });
 
