@@ -419,6 +419,8 @@ describe("overleg budget repair: message trimming", () => {
 		assert.equal(ref.includes("call="), false);
 		assert.equal(ref.includes("path="), false);
 		assert.match(ref, /context_retrieval/);
+		assert.equal(ref.includes("Stryker was here!"), false);
+		assert.ok(ref.includes("reference: original="));
 	});
 });
 
@@ -625,9 +627,10 @@ describe("overleg budget repair: tools, system and notices", () => {
 				5,
 				{ type: "image", source: "img", text: "not a text block" },
 				{ type: "text", text: 7 },
-				{ type: "text", text: "old one" },
+				{ type: "text", text: "old one", marker: "kept" },
 				{ type: "text", text: "old two" },
 				{ type: "text", text: "old three" },
+				{ type: "image", source: "img2" },
 			],
 		};
 		const hugeOld = { role: "toolResult", toolName: "bash", content: "z".repeat(2000) };
@@ -635,7 +638,8 @@ describe("overleg budget repair: tools, system and notices", () => {
 		const oldOut = out.find((m: any) => m.toolName === "read");
 		assert.deepEqual(oldOut.content, [
 			{ type: "image", source: "img", text: "not a text block" },
-			{ type: "text", text: oldOut.content[1].text },
+			{ type: "text", text: oldOut.content[1].text, marker: "kept" },
+			{ type: "image", source: "img2" },
 		]);
 		assert.ok(oldOut.content[1].text.includes("retrieval reference"));
 	});
@@ -673,7 +677,11 @@ describe("overleg budget repair: tools, system and notices", () => {
 	});
 
 	test("clipForRequest respects the exact boundary, marker budget and empty slice", () => {
+		assert.equal(clipForRequest("abc", 300, "note;"), "abc");
+		assert.equal(clipForRequest("x".repeat(200), 200, "note;"), "x".repeat(200));
 		assert.equal(clipForRequest("abcd", 4, "note;"), "abcd");
+		const markerLen = ` …[overleg-budget] note; original=500 chars; full original stays in the session history (read offset/limit or context_retrieval).`.length;
+		assert.equal(clipForRequest("x".repeat(500), markerLen, "note;"), "x".repeat(markerLen));
 		assert.equal(clipForRequest("abcde", 20, "note;"), "abcde");
 		const clipped = clipForRequest("abcdefghij", 8, "note;");
 		assert.equal(clipped.length <= 8, true);

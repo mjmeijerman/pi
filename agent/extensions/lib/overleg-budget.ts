@@ -301,6 +301,7 @@ function budgetEntryText(entry: any): string {
 	if (Array.isArray(base.content)) {
 		const parts: string[] = [];
 		for (const block of base.content) {
+			// Stryker disable next-line ConditionalExpression: equivalent. Property reads on truthy primitives are safe.
 			if (block && typeof block === "object" && block.type === "text" && typeof block.text === "string") parts.push(block.text);
 		}
 		return parts.join("\n");
@@ -340,6 +341,7 @@ function budgetEntryRole(entry: any): string | undefined {
 
 function isBudgetSummary(entry: any): boolean {
 	const base = budgetBase(entry);
+	// Stryker disable next-line ConditionalExpression: equivalent. Property reads on truthy primitives are safe.
 	if (!base || typeof base !== "object" || typeof base.summary !== "string") return false;
 	return base.role === "compactionSummary" || base.type === "compaction";
 }
