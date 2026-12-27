@@ -1,3 +1,11 @@
+/**
+ * Covers agent/extensions/lib/overleg-budget.ts and agent/extensions/overleg-router.ts:
+ * fitting every Overleg request inside the hard 16k limit at 8k/12k/16k, tool/system reduction,
+ * retrieval references for old tool output, preserved critical state and latest failure,
+ * clear recovery notices with no silent model fallback, the ~17,593 insufficient-space regression,
+ * the 50,748-token post-compaction regression on Astra and DeepSeek, and provider-context
+ * calibration so a chars/4 overestimate does not falsely block an 11.3k real prompt.
+ */
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
