@@ -40,6 +40,7 @@ const {
 	parseOmSummary,
 	readBudget,
 	defaultBudgetTokens,
+	modelFacingMessages,
 	retrievalPointer,
 } = mod;
 
@@ -2191,5 +2192,82 @@ describe("compaction retention wiring: dedupe guards and warnings", () => {
 		assert.ok(Array.isArray(out[0]?.messages));
 		assert.equal(ctx.notices.length, 1, JSON.stringify(ctx.notices));
 		assert.match(ctx.notices[0].message, /^\[pi context-retention\] blocked\/deferred: payload is still \d+ est\. tokens >= 80000 after retention$/);
+	});
+});
+
+describe("modelFacingMessages (shared by the context hook and the budget gate)", () => {
+	const longPlainSummary = () =>
+		renderOm(
+			"2026-01-01T00:00:01  journey line about the budget work",
+			["- `.memory/abc123/topic.md` — plain topic line"],
+			Array.from(
+				{ length: 220 },
+				(_, i) => `2026-01-01T00:${String(i % 60).padStart(2, "0")}:00  plain observation item ${i} about routine progress`,
+			),
+		);
+
+	test("bounds the OM summary and retains the Overleg tail, pure copy, role from overleg.jsonl", () => {
+		const summary = longPlainSummary();
+		const tool = { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "t".repeat(30_000) }] };
+		const user = { role: "user", content: "Mission: keep the gate honest" };
+		const messages = [{ role: "compactionSummary", summary, tokensBefore: 5, timestamp: 1 }, tool, user];
+		const result = modelFacingMessages(messages, {}, "/sessions/--proj--/overleg.jsonl");
+		assert.equal(result.changed, true);
+		const keptSummary = (result.messages[0] as any).summary as string;
+		assert.ok(keptSummary.length < summary.length, "the summary is bounded");
+		assert.notEqual(keptSummary, summary);
+		assert.equal(messages[0].summary, summary, "the original summary is untouched");
+		assert.equal(tool.content[0].text.length, 30_000, "the stored tool result is untouched");
+		assert.equal(result.bound.changed, true);
+		assert.ok(result.retained);
+		assert.equal(result.retained!.role, "overleg");
+		const text = result.messages.map((m: any) => JSON.stringify(m.content ?? "")).join("");
+		assert.ok(text.length < 30_000, "the model-facing tool result is clipped to the Overleg cap");
+	});
+
+	test("the env role wins over the session file, and a small unchanged transcript returns as-is", () => {
+		const summary = longPlainSummary();
+		const messages = [{ role: "compactionSummary", summary, tokensBefore: 5, timestamp: 1 }];
+		const boss = modelFacingMessages(messages, { PI_CONTEXT_ROLE: "boss" }, "/sessions/--proj--/overleg.jsonl");
+		assert.equal(boss.retained!.role, "boss");
+		const small = [{ role: "user", content: "hi" }];
+		const unchanged = modelFacingMessages(small, { PI_CONTEXT_RETENTION: "0" }, "/sessions/--proj--/boss.jsonl");
+		assert.equal(unchanged.changed, false);
+		assert.equal(unchanged.messages, small);
+		assert.equal(unchanged.retained, null);
+	});
+
+	test("the context hook derives the Overleg role from the session manager file too", async () => {
+		const summary = longPlainSummary();
+		const messages = [{ role: "compactionSummary", summary, tokensBefore: 5, timestamp: 1 }];
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi, { env: {} });
+		const ctx = createFakeCtx({ sessionManager: { getSessionFile: () => "/sessions/--proj--/overleg.jsonl" } });
+		const out = await fake.emit("context", { messages }, ctx.ctx);
+		const bounded = out[0].messages[0].summary as string;
+		assert.ok(bounded.length < summary.length);
+		assert.equal(messages[0].summary, summary);
+	});
+
+	test("a throwing session file lookup is treated as no session file (env only, unchanged transcript)", async () => {
+		const fake = createFakePi();
+		contextMemoryWindow(fake.pi, { env: {} });
+		const ctx = createFakeCtx({
+			sessionManager: {
+				getSessionFile: () => {
+					throw new Error("boom");
+				},
+			},
+		});
+		const messages = [{ role: "user", content: "hi" }];
+		const out = await fake.emit("context", { messages }, ctx.ctx);
+		assert.deepEqual(out, [undefined]);
+	});
+
+	test("a non-array transcript becomes an empty list, never a Stryker sentinel", () => {
+		const result = modelFacingMessages(undefined as any, {}, "/sessions/--proj--/boss.jsonl");
+		assert.deepEqual(result.messages, []);
+		assert.equal(result.changed, false);
+		assert.equal(result.retained, null);
 	});
 });

@@ -135,6 +135,22 @@ describe("role signals and activation", () => {
 		assert.equal(retentionEnabled({ PI_CONTEXT_ROLE: "boss" }), true);
 		assert.equal(retentionEnabled({ AGENT_SLUG: "w" }), true);
 	});
+
+	test("role and retention from the overleg.jsonl session file when env names none", () => {
+		assert.equal(retentionRole({}, "/sessions/--proj--/overleg.jsonl"), "overleg");
+		assert.equal(retentionRole({}, "/sessions/--proj--/boss.jsonl"), "boss");
+		assert.equal(retentionRole({}, 42 as any), "boss");
+		assert.equal(retentionRole({ PI_CONTEXT_ROLE: "boss" }, "/sessions/--proj--/overleg.jsonl"), "boss", "the env signal wins");
+		assert.equal(retentionEnabled({}, "/sessions/--proj--/overleg.jsonl"), true);
+		assert.equal(retentionEnabled({}, "/sessions/--proj--/boss.jsonl"), false);
+		assert.equal(retentionEnabled({ [RETENTION_ENV]: "0" }, "/sessions/--proj--/overleg.jsonl"), false, "an explicit opt-out still wins");
+		assert.deepEqual(readRetentionOptions({}, "/sessions/--proj--/overleg.jsonl"), {
+			enabled: true,
+			role: "overleg",
+			budget: AFTER_COMPACTION_BUDGETS.overleg,
+			toolChars: toolResultChars("overleg"),
+		});
+	});
 });
 
 describe("ladders, levels and budgets", () => {

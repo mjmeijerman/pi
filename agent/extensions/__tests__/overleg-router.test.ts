@@ -1297,7 +1297,7 @@ const {
 	safeStart,
 	tokenLimit,
 } = budget;
-const { budgetNoticeText, projectedParts } = mod;
+const { budgetNoticeText, projectedParts, facingParts } = mod;
 const { formatTraceReport } = await import("../lib/overleg-measurement.ts");
 
 /** A context with a system prompt, tool declarations and a transcript the host would send. */
@@ -1307,6 +1307,7 @@ function budgetSetup(
 		tools?: any;
 		entries?: any;
 		projectionMessages?: any;
+		sessionFile?: string;
 		env?: Record<string, string | undefined>;
 		summarizeOm?: (summary: unknown, targetChars: number) => { text: string; omittedChars: number } | null;
 	} = {},
@@ -1325,7 +1326,7 @@ function budgetSetup(
 			aborts += 1;
 		},
 		sessionManager: {
-			getSessionFile: () => OVERLEG_FILE,
+			getSessionFile: () => options.sessionFile ?? OVERLEG_FILE,
 			buildContextEntries: () => options.entries ?? [],
 			...(options.projectionMessages
 				? { buildSessionProjection: () => ({ messages: options.projectionMessages }) }
@@ -2284,6 +2285,230 @@ describe("an explicit manual model choice is honored by the router and the budge
 		assert.equal(h.notices.length, 1);
 		assert.match(h.notices[0].message, /Astra deferred/);
 		assert.equal(h.router.state.manual, null);
+	});
+});
+
+// ─────────────── post-compaction budget gate: deterministic model-facing context ───────────────
+/** A real-shaped OM summary: live header + long observation lines, exactly targetChars long. */
+function liveShapedSummary(targetChars = 101_734): string {
+	const fixed = [
+		"These are condensed memories from earlier in this session.",
+		"",
+		"- Journey: a short, purely descriptive history of how this work reached its current state — for orientation only.",
+		"- Observations: timestamped events from the conversation, newest last.",
+		"",
+		"## Journey",
+		"2026-12-25T12:13:00.05  Earlier work settled the Overleg budget gate and the retention ladder.",
+		"",
+		"## Memory map",
+		"- `.memory/abc123/context-budget.md` — Terse summary of the context budget work (updated 2026-12-25)",
+		"",
+		"## Observations",
+		"",
+	].join("\n");
+	let text = fixed;
+	let i = 0;
+	while (true) {
+		const line = `2026-12-25T12:${String(10 + (i % 49)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}  Assistant recorded a measured observation on the harness context budget and the Overleg retention ladder, item ${i}.`;
+		if (text.length + line.length + 1 > targetChars) break;
+		text += `${line}\n`;
+		i += 1;
+	}
+	const rest = targetChars - text.length;
+	if (rest > 0) text += "x".repeat(rest);
+	return text;
+}
+
+/** The long kept tail of the live overleg projection (copy shape; ~75k chars of content). */
+function liveShapedTail(): any[] {
+	const messages: any[] = [
+		{ role: "user", content: [{ type: "text", text: "oke compacted" }], timestamp: 1 },
+		{ role: "assistant", content: [{ type: "text", text: "Compaction noted; checking the open work." }], timestamp: 2 },
+		{ role: "toolResult", toolName: "codemode", content: [{ type: "text", text: "y".repeat(45_000) }], timestamp: 3 },
+	];
+	for (let i = 0; i < 14; i += 1) {
+		messages.push({
+			role: i % 2 === 0 ? "assistant" : "user",
+			content: [{ type: "text", text: `turn ${i}: ${"z".repeat(2100)}` }],
+			timestamp: 10 + i,
+		});
+	}
+	return messages;
+}
+
+function liveShapedProjection(): any[] {
+	return [
+		{ role: "compactionSummary", summary: liveShapedSummary(), tokensBefore: 65_828, timestamp: 0 },
+		...liveShapedTail(),
+	];
+}
+
+const LIVE_FIXTURE_TOOLS = [{ name: "read", description: "read a file", parameters: { type: "object" } }];
+
+function rawFixtureProjection() {
+	return measureParts({ system: "system prompt", tools: LIVE_FIXTURE_TOOLS, messages: liveShapedProjection() });
+}
+
+describe("the budget gate measures the deterministic model-facing context after compaction", () => {
+	test("the real-shaped 101k-OM fixture is insufficient-space raw and the post-transform gate allows Astra", async () => {
+		const raw = rawFixtureProjection();
+		const rawPlan = planAstraBudget({
+			projection: raw,
+			omSummary: liveShapedSummary(),
+			limitTokens: ASTRA_MAX_TOKENS,
+			summarize: condenseOm,
+		});
+		assert.equal(rawPlan.allowed, false);
+		assert.equal(rawPlan.reason, "insufficient-space", `raw ${raw.tokens} tokens`);
+
+		const h = budgetSetup({ projectionMessages: liveShapedProjection(), system: "system prompt", tools: LIVE_FIXTURE_TOOLS });
+		await h.input("hoi");
+		const rawParts = projectedParts(h.ctx, h.fake.pi);
+		const facing = facingParts(h.ctx, h.fake.pi, { PI_SPACE_ROOT: NO_RECORDS });
+		assert.ok(measureParts(rawParts).tokens > ASTRA_MAX_TOKENS, "the raw projection is over the limit");
+		assert.ok(measureParts(facing).tokens <= ASTRA_MAX_TOKENS, `post-transform ${measureParts(facing).tokens} tokens`);
+
+		await h.turnStart();
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.ctx.thinkingLevel, "medium");
+		assert.equal(h.router.state.astraCalls, 1);
+		assert.ok(h.router.state.projectedTokens <= ASTRA_MAX_TOKENS);
+		assert.equal(h.notices.some((n) => /not sent|Astra deferred/.test(n.message)), false);
+	});
+
+	test("still aborts a manual Astra turn when the post-transform estimate is over the limit", async () => {
+		const h = budgetSetup({
+			projectionMessages: liveShapedProjection(),
+			system: "s".repeat(80_000),
+			tools: LIVE_FIXTURE_TOOLS,
+		});
+		await h.input("hoi");
+		await h.modelSelect(ASTRA_MODEL);
+		await h.turnStart();
+		assert.equal(h.ctx.model.provider, "openai", "manual Astra stays selected");
+		assert.equal(h.router.state.astraCalls, 0);
+		assert.equal(h.aborts, 1);
+		assert.equal(h.notices.length, 1);
+		assert.ok(h.notices[0].message.includes("not sent"));
+		assert.ok(h.notices[0].message.includes("keeping Astra"));
+		assert.ok(h.notices[0].message.includes("nothing dropped"));
+		assert.equal(h.router.state.omOverride, null);
+	});
+
+	test("still defers an automatic over-limit turn to DeepSeek with one notice", async () => {
+		const h = budgetSetup({
+			projectionMessages: liveShapedProjection(),
+			system: "s".repeat(80_000),
+			tools: LIVE_FIXTURE_TOOLS,
+		});
+		await h.input("hoi");
+		await h.turnStart();
+		assert.equal(h.ctx.model.provider, "deepseek");
+		assert.equal(h.ctx.thinkingLevel, "high");
+		assert.equal(h.router.state.astraCalls, 0);
+		assert.equal(h.notices.length, 1);
+		assert.ok(h.notices[0].message.includes("Astra deferred"));
+	});
+
+	test("applies the Overleg role budgets from overleg.jsonl or env, not Boss budgets", async () => {
+		const options = { projectionMessages: liveShapedProjection(), system: "system prompt", tools: LIVE_FIXTURE_TOOLS };
+		const envSession = { PI_SPACE_ROOT: NO_RECORDS };
+		const envNamed = { PI_SPACE_ROOT: NO_RECORDS, PI_SPACE_ROLE: "overleg" };
+		const fromSession = budgetSetup({ ...options, env: envSession });
+		const fromEnv = budgetSetup({ ...options, sessionFile: "/sessions/--proj--/boss.jsonl", env: envNamed });
+		const bossFile = budgetSetup({ ...options, sessionFile: "/sessions/--proj--/boss.jsonl", env: envSession });
+		for (const h of [fromSession, fromEnv]) {
+			await h.input("hoi");
+			await h.turnStart();
+			assert.equal(h.ctx.model.provider, "openai");
+			assert.ok(h.router.state.projectedTokens > 0 && h.router.state.projectedTokens <= ASTRA_MAX_TOKENS);
+		}
+		assert.equal(
+			fromSession.router.state.projectedTokens,
+			fromEnv.router.state.projectedTokens,
+			"overleg role from the session file and from env measure the same",
+		);
+		const facingTokens = (h: any, env: any) => measureParts(facingParts(h.ctx, h.fake.pi, env)).tokens;
+		assert.equal(facingTokens(fromSession, envSession), facingTokens(fromEnv, envNamed));
+		assert.ok(
+			facingTokens(fromSession, envSession) < facingTokens(bossFile, envSession),
+			"Overleg budgets bound the summary and tail tighter than Boss",
+		);
+		const overlegMessages = facingParts(fromSession.ctx, fromSession.fake.pi, envSession).messages as any[];
+		const bounded = overlegMessages.find((m) => m.role === "compactionSummary");
+		assert.ok(bounded.summary.length < 101_734, "the OM summary is bounded under the Overleg om budget");
+		assert.equal(
+			JSON.stringify(overlegMessages).includes("y".repeat(5000)),
+			false,
+			"the long kept tool result is bounded away from the model-facing transcript",
+		);
+	});
+
+	test("never mutates the stored session summary or kept tail (no silent truncation)", async () => {
+		const projection = liveShapedProjection();
+		const summary = projection[0].summary;
+		const tailText = projection[3].content[0].text;
+		const snapshot = JSON.stringify(projection);
+		const h = budgetSetup({ projectionMessages: projection, system: "system prompt", tools: LIVE_FIXTURE_TOOLS });
+		await h.input("hoi");
+		await h.turnStart();
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(projection[0].summary, summary);
+		assert.equal(projection[0].summary.length, 101_734);
+		assert.equal(projection[3].content[0].text, tailText);
+		assert.equal(tailText.length, 45_000);
+		assert.equal(JSON.stringify(projection), snapshot, "the projection array and objects are untouched");
+		// The bounded/retained copy is model-facing only.
+		const facing = facingParts(h.ctx, h.fake.pi, { PI_SPACE_ROOT: NO_RECORDS });
+		assert.notEqual(JSON.stringify(facing.messages), snapshot);
+		assert.equal(projection[0].summary.length, 101_734);
+	});
+
+	test("before_provider_request stays the hard <=16k payload guard for the fixture turn", async () => {
+		const h = budgetSetup({ projectionMessages: liveShapedProjection(), system: "system prompt", tools: LIVE_FIXTURE_TOOLS });
+		await h.input("hoi");
+		await h.turnStart();
+		assert.equal(h.ctx.model.provider, "openai", "the gate allowed Astra");
+		const big = { model: "gpt-6.3-astra", messages: [{ role: "user", content: "z".repeat(80_000) }] };
+		await h.payload(big);
+		assert.equal(h.router.state.payloadTokens, measurePayload(big));
+		assert.equal(h.ctx.model.provider, "deepseek", "the oversized payload is still deferred");
+		assert.ok(h.notices.some((n) => n.message.includes("Astra deferred")));
+
+		const manual = budgetSetup({ projectionMessages: liveShapedProjection(), system: "system prompt", tools: LIVE_FIXTURE_TOOLS });
+		await manual.input("hoi");
+		await manual.modelSelect(ASTRA_MODEL);
+		await manual.turnStart();
+		assert.equal(manual.ctx.model.provider, "openai");
+		await manual.payload(big);
+		assert.equal(manual.aborts, 1);
+		assert.equal(manual.ctx.model.provider, "openai", "manual Astra stays selected");
+		assert.ok(manual.notices.some((n) => n.message.includes("not sent")));
+	});
+
+	test("facingParts measures raw-entry fallback as-is and strips pi system messages from a model projection", () => {
+		const rawEntries = [{ type: "message", message: { role: "user", content: "hi" } }];
+		const rawCtx = { sessionManager: { buildContextEntries: () => rawEntries } };
+		assert.equal(facingParts(rawCtx, undefined, { PI_SPACE_ROOT: NO_RECORDS }).messages, rawEntries, "raw session entries are measured as-is");
+
+		const mixed = [{ role: "user", content: "hi" }, { type: "message" }];
+		const mixedCtx = { sessionManager: { buildContextEntries: () => mixed } };
+		assert.equal(facingParts(mixedCtx, undefined, { PI_SPACE_ROOT: NO_RECORDS }).messages, mixed, "a mixed array is not a model-facing transcript");
+
+		const withNull = [null];
+		const nullCtx = { sessionManager: { buildContextEntries: () => withNull } };
+		assert.equal(facingParts(nullCtx, undefined, { PI_SPACE_ROOT: NO_RECORDS }).messages, withNull, "a null item is not a model-facing transcript");
+
+		const withSystem = [
+			{ role: "system", content: "sys message ".repeat(50) },
+			{ role: "compactionSummary", summary: liveShapedSummary(), tokensBefore: 5, timestamp: 1 },
+			{ role: "user", content: "hi" },
+		];
+		const sysCtx = { sessionManager: { buildSessionProjection: () => ({ messages: withSystem }) } };
+		const out = facingParts(sysCtx, undefined, { PI_SPACE_ROOT: NO_RECORDS });
+		assert.ok(Array.isArray(out.messages));
+		assert.equal((out.messages as any[]).some((m) => m.role === "system"), false, "pi system messages belong to the system part, not to messages");
+		assert.equal((out.messages as any[]).some((m) => m.role === "compactionSummary"), true);
 	});
 });
 

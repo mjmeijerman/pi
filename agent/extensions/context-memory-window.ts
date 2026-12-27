@@ -58,7 +58,15 @@
  *     fed back in.
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { readRetentionOptions, retainTail, RETENTION_MARKER_PREFIX, currentTurnText, stateHead } from "./lib/context-limits.ts";
+import {
+	readRetentionOptions,
+	retainTail,
+	RETENTION_MARKER_PREFIX,
+	currentTurnText,
+	stateHead,
+	sessionFileOf,
+	type RetentionResult,
+} from "./lib/context-limits.ts";
 
 /** Env flag: absent or anything other than "1" leaves every message exactly as it was. */
 export const ENABLE_ENV = "PI_CONTEXT_MEMORY_WINDOW";
@@ -620,6 +628,50 @@ export function boundMessages(messages: any[], budget: WindowBudget, duplicateTe
 	return { messages: out, changed: true, boundedCount, fallbacks };
 }
 
+export interface ModelFacingResult {
+	messages: any[];
+	changed: boolean;
+	bound: BoundMessagesResult;
+	retained: RetentionResult | null;
+}
+
+/**
+ * The deterministic model-facing transcript for one session: the OM summary bound to its
+ * component budget and, when retention is on, the role-aware retained tail. Pure copy: the
+ * session message objects themselves are never mutated. Role comes from env or the
+ * overleg.jsonl session file. The context hook and the budget gate both call this.
+ */
+export function modelFacingMessages(
+	messages: any[],
+	env: NodeJS.ProcessEnv = process.env,
+	sessionFile?: string,
+): ModelFacingResult {
+	const list = Array.isArray(messages) ? messages : [];
+	const retention = readRetentionOptions(env, sessionFile);
+	const base = readBudget(env);
+	const omTokens = retention.enabled
+		? Math.min(retention.budget.om, base.enabled ? base.maxTokens : retention.budget.om)
+		: base.maxTokens;
+	const budget: WindowBudget = {
+		enabled: base.enabled || retention.enabled,
+		maxTokens: omTokens,
+		maxChars: omTokens * 4,
+	};
+	const bound = boundMessages(list, budget, retention.enabled ? currentTurnText(list) : undefined);
+	let out = bound.changed ? bound.messages : list;
+	let changed = bound.changed;
+	let retained: RetentionResult | null = null;
+	if (retention.enabled) {
+		const kept = retainTail(out, retention);
+		retained = kept;
+		if (kept.changed) {
+			out = kept.messages;
+			changed = true;
+		}
+	}
+	return { messages: out, changed, bound, retained };
+}
+
 export default function contextMemoryWindow(pi: ExtensionAPI, options: ExtensionOptions = {}) {
 	const warned = new Set<string>();
 	function warnOnce(ctx: any, text: string): void {
@@ -633,48 +685,23 @@ export default function contextMemoryWindow(pi: ExtensionAPI, options: Extension
 	}
 	pi.on("context", async (event: any, ctx: any) => {
 		const env = options.env ?? process.env;
-		const retention = readRetentionOptions(env);
-		const base = readBudget(env);
-		// With retention on, the OM summary is bounded to its own component budget (Overleg 1,500
-		// est. tokens, Boss/worker 2,500); an explicit, lower budget still wins.
-		const omTokens = retention.enabled
-			? Math.min(retention.budget.om, base.enabled ? base.maxTokens : retention.budget.om)
-			: base.maxTokens;
-		const budget: WindowBudget = {
-			enabled: base.enabled || retention.enabled,
-			maxTokens: omTokens,
-			maxChars: omTokens * 4,
-		};
-		const result = boundMessages(
-			event.messages,
-			budget,
-			retention.enabled ? currentTurnText(event.messages) : undefined,
-		);
-		for (const fallback of result.fallbacks) {
+		const result = modelFacingMessages(event.messages, env, sessionFileOf(ctx));
+		for (const fallback of result.bound.fallbacks) {
 			warnOnce(
 				ctx,
 				`${MARKER_PREFIX} left OM summary unchanged (${fallback.originalChars} chars): ${fallback.reason}`,
 			);
 		}
-		let messages = result.changed ? result.messages : event.messages;
-		let changed = result.changed;
-		// Compaction retention (PI_CONTEXT_RETENTION=1): same session and worker, a short relevant
-		// retained tail with the distilled state and dynamic status at the bottom; the transform
-		// itself lives in lib/context-limits.ts so this extension keeps touching only the summary.
-		if (retention.enabled) {
-			const kept = retainTail(messages, retention);
+		const kept = result.retained;
+		if (kept) {
 			if (!kept.verification.ok) {
 				warnOnce(ctx, `${RETENTION_MARKER_PREFIX} left the retained tail unchanged: ${kept.reason!}`);
 			}
 			if (kept.blocked) {
 				warnOnce(ctx, `${RETENTION_MARKER_PREFIX} blocked/deferred: ${kept.reason!}`);
 			}
-			if (kept.changed) {
-				messages = kept.messages;
-				changed = true;
-			}
 		}
-		if (!changed) return undefined;
-		return { messages };
+		if (!result.changed) return undefined;
+		return { messages: result.messages };
 	});
 }

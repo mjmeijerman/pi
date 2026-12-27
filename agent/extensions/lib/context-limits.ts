@@ -204,9 +204,33 @@ export function roleSignal(env: NodeJS.ProcessEnv = process.env): RetentionRole 
 	return knownRole(env.PI_CONTEXT_ROLE ?? env.PI_SPACE_ROLE);
 }
 
-/** Role from the environment, defaulting to the Boss when nothing names one. */
-export function retentionRole(env: NodeJS.ProcessEnv = process.env): RetentionRole {
-	return roleSignal(env) ?? "boss";
+/** Is this the role's own saved Overleg session file? */
+function overlegSessionFile(sessionFile: unknown): boolean {
+	return typeof sessionFile === "string" && basename(sessionFile) === "overleg.jsonl";
+}
+
+/** The session file a live context carries, or undefined when it has none. */
+// Stryker disable BlockStatement: equivalent. An empty catch falls through to `undefined`, the same
+// answer the catch's own `return undefined` gives, so the function has one outcome either way.
+export function sessionFileOf(ctx: any): string | undefined {
+	const manager = ctx?.sessionManager;
+	if (!manager) return undefined;
+	// Stryker disable next-line ConditionalExpression: equivalent. An absent getSessionFile would
+	// throw on the optional call and return undefined from the catch either way.
+	if (typeof manager.getSessionFile !== "function") return undefined;
+	let file: unknown;
+	try {
+		file = manager.getSessionFile();
+	} catch {
+		return undefined;
+	}
+	return typeof file === "string" && file ? file : undefined;
+}
+// Stryker restore BlockStatement
+
+/** Role from the environment or the overleg.jsonl session file, defaulting to the Boss. */
+export function retentionRole(env: NodeJS.ProcessEnv = process.env, sessionFile?: string): RetentionRole {
+	return roleSignal(env) ?? (overlegSessionFile(sessionFile) ? "overleg" : "boss");
 }
 
 /**
@@ -233,11 +257,11 @@ export function toolRole(env: NodeJS.ProcessEnv = process.env, ctx?: any): Reten
  * role). `PI_CONTEXT_RETENTION=1` forces them on without a role signal; `=0`/`false` turns
  * them off everywhere.
  */
-export function retentionEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+export function retentionEnabled(env: NodeJS.ProcessEnv = process.env, sessionFile?: string): boolean {
 	const raw = env[RETENTION_ENV];
 	if (raw === "0" || raw === "false") return false;
 	if (raw === "1" || raw === "true") return true;
-	return roleSignal(env) !== undefined;
+	return roleSignal(env) !== undefined || overlegSessionFile(sessionFile);
 }
 
 /**
@@ -655,10 +679,10 @@ export interface RetentionOptions {
 	toolChars: number;
 }
 
-export function readRetentionOptions(env: NodeJS.ProcessEnv = process.env): RetentionOptions {
-	const role = retentionRole(env);
+export function readRetentionOptions(env: NodeJS.ProcessEnv = process.env, sessionFile?: string): RetentionOptions {
+	const role = retentionRole(env, sessionFile);
 	return {
-		enabled: retentionEnabled(env),
+		enabled: retentionEnabled(env, sessionFile),
 		role,
 		budget: afterCompactionBudget(role),
 		toolChars: toolResultChars(role),
