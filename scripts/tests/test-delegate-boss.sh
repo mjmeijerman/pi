@@ -38,7 +38,7 @@ mkdir -p "$HOME" "$WORK/stub" "$WORK/legacy/state" "$WORK/nohc"
 : >"$HC_READ"
 
 SD="$PI_SPACE_ROOT/state/spaces"
-mkdir -p "$SD/harness" "$SD/other" "$SD/bare" "$WORK/proj-harness" "$WORK/proj-other"
+mkdir -p "$SD/harness" "$SD/other" "$SD/bare" "$SD/handle" "$WORK/proj-harness" "$WORK/proj-other" "$WORK/proj-handle"
 
 cat >"$WORK/stub/hc" <<'STUB'
 #!/usr/bin/env bash
@@ -47,12 +47,13 @@ ls)
 	printf '{"terminals":['
 	first=1
 	if [ -f "${HC_LIVE:-/nonexistent}" ]; then
-		while IFS='|' read -r term tab name state; do
+		while IFS='|' read -r term tab name state extra; do
 			[ -n "$term" ] || continue
 			[ "$first" = 1 ] || printf ','
 			first=0
 			printf '{"terminal":"%s","tab":"%s","name":"%s"' "$term" "$tab" "$name"
 			[ -z "${state:-}" ] || printf ',"state":"%s"' "$state"
+			[ -z "${extra:-}" ] || printf ',%s' "$extra"
 			printf '}'
 		done <"$HC_LIVE"
 	fi
@@ -99,7 +100,7 @@ run_in() {
 sent_n() { grep -c . "$HC_SENT" 2>/dev/null || true; }
 sent_term() { cut -d'|' -f1 "$HC_SENT" 2>/dev/null | tail -n 1; }
 sent_text() { cut -d'|' -f2- "$HC_SENT" 2>/dev/null | tail -n 1; }
-live() { printf '%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" >>"$HC_LIVE"; }
+live() { printf '%s|%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" "${5:-}" >>"$HC_LIVE"; }
 reset_case() {
 	: >"$HC_SENT"
 	: >"$HC_LIVE"
@@ -132,6 +133,7 @@ WORKING_PI='{"state":"live","status":{"app":"pi","state":"working"},"turn":1}'
 space_rec harness "$WORK/proj-harness" tb-boss '["t-boss"]' '{"boss":"Boss"}'
 space_rec other "$WORK/proj-other" tb-otherboss '["t-otherboss"]' '{"boss":"Boss","overleg":"Overleg","overleg_tab":"tb-otherleg","overleg_terminals":["t-otherleg"]}'
 space_rec bare "$WORK/proj-other" tb-bare '["t-bare"]' '{"boss":"Boss"}'
+space_rec handle "$WORK/proj-handle" tb-handle '["t-hboss"]' '{"boss":"Boss","overleg":"Overleg","overleg_tab":"tb-hleg","overleg_terminals":["t-hleg"]}'
 
 # ------------------------------------------------- 1. valid handoff, no workers, idle/done Boss --
 for state in IDLE_PI DONE_PI; do
@@ -263,6 +265,94 @@ run_in "$WORK/proj-harness" env AGENT_SLUG=w1 "$DELEGATE" boss --space other --r
 if [ "$RC" -ne 0 ] && [ "$(sent_n)" = 0 ]; then pass 'a worker caller is refused with no send'; else fail "worker caller rc=$RC sends=$(sent_n)" "$OUT"; fi
 run_in "$WORK/proj-harness" env PI_CONTEXT_ROLE=overleg "$DELEGATE" boss --space bare --role overleg --kind question --thread thr-1 --max-hop 2 "no overleg tab"
 if [ "$RC" -ne 0 ] && [ "$(sent_n)" = 0 ]; then pass 'a target space without an Overleg tab is refused with no send'; else fail "bare overleg rc=$RC sends=$(sent_n)" "$OUT"; fi
+
+# ------------------------------------------- 8. explicit role addresses: work-boss/overleg-boss --
+new_case 'explicit work-boss addresses the unique live Werk-Boss exactly once'
+reset_case
+printf '%s\n' "$IDLE_PI" >"$HC_GET"
+printf '%s\n' "$WORKING_PI" >"$HC_ON_SEND"
+live t-boss tb-boss harness-boss ""
+run_in "$WORK/proj-harness" env PI_CONTEXT_ROLE=overleg "$DELEGATE" work-boss "please take the spec"
+if [ "$RC" -eq 0 ]; then pass 'work-boss exits 0'; else fail "exit $RC" "$OUT"; fi
+if [ "$(sent_n)" = 1 ] && [ "$(sent_term)" = t-boss ] && [ "$(sent_text)" = "please take the spec" ]; then
+	pass 'exactly one delivery to the Werk-Boss with the text unchanged'
+else
+	fail "work-boss send='$(cat "$HC_SENT")'"
+fi
+
+new_case 'explicit overleg-boss addresses the Overleg tab exactly once, never a Boss or worker'
+reset_case
+printf '%s\n' "$IDLE_PI" >"$HC_GET"
+printf '%s\n' "$WORKING_PI" >"$HC_ON_SEND"
+live t-hleg tb-hleg Overleg ""
+live t-hboss tb-hboss Boss ""
+live t-hworker tb-hworker worker-1 ""
+run_in "$WORK/proj-handle" env PI_CONTEXT_ROLE=overleg "$DELEGATE" overleg-boss "overleg only"
+if [ "$RC" -eq 0 ]; then pass 'overleg-boss exits 0'; else fail "exit $RC" "$OUT"; fi
+if [ "$(sent_n)" = 1 ] && [ "$(sent_term)" = t-hleg ] && [ "$(sent_text)" = "overleg only" ]; then
+	pass 'exactly one delivery to the Overleg tab with the text unchanged'
+else
+	fail "overleg-boss send='$(cat "$HC_SENT")'"
+fi
+
+new_case 'overleg-boss refuses when no live Overleg tab exists, even with a live Boss'
+reset_case
+live t-hboss tb-hboss Boss ""
+run_in "$WORK/proj-handle" env PI_CONTEXT_ROLE=overleg "$DELEGATE" overleg-boss "no overleg"
+if [ "$RC" -ne 0 ] && [ "$(sent_n)" = 0 ]; then pass 'refused with no send'; else fail "rc=$RC sends=$(sent_n)" "$OUT"; fi
+
+new_case 'work-boss fails closed at zero live, two live, and wrong space'
+reset_case
+live t-dead tb-boss harness-boss finished '"exit_code":1'
+run_in "$WORK/proj-harness" env PI_CONTEXT_ROLE=overleg "$DELEGATE" work-boss "zero live"
+if [ "$RC" -ne 0 ] && [ "$(sent_n)" = 0 ]; then pass 'zero live candidates refuses with no send'; else fail "zero live rc=$RC sends=$(sent_n)" "$OUT"; fi
+reset_case
+live t-boss tb-boss harness-boss ""
+live t-boss2 tb-extra Boss ""
+run_in "$WORK/proj-harness" env PI_CONTEXT_ROLE=overleg "$DELEGATE" work-boss "two live"
+if [ "$RC" -ne 0 ] && [ "$(sent_n)" = 0 ]; then pass 'two live candidates is ambiguous and sends nothing'; else fail "two live rc=$RC sends=$(sent_n)" "$OUT"; fi
+reset_case
+live t-boss tb-boss harness-boss ""
+live t-otherboss tb-otherboss other-boss ""
+run_in "$WORK/proj-harness" env PI_CONTEXT_ROLE=overleg "$DELEGATE" work-boss --space other "wrong space"
+if [ "$RC" -ne 0 ] && [ "$(sent_n)" = 0 ]; then pass 'work-boss with a foreign --space refuses with no send'; else fail "wrong space rc=$RC sends=$(sent_n)" "$OUT"; fi
+run_in "$WORK/proj-harness" env PI_CONTEXT_ROLE=overleg "$DELEGATE" work-boss --role overleg "wrong role"
+if [ "$RC" -ne 0 ] && [ "$(sent_n)" = 0 ]; then pass 'work-boss refuses --role overleg with no send'; else fail "wrong role rc=$RC sends=$(sent_n)" "$OUT"; fi
+run_in "$WORK/proj-harness" env AGENT_SLUG=w1 "$DELEGATE" work-boss "worker caller"
+if [ "$RC" -ne 0 ] && [ "$(sent_n)" = 0 ]; then pass 'a worker caller is refused with no send'; else fail "worker caller rc=$RC sends=$(sent_n)" "$OUT"; fi
+run_in "$WORK/proj-harness" env PI_CONTEXT_ROLE=boss "$DELEGATE" work-boss "boss caller"
+if [ "$RC" -ne 0 ] && [ "$(sent_n)" = 0 ]; then pass 'a Boss caller is refused with no send'; else fail "boss caller rc=$RC sends=$(sent_n)" "$OUT"; fi
+
+new_case 'one live Boss plus one finished terminal: only the live terminal gets exactly one delivery'
+reset_case
+printf '%s\n' "$IDLE_PI" >"$HC_GET"
+printf '%s\n' "$WORKING_PI" >"$HC_ON_SEND"
+live t-dead tb-boss harness-boss finished '"exit_code":1'
+live t-boss tb-boss harness-boss ""
+run_in "$WORK/proj-harness" env PI_CONTEXT_ROLE=overleg "$DELEGATE" work-boss "only live"
+if [ "$RC" -eq 0 ]; then pass 'the handoff exits 0'; else fail "exit $RC" "$OUT"; fi
+if [ "$(sent_n)" = 1 ] && [ "$(sent_term)" = t-boss ] && [ "$(sent_text)" = "only live" ]; then
+	pass 'one delivery to the live terminal only'
+else
+	fail "send='$(cat "$HC_SENT")'"
+fi
+
+new_case 'explicit role addresses keep authorization and cross-space overleg metadata'
+reset_case
+live t-hboss tb-hboss Boss ""
+live t-otherleg tb-otherleg other-overleg ""
+printf '%s\n' "$IDLE_PI" >"$HC_GET"
+printf '%s\n' "$WORKING_PI" >"$HC_ON_SEND"
+run_in "$WORK/proj-handle" env PI_CONTEXT_ROLE=overleg "$DELEGATE" overleg-boss --kind question "own space metadata"
+if [ "$RC" -ne 0 ] && [ "$(sent_n)" = 0 ]; then pass 'own-space overleg-boss refuses cross-space metadata'; else fail "metadata rc=$RC sends=$(sent_n)" "$OUT"; fi
+run_in "$WORK/proj-handle" env AGENT_SLUG=w1 "$DELEGATE" overleg-boss "worker caller"
+if [ "$RC" -ne 0 ] && [ "$(sent_n)" = 0 ]; then pass 'overleg-boss refuses a worker caller'; else fail "worker rc=$RC sends=$(sent_n)" "$OUT"; fi
+run_in "$WORK/proj-handle" env PI_CONTEXT_ROLE=overleg "$DELEGATE" overleg-boss --space other --role overleg --kind question --thread thr-2 --max-hop 2 "cross-space overleg"
+if [ "$RC" -eq 0 ] && [ "$(sent_n)" = 1 ] && [ "$(sent_term)" = t-otherleg ]; then pass 'cross-space overleg-boss reaches the target Overleg tab once'; else fail "cross-space send='$(cat "$HC_SENT")' rc=$RC" "$OUT"; fi
+case $(sent_text) in
+*"kind=question"*"thread=thr-2"*"max-hop=2"*"cross-space overleg"*) pass 'the handoff keeps kind/thread/hop metadata' ;;
+*) fail 'metadata missing from the handoff' "$(sent_text)" ;;
+esac
 
 printf '\n%d passed, %d failed\n' "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]
