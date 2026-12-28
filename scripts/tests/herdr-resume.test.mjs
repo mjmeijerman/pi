@@ -19,6 +19,7 @@ const root = mkdtempSync(join(tmpdir(), "herdr-resume-"));
 const binDir = join(root, "bin");
 const stateRoot = join(root, "state");
 const entriesDir = stateRoot;
+const spacesDir = join(root, "spaces");
 const stateFile = join(root, "hc-state.json");
 const logFile = join(root, "hc-calls.json");
 const sessionPath = join(root, "sessions", "app", "s.jsonl");
@@ -138,6 +139,12 @@ function writeState(terminal, extra = {}) {
 	writeFileSync(stateFile, JSON.stringify({ terminals: { t3: terminal }, known: ["t3"], ...extra }));
 }
 
+function writeSpace(record) {
+	const dir = join(spacesDir, record.name ?? "harness");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, "space.json"), `${JSON.stringify(record, null, 2)}\n`);
+}
+
 function writeEntry(overrides = {}) {
 	mkdirSync(entriesDir, { recursive: true });
 	const entry = {
@@ -190,6 +197,7 @@ after(() => rmSync(root, { recursive: true, force: true }));
 beforeEach(() => {
 	// Fresh fixture + fresh entry folder per test, exactly what the script reads.
 	rmSync(stateRoot, { recursive: true, force: true });
+	rmSync(spacesDir, { recursive: true, force: true });
 	writeFileSync(stateFile, "{}");
 	writeFileSync(logFile, "[]");
 	mkdirSync(entriesDir, { recursive: true });
@@ -537,4 +545,115 @@ test("a swallowed line in a real shell is still retried on the next pass", () =>
 
 	run([], { PI_HERDR_RESUME_START_MS: "200" });
 	assert.equal(JSON.parse(readFileSync(join(stateRoot, "t3.json"), "utf8")).attempted_at, undefined);
+});
+
+// ---------------------------------------- a role tab never restores as plain pi --
+
+function roleRecord(role, wrapperPath) {
+	return {
+		name: "harness",
+		id: "sp1",
+		boss: "Boss",
+		overleg: "Overleg",
+		boss_argv: [wrapperPath, "--provider", "openai", "--model", "gpt-6.3-astra", "--thinking", "medium", "--session", "/stale/boss.jsonl"],
+		overleg_argv: [wrapperPath, "--provider", "openai", "--model", "gpt-6.3-astra", "--thinking", "medium", "--session", "/stale/overleg.jsonl"],
+		terminals: ["t3my"],
+		overleg_terminals: ["t3cy"],
+		overleg_tab: "tb-overleg",
+		boss_claim: { tab: "tb-boss" },
+		uberboss_tab: "tb-boss",
+	};
+}
+
+for (const [role, where, tab] of [
+	["Boss", "harness / Boss", "tb-boss"],
+	["Overleg", "harness / Overleg", "tb-overleg"],
+]) {
+	test(`a plain ${role} entry is restored through the record wrapper and records wrapper mode`,
+		() => {
+			const recordWrapper = join(root, `out-${role.toLowerCase()}`, "pi-bare");
+			mkdirSync(join(root, `out-${role.toLowerCase()}`), { recursive: true });
+			writeFileSync(recordWrapper, "#!/bin/sh\n");
+			chmodSync(recordWrapper, 0o755);
+			writeSpace(roleRecord(role, recordWrapper));
+			writeState(recoveredTerminal(), { afterSend: runningPi() });
+			writeEntry({
+				terminal: "t3",
+				argv: ["/stale/plain-cli.js"],
+				mode: "plain",
+				space: "sp1",
+				tab,
+				labels: { "herdr.space": "sp1", "herdr.tab": tab, where },
+			});
+
+			const out = run([], { PI_HERDR_RESUME_SPACES: spacesDir });
+			assert.equal(sends().length, 1, out);
+			const text = sends()[0][2];
+			assert.ok(text.startsWith(`exec ${recordWrapper} `), text);
+			assert.ok(text.includes(`--session ${sessionPath}`), text);
+			assert.equal((text.match(/--session/g) || []).length, 1, "exactly one session path");
+			assert.ok(!text.includes("/stale/plain-cli.js") && !text.includes("/stale/"), text);
+			const saved = JSON.parse(readFileSync(join(stateRoot, "t3.json"), "utf8"));
+			assert.equal(saved.mode, "bare");
+			assert.equal(saved.argv[0], recordWrapper);
+			assert.equal(saved.wrapper, recordWrapper);
+			assert.match(out, /restored terminal t3/);
+		});
+}
+
+test("a plain Boss label with no space record restores through bin/pi-bare", () => {
+	writeState(recoveredTerminal(), { afterSend: runningPi() });
+	writeEntry({
+		argv: ["/stale/plain-cli.js"],
+		mode: "plain",
+		labels: { where: "harness / Boss" },
+	});
+
+	run([], { PI_HERDR_RESUME_SPACES: spacesDir });
+	assert.equal(sends().length, 1);
+	const text = sends()[0][2];
+	const expectedWrapper = join(here, "..", "..", "bin", "pi-bare");
+	assert.ok(text.startsWith(`exec ${expectedWrapper} `), text);
+	assert.ok(text.includes(`--session ${sessionPath}`), text);
+	const saved = JSON.parse(readFileSync(join(stateRoot, "t3.json"), "utf8"));
+	assert.equal(saved.mode, "bare");
+	assert.equal(saved.argv[0], expectedWrapper);
+});
+
+test("a manual non-space plain session stays plain", () => {
+	const plain = join(root, "plain-cli.js");
+	writeFileSync(plain, "#!/bin/sh\n");
+	chmodSync(plain, 0o755);
+	writeState(recoveredTerminal(), { afterSend: runningPi() });
+	writeEntry({ argv: [plain], mode: "plain", labels: {} });
+
+	run([], { PI_HERDR_RESUME_SPACES: spacesDir });
+	assert.equal(sends().length, 1);
+	const text = sends()[0][2];
+	assert.ok(text.startsWith(`exec ${plain} `), text);
+	assert.ok(!text.includes("pi-bare"), text);
+	const saved = JSON.parse(readFileSync(join(stateRoot, "t3.json"), "utf8"));
+	assert.equal(saved.mode, "plain");
+	assert.deepEqual(saved.argv, [plain]);
+});
+
+test("a sandboxed worker entry keeps its sandbox wrapper and mode", () => {
+	writeSpace(roleRecord("Boss", wrapper));
+	writeState(recoveredTerminal(), { afterSend: runningPi() });
+	writeEntry({
+		argv: [wrapper, "--thinking", "high"],
+		mode: "sandbox",
+		tab: "tb-worker",
+		space: "sp1",
+		labels: { "herdr.space": "sp1", "herdr.tab": "tb-worker", where: "harness / worker" },
+	});
+
+	run([], { PI_HERDR_RESUME_SPACES: spacesDir });
+	assert.equal(sends().length, 1);
+	const text = sends()[0][2];
+	assert.ok(text.includes(`${wrapper} --thinking high --session ${sessionPath}`), text);
+	assert.ok(!text.includes("pi-bare"), text);
+	const saved = JSON.parse(readFileSync(join(stateRoot, "t3.json"), "utf8"));
+	assert.equal(saved.mode, "sandbox");
+	assert.deepEqual(saved.argv, [wrapper, "--thinking", "high"]);
 });

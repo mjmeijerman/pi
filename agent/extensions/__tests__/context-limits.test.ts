@@ -468,6 +468,8 @@ describe("extractPaths and extractCommands", () => {
 		assert.deepEqual(extractPaths(""), []);
 		assert.deepEqual(extractPaths("plain words only"), []);
 		assert.deepEqual(extractPaths("x/yy\u00a0z/ww"), ["x/yy", "z/ww"], "non-breaking space splits tokens");
+		assert.deepEqual(extractPaths("ports 3000/8080 and 127.0.0.1/8080"), [], "numeric ratios and host/port pairs are not paths");
+		assert.deepEqual(extractPaths("2026-12-28/agent.ts and 123/x.ts"), ["2026-12-28/agent.ts", "123/x.ts"], "paths may start with digits");
 	});
 
 	test("commands: only backticked spans with a real command head at the start, 3-200 chars", () => {
@@ -2254,6 +2256,27 @@ describe("retainTail: remaining guards, budgets and footer accounting", () => {
 		assert.equal((state.match(/clipped by context-retention/g) || []).length, 1, "one clip marker only");
 		assert.ok(state.includes("number0/file0.ts"), "the footer starts with the first path");
 		assert.equal(state.includes("number199/file199.ts"), false, "the footer is clipped");
+	});
+
+	test("a clipped footer is not a false retention drop, and numeric ratios are ignored", async () => {
+		const longPaths = Array.from({ length: 40 }, (_, i) => `agent/${"segment/".repeat(30)}p${String(i).padStart(2, "0")}.ts`).join(", ");
+		const old = asst(`ports 3000/8080 and 127.0.0.1/8080; see ${longPaths}; run \`bin/delegate spawn ${"x".repeat(140)}\``);
+		const filler = Array.from({ length: 12 }, (_, i) => asst(`filler ${i} ` + "f".repeat(900)));
+		const r = retainTail([sum("S"), usr("start"), ...filler, old, usr("Do: end"), asst("ack")], await ROPTS("overleg"));
+		const state = stateOf(r);
+		assert.equal(r.verification.ok, true, JSON.stringify(r.verification.missing));
+		assert.equal(r.changed, true);
+		assert.equal(r.reason, undefined);
+		assert.ok(state.includes("clipped by context-retention"), state.slice(-200));
+		assert.equal(r.verification.missing.some((m: any) => m.value.includes("3000/8080")), false);
+		const clipped = "Paths: agent/a.ts, agent/b.ts …[clipped by context-retention: original=200 chars]";
+		assert.equal(verifyRetention("see agent/a.ts and run `bin/preflight --ci`", ["unrelated", clipped]).ok, true);
+		assert.equal(verifyRetention("see agent/missing.ts", "Paths: agent/other.ts").ok, false, "unclipped footers keep pointer protection");
+		assert.equal(
+			verifyRetention("see agent/missing.ts", "[clipped by context-retention: original=5 chars]\nPaths: agent/other.ts").ok,
+			false,
+			"a clip marker before Paths is not a clipped footer",
+		);
 	});
 
 	test("a payload over the budget with a non-full level still compacts only when full", async () => {
