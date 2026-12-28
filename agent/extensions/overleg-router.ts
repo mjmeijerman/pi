@@ -42,9 +42,9 @@
  *     opens the breaker for the window and keeps every human turn on DeepSeek until it ends or the
  *     person retries explicitly. A failed Astra attempt is never left in place: the turn falls back. *
  * Per-turn Astra call cap:
- *   - One human-typed Overleg turn spends at most `MAX_ASTRA_CALLS` (2) Astra model calls,
+ *   - One human-typed Overleg turn spends at most `MAX_ASTRA_CALLS` (3) Astra model calls,
  *     tool-continuation calls included: `turn_start` fires once per provider request, so the
- *     first two Astra calls are counted and any further continuation of that turn is switched to
+ *     first three Astra calls are counted and any further continuation of that turn is switched to
  *     DeepSeek Flash high with one short notice.
  *   - The count lives on `RouterState.astraCalls` (compact per-human-turn metadata), reset on
  *     every human `input` event. Research and terminal work belongs on DeepSeek via the Werk-Boss
@@ -65,7 +65,7 @@
  *     condensed text is model-facing only: the session keeps the original.
  *   - When there is no OM summary, the condensation fails, or the request is still over the limit,
  *     the call is stopped before dispatch on every model with one clear visible notice; no model
- *     switch, no retry/fallback loop and nothing dropped from the session or memory. The two-call
+ *     switch, no retry/fallback loop and nothing dropped from the session or memory. The three-call
  *     cap still counts only the Astra calls that were actually sent, and a new human question
  *     still resets it.
  *   - Every estimate is labelled `~N tokens (estimate, ceil(chars/4))`; provider-reported usage
@@ -145,7 +145,7 @@ export const OVERLEG_SESSION = "overleg.jsonl";
 /** Default limit window: one hour. */
 export const DEFAULT_WINDOW_MS = 60 * 60 * 1000;
 /** Most Astra model calls one human-typed Overleg turn may spend, continuations included. */
-export const MAX_ASTRA_CALLS = 2;
+export const MAX_ASTRA_CALLS = 3;
 
 /** Human-typed Overleg turns run here, with no budget cap. */
 export const ASTRA = { provider: "openai", id: "gpt-6.3-astra", thinking: "medium" } as const;
