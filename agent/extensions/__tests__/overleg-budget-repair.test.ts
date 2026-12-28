@@ -1507,3 +1507,421 @@ describe("mutation boundaries: tools, message trimming and fit", () => {
 		assert.deepEqual(router.projectedParts(throwing, throwing), { system: undefined, tools: undefined, messages: undefined });
 	});
 });
+
+describe("overleg budget repair: provider payload shapes and tool-call pairing", () => {
+	const customFormat = { type: "grammar", grammar: { syntax: "lark", definition: "start: /.*/" } };
+
+	test("trimMessagesToBudget keeps assistant tool calls paired with retained tool outputs, including custom calls", () => {
+		const big = "tool output ".repeat(600);
+		const messages = [
+			{ role: "user", content: "old question" },
+			{
+				role: "assistant",
+				content: [
+					{ type: "text", text: "calling two tools" },
+					{ type: "toolCall", id: "call_read_1", name: "read", arguments: { path: "/repo/a.ts" } },
+					{ type: "toolCall", id: "call_custom|item_9", name: "codemode", arguments: { input: "console.log(1)" } },
+				],
+			},
+			{ role: "toolResult", toolName: "read", toolCallId: "call_read_1", content: [{ type: "text", text: big }] },
+			{ role: "toolResult", toolName: "codemode", toolCallId: "call_custom|item_9", content: [{ type: "text", text: big }] },
+			{ role: "assistant", content: "plain old answer" },
+			{ role: "user", content: "latest question" },
+		];
+		const trimmed = trimMessagesToBudget(messages, 1200);
+		assert.equal(trimmed.changed, true);
+		const out = trimmed.messages as any[];
+		const keptAssistant = out.find((m) => m.role === "assistant");
+		assert.ok(keptAssistant, "the assistant message carrying the tool calls survives");
+		assert.deepEqual(
+			keptAssistant.content.filter((b: any) => b.type === "toolCall").map((b: any) => b.id),
+			["call_read_1", "call_custom|item_9"],
+		);
+		const outputs = out.filter((m) => m.role === "toolResult");
+		assert.deepEqual(outputs.map((m) => m.toolCallId), ["call_read_1", "call_custom|item_9"]);
+		assert.equal(JSON.stringify(outputs[0]).includes("tool output tool output"), false);
+		assert.equal(JSON.stringify(out).includes("plain old answer"), false);
+		assert.ok(JSON.stringify(outputs[0].content).includes("retrieval reference"));
+	});
+
+	test("trimMessagesToBudget protects a recent assistant tool call when other entries are clipped or dropped", () => {
+		const messages = [
+			{ role: "assistant", content: "old unrelated answer ".repeat(300) },
+			{ role: "user", content: "latest" },
+			{
+				role: "assistant",
+				content: [
+					{ type: "text", text: "x".repeat(4000) },
+					{ type: "toolCall", id: "call_recent", name: "read", arguments: { path: "/repo/b.ts" } },
+				],
+			},
+			{ role: "toolResult", toolName: "read", toolCallId: "call_recent", content: [{ type: "text", text: "y".repeat(4000) }] },
+		];
+		const out = trimMessagesToBudget(messages, 500).messages as any[];
+		const call = out.find((m) => m.role === "assistant" && Array.isArray(m.content) && m.content.some((b: any) => b.type === "toolCall"));
+		assert.ok(call);
+		assert.ok(call.content.some((b: any) => b.type === "toolCall" && b.id === "call_recent"));
+		const result = out.find((m) => m.role === "toolResult");
+		assert.ok(result);
+		assert.equal(result.toolCallId, "call_recent");
+	});
+
+	test("applyRequestOverrides keeps provider-shaped tools for DeepSeek Completions and Astra Responses", () => {
+		const state = createRouterState();
+		state.requestTools = [tool("read", "clipped read desc"), tool("codemode", "clipped custom desc")];
+		state.requestSystem = "short system";
+
+		const deepseekPayload: any = {
+			model: "deepseek-flash",
+			messages: [
+				{ role: "system", content: "old system" },
+				{ role: "user", content: "hi" },
+			],
+			tools: [
+				{ type: "function", function: { name: "read", description: "old", parameters: { type: "object" }, strict: false } },
+				{ type: "function", function: { name: "dropme", description: "drop", parameters: { type: "object" } } },
+				{ type: "custom", custom: { name: "codemode", description: "old custom", format: customFormat } },
+			],
+		};
+		const deepseek = applyRequestOverrides(deepseekPayload, state);
+		assert.equal(deepseek.changed, true);
+		const ds = deepseek.payload as any;
+		assert.equal(deepseekPayload.tools[0].function.description, "old", "input is not mutated");
+		assert.equal(deepseekPayload.messages[0].content, "old system", "input messages are not mutated");
+		assert.deepEqual(ds.messages[0], { role: "system", content: "short system" });
+		assert.equal(ds.tools.length, 2);
+		assert.equal(ds.tools.every((t: any) => typeof t.type === "string"), true);
+		const dsRead = ds.tools.find((t: any) => t.function?.name === "read");
+		assert.equal(dsRead.type, "function");
+		assert.equal(dsRead.function.description, "clipped read desc");
+		assert.deepEqual(dsRead.function.parameters, { type: "object" });
+		assert.equal(dsRead.function.strict, false);
+		const dsCustom = ds.tools.find((t: any) => t.custom?.name === "codemode");
+		assert.equal(dsCustom.type, "custom");
+		assert.equal(dsCustom.custom.description, "clipped custom desc");
+		assert.deepEqual(dsCustom.custom.format, customFormat);
+		assert.equal(ds.tools.some((t: any) => t.function?.name === "dropme"), false);
+
+		const astraPayload: any = {
+			model: "gpt-6.3-astra",
+			input: [
+				{ role: "developer", content: "old system" },
+				{ role: "user", content: [{ type: "input_text", text: "hi" }] },
+			],
+			tools: [
+				{ type: "function", name: "read", description: "old", parameters: { type: "object" }, strict: false },
+				{ type: "function", name: "dropme", description: "drop", parameters: { type: "object" } },
+				{ type: "custom", name: "codemode", description: "old custom", format: customFormat },
+			],
+		};
+		const astra = applyRequestOverrides(astraPayload, state);
+		assert.equal(astra.changed, true);
+		const ar = astra.payload as any;
+		assert.deepEqual(ar.input[0], { role: "developer", content: "short system" });
+		assert.equal(astraPayload.input[0].content, "old system");
+		assert.equal(ar.tools.length, 2);
+		assert.equal(ar.tools.every((t: any) => typeof t.type === "string"), true);
+		const arRead = ar.tools.find((t: any) => t.name === "read");
+		assert.equal(arRead.type, "function");
+		assert.equal(arRead.description, "clipped read desc");
+		assert.deepEqual(arRead.parameters, { type: "object" });
+		assert.equal(arRead.strict, false);
+		const arCustom = ar.tools.find((t: any) => t.name === "codemode");
+		assert.equal(arCustom.type, "custom");
+		assert.equal(arCustom.description, "clipped custom desc");
+		assert.deepEqual(arCustom.format, customFormat);
+		assert.equal(ar.tools.some((t: any) => t.name === "dropme"), false);
+	});
+});
+
+describe("mutation edge coverage: malformed shapes, provider branches and system content", () => {
+	test("trimMessagesToBudget handles raw/snake ids, tool_use, malformed blocks and canary ids", () => {
+		const big = "old tool output ".repeat(500);
+		const fnBlock: any = function fnBlock() {};
+		fnBlock.type = "toolCall";
+		fnBlock.id = "fn_canary";
+		const messages = [
+			null,
+			42,
+			"PRIMITIVE_OLD",
+			{ role: "user", content: "OLD_USER", toolCallId: "ghost_call" },
+			{ role: "user", content: [{ type: "text", text: "USER_ARRAY_OLD" }, { type: "toolCall", id: "camel_1" }] },
+			{ role: "assistant", content: "STRING_OLD" },
+			{ role: "assistant", content: [{ type: "text", text: "TEXT_ONLY_OLD" }] },
+			{ role: "assistant", tag: "EMPTY_ARRAY_OLD", content: [] },
+			{
+				role: "assistant",
+				content: [
+					{ type: "text", text: "VALID_CAMEL" },
+					null,
+					7,
+					{ type: "toolCall", id: "camel_1", name: "read", arguments: {} },
+				],
+			},
+			{ role: "assistant", content: [{ type: "text", text: "VALID_SNAKE" }, { type: "tool_use", id: "snake_1", name: "read", arguments: {} }] },
+			{ role: "assistant", content: [{ type: "text", text: "SNAKE_FALLBACK" }, { type: "toolCall", id: "snake_fallback", name: "read", arguments: {} }] },
+			{ role: "assistant", content: [{ type: "text", text: "NULL_ID_OLD" }, { type: "toolCall", id: null, name: "read", arguments: {} }] },
+			{ role: "assistant", content: [{ type: "text", text: "IMG_OLD" }, { type: "image", id: "img_canary" }] },
+			{ role: "assistant", content: [{ type: "text", text: "EMPTY_TYPE_OLD" }, { type: "", id: "empty_canary" }] },
+			{ role: "assistant", content: [{ type: "text", text: "FN_OLD" }, fnBlock] },
+			{
+				role: "assistant",
+				content: [
+					{ type: "text", text: "GHOST_OLD" },
+					{ type: "toolCall", id: "ghost_call", name: "read", arguments: {} },
+				],
+			},
+			{ role: "toolResult", toolCallId: "camel_1", content: big },
+			{ role: "tool_result", tool_call_id: "snake_1", content: big },
+			{ role: "toolResult", toolCallId: null, tool_call_id: "snake_fallback", content: big },
+			{ role: "toolResult", content: big },
+			{ role: "toolResult", toolCallId: "fn_canary", content: big },
+			{ role: "toolResult", toolCallId: "img_canary", content: big },
+			{ role: "toolResult", toolCallId: "empty_canary", content: big },
+			{ role: "toolResult", toolCallId: "Stryker was here", content: big },
+			{ role: "user", content: "latest question" },
+		];
+		const out = trimMessagesToBudget(messages, 5000).messages as any[];
+		const text = JSON.stringify(out, (_key, value) => (typeof value === "function" ? "[fn]" : value));
+		for (const marker of ["VALID_CAMEL", "VALID_SNAKE", "SNAKE_FALLBACK"]) {
+			assert.ok(text.includes(marker), marker + " should be paired and retained");
+		}
+		for (const marker of [
+			"PRIMITIVE_OLD",
+			"OLD_USER",
+			"USER_ARRAY_OLD",
+			"STRING_OLD",
+			"TEXT_ONLY_OLD",
+			"EMPTY_ARRAY_OLD",
+			"NULL_ID_OLD",
+			"IMG_OLD",
+			"EMPTY_TYPE_OLD",
+			"FN_OLD",
+			"GHOST_OLD",
+		]) {
+			assert.equal(text.includes(marker), false, marker + " should not be retained");
+		}
+		assert.equal(out.some((entry: any) => entry === null), false);
+		assert.equal(out.some((entry: any) => entry === 42), false);
+	});
+
+	test("applyRequestOverrides covers flat fallback, malformed tools and both provider branches", () => {
+		const customFormat = { type: "grammar", grammar: { syntax: "lark", definition: "start: /.*/" } };
+		const state = createRouterState();
+		const newParams = { type: "object", properties: { a: { type: "string" } } };
+		state.requestTools = [tool("read", "new read desc", newParams)];
+		const empty = applyRequestOverrides({ tools: [] }, state);
+		assert.deepEqual((empty.payload as any).tools, state.requestTools);
+
+		const badState = createRouterState();
+		(badState as any).requestTools = "not-an-array";
+		const flat = applyRequestOverrides({ tools: [{ name: "read", description: "flat", parameters: { old: 1 } }] }, badState);
+		assert.deepEqual((flat.payload as any).tools, []);
+
+		const mixedState = createRouterState();
+		mixedState.requestTools = [
+			null,
+			5,
+			{ name: 123, description: "changed 123" },
+			tool("read", "new read desc", newParams),
+		];
+		const flatTool = { name: "flat-tool", description: "flat old", parameters: { old: 1 } };
+		const unnamed = { type: "function", description: "unnamed", parameters: { old: 1 } };
+		const nonstringName = { type: "function", name: 123, description: "number name", parameters: { old: 1 } };
+		const shapedRead = {
+			type: "function",
+			function: { name: "read", description: "old", parameters: { old: 1 }, strict: false },
+			extra: "keep",
+		};
+		const mixed = applyRequestOverrides(
+			{ tools: [null, "primitive", flatTool, unnamed, nonstringName, {}, shapedRead] },
+			mixedState,
+		);
+		assert.deepEqual((mixed.payload as any).tools, [
+			null,
+			"primitive",
+			flatTool,
+			unnamed,
+			nonstringName,
+			{},
+			{
+				...shapedRead,
+				function: { name: "read", description: "new read desc", parameters: newParams, strict: false },
+			},
+		]);
+
+		const shapeState = createRouterState();
+		shapeState.requestTools = [
+			{ name: "keep" },
+			{ name: "read", description: "new read desc", parameters: newParams },
+			{ name: "codemode", parameters: newParams },
+			{ name: "other", description: "new other desc" },
+			{ name: "top" },
+			{ name: "top2", description: "new top2 desc", parameters: newParams },
+		];
+		const payload: any = {
+			tools: [
+				{ type: "function", function: { name: "keep", description: "old keep", parameters: { old: 1 }, strict: true } },
+				{ type: "function", function: { name: "read", description: "old read", parameters: { old: 1 }, strict: false } },
+				{ type: "custom", custom: null, name: "codemode", description: "old code", format: customFormat },
+				{ type: "custom", custom: "bad", name: "other", description: "old other", format: customFormat },
+				{ type: "function", function: null, name: "top", description: "old top", parameters: { old: 1 } },
+				{ type: "function", function: "bad", name: "top2", description: "old top2", parameters: { old: 1 } },
+				{ type: "function", name: "top3", description: "old top3", parameters: { old: 1 } },
+			],
+		};
+		const shapeStateWithTop3 = createRouterState();
+		shapeStateWithTop3.requestTools = [...shapeState.requestTools, { name: "top3", description: "new top3 desc", parameters: newParams }];
+		const shaped = applyRequestOverrides(payload, shapeStateWithTop3).payload as any;
+		assert.deepEqual(shaped.tools[0].function, { name: "keep", description: "old keep", parameters: { old: 1 }, strict: true });
+		assert.deepEqual(shaped.tools[1].function, { name: "read", description: "new read desc", parameters: newParams, strict: false });
+		assert.equal(shaped.tools[2].custom, null);
+		assert.equal(shaped.tools[3].custom, "bad");
+		assert.equal(shaped.tools[4].function, null);
+		assert.equal(shaped.tools[5].function, "bad");
+		assert.deepEqual(shaped.tools[4].parameters, { old: 1 });
+		assert.equal(shaped.tools[4].description, "old top");
+		assert.deepEqual(shaped.tools[6].parameters, newParams);
+		assert.equal(shaped.tools[6].description, "new top3 desc");
+		assert.equal("parameters" in shaped.tools[2], false);
+
+		const customState = createRouterState();
+		customState.requestTools = [{ name: "codemode" }, { name: "other", description: "new custom", parameters: newParams }];
+		const customPayload: any = {
+			tools: [
+				{ type: "custom", custom: { name: "codemode", description: "old custom", format: customFormat } },
+				{ type: "custom", custom: { name: "other", description: "old other", format: customFormat } },
+			],
+		};
+		const customOut = applyRequestOverrides(customPayload, customState).payload as any;
+		assert.equal(customOut.tools[0].custom.description, "old custom");
+		assert.deepEqual(customOut.tools[0].custom.format, customFormat);
+		assert.equal("parameters" in customOut.tools[0], false);
+		assert.equal(customOut.tools[1].custom.description, "new custom");
+		assert.equal("parameters" in customOut.tools[1], false, "custom grammar tools never gain parameters");
+	});
+
+	test("applyRequestOverrides keeps function-only and custom-only provider tools shaped", () => {
+		const customFormat = { type: "grammar", grammar: { syntax: "lark", definition: "start: /.*/" } };
+		const fnState = createRouterState();
+		fnState.requestTools = [tool("read", "new desc", { type: "object" })];
+		const fnPayload: any = {
+			tools: [{ function: { name: "read", description: "old", parameters: { old: 1 } } }],
+		};
+		const fnOut = applyRequestOverrides(fnPayload, fnState).payload as any;
+		assert.deepEqual(fnOut.tools, [
+			{ function: { name: "read", description: "new desc", parameters: { type: "object" } } },
+		]);
+
+		const customState = createRouterState();
+		customState.requestTools = [{ name: "codemode", description: "new custom" }];
+		const customPayload: any = {
+			tools: [{ custom: { name: "codemode", description: "old custom", format: customFormat } }],
+		};
+		const customOut = applyRequestOverrides(customPayload, customState).payload as any;
+		assert.deepEqual(customOut.tools, [
+			{ custom: { name: "codemode", description: "new custom", format: customFormat } },
+		]);
+	});
+
+	test("applyRequestOverrides finds only real system/developer messages and edits content arrays safely", () => {
+		const fnSystem: any = function fnSystem() {};
+		fnSystem.role = "system";
+		fnSystem.content = "FN_SYSTEM_OLD";
+		const state = createRouterState();
+		state.requestSystem = "SHORT_SYS";
+		const messagesPayload: any = {
+			messages: [
+				null,
+				5,
+				{ role: "user", content: "USER_KEEP" },
+				fnSystem,
+				{ role: "system" },
+				{ role: "system", content: "OLD_SYSTEM", keep: 1 },
+				{ role: "developer", content: "OLD_DEVELOPER" },
+			],
+		};
+		const messagesOut = applyRequestOverrides(messagesPayload, state).payload as any;
+		assert.deepEqual(messagesOut.messages, [
+			null,
+			5,
+			{ role: "user", content: "USER_KEEP" },
+			fnSystem,
+			{ role: "system" },
+			{ role: "system", content: "SHORT_SYS", keep: 1 },
+			{ role: "developer", content: "OLD_DEVELOPER" },
+		]);
+		assert.equal(messagesPayload.messages[5].content, "OLD_SYSTEM");
+
+		const inputState = createRouterState();
+		inputState.requestSystem = "SHORT_SYS";
+		const inputPayload: any = {
+			messages: [{ role: "user", content: "NO_SYSTEM_HERE" }],
+			input: [
+				{ role: "user", content: "USER_INPUT" },
+				{ role: "developer", content: null, keep: 2 },
+			],
+		};
+		const inputOut = applyRequestOverrides(inputPayload, inputState).payload as any;
+		assert.equal(inputOut.messages[0].content, "NO_SYSTEM_HERE");
+		assert.deepEqual(inputOut.input[1], { role: "developer", content: "SHORT_SYS", keep: 2 });
+		assert.equal(inputPayload.input[1].content, null);
+
+		const textState = createRouterState();
+		textState.requestSystem = "NEW_TEXT";
+		const textPayload: any = {
+			input: [
+				{
+					role: "developer",
+					content: [
+						{ type: "text", text: "OLD_TEXT", keep: 1 },
+						{ type: "input_text", text: "SECOND_TEXT", keep: 2 },
+					],
+				},
+			],
+		};
+		const textOut = applyRequestOverrides(textPayload, textState).payload as any;
+		assert.deepEqual(textOut.input[0].content, [
+			{ type: "text", text: "NEW_TEXT", keep: 1 },
+			{ type: "input_text", text: "SECOND_TEXT", keep: 2 },
+		]);
+		assert.equal(textPayload.input[0].content[0].text, "OLD_TEXT");
+
+		const inputTextState = createRouterState();
+		inputTextState.requestSystem = "NEW_INPUT_TEXT";
+		const inputTextPayload: any = {
+			input: [{ role: "system", content: [{ type: "input_text", text: "OLD_INPUT", keep: 3 }] }],
+		};
+		const inputTextOut = applyRequestOverrides(inputTextPayload, inputTextState).payload as any;
+		assert.deepEqual(inputTextOut.input[0].content, [{ type: "input_text", text: "NEW_INPUT_TEXT", keep: 3 }]);
+
+		const noMatchState = createRouterState();
+		noMatchState.requestSystem = "ADDED_TEXT";
+		const textFn: any = function textFn() {};
+		textFn.type = "text";
+		textFn.text = "FN_TEXT";
+		const noMatchPayload: any = {
+			input: [
+				{
+					role: "developer",
+					content: [
+						null,
+						5,
+						textFn,
+						{ type: "image", text: "IMG_TEXT", keep: 4 },
+						{ type: "text", text: 123, keep: 5 },
+					],
+				},
+			],
+		};
+		const noMatchOut = applyRequestOverrides(noMatchPayload, noMatchState).payload as any;
+		assert.deepEqual(noMatchOut.input[0].content, [
+			{ type: "text", text: "ADDED_TEXT" },
+			null,
+			5,
+			textFn,
+			{ type: "image", text: "IMG_TEXT", keep: 4 },
+			{ type: "text", text: 123, keep: 5 },
+		]);
+	});
+});

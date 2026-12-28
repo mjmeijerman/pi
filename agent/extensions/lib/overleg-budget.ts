@@ -351,6 +351,25 @@ function isBudgetToolResult(entry: any): boolean {
 	return role === "toolResult" || role === "tool_result";
 }
 
+/** The call id a tool result answers, from model-facing or raw session shapes. */
+function budgetToolResultId(entry: any): string | null {
+	const base = budgetBase(entry);
+	return [base.toolCallId, base.tool_call_id].find((id: any) => typeof id === "string") ?? null;
+}
+
+/** Tool call ids carried by one assistant message. */
+function budgetToolCallIds(entry: any): string[] {
+	const base = budgetBase(entry);
+	if (base?.role !== "assistant" || !Array.isArray(base.content)) return [];
+	const ids: string[] = [];
+	for (const block of base.content) {
+		if (block && typeof block === "object" && typeof block.id === "string" && (block.type === "toolCall" || block.type === "tool_use")) {
+			ids.push(block.id);
+		}
+	}
+	return ids;
+}
+
 export function clipForRequest(text: string, maxChars: number, note: string): string {
 	if (text.length <= maxChars) return text;
 	const marker = ` …${BUDGET_MARKER} ${note} original=${text.length} chars; full original stays in the session history (read offset/limit or context_retrieval).`;
@@ -438,6 +457,18 @@ export function trimMessagesToBudget(messages: unknown, maxChars: number, summar
 	];
 	const lastUserIndex = entries.findLastIndex((entry) => budgetEntryRole(entry) === "user");
 	const tailStart = lastUserIndex >= 0 ? lastUserIndex : Math.max(0, entries.length - 2);
+	// A retained tool output without the assistant message that called it is an invalid request
+	// for both OpenAI Responses and Chat Completions. Keep every assistant message that carries a
+	// call answered by a tool result we retain (including custom/grammar calls).
+	const retainedResultIds = new Set<string | null>();
+	for (const entry of entries) {
+		if (!isBudgetToolResult(entry)) continue;
+		retainedResultIds.add(budgetToolResultId(entry));
+	}
+	const pairedAssistants = new Set<any>();
+	for (const entry of entries) {
+		if (budgetToolCallIds(entry).some((id) => retainedResultIds.has(id))) pairedAssistants.add(entry);
+	}
 	let keepToolIndex = -1;
 	let errorIndex = -1;
 	// Stryker disable next-line EqualityOperator: equivalent. entries[entries.length] is undefined and isBudgetToolResult(undefined) is false.
@@ -487,6 +518,8 @@ export function trimMessagesToBudget(messages: unknown, maxChars: number, summar
 					out.push(stub);
 					trimmedToolResults += 1;
 				}
+			} else if (pairedAssistants.has(entry)) {
+				out.push(entry);
 			}
 			continue;
 		}
@@ -507,6 +540,7 @@ export function trimMessagesToBudget(messages: unknown, maxChars: number, summar
 		entry === stateNote ||
 		entry === lastUserEntry ||
 		protectedStubs.has(entry) ||
+		pairedAssistants.has(entry) ||
 		(keptToolEntry !== null && budgetBase(entry) === budgetBase(keptToolEntry));
 	while (nonSummaryChars(out) > maxChars) {
 		const dropIndex = out.findIndex((entry) => !protectedEntry(entry));
