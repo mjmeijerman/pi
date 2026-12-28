@@ -1,0 +1,15 @@
+{
+  "name": "harness",
+  "id": "sp-fixture",
+  "kind": "harness",
+  "project": "/home/mark/.pi",
+  "created": "2026-12-01T00:00:00.000Z",
+  "boss": "Boss",
+  "boss_argv": ["pi", "--provider", "openai", "--model", "gpt-6.3-astra", "--thinking", "medium"],
+  "overleg": "Overleg",
+  "overleg_argv": ["pi", "--provider", "openai", "--model", "gpt-6.3-astra", "--thinking", "medium"],
+  "terminals": ["t3nh"],
+  "boss_claim": { "tab": "tb1", "terminal": "t3nh", "at": "2026-12-28T08:00:00.000Z" },
+  "overleg_claim": { "tab": "tb2", "terminal": "t3nj", "at": "2026-12-28T08:00:00.000Z" },
+  "overleg_terminals": ["t3nj"]
+}

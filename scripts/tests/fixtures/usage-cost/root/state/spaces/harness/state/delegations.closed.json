@@ -1,0 +1,3 @@
+{
+  "task-a": { "slug": "task-a", "kind": "tab", "spaceName": "harness", "tab": "tb-a", "branch": "feat/task-a", "attempt": 1, "closedAt": "2026-12-28T08:30:00.000Z" }
+}

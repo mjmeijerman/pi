@@ -1,0 +1,12 @@
+{
+  "providers": {
+    "test": {
+      "models": [
+        {
+          "id": "test-model",
+          "cost": { "input": 2, "output": 4, "cacheRead": 0.5, "cacheWrite": 2 }
+        }
+      ]
+    }
+  }
+}

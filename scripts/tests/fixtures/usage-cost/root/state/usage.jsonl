@@ -1,0 +1,4 @@
+{"ts":"2026-12-28T10:00:01.000Z","kind":"jev","command":"plan","model":"jev-1.14.0","latency_ms":200,"ok":true,"error":null,"context":"spawn:task-a","task":"TOPSECRET-TASK-TEXT"}
+{"ts":"2026-12-28T10:00:01.000Z","kind":"jev","command":"plan","model":"jev-1.14.0","latency_ms":200,"ok":true,"error":null,"context":"spawn:task-a","task":"TOPSECRET-TASK-TEXT"}
+{"ts":"2026-12-28T10:00:02.000Z","kind":"jev","command":"route","model":"jev-1.14.0","latency_ms":150,"ok":true,"error":null,"context":"spawn:task-b","task":"TOPSECRET-TASK-TEXT-B"}
+{"ts":"2026-12-28T10:00:03.000Z","kind":"local-run","command":"run","model":"test-model","latency_ms":100,"ok":true,"error":null,"context":null,"task":"TOPSECRET-LOCAL"}
