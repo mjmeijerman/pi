@@ -507,6 +507,23 @@ const COMMAND_HEAD_RE =
  * tokens are split on whitespace/delimiters and each is tested once — no regex that can
  * backtrack over a long run of non-path characters (a 9,000-char tool line stays cheap).
  */
+const KNOWN_PATH_ROOTS =
+	/^(?:bin|agent|script|scripts|doc|docs|lib|src|config|state|pkg|sandbox|git-hooks|app)$/i;
+
+/**
+ * A path token that is credibly a filesystem path rather than prose or code contrasting two
+ * words (`head/rg`, `user/assistant`, `offset/limit`). Absolute/dot paths, paths with a
+ * file extension or a technical segment, short-segment fixtures (`ab/c`), and known project
+ * roots are kept; bare `word/word` prose is not.
+ */
+function isCrediblePath(token: string): boolean {
+	if (token.startsWith("/") || token.startsWith("~")) return true;
+	if (token.length <= 4) return true; // tiny fixtures: ab/c, x/yy
+	const segments = token.split("/");
+	if (segments.some((s) => /[._@\d-]/.test(s))) return true;
+	return KNOWN_PATH_ROOTS.test(segments[0]);
+}
+
 export function extractPaths(text: string): string[] {
 	const out: string[] = [];
 	const seen = new Set<string>();
@@ -514,6 +531,7 @@ export function extractPaths(text: string): string[] {
 		const token = raw.replace(/[.:,;]+$/, "");
 		if (token.length < 4 || seen.has(token)) continue;
 		if (!PATH_TOKEN_RE.test(token)) continue;
+		if (!isCrediblePath(token)) continue;
 		seen.add(token);
 		out.push(token);
 	}
@@ -557,7 +575,7 @@ export function extractChangedFiles(text: string): string[] {
 	const seen = new Set<string>();
 	const add = (value: string): void => {
 		const file = value.trim().replace(/^["'`]+|[`"']+$/g, "");
-		if (!file || file === "/dev/null" || seen.has(file)) return;
+		if (!file || file === "/dev/null" || /^\d+$/.test(file) || seen.has(file)) return;
 		seen.add(file);
 		out.push(file);
 	};
@@ -1177,7 +1195,19 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 			seenState.add(key);
 			stateLines.push(clip ? clipText(line, 400) : line);
 		};
-		for (const line of before.lines) addStateLine(line, false);
+		const hasFreshFollowUp =
+			droppedState["follow-up"].length > 0 ||
+			keptMessages.some(
+				(m) =>
+					(m.role === "user" || m.role === "assistant") &&
+					messageText(m).split("\n").some((raw) => FOLLOW_UP_RE.test(stateDeclaration(raw.trim()))),
+			);
+		for (const line of before.lines) {
+			// A newer follow-up/Do line in this pass supersedes an old retained one; carrying it
+			// forward forever would keep a completed instruction in the active state.
+			if (hasFreshFollowUp && FOLLOW_UP_RE.test(stateDeclaration(line.trim()))) continue;
+			addStateLine(line, false);
+		}
 		// A worker keeps its operational state: current branch and changed files (from the
 		// dropped narrative and the dropped tool outputs, e.g. git status/diff). Overleg and the
 		// Boss keep only explicit task state (agreements, decisions, constraints, open work, next
@@ -1197,7 +1227,7 @@ export function retainTail(messages: any[], options: RetentionOptions): Retentio
 		const paths: string[] = [];
 		const commands: string[] = [];
 		for (const value of [...droppedState.paths, ...before.paths]) {
-			if (paths.includes(value) || summaryText.includes(value)) continue;
+			if (!isCrediblePath(value) || paths.includes(value) || summaryText.includes(value)) continue;
 			paths.push(value);
 		}
 		for (const value of [...droppedState.commands, ...before.commands]) {

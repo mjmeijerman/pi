@@ -2298,6 +2298,108 @@ describe("retainTail: remaining guards, budgets and footer accounting", () => {
 	});
 });
 
+describe("retention content regression: stale Do lines and prose pseudopaths", () => {
+	test("credible path filtering keeps real/relative paths and rejects prose and numeric noise", () => {
+		assert.deepEqual(extractPaths("./agent/x.ts ../agent/y.ts"), ["./agent/x.ts", "../agent/y.ts"]);
+		assert.deepEqual(extractPaths("misc/a.b"), ["misc/a.b"]);
+		assert.deepEqual(extractPaths("head/rg offset/limit user/assistant"), []);
+		assert.deepEqual(extractPaths("xbin/delegate binx/delegate"), [], "roots are anchored");
+		assert.deepEqual(extractPaths("script/run scripts/run doc/guide docs/guide"), [
+			"script/run",
+			"scripts/run",
+			"doc/guide",
+			"docs/guide",
+		]);
+		assert.deepEqual(
+			extractChangedFiles("modified: 663\nmodified: 663abc\nmodified: abc663\nmodified: 6"),
+			["663abc", "abc663"],
+			"all-digit status values are prose/line numbers, not files",
+		);
+	});
+
+	test("carried Do lines are replaced only by a fresh narrative follow-up; tilde paths survive", async () => {
+		const carried = usr(`${RETENTION_MARKER_PREFIX} retained state: header\n-  Do: carried old instruction\nPaths: ~/agent/z`);
+		const noFresh = await retainTail([sum("S"), carried, usr("Mission: keep x"), asst("ack")], await ROPTS("overleg"));
+		assert.equal(noFresh.verification.ok, true, noFresh.reason);
+		assert.ok(stateOf(noFresh).includes("carried old instruction"), stateOf(noFresh));
+		assert.ok(stateOf(noFresh).includes("~/agent/z"), stateOf(noFresh));
+
+		const withTool = [
+			sum("S"),
+			carried,
+			toolResult("c1", "Do: tool output is not a follow-up"),
+			usr("Mission: keep x"),
+			asst("ack"),
+		];
+		const toolFresh = await retainTail(withTool, await ROPTS("overleg"));
+		assert.ok(stateOf(toolFresh).includes("carried old instruction"), stateOf(toolFresh));
+
+		const assistantFresh = await retainTail(
+			[sum("S"), carried, usr("Mission: keep x"), asst("Do: run `bin/preflight --ci`"), asst("ack")],
+			await ROPTS("overleg"),
+		);
+		assert.equal(stateOf(assistantFresh).includes("carried old instruction"), false, stateOf(assistantFresh));
+		assert.ok(assistantFresh.messages.some((m: any) => messageText(m).includes("Do: run `bin/preflight --ci`")));
+
+		const droppedFresh = await retainTail(
+			[
+				sum("S"),
+				carried,
+				usr("Mission: keep x"),
+				asst("Do: run `bin/preflight --ci`"),
+				asst("f".repeat(4000)),
+				asst("g".repeat(3980)),
+				asst("ack"),
+			],
+			await ROPTS("overleg"),
+		);
+		assert.equal(stateOf(droppedFresh).includes("carried old instruction"), false, stateOf(droppedFresh));
+		assert.ok(stateOf(droppedFresh).includes("Do: run `bin/preflight --ci`"), stateOf(droppedFresh));
+
+		const spaced = await retainTail(
+			[
+				sum("S"),
+				usr(`${RETENTION_MARKER_PREFIX} retained state: header\n-  Do: spaced old instruction`),
+				usr("Mission: keep x\n  Do: run `bin/preflight --base main`"),
+				asst("ack"),
+			],
+			await ROPTS("overleg"),
+		);
+		assert.equal(stateOf(spaced).includes("spaced old instruction"), false, stateOf(spaced));
+	});
+
+	test("66773 est. tokens compacts under each role budget, verification=ok, with clean retained content", async () => {
+		const real = "agent/extensions/lib/context-limits.ts";
+		const mission = "Mission: keep the retention regression\nDo: run `bin/test-changed --base main`";
+		const ack = "Working on it.";
+		const padChars = 66773 * 4 - mission.length - ack.length;
+		for (const role of ["overleg", "boss", "worker"] as const) {
+			const oldState = [
+				"[pi context-retention] retained state: distilled earlier",
+				"- Do: old finished instruction from before the refactor",
+				`Paths: ${real}, head/rg, offset/limit, user/assistant`,
+				"Commands: `git diff HEAD`",
+				`[pi context-retention] status: level=block role=${role} est.tokens=66773->5734 verification=ok`,
+			].join("\n");
+			const messages = [usr(oldState), asst("x".repeat(padChars)), usr(mission), asst(ack)];
+			const r = await retainTail(messages as any, await ROPTS(role));
+			assert.equal(r.tokensBefore, 66773, role);
+			assert.equal(r.verification.ok, true, `${role}: ${r.reason ?? ""}`);
+			const budget = afterCompactionBudget(role).total;
+			assert.ok(r.tokensAfter <= budget, `${role}: ${r.tokensAfter} <= ${budget}`);
+			const out = r.messages.map((m: any) => String(m.content)).join("\n");
+			assert.doesNotMatch(out, /head\/rg|user\/assistant/, role);
+			assert.doesNotMatch(out, /old finished instruction/, role);
+			assert.match(out, /Do: run `bin\/test-changed --base main`/, role);
+			const state = r.messages.find((m: any) => String(m.content).includes("[pi context-retention] retained state"));
+			assert.ok(state, `${role}: compaction distilled a state message`);
+			const parsed = parseStateMessage(String(state.content));
+			assert.deepEqual(parsed.paths, [real], `${role}: only the real path survives`);
+			assert.equal(parsed.lines.some((l) => /old finished instruction/.test(l)), false, role);
+		}
+	});
+});
+
 describe("role-specific retention: Overleg/Boss state vs worker operational state", () => {
 	const toolUnit = (id: string, textLen: number) => [
 		{ role: "assistant", content: [{ type: "text", text: `run ${id}` }, { type: "toolCall", id, name: "read", arguments: { path: "agent/x.ts" } }] },

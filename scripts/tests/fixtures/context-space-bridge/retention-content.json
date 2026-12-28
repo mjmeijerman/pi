@@ -1,0 +1,28 @@
+{
+  "case": "retention-space-bridge-content",
+  "roles": [
+    "overleg",
+    "boss",
+    "worker"
+  ],
+  "beforeTokens": 66773,
+  "historicalStatus": "level=block role=__ROLE__ est.tokens=66773->5734 verification=ok",
+  "realPath": "agent/extensions/lib/context-limits.ts",
+  "oldState": [
+    "[pi context-retention] retained state: distilled earlier",
+    "- Do: old finished instruction from before the refactor",
+    "Paths: agent/extensions/lib/context-limits.ts, head/rg, offset/limit, user/assistant",
+    "Commands: `git diff HEAD`"
+  ],
+  "mission": "Mission: keep the retention regression\nDo: run `bin/test-changed --base main`",
+  "ack": "Working on it.",
+  "forbiddenSubstrings": [
+    "head/rg",
+    "user/assistant",
+    "old finished instruction"
+  ],
+  "requiredSubstrings": [
+    "agent/extensions/lib/context-limits.ts",
+    "Do: run `bin/test-changed --base main`"
+  ]
+}
