@@ -172,9 +172,12 @@ pane_task_probe() {
 			if(t.state==="finished"){console.log("dead");return}
 			if(t.state!=="live"){console.log("unknown");return}
 			const fm=t.first_message;
-			const status=String(t.status||"").toLowerCase();
+			const rawStatus=t.status;
+			let status="";
+			if(typeof rawStatus==="string") status=rawStatus.toLowerCase();
+			else if(rawStatus&&typeof rawStatus==="object") status=String(rawStatus.state||rawStatus.app||"").toLowerCase();
 			const turn=Number(t.turn||0);
-			if(status==="working"||turn>0||(fm&&fm.started===true)){console.log("ok");return}
+			if(status==="working"||status==="starting"||status==="busy"||status==="running"||turn>0||(fm&&fm.started===true)){console.log("ok");return}
 			if(fm&&(fm.sent===false||(fm.sent===true&&fm.started!==true))){console.log("draft");return}
 			const fg=(t.foreground&&t.foreground.argv)||[];
 			const pgm=Array.isArray(fg)?fg.join(" ").toLowerCase():"";
@@ -190,6 +193,23 @@ pane_record_delivery() {
 		if(j[process.argv[2]]){j[process.argv[2]].taskDelivery=process.argv[3];j[process.argv[2]].taskDelivered=process.argv[3]==="delivered";
 			if(process.argv[3]==="delivered")j[process.argv[2]].taskDeliveredAt=new Date().toISOString();}
 		process.stdout.write(JSON.stringify(j,null,2));' "$STATE" "$slug" "$state")"
+}
+
+# pane_screen_has <terminal> <text> — true when the task text is already visible on the pane.
+pane_screen_has() {
+	local terminal=${1:-} text=${2:-} screen rc
+	[ -n "$terminal" ] && [ -n "$text" ] || return 1
+	command -v hc >/dev/null 2>&1 || return 1
+	screen=$(hc read "$terminal" 2>/dev/null) || return 1
+	rc=0
+	SPACE_SCREEN=$screen SPACE_TEXT=$text node -e '
+		const clean = (s) => String(s || "").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\s+/g, " ").trim();
+		const want = clean(process.env.SPACE_TEXT), seen = clean(process.env.SPACE_SCREEN);
+		if (!want || !seen) process.exit(1);
+		const head = want.slice(0, Math.min(want.length, 64));
+		process.exit(seen.includes(head) ? 0 : 1);
+	' || rc=$?
+	return "$rc"
 }
 
 # pane_deliver_task <slug> <terminal> <text> — send with draft-Enter and one retry, verify.
@@ -214,8 +234,16 @@ pane_deliver_task() {
 		done
 		;;
 	esac
+	if [ "$(pane_task_probe "$terminal")" = ok ] || pane_screen_has "$terminal" "$text"; then
+		pane_record_delivery "$slug" delivered
+		return 0
+	fi
 	if ! hc send "$terminal" "$text" >/dev/null 2>&1; then
 		sleep "$pause" 2>/dev/null || true
+		if [ "$(pane_task_probe "$terminal")" = ok ] || pane_screen_has "$terminal" "$text"; then
+			pane_record_delivery "$slug" delivered
+			return 0
+		fi
 		if ! hc send "$terminal" "$text" >/dev/null 2>&1; then
 			pane_record_delivery "$slug" failed
 			return 1

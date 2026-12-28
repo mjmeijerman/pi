@@ -40,13 +40,16 @@ export HERDR_LOG="$WORK/herdr.log"
 export HC_GET="$WORK/hc-get.json"
 export HC_ON_ENTER="$WORK/hc-on-enter.json"
 export HC_ON_SEND="$WORK/hc-on-send.json"
+export HC_ON_TABNEW="$WORK/hc-on-tabnew.json"
 export HC_SEND_FAIL_FILE="$WORK/hc-send-fail"
 
 cat >"$WORK/stub/herdr-app" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$HERDR_LOG"
 case "$1 $2" in
-"do tab.new") printf '{"space":"sp1","tab":"tb2","pane":"p2","terminal":"t2"}\n' ;;
+"do tab.new")
+	[ -n "${HC_ON_TABNEW:-}" ] && [ -f "$HC_ON_TABNEW" ] && cp "$HC_ON_TABNEW" "$HC_GET"
+	printf '{"space":"sp1","tab":"tb2","pane":"p2","terminal":"t2"}\n' ;;
 "do space.new") printf '{"space":"sp1","tab":"tb1","pane":"p1","terminal":"t1"}\n' ;;
 "do tab.close") printf '{}\n' ;;
 "ls "*) printf '{"spaces":[]}\n' ;;
@@ -102,7 +105,7 @@ fail() {
 	[ "$#" -eq 0 ] || printf '%s\n' "$@" | sed 's/^/     /'
 }
 run() { OUT=$("$@" 2>&1); RC=$?; }
-reset_logs() { rm -f "$HC_LOG" "$HERDR_LOG" "$HC_ON_ENTER" "$HC_ON_SEND" "$HC_SEND_FAIL_FILE"; }
+reset_logs() { rm -f "$HC_LOG" "$HERDR_LOG" "$HC_ON_ENTER" "$HC_ON_SEND" "$HC_ON_TABNEW" "$HC_SEND_FAIL_FILE"; }
 record_field() {
 	node -e 'const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{}const e=j[process.argv[2]]||{};console.log(String(e[process.argv[3]]??""))' "$REC" "$1" "$2"
 }
@@ -123,6 +126,7 @@ write_pending() {
 }
 IDLE_PI='{"state":"live","status":"idle","turn":0,"foreground":{"argv":["pi"]}}'
 WORKING_PI='{"state":"live","status":"working","turn":1,"foreground":{"argv":["pi"]}}'
+WORKING_OBJ='{"state":"live","status":{"app":"pi","state":"working"},"turn":0,"foreground":{"argv":["pi"]}}'
 DRAFT_PI='{"state":"live","status":"idle","turn":0,"foreground":{"argv":["pi"]},"first_message":{"sent":false}}'
 
 # ---------------------------------------------- 1. interrupted spawn recovers in place --
@@ -198,6 +202,46 @@ reset_logs
 printf '%s\n' "$WORKING_PI" >"$HC_ON_SEND"
 run "$DELEGATE" repair w-fail
 if [ "$RC" -eq 0 ] && [ "$OUT" = working ]; then pass 'repair delivers later into the same tab'; else fail "repair after failed spawn: rc=$RC out=$OUT"; fi
+
+# ----------------------------------------- 5. status object + tab.new --task already delivered --
+new_case 'a status object {app:pi,state:working} is already delivered, with no second send'
+reset_logs
+write_pending w-statusobj
+printf '%s\n' "$WORKING_OBJ" >"$HC_GET"
+run "$DELEGATE" repair w-statusobj
+if [ "$RC" -eq 0 ] && [ "$OUT" = working ]; then pass 'repair sees the working status object and says working'; else fail "repair rc=$RC out=$OUT"; fi
+if ! grep -q '^send ' "$HC_LOG" 2>/dev/null; then pass 'no duplicate hc send'; else fail 'the task was sent a second time' "$(cat "$HC_LOG")"; fi
+if [ "$(record_field w-statusobj taskDelivery)" = delivered ]; then pass 'the record says delivered, not failed'; else fail "record taskDelivery=$(record_field w-statusobj taskDelivery)"; fi
+
+new_case 'spawn after tab.new --task already put the task in the working pane sends nothing'
+reset_logs
+printf '{}\n' >"$REC"
+printf '%s\n' "$IDLE_PI" >"$HC_GET"
+printf '%s\n' "$WORKING_OBJ" >"$HC_ON_TABNEW"
+run "$DELEGATE" spawn w-tabtask --paths a.txt --cwd "$PRJ" "write one line in c.txt"
+if [ "$RC" -eq 0 ]; then pass 'spawn exits 0 when tab.new already delivered the task'; else fail "spawn failed: $OUT"; fi
+if grep -q '^send ' "$HC_LOG" 2>/dev/null; then fail 'spawn sent the start prompt a second time' "$(cat "$HC_LOG")"; else pass 'exactly zero duplicate sends'; fi
+if [ "$(record_field w-tabtask taskDelivery)" = delivered ]; then pass 'the record says delivered'; else fail "record taskDelivery=$(record_field w-tabtask taskDelivery)"; fi
+
+new_case 'an idle status object becomes working on send: exactly one send, delivered'
+reset_logs
+write_pending w-idleobj
+printf '%s\n' '{"state":"live","status":{"app":"pi","state":"idle"},"turn":0,"foreground":{"argv":["pi"]}}' >"$HC_GET"
+printf '%s\n' "$WORKING_PI" >"$HC_ON_SEND"
+run "$DELEGATE" repair w-idleobj
+if grep -q '^send ' "$HC_LOG" 2>/dev/null && [ "$(grep -c '^send ' "$HC_LOG")" = 1 ]; then pass 'the task is sent exactly once'; else fail 'expected exactly one send' "$(cat "$HC_LOG" 2>/dev/null)"; fi
+if [ "$(record_field w-idleobj taskDelivery)" = delivered ]; then pass 'the record says delivered after the witnessed turn'; else fail "record taskDelivery=$(record_field w-idleobj taskDelivery)"; fi
+
+new_case 'agent-pane pane_task_probe treats a status object working as delivered without a send'
+reset_logs
+printf '{"p-obj":{"slug":"p-obj","terminal":"t2","spec":"%s/specs/p-obj.md","taskDelivery":"pending"}}\n' "$SD" >"$WORK/agent-panes.json"
+printf '%s\n' "$WORKING_OBJ" >"$HC_GET"
+OUT=$(STATE="$WORK/agent-panes.json" "$ROOT/scripts/agent-pane.sh" list 2>&1)
+RC=$?
+if [ "$RC" -eq 0 ]; then pass 'agent-pane list exits 0'; else fail "agent-pane list rc=$RC: $OUT"; fi
+if ! grep -q '^send ' "$HC_LOG" 2>/dev/null; then pass 'the pane task is not sent a second time'; else fail 'agent-pane duplicated the task' "$(cat "$HC_LOG")"; fi
+delivery=$(node -e 'const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{};process.stdout.write(String((j["p-obj"]||{}).taskDelivery||""))' "$WORK/agent-panes.json")
+if [ "$delivery" = delivered ]; then pass 'the pane record says delivered'; else fail "pane record says '$delivery'"; fi
 
 printf '\n%s passed, %s failed\n' "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]
