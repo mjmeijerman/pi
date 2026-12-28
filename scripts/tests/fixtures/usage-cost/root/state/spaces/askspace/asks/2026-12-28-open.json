@@ -1,0 +1,8 @@
+{
+  "id": "2026-12-28-open",
+  "ts": "2026-12-28T10:00:00.000Z",
+  "from": "askspace",
+  "to": "harness",
+  "question": "SECRET-QUESTION do not log",
+  "status": "open"
+}

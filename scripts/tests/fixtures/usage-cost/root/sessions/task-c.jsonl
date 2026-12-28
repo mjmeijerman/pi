@@ -1,0 +1,2 @@
+{"type":"session","version":3,"id":"sess-c","timestamp":"2026-12-28T09:10:00.000Z","cwd":"/fixture"}
+{"type":"message","id":"c1","timestamp":"2026-12-28T09:10:01.000Z","message":{"role":"assistant","responseId":"rc1","model":"mystery-model","provider":"test","content":[{"type":"text","text":"SECRET-C"}],"usage":{"input":10,"output":10,"cacheRead":0,"cacheWrite":0,"totalTokens":20}}}

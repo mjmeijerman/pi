@@ -46,12 +46,20 @@
  * decision rows carry a spawn-wide `overridden` flag (see `delegate spawn`); those rows are
  * counted and reported as legacy rather than re-interpreted.
  *
+ * The space overview and completed-task costs are read-only and current-state: per space the
+ * roles, model, last activity, blocker and next action; per completed task the worker session
+ * usage (logged USD or tokens times the model rate), retry attempts and jury (jev decision) calls.
+ * An unknown part is null with a reason and prints as `unknown`, never 0; session usage entries are
+ * deduplicated by entry id and responseId and usage rows by exact line, so a restart or replayed
+ * line cannot double-count. No message content, task text or secret is read into the output.
+ *
  * DURATION is <number><s|m|h|d|w>; the default window is the last 7 days.
  */
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { costOfUsage, dedupeRows, formatUsd, loadModelRates, readSessionUsage } from "./usage.mjs";
 
 const ROOT =
 	process.env.PI_BOSS_ROOT ||
@@ -71,6 +79,8 @@ const LEGACY_REPORTS = path.join(ROOT, "reports");
 const LEARN_QUEUE = path.join(ROOT, "agent", "proposals", "queue");
 const LEARN_FAILED = path.join(LEARN_QUEUE, "failed");
 const LEARN_FAIL_LOG = path.join(ROOT, "state", "learn-publish.log");
+// terminal -> session_path/model, written by herdr-resume; the only task-to-session link.
+const HERDR_RESUME = path.join(ROOT, "agent", "herdr-resume");
 const DAY = 86_400_000;
 
 const UNITS = { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
@@ -498,7 +508,450 @@ const tally = (list, keyFn) => {
 const sum = (obj) => Object.values(obj).reduce((a, b) => a + b, 0);
 const percent = (part, whole) => (whole ? Math.round((part / whole) * 1000) / 10 : 0);
 
-function collect(sinceMs, windowLabel) {
+/** readJson — one object from a file, or the fallback when it is missing or unreadable. */
+function readJson(file, fallback = null) {
+	try {
+		const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+		return doc && typeof doc === "object" ? doc : fallback;
+	} catch {
+		return fallback;
+	}
+}
+
+/** argvValue — the value after a recorded argv flag, or null. */
+function argvValue(argv, flag) {
+	const list = Array.isArray(argv) ? argv.map(String) : [];
+	for (let i = 0; i < list.length; i += 1) {
+		if (list[i] === flag) return list[i + 1] ?? null;
+		if (list[i].startsWith(`${flag}=`)) return list[i].slice(flag.length + 1);
+	}
+	return null;
+}
+
+/** readHerdrResume — terminal id -> the resume record carrying its session path and model. */
+function readHerdrResume() {
+	const out = {};
+	let names = [];
+	try {
+		names = fs.readdirSync(HERDR_RESUME).filter((name) => name.endsWith(".json"));
+	} catch {
+		return out;
+	}
+	for (const name of names) {
+		const doc = readJson(path.join(HERDR_RESUME, name));
+		if (!doc) continue;
+		const terminal = typeof doc.terminal === "string" && doc.terminal ? doc.terminal : name.slice(0, -5);
+		out[terminal] = doc;
+	}
+	return out;
+}
+
+/** resolveSessionPath — absolute as recorded, relative under ROOT. */
+function resolveSessionPath(sessionPath) {
+	if (typeof sessionPath !== "string" || !sessionPath) return null;
+	return path.isAbsolute(sessionPath) ? sessionPath : path.resolve(ROOT, sessionPath);
+}
+
+/** clipLine — one bounded line for a marker; never used on message or task text. */
+function clipLine(text, limit = 160) {
+	const one = String(text || "").replace(/\s+/g, " ").trim();
+	return one.length > limit ? `${one.slice(0, limit - 1)}…` : one;
+}
+
+function readMtime(file) {
+	try {
+		return new Date(fs.statSync(file).mtimeMs).toISOString();
+	} catch {
+		return null;
+	}
+}
+
+/** reportText — the report body, empty when it cannot be read. */
+function reportText(file) {
+	try {
+		return fs.readFileSync(file, "utf8");
+	} catch {
+		return "";
+	}
+}
+
+/**
+ * reportFacts — the structured markers a report carries: a DECISION NEEDED line and the Next action
+ * of its Still open line. Only those marker lines are kept, clipped; prose is never copied.
+ */
+function reportFacts(text) {
+	let decision = null;
+	let nextAction = null;
+	for (const line of String(text || "").split("\n")) {
+		if (!decision) {
+			const m = /^\s*(?:#+\s*)?DECISION NEEDED\s*:?\s*(.*)$/i.exec(line);
+			if (m) decision = clipLine(m[1] || "DECISION NEEDED", 120);
+		}
+		if (!nextAction) {
+			const so = /^\s*Still open\s*:\s*(.+)$/i.exec(line);
+			if (so) {
+				const n = /\bNext action\s*:\s*(.+)$/i.exec(so[1]);
+				if (n) nextAction = clipLine(n[1]);
+			}
+		}
+		if (!nextAction) {
+			const n = /^\s*(?:Next action|Volgende actie)\s*:\s*(.+)$/i.exec(line);
+			if (n) nextAction = clipLine(n[1]);
+		}
+	}
+	return { decision, nextAction };
+}
+
+/** delegationReport — a delegation's report path, absolute or relative to its space folder. */
+function delegationReport(name, slug, entry) {
+	if (entry && typeof entry.report === "string" && entry.report) {
+		return path.isAbsolute(entry.report) ? entry.report : path.join(SPACES, name, entry.report);
+	}
+	return path.join(SPACES, name, "reports", `${slug}.md`);
+}
+
+/** delegationDocs — one space's open delegations and the closed record store. */
+function delegationDocs(name) {
+	const open = readJson(path.join(SPACES, name, "delegations.json"), {});
+	const closed = readJson(path.join(SPACES, name, "state", "delegations.closed.json"), {});
+	return { open, closed };
+}
+
+/** openAsks — unanswered asks of one space, without their question or reply text. */
+function openAsks(name) {
+	const dir = path.join(SPACES, name, "asks");
+	let names = [];
+	try {
+		names = fs.readdirSync(dir).filter((file) => file.endsWith(".json")).sort();
+	} catch {
+		return [];
+	}
+	const open = [];
+	for (const file of names) {
+		const ask = readJson(path.join(dir, file));
+		if (!ask || typeof ask !== "object") continue;
+		if (ask.status === "answered" || ask.answered) continue;
+		open.push({
+			id: String(ask.id || file.replace(/\.json$/, "")),
+			from: typeof ask.from === "string" ? ask.from : null,
+			to: typeof ask.to === "string" ? ask.to : null,
+		});
+	}
+	return open;
+}
+
+/**
+ * collectSpaces — the read-only per-space overview: roles, model, last activity, blocker and next
+ * action. Current state, not windowed: a space record, its open delegations, its unanswered asks and
+ * its reports are read and never written. An unknown model or time is null, never invented.
+ */
+function collectSpaces() {
+	const resume = readHerdrResume();
+	const reports = reportFiles();
+	const out = {};
+	for (const name of spaceNames()) {
+		const rec = readJson(path.join(SPACES, name, "space.json"), {});
+		const { open, closed } = delegationDocs(name);
+		let lastActivity = null;
+		const touch = (value) => {
+			if (!value) return;
+			const at = Date.parse(String(value));
+			if (Number.isNaN(at)) return;
+			if (!lastActivity || at > lastActivity) lastActivity = at;
+		};
+		touch(rec.created);
+		touch(rec.boss_claim && rec.boss_claim.at);
+		touch(rec.overleg_claim && rec.overleg_claim.at);
+		const bossModel = argvValue(rec.boss_argv, "--model") || "unknown";
+		const bossProvider = argvValue(rec.boss_argv, "--provider") || "unknown";
+		const bossThinking = argvValue(rec.boss_argv, "--thinking") || null;
+		const overlegModel = argvValue(rec.overleg_argv, "--model") || "unknown";
+		const overlegProvider = argvValue(rec.overleg_argv, "--provider") || "unknown";
+		const overlegThinking = argvValue(rec.overleg_argv, "--thinking") || null;
+		const bossTerminal = rec.boss_claim?.terminal || (Array.isArray(rec.terminals) ? rec.terminals[0] : null) || null;
+		const overlegTerminal =
+			rec.overleg_claim?.terminal || (Array.isArray(rec.overleg_terminals) ? rec.overleg_terminals[0] : null) || null;
+		const roles = [
+			{
+				role: "boss",
+				name: typeof rec.boss === "string" && rec.boss ? rec.boss : "Boss",
+				model: bossModel,
+				provider: bossProvider,
+				thinking: bossThinking,
+				terminal: bossTerminal,
+				status: "role",
+			},
+			{
+				role: "overleg",
+				name: typeof rec.overleg === "string" && rec.overleg ? rec.overleg : "Overleg",
+				model: overlegModel,
+				provider: overlegProvider,
+				thinking: overlegThinking,
+				terminal: overlegTerminal,
+				status: "role",
+			},
+		];
+		const workers = [];
+		for (const [slug, raw] of Object.entries(open)) {
+			const entry = raw && typeof raw === "object" ? raw : {};
+			const reportFile = delegationReport(name, slug, entry);
+			let size = 0;
+			try {
+				size = fs.statSync(reportFile).size;
+			} catch {}
+			const facts = size ? reportFacts(reportText(reportFile)) : { decision: null, nextAction: null };
+			const resumeDoc = entry.terminal ? resume[entry.terminal] : null;
+			const model = resumeDoc && typeof resumeDoc.model === "string" ? resumeDoc.model : "unknown";
+			const attempt = Number.isFinite(Number(entry.attempt)) ? Number(entry.attempt) : 1;
+			workers.push({
+				role: "worker",
+				name: slug,
+				model,
+				thinking: entry.thinking || null,
+				mode: entry.mode || null,
+				terminal: entry.terminal || null,
+				status: size > 0 ? "reported" : "working",
+				attempt,
+				decision: facts.decision,
+			});
+			touch(entry.started);
+			if (resumeDoc) touch(resumeDoc.updated_at);
+			if (size > 0) touch(readMtime(reportFile));
+		}
+		for (const entry of Object.values(closed)) {
+			if (entry && typeof entry === "object") touch(entry.closedAt);
+		}
+		for (const f of reports) if (f.space === name) touch(readMtime(f.file));
+		roles.push(...workers);
+		const workerModels = [];
+		for (const worker of workers) {
+			if (worker.model && worker.model !== "unknown" && !workerModels.includes(worker.model)) workerModels.push(worker.model);
+		}
+		const model = { boss: bossModel, overleg: overlegModel, workers: workerModels };
+		let blocker = null;
+		const decided = workers.find((worker) => worker.decision);
+		if (decided) blocker = { kind: "decision-needed", slug: decided.name, text: decided.decision };
+		const asks = openAsks(name);
+		if (!blocker && asks.length) {
+			blocker = { kind: "ask", id: asks[0].id, from: asks[0].from, to: asks[0].to, open: asks.length };
+		}
+		let nextAction = null;
+		if (blocker && blocker.kind === "decision-needed") nextAction = `answer DECISION NEEDED for ${blocker.slug}`;
+		else if (blocker && blocker.kind === "ask") {
+			nextAction = `answer ask ${blocker.id} (from ${blocker.from || "?"} to ${blocker.to || "?"})`;
+		}
+		if (!nextAction) {
+			for (const f of reports.filter((r) => r.space === name)) {
+				let size = 0;
+				try {
+					size = fs.statSync(f.file).size;
+				} catch {}
+				if (!size) continue;
+				try {
+					fs.statSync(path.join(READ_MARKS, f.slug));
+					continue;
+				} catch {}
+				nextAction = `read report ${f.slug}`;
+				break;
+			}
+		}
+		if (!nextAction) {
+			const working = workers.find((worker) => worker.status === "working");
+			if (working) nextAction = `wait for ${working.name}`;
+		}
+		if (!nextAction) {
+			let newest = null;
+			for (const f of reports.filter((r) => r.space === name)) {
+				let st;
+				try {
+					st = fs.statSync(f.file);
+				} catch {
+					continue;
+				}
+				if (!st.size) continue;
+				if (!newest || st.mtimeMs > newest.ms) newest = { ms: st.mtimeMs, file: f.file };
+			}
+			if (newest) {
+				const facts = reportFacts(reportText(newest.file));
+				if (facts.nextAction) nextAction = facts.nextAction;
+			}
+		}
+		out[name] = {
+			name,
+			project: typeof rec.project === "string" ? rec.project : null,
+			roles,
+			model,
+			last_activity: lastActivity ? new Date(lastActivity).toISOString() : null,
+			blocker,
+			next_action: nextAction,
+		};
+	}
+	return out;
+}
+
+/**
+ * collectTaskCosts — cost per completed task (a non-empty report), read-only, including its
+ * worker session usage, retry attempts and jury (jev decision) calls. Session usage is deduplicated
+ * by entry id and responseId and usage rows by exact row, so a replay, restart or repeated read
+ * cannot double-count cost; no writes are made, so it cannot double-act either. Every part is
+ * either a known USD number or null with a reason: unknown is never rendered as 0. No task text,
+ * message content, tool output or secret is read or printed.
+ */
+async function collectTaskCosts(rates) {
+	const resume = readHerdrResume();
+	const reports = reportFiles();
+	const usageAll = readJsonl(USAGE);
+	const usageDedup = dedupeRows(usageAll.rows);
+	const decisionAll = readJsonl(DECISIONS);
+	const decisionDedup = dedupeRows(decisionAll.rows);
+	const jevBySlug = new Map();
+	for (const row of usageDedup.rows) {
+		const kind = row.kind ? String(row.kind) : row.command === "run" ? "local-run" : "jev";
+		if (kind !== "jev") continue;
+		const ctx = typeof row.context === "string" ? row.context : "";
+		if (!ctx.startsWith("spawn:")) continue;
+		const slug = ctx.slice("spawn:".length);
+		if (!jevBySlug.has(slug)) jevBySlug.set(slug, []);
+		jevBySlug.get(slug).push(row);
+	}
+	const decisionsBySlug = new Map();
+	for (const row of decisionDedup.rows) {
+		if (!row || typeof row.slug !== "string" || !row.slug) continue;
+		if (!decisionsBySlug.has(row.slug)) decisionsBySlug.set(row.slug, []);
+		decisionsBySlug.get(row.slug).push(row);
+	}
+	const docsBySpace = {};
+	for (const name of spaceNames()) docsBySpace[name] = delegationDocs(name);
+	const tasks = [];
+	for (const f of reports) {
+		let st;
+		try {
+			st = fs.statSync(f.file);
+		} catch {
+			continue;
+		}
+		if (!st.size) continue;
+		const docs = docsBySpace[f.space] || { open: {}, closed: {} };
+		const entry = Object.prototype.hasOwnProperty.call(docs.open, f.slug)
+			? docs.open[f.slug]
+			: Object.prototype.hasOwnProperty.call(docs.closed, f.slug)
+				? docs.closed[f.slug]
+				: null;
+		const record = entry && typeof entry === "object" ? entry : null;
+		const attempt = record && Number.isFinite(Number(record.attempt)) ? Number(record.attempt) : null;
+		const retries = attempt === null ? null : Math.max(0, attempt - 1);
+		const retryCost =
+			retries === null
+				? { count: null, usd: null, known_usd: 0, source: "unknown", reason: "no delegation record" }
+				: retries === 0
+					? { count: 0, usd: 0, known_usd: 0, source: "known", reason: null }
+					: { count: retries, usd: null, known_usd: 0, source: "unknown", reason: "retry usage per attempt not recorded" };
+		const terminal = record && typeof record.terminal === "string" ? record.terminal : null;
+		const resumeDoc = terminal ? resume[terminal] : null;
+		const sessionPath = resolveSessionPath(resumeDoc && resumeDoc.session_path);
+		let worker;
+		if (sessionPath) {
+			const s = await readSessionUsage(sessionPath, rates);
+			const source =
+				s.sources.logged > 0 && s.sources.rates > 0
+					? "logged+rates"
+					: s.sources.logged > 0
+						? "logged"
+						: s.sources.rates > 0
+							? "rates"
+							: "unknown";
+			worker = {
+				usd: s.calls > 0 && s.unknown_calls === 0 ? s.known_usd : null,
+				known_usd: s.known_usd,
+				calls: s.calls,
+				unknown_calls: s.unknown_calls,
+				duplicates: s.duplicates,
+				source,
+				reason:
+					s.calls === 0
+						? s.reason || "no usage records in session"
+						: s.unknown_calls > 0
+							? "some calls have no logged cost and no usable rate"
+							: null,
+				models: s.models,
+				terminal,
+				session: sessionPath,
+			};
+		} else {
+			worker = {
+				usd: null,
+				known_usd: 0,
+				calls: 0,
+				unknown_calls: 0,
+				duplicates: 0,
+				source: "unknown",
+				reason: !terminal
+					? "no delegation record with a terminal"
+					: !resumeDoc
+						? `no herdr-resume mapping for terminal ${terminal}`
+						: "session path missing",
+				models: [],
+				terminal,
+				session: null,
+			};
+		}
+		const jevRows = jevBySlug.get(f.slug) || [];
+		const decRows = decisionsBySlug.get(f.slug) || [];
+		const juryModels = [];
+		let juryKnown = 0;
+		let juryUnknown = 0;
+		for (const row of jevRows) {
+			const model = typeof row.model === "string" ? row.model : null;
+			if (model && !juryModels.includes(model)) juryModels.push(model);
+			const c = costOfUsage(row, { model, provider: null, rates });
+			if (c.usd === null) juryUnknown++;
+			else juryKnown += c.usd;
+		}
+		const jury = {
+			decisions: decRows.length,
+			calls: jevRows.length,
+			usd: jevRows.length > 0 && juryUnknown === 0 ? Math.round(juryKnown * 1e10) / 1e10 : null,
+			known_usd: Math.round(juryKnown * 1e10) / 1e10,
+			unknown_calls: juryUnknown,
+			models: juryModels,
+			source: jevRows.length > 0 && juryUnknown === 0 ? "logged" : "unknown",
+			reason:
+				jevRows.length === 0
+					? "no jury (jev) usage records for this task"
+					: juryUnknown > 0
+						? "jury usage rows carry no tokens or cost"
+						: null,
+		};
+		const parts = { worker, retries: retryCost, jury };
+		const unknownParts = Object.entries(parts)
+			.filter(([, part]) => part.usd === null)
+			.map(([key]) => key);
+		const knownUsd = Math.round(
+			Object.values(parts).reduce((total, part) => total + (part.usd === null ? part.known_usd || 0 : part.usd), 0) * 1e10,
+		) / 1e10;
+		tasks.push({
+			space: f.space,
+			slug: f.slug,
+			report: f.file,
+			completed_at: new Date(st.mtimeMs).toISOString(),
+			terminal,
+			attempt,
+			retries,
+			cost: { ...parts, total: { usd: unknownParts.length ? null : knownUsd, known_usd: knownUsd, unknown_parts: unknownParts } },
+		});
+	}
+	tasks.sort((a, b) => (a.completed_at < b.completed_at ? 1 : a.completed_at > b.completed_at ? -1 : a.space.localeCompare(b.space) || a.slug.localeCompare(b.slug)));
+	return {
+		completed: tasks.length,
+		known_total: tasks.filter((task) => task.cost.total.usd !== null).length,
+		unknown_total: tasks.filter((task) => task.cost.total.usd === null).length,
+		usage_duplicates: usageDedup.duplicates,
+		decision_duplicates: decisionDedup.duplicates,
+		tasks,
+	};
+}
+
+async function collect(sinceMs, windowLabel) {
 	const now = Date.now();
 	const cutoff = now - sinceMs;
 	const decisions = readJsonl(DECISIONS);
@@ -545,8 +998,8 @@ function collect(sinceMs, windowLabel) {
 	const unread = [];
 	const delegations = readDelegations();
 	for (const [slug, entry] of Object.entries(delegations)) {
-		const report = entry && entry.report;
-		if (!slug || !report) continue;
+		if (!slug || !entry || !entry.report) continue;
+		const report = delegationReport(entry.spaceName || "", slug, entry);
 		let st;
 		try {
 			st = fs.statSync(report);
@@ -614,7 +1067,50 @@ function collect(sinceMs, windowLabel) {
 		futures: collectFutures(),
 		jev_scorecard: collectScorecard(dRows),
 		learn_queue: collectLearnQueue(now),
+		spaces: collectSpaces(),
+		task_costs: await collectTaskCosts(loadModelRates()),
 	};
+}
+
+/** renderSpaces — the read-only space overview and completed-task cost panel. */
+function renderSpaces(stats) {
+	const lines = [];
+	const spaces = stats.spaces || {};
+	const names = Object.keys(spaces).sort();
+	lines.push("");
+	lines.push(`spaces (read-only): ${names.length}`);
+	for (const name of names) {
+		const s = spaces[name];
+		const roles = s.roles
+			.map((r) => `${r.role}${r.role === "worker" ? `/${r.name}` : ""}:${r.model || "unknown"}${r.terminal ? `@${r.terminal}` : ""}`)
+			.join(" ");
+		const blocker = s.blocker
+			? s.blocker.kind === "ask"
+				? `ask ${s.blocker.id}`
+				: `${s.blocker.kind} ${s.blocker.slug || ""}`.trim()
+			: "none";
+		lines.push(
+			`  ${name}: ${roles}; model boss=${s.model.boss} overleg=${s.model.overleg} workers=${s.model.workers.join(",") || "none"}; last activity ${s.last_activity || "unknown"}; blocker ${blocker}; next action ${s.next_action || "none"}`,
+		);
+	}
+	const tc = stats.task_costs;
+	if (tc) {
+		lines.push("");
+		lines.push(
+			`completed task costs: ${tc.completed} completed, ${tc.known_total} fully known, ${tc.unknown_total} unknown`,
+		);
+		for (const t of tc.tasks.slice(0, 20)) {
+			const retry =
+				t.retries === null ? "unknown" : t.retries === 0 ? "0" : `${t.retries} (${formatUsd(t.cost.retries.usd)})`;
+			const total = formatUsd(t.cost.total.usd);
+			const note = t.cost.total.unknown_parts.length ? ` (unknown: ${t.cost.total.unknown_parts.join(", ")})` : "";
+			lines.push(
+				`  ${t.space}/${t.slug}: worker ${formatUsd(t.cost.worker.usd)}; retries ${retry}; jury ${formatUsd(t.cost.jury.usd)} (${t.cost.jury.calls} call${t.cost.jury.calls === 1 ? "" : "s"}, ${t.cost.jury.decisions} decision${t.cost.jury.decisions === 1 ? "" : "s"}); total ${total}${note}`,
+			);
+		}
+		if (tc.tasks.length > 20) lines.push(`  ... ${tc.tasks.length - 20} more in --json`);
+	}
+	return lines;
 }
 
 function render(stats) {
@@ -725,6 +1221,7 @@ function render(stats) {
 		out.push(queueLine);
 		out.push(learnLine);
 		out.push(stats.local_work_path.summary);
+		out.push(...renderSpaces(stats));
 		return out.join("\n");
 	}
 
@@ -751,6 +1248,7 @@ function render(stats) {
 	out.push(queueLine);
 	out.push(learnLine);
 	out.push(stats.local_work_path.summary);
+	out.push(...renderSpaces(stats));
 	return out.join("\n");
 }
 
@@ -767,5 +1265,5 @@ for (let i = 0; i < argv.length; i += 1) {
 if (since === "" || since === undefined) die("--since needs a duration like 24h or 7d");
 
 const { ms: sinceMs, label } = parseSince(since);
-const stats = collect(sinceMs, label);
+const stats = await collect(sinceMs, label);
 process.stdout.write(`${json ? JSON.stringify(stats, null, 2) : render(stats)}\n`);

@@ -1,0 +1,6 @@
+{
+  "task-a": { "slug": "task-a", "kind": "tab", "spaceName": "harness", "terminal": "t1", "mode": "sandboxed", "thinking": "high", "attempt": 2, "started": "2026-12-28T09:00:00.000Z", "report": "reports/task-a.md" },
+  "task-b": { "slug": "task-b", "kind": "tab", "spaceName": "harness", "terminal": "t9", "mode": "no-net", "thinking": "high", "attempt": 1, "started": "2026-12-28T09:05:00.000Z" },
+  "task-c": { "slug": "task-c", "kind": "tab", "spaceName": "harness", "terminal": "t2", "mode": "sandboxed", "thinking": "high", "attempt": 1, "started": "2026-12-28T09:10:00.000Z" },
+  "task-d": { "slug": "task-d", "kind": "tab", "spaceName": "harness", "terminal": "t4", "mode": "sandboxed", "thinking": "high", "attempt": 1, "started": "2026-12-28T11:00:00.000Z" }
+}

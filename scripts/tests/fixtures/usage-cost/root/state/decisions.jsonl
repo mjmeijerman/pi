@@ -1,0 +1,4 @@
+{"timestamp":"2026-12-28T10:00:00.500Z","command":"mode","task":"TOPSECRET","decision":"sandboxed","reason":"fixture","overridden":false,"slug":"task-a","jev":"sandboxed"}
+{"timestamp":"2026-12-28T10:00:00.600Z","command":"route","task":"TOPSECRET","decision":"remote","reason":"fixture","overridden":false,"slug":"task-a","jev":"remote"}
+{"timestamp":"2026-12-28T10:00:00.700Z","command":"thinking","task":"TOPSECRET","decision":"high","reason":"fixture","overridden":false,"slug":"task-a","jev":"high"}
+{"timestamp":"2026-12-28T10:00:00.800Z","command":"count","task":"TOPSECRET","decision":"1","reason":"fixture","overridden":false,"slug":"task-a","jev":"1"}
