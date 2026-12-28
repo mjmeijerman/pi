@@ -4840,8 +4840,8 @@ What is tracked:  $BIN/delegate list"
 # Overleg-to-Overleg handoff allowed; it validates the target space and role, requires the metadata
 # `agent/space-rules.md` names, carries them in the message, and refuses to send on any gap.
 cmd_boss() {
-	local text="" target="" role=boss kind="" thread="" max_hop="" json=0 self res status terminal detail rc
-	local caller_role max_allowed msg
+	local text="" target="" role="" kind="" thread="" max_hop="" json=0 self res status terminal detail rc
+	local caller_role max_allowed msg forced_role=${DELEGATE_ADDRESS_ROLE:-}
 	while [ "$#" -gt 0 ]; do
 		case $1 in
 		--space | --to-space | --to) target=${2:-}; shift 2 ;;
@@ -4856,9 +4856,16 @@ cmd_boss() {
 		esac
 	done
 	[ -n "${text// /}" ] || die 'usage: delegate boss "<text>"'
+	[ -n "$role" ] || role=${forced_role:-boss}
+	if [ -n "$forced_role" ] && [ "$role" != "$forced_role" ]; then
+		die "refusing handoff: wrong role '$role' — this address always targets $forced_role; nothing sent"
+	fi
 	self=$(space_self "$PWD")
 	[ -n "$self" ] || die "refusing handoff: this folder belongs to no space — nothing sent"
 	[ -n "$target" ] || target=$self
+	if [ "$forced_role" = boss ] && [ "$target" != "$self" ]; then
+		die "refusing handoff: wrong space '$target' — delegate work-boss only addresses the own space's Werk-Boss; nothing sent"
+	fi
 	case $role in boss | overleg) ;; *) die "refusing handoff: wrong role '$role' — role must be boss or overleg; nothing sent" ;; esac
 	caller_role=${PI_SPACE_ROLE:-${PI_CONTEXT_ROLE:-}}
 	caller_role=$(printf '%s' "$caller_role" | tr '[:upper:]' '[:lower:]')
@@ -4870,25 +4877,32 @@ cmd_boss() {
 	fi
 	space_valid_slug "$target" || die "refusing handoff: wrong space '$target' — nothing sent"
 	space_exists "$target" || die "refusing handoff: wrong space (no such space: $target — bin/space list) — nothing sent"
-	if [ "$target" != "$self" ] || [ "$role" != boss ]; then
-		[ "$role" = overleg ] && [ "$target" != "$self" ] ||
-			die "refusing handoff: wrong space or role — only an explicit Overleg-to-Overleg handoff may leave the own space's Werk-Boss; nothing sent"
-		[ -n "$caller_role" ] || [ -z "${AGENT_SLUG:-}" ] ||
-			die "refusing handoff: only Overleg may hand off to another space's Overleg — nothing sent"
-		[ -n "${kind// /}" ] || die "refusing handoff: explicit Overleg-to-Overleg handoff needs --kind <kind> — nothing sent"
-		case $kind in *[!a-zA-Z0-9._-]*) die "refusing handoff: invalid --kind '$kind' — nothing sent" ;; esac
-		[ -n "${thread// /}" ] || die "refusing handoff: explicit Overleg-to-Overleg handoff needs --thread <id> — nothing sent"
-		case $thread in *[!A-Za-z0-9._:-]*) die "refusing handoff: invalid --thread '$thread' — nothing sent" ;; esac
-		[ -n "$max_hop" ] || die "refusing handoff: explicit Overleg-to-Overleg handoff needs --max-hop <n> — nothing sent"
-		case $max_hop in '' | *[!0-9]* | 0) die "refusing handoff: --max-hop takes a positive integer, not '$max_hop' — nothing sent" ;; esac
-		max_allowed=${DELEGATE_MAX_HOP:-3}
-		[ "$max_hop" -le "$max_allowed" ] || die "refusing handoff: --max-hop $max_hop exceeds the hop limit $max_allowed — nothing sent"
-		msg="handoff kind=$kind thread=$thread max-hop=$max_hop from=$self to=$target overleg: $text"
-	else
+	if [ "$role" = overleg ] && { [ "$target" != "$self" ] || [ "$forced_role" = overleg ]; }; then
+		if [ "$target" = "$self" ]; then
+			if [ -n "$kind$thread$max_hop" ]; then
+				die "refusing handoff: --kind, --thread and --max-hop are only for explicit cross-space Overleg-to-Overleg handoffs — nothing sent"
+			fi
+			msg=$text
+		else
+			[ -n "$caller_role" ] || [ -z "${AGENT_SLUG:-}" ] ||
+				die "refusing handoff: only Overleg may hand off to another space's Overleg — nothing sent"
+			[ -n "${kind// /}" ] || die "refusing handoff: explicit Overleg-to-Overleg handoff needs --kind <kind> — nothing sent"
+			case $kind in *[!a-zA-Z0-9._-]*) die "refusing handoff: invalid --kind '$kind' — nothing sent" ;; esac
+			[ -n "${thread// /}" ] || die "refusing handoff: explicit Overleg-to-Overleg handoff needs --thread <id> — nothing sent"
+			case $thread in *[!A-Za-z0-9._:-]*) die "refusing handoff: invalid --thread '$thread' — nothing sent" ;; esac
+			[ -n "$max_hop" ] || die "refusing handoff: explicit Overleg-to-Overleg handoff needs --max-hop <n> — nothing sent"
+			case $max_hop in '' | *[!0-9]* | 0) die "refusing handoff: --max-hop takes a positive integer, not '$max_hop' — nothing sent" ;; esac
+			max_allowed=${DELEGATE_MAX_HOP:-3}
+			[ "$max_hop" -le "$max_allowed" ] || die "refusing handoff: --max-hop $max_hop exceeds the hop limit $max_allowed — nothing sent"
+			msg="handoff kind=$kind thread=$thread max-hop=$max_hop from=$self to=$target overleg: $text"
+		fi
+	elif [ "$role" = boss ] && [ "$target" = "$self" ]; then
 		if [ -n "$kind$thread$max_hop" ]; then
 			die "refusing handoff: --kind, --thread and --max-hop are only for explicit cross-space Overleg-to-Overleg handoffs — nothing sent"
 		fi
 		msg=$text
+	else
+		die "refusing handoff: wrong space or role — only an explicit Overleg-to-Overleg handoff may leave the own space's Werk-Boss; nothing sent"
 	fi
 	res=$(space_role_resolve "$target" "$role")
 	IFS=$'\t' read -r status terminal detail <<<"$res"
@@ -7348,6 +7362,8 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 	next) shift; cmd_next "$@" ;;
 	tell) shift; cmd_tell "$@" ;;
 	boss) shift; cmd_boss "$@" ;;
+	work-boss) shift; DELEGATE_ADDRESS_ROLE=boss cmd_boss "$@" ;;
+	overleg-boss) shift; DELEGATE_ADDRESS_ROLE=overleg cmd_boss "$@" ;;
 	repair) shift; cmd_repair "$@" ;;
 	notify-boss) shift; cmd_notify_boss "$@" ;;
 	close) shift; cmd_close "$@" ;;
@@ -7361,6 +7377,6 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 	finish) shift; cmd_finish "$@" ;;
 	clean) shift; cmd_clean "$@" ;;
 	land) shift; cmd_land "$@" ;;
-	*) die 'usage: delegate spawn|wait|list|status|next|tell|boss|repair|notify-boss|close|stats|sweep|wipe|finish|clean|land ...' ;;
+	*) die 'usage: delegate spawn|wait|list|status|next|tell|boss|work-boss|overleg-boss|repair|notify-boss|close|stats|sweep|wipe|finish|clean|land ...' ;;
 	esac
 fi

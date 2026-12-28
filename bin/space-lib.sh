@@ -652,6 +652,8 @@ space_role_resolve() {
 				cand = entries.filter((x) => sameSpace(x) && (roleCfg.remembered.includes(x.term) || roleCfg.remembered.some((v) => x.own.includes(v))));
 				if (!cand.length) return emit("none", "", "no live " + process.env.ROLE + " tab in space " + process.env.SLUG);
 			}
+			const live = cand.filter((x) => !x.dead);
+			if (live.length) cand = live;
 			const byTerm = new Map();
 			for (const x of cand) {
 				const prev = byTerm.get(x.term);

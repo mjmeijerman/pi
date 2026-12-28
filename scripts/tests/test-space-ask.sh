@@ -29,7 +29,7 @@
 # under $WORK. Set PI_SPACE_ASK_SPACE to another `bin/space` to run the same cases against other
 # code, which is how a report shows a case failing before the fix.
 set -uo pipefail
-unset AGENT_SLUG HC_TERMINAL_ID
+unset AGENT_SLUG HC_TERMINAL_ID PI_SPACE_ROLE PI_CONTEXT_ROLE
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SPACE=${PI_SPACE_ASK_SPACE:-$ROOT/bin/space}
@@ -52,7 +52,7 @@ mkdir -p "$HOME" "$WORK/stub" "$WORK/legacy/state"
 : >"$HC_LIVE"
 
 SD="$PI_SPACE_ROOT/state/spaces"
-mkdir -p "$SD/harness" "$SD/other" "$SD/quiet" "$WORK/proj-harness" "$WORK/proj-other" "$WORK/proj-quiet"
+mkdir -p "$SD/harness" "$SD/other" "$SD/quiet" "$SD/two" "$WORK/proj-harness" "$WORK/proj-other" "$WORK/proj-quiet" "$WORK/proj-two"
 
 cat >"$WORK/stub/hc" <<'STUB'
 #!/usr/bin/env bash
@@ -63,11 +63,14 @@ ls)
 	printf '{"terminals":['
 	first=1
 	if [ -f "${HC_LIVE:-/nonexistent}" ]; then
-		while IFS='|' read -r term tab name; do
+		while IFS='|' read -r term tab name state extra; do
 			[ -n "$term" ] || continue
 			[ "$first" = 1 ] || printf ','
 			first=0
-			printf '{"terminal":"%s","tab":"%s","name":"%s"}' "$term" "$tab" "$name"
+			printf '{"terminal":"%s","tab":"%s","name":"%s"' "$term" "$tab" "$name"
+			[ -z "${state:-}" ] || printf ',"state":"%s"' "$state"
+			[ -z "${extra:-}" ] || printf ',%s' "$extra"
+			printf '}'
 		done <"$HC_LIVE"
 	fi
 	printf ']}\n'
@@ -132,7 +135,7 @@ space_rec() {
 	' "$SD/$slug/space.json"
 }
 
-live() { printf '%s|%s|%s\n' "$1" "$2" "$3" >>"$HC_LIVE"; }
+live() { printf '%s|%s|%s|%s|%s\n' "$1" "$2" "$3" "${4:-}" "${5:-}" >>"$HC_LIVE"; }
 
 # asks_of <slug> -- every ask file in that space, one path per line.
 asks_of() { ls -1 "$SD/$1/asks"/*.json 2>/dev/null || true; }
@@ -219,6 +222,22 @@ esac
 if [ "$(asks_of quiet | wc -l)" = "$before_q" ]; then pass 'no ask file is left behind'; else fail 'an ask file sits open that was never delivered' "$(asks_of quiet)"; fi
 if [ -n "$(asks_of harness)" ]; then pass 'the first ask is still the one that was made' ; fi
 if [ "$(sent_n)" = 0 ]; then pass 'nothing is sent'; else fail 'something was sent' "$(cat "$HC_SENT")"; fi
+
+# ------------------------- 3b. one live + one finished Boss: only the live gets the one delivery --
+space_rec two "$WORK/proj-two" tb-two '["t-two"]'
+new_case 'one live Boss plus one finished terminal: only the live terminal gets the ask'
+: >"$HC_SENT"
+live t-two-dead tb-two two-boss finished '"exit_code":1'
+live t-two-live tb-two two-boss ""
+run "$WORK/proj-harness" harness ask two 'deliver to live?'
+if [ "$RC" -eq 0 ]; then pass 'ask exits 0'; else fail "ask failed" "$OUT"; fi
+if [ "$(sent_n)" = 1 ] && [ "$(sent_term)" = t-two-live ]; then
+	pass 'one delivery to the live terminal only'
+else
+	fail "send='$(cat "$HC_SENT")'"
+fi
+TWOID=$(printf '%s' "$OUT" | sed -n 's/^ask \([^ ]*\) → two$/\1/p')
+rm -f -- "$SD/harness/asks/$TWOID.json"
 
 # ----------------------------------------------------------------------- 4. the answer goes back --
 new_case 'the asked space answers, and the reply reaches the asker Boss'
