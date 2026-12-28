@@ -72,6 +72,14 @@ ls)
 	fi
 	printf ']}\n'
 	;;
+get)
+	if [ "${HC_NO_RECEIPT:-0}" = 1 ]; then printf '{}\n'; else printf '{"state":"live","status":{"app":"pi","state":"working"},"turn":1}\n'; fi
+	;;
+read)
+	if [ "${HC_NO_RECEIPT:-0}" != 1 ] && [ -f "${HC_SENT:-/nonexistent}" ]; then
+		tail -n 1 "$HC_SENT" | cut -d'|' -f2-
+	fi
+	;;
 send)
 	printf '%s|%s\n' "${2:-}" "${3:-}" >>"${HC_SENT:-/dev/null}"
 	[ "${HC_FAIL_SEND:-0}" = 1 ] && exit 1
@@ -147,6 +155,15 @@ live t-other tb-other other-boss
 space_rec harness "$WORK/proj-harness" tb-harness '["t-harness"]'
 space_rec other "$WORK/proj-other" tb-other '["t-other"]'
 space_rec quiet "$WORK/proj-quiet" tb-quiet '["t-quiet"]'
+# The other space also has its Overleg role, for the one explicit Overleg-to-Overleg handoff.
+EXTRA='{"overleg":"Overleg","overleg_tab":"tb-otherleg","overleg_terminals":["t-otherleg"]}' OTHER="$SD/other/space.json" node -e '
+	const fs = require("fs");
+	const file = process.env.OTHER;
+	const r = JSON.parse(fs.readFileSync(file, "utf8"));
+	Object.assign(r, JSON.parse(process.env.EXTRA));
+	fs.writeFileSync(file, JSON.stringify(r, null, 2) + "\n");
+'
+live t-otherleg tb-otherleg other-overleg
 
 # ------------------------------------------------------------------ 1. ask reaches the other boss --
 new_case 'a question for another space is a record and one message'
@@ -265,6 +282,59 @@ case $OUT in
 *'no such ask nosuch-id in space other'*) pass 'it names the id and the space it searched' ;;
 *) fail 'the refusal does not name the searched space' "$OUT" ;;
 esac
+
+# ------------------------------------------- 5b. explicit Overleg-to-Overleg cross-space handoff --
+new_case 'an explicit Overleg-to-Overleg ask carries kind/thread/hop to the target Overleg tab'
+: >"$HC_SENT"
+run "$WORK/proj-harness" harness ask other --role overleg --kind question --thread thr-9 --max-hop 2 'does this contract hold?'
+if [ "$RC" -eq 0 ]; then pass 'the overleg ask exits 0'; else fail 'the overleg ask failed' "$OUT"; fi
+if [ "$(sent_n)" = 1 ] && [ "$(sent_term)" = t-otherleg ]; then pass 'it goes to the target space Overleg terminal'; else fail "send='$(cat "$HC_SENT")'"; fi
+case $(sent_text) in
+*"kind=question"*"thread=thr-9"*"max-hop=2"*"does this contract hold?"*) pass 'the line carries kind, thread, hop and question' ;;
+*) fail 'the line is missing cross-space metadata' "$(sent_text)" ;;
+esac
+OID=$(printf '%s' "$OUT" | sed -n 's/^ask \([^ ]*\) → other$/\1/p')
+OFILE="$SD/harness/asks/$OID.json"
+if [ -n "$OID" ] && [ "$(ask_field "$OFILE" role)" = overleg ] && [ "$(ask_field "$OFILE" kind)" = question ] && [ "$(ask_field "$OFILE" thread)" = thr-9 ] && [ "$(ask_field "$OFILE" max_hop)" = 2 ]; then
+	pass 'the ask record keeps role/kind/thread/max-hop'
+else
+	fail 'the ask record does not keep the handoff metadata' "$(cat "$OFILE" 2>/dev/null)"
+fi
+rm -f -- "$OFILE"
+
+new_case 'an explicit Overleg-to-Overleg ask refuses bad metadata and a non-Overleg caller'
+for _args in \
+	'--role overleg --thread thr-9 --max-hop 2' \
+	'--role overleg --kind question --max-hop 2' \
+	'--role overleg --kind question --thread thr-9' \
+	'--role overleg --kind question --thread thr-9 --max-hop 0' \
+	'--role overleg --kind question --thread thr-9 --max-hop 9'; do
+	: >"$HC_SENT"
+	before=$(asks_of harness | wc -l)
+	# shellcheck disable=SC2086
+	run "$WORK/proj-harness" harness ask other $_args 'never sent'
+	if [ "$RC" -ne 0 ] && [ "$(sent_n)" = 0 ] && [ "$(asks_of harness | wc -l)" = "$before" ]; then
+		pass "refused with no file and no send: $_args"
+	else
+		fail "not refused cleanly: $_args (rc=$RC sends=$(sent_n))" "$OUT"
+	fi
+done
+: >"$HC_SENT"
+OUT=$(cd "$WORK/proj-harness" && PI_SPACE_SLUG=harness PI_CONTEXT_ROLE=boss "$SPACE" ask other --role overleg --kind question --thread thr-9 --max-hop 2 'wrong caller' 2>&1)
+RC=$?
+if [ "$RC" -ne 0 ] && [ "$(sent_n)" = 0 ]; then pass 'a non-Overleg caller is refused with no send'; else fail "non-overleg caller rc=$RC sends=$(sent_n)" "$OUT"; fi
+
+new_case 'an Overleg-to-Overleg ask whose delivery receipt is unverified fails and leaves no open file'
+: >"$HC_SENT"
+before=$(asks_of harness | wc -l)
+OUT=$(cd "$WORK/proj-harness" && PI_SPACE_SLUG=harness HC_NO_RECEIPT=1 "$SPACE" ask other --role overleg --kind question --thread thr-9 --max-hop 2 'no receipt' 2>&1)
+RC=$?
+if [ "$RC" -ne 0 ]; then pass 'it exits non-zero'; else fail 'unverified receipt exited 0' "$OUT"; fi
+case $OUT in
+*receipt*|*confirmed*) pass 'the refusal names the unverified receipt' ;;
+*) fail 'the refusal does not name the receipt' "$OUT" ;;
+esac
+if [ "$(asks_of harness | wc -l)" = "$before" ]; then pass 'no open ask file is left behind'; else fail 'an open ask file was left behind' "$(asks_of harness)"; fi
 
 # ------------------------------------------------------------------------------- 6. the open list --
 new_case 'ask --list shows the open asks, newest first'

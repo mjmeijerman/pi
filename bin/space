@@ -10,7 +10,7 @@
 #   bin/space move <slug> --project PATH [--json]
 #   bin/space forget <slug> [--yes]
 #   bin/space rules --render [<slug>|--all] [--dry-run]
-#   bin/space ask <slug> "<question>" [--json]
+#   bin/space ask <slug> "<question>" [--json] [--role boss|overleg --kind K --thread ID --max-hop N]
 #   bin/space ask --list [<slug>] [--json]
 #   bin/space answer <id> "<reply>"
 #   bin/space tab forget <slug> <name> [--json]
@@ -120,7 +120,7 @@ usage: bin/space new [<slug>] [--project PATH | --here | --clone URL] [--kind ha
        bin/space forget <slug> [--yes]
        bin/space rules [<slug>]
        bin/space rules --render [<slug>|--all] [--dry-run]
-       bin/space ask <slug> "<question>" [--json]
+       bin/space ask <slug> "<question>" [--json] [--role boss|overleg --kind K --thread ID --max-hop N]
        bin/space ask --list [<slug>] [--json]
        bin/space answer <id> "<reply>"
        bin/space tab forget <slug> <name> [--json]
@@ -142,7 +142,9 @@ state/spaces/<slug>/space-rules-extra.md; the render keeps that file after the t
 {{SPACE}} and {{PROJECT}} filled in), so `--render` and `space move` no longer wipe them. The extra
 file is the interface — whoever writes it (a space learner, the person) keeps it.
 bin/space ask <slug> "q" writes the question to THIS space's asks/<id>.json, sends `ask <id> from
-<space>: <q>` into that space's Boss tab, and prints `ask <id> → <slug>`. Asking space = PI_SPACE_SLUG,
+<space>: <q>` into that space's Boss tab, and prints `ask <id> → <slug>`. `--role overleg` is the
+explicit Overleg-to-Overleg handoff to the target space's Overleg tab and needs --kind, --thread
+and --max-hop (the hop limit is 3 unless DELEGATE_MAX_HOP names another). Asking space = PI_SPACE_SLUG,
 else the record whose project holds $PWD, else $PWD's name. A space with no live Boss tab is
 refused and the ask file is removed again. bin/space answer <id> "a" answers an ask from this
 space's asks/ (or the asking space's, by id), flips it to `answered` and sends `answer <id>: <a>`
@@ -721,11 +723,16 @@ render_warn_sections() {
 # the folder's own name. `--list` reads the same files back, open ones only, newest first.
 cmd_ask() {
 	local target="" question="" list=0 json=0 self dir file id ts terminal source_terminal source_tab
+	local role=boss kind="" thread="" max_hop="" max_allowed cr msg rc res status detail
 	while [ "$#" -gt 0 ]; do
 		case $1 in
 		--list) list=1; shift ;;
 		--json) json=1; shift ;;
-		-*) die "ask takes --list and --json, not '$1'" ;;
+		--role) role=${2:-}; shift 2 ;;
+		--kind) kind=${2:-}; shift 2 ;;
+		--thread | --thread-id) thread=${2:-}; shift 2 ;;
+		--max-hop | --hop) max_hop=${2:-}; shift 2 ;;
+		-*) die "ask takes --list, --json, --role, --kind, --thread and --max-hop, not '$1'" ;;
 		*)
 			if [ -z "$target" ]; then target=$1; else question="${question:+$question }$1"; fi
 			shift
@@ -739,10 +746,33 @@ cmd_ask() {
 		space_asks_list "${target:-$self}" "$json"
 		return $?
 	fi
-	[ -n "$target" ] || die 'usage: bin/space ask <slug> "<question>" [--json]'
+	[ -n "$target" ] || die 'usage: bin/space ask <slug> "<question>" [--json] [--role boss|overleg --kind K --thread ID --max-hop N]'
 	[ -n "${question// /}" ] || die 'usage: bin/space ask <slug> "<question>" [--json]'
 	[ "$target" = "$self" ] && die "that is this space ($self) — ask another space, or write it down"
 	space_exists "$target" || die "no such space: $target — bin/space list"
+	case $role in
+	boss)
+		if [ -n "$kind$thread$max_hop" ]; then
+			die "--kind, --thread and --max-hop are for an explicit --role overleg handoff, not a Boss ask"
+		fi
+		;;
+	overleg)
+		cr=${PI_SPACE_ROLE:-${PI_CONTEXT_ROLE:-}}
+		cr=$(printf '%s' "$cr" | tr '[:upper:]' '[:lower:]')
+		if [ -n "$cr" ] && [ "$cr" != overleg ]; then
+			die "only Overleg may hand off to another space's Overleg (caller role: $cr) — nothing sent"
+		fi
+		[ -n "${kind// /}" ] || die "explicit Overleg-to-Overleg ask needs --kind <kind> — nothing sent"
+		case $kind in *[!a-zA-Z0-9._-]*) die "invalid --kind '$kind' — nothing sent" ;; esac
+		[ -n "${thread// /}" ] || die "explicit Overleg-to-Overleg ask needs --thread <id> — nothing sent"
+		case $thread in *[!A-Za-z0-9._:-]*) die "invalid --thread '$thread' — nothing sent" ;; esac
+		[ -n "$max_hop" ] || die "explicit Overleg-to-Overleg ask needs --max-hop <n> — nothing sent"
+		case $max_hop in '' | *[!0-9]* | 0) die "--max-hop takes a positive integer, not '$max_hop' — nothing sent" ;; esac
+		max_allowed=${DELEGATE_MAX_HOP:-3}
+		[ "$max_hop" -le "$max_allowed" ] || die "--max-hop $max_hop exceeds the hop limit $max_allowed — nothing sent"
+		;;
+	*) die "ask --role takes boss or overleg, not '$role'" ;;
+	esac
 	dir=$(space_asks_dir "$self")
 	mkdir -p -- "$dir" || die "could not make $dir"
 	id=$(space_ask_id)
@@ -754,12 +784,18 @@ cmd_ask() {
 	if [ -n "$source_terminal" ]; then
 		source_tab=$(space_herdr_tab "$source_terminal") || source_tab=""
 	fi
+	if [ "$role" = overleg ]; then
+		msg="ask $id from $self kind=$kind thread=$thread max-hop=$max_hop: $question"
+	else
+		msg="ask $id from $self: $question"
+	fi
 	node -e '
 		const fs = require("fs");
-		const [file, id, ts, from, to, question, source_terminal, source_tab] = process.argv.slice(1);
+		const [file, id, ts, from, to, question, source_terminal, source_tab, role, kind, thread, maxHop] = process.argv.slice(1);
 		const rec = { id, ts, from, to, question, status: "open", replies: [], source_terminal, source_tab };
+		if (role === "overleg") { rec.role = role; rec.kind = kind; rec.thread = thread; rec.max_hop = Number(maxHop); }
 		fs.writeFileSync(file, JSON.stringify(rec, null, 2) + "\n");
-	' "$file" "$id" "$ts" "$self" "$target" "$question" "$source_terminal" "$source_tab" || {
+	' "$file" "$id" "$ts" "$self" "$target" "$question" "$source_terminal" "$source_tab" "$role" "$kind" "$thread" "$max_hop" || {
 		rm -f -- "$file"
 		die "could not write $file"
 	}
@@ -767,13 +803,31 @@ cmd_ask() {
 		rm -f -- "$file"
 		die "hc is not on PATH — the question is not delivered, and $file is removed again"
 	}
-	if ! terminal=$(space_boss_send "$target" "ask $id from $self: $question"); then
-		rm -f -- "$file"
-		die "space $target has no live Boss tab — the question is not delivered"
+	if [ "$role" = overleg ]; then
+		res=$(space_role_resolve "$target" overleg)
+		IFS=$'\t' read -r status terminal detail <<<"$res"
+		if [ "$status" != ok ]; then
+			rm -f -- "$file"
+			die "space $target has no live Overleg tab ($status)${detail:+ — $detail} — the question is not delivered"
+		fi
+		rc=0
+		space_send_verified "$terminal" "$msg" || rc=$?
+		if [ "$rc" -ne 0 ]; then
+			rm -f -- "$file"
+			if [ "$rc" -eq 1 ]; then
+				die "hc did not accept the question for space $target Overleg terminal $terminal — the question is not delivered"
+			fi
+			die "the question reached space $target Overleg terminal $terminal but its receipt could not be verified — not confirmed"
+		fi
+	else
+		if ! terminal=$(space_boss_send "$target" "$msg"); then
+			rm -f -- "$file"
+			die "space $target has no live Boss tab — the question is not delivered"
+		fi
 	fi
 	if [ "$json" = 1 ]; then
-		node -e 'const [id,to,from,ts,terminal]=process.argv.slice(1);process.stdout.write(JSON.stringify({id,from,to,ts,status:"open",terminal})+"\n")' \
-			"$id" "$target" "$self" "$ts" "$terminal"
+		node -e 'const [id,to,from,ts,terminal,role]=process.argv.slice(1);process.stdout.write(JSON.stringify({id,from,to,ts,status:"open",terminal,role})+"\n")' \
+			"$id" "$target" "$self" "$ts" "$terminal" "$role"
 	else
 		say "ask $id → $target"
 	fi

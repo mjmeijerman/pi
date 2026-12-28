@@ -535,18 +535,220 @@ space_overleg_terminal() { space_role_terminal "${1:-}" overleg; }
 # list that holds terminals and omits the remembered one means that tab is gone.
 space_boss_terminal() { space_role_terminal "${1:-}" boss; }
 
+# space_role_resolve <slug> <role> — strict role resolver over the space record and live hc list.
+#
+# Returns one line `<status>\t<terminal>\t<detail>` and never sends anything:
+#   ok           the unique live terminal for that role in that space
+#   ambiguous    more than one live terminal can be that role; terminal column lists them
+#   none         no live terminal matches the role
+#   wrong-role   only the other role's terminal matches
+#   wrong-space  a matching tab belongs to a different space (or the space record is missing)
+#   unreachable  the role's terminal is listed but finished/dead
+#   no-hc        hc is not on PATH
+#   no-herdr     hc refused or gave no terminal list
+#
+# Unlike `space_role_terminal`, this is the fail-closed resolver the boss handoff uses: the record's
+# role pointer/name and the live hc terminals must point at exactly one terminal, and a role never
+# falls back silently to another role or space. Delegations and worker records are not consulted.
+space_role_resolve() {
+	local slug=${1:-} role=${2:-} record terms
+	case $role in boss | overleg) ;; *) printf 'wrong-role\t\tunknown role %s\n' "$role"; return 0 ;; esac
+	record=$(space_record "$slug")
+	if [ ! -f "$record" ]; then printf 'wrong-space\t\tno such space: %s\n' "$slug"; return 0; fi
+	if ! command -v hc >/dev/null 2>&1; then printf 'no-hc\t\thc is not on PATH\n'; return 0; fi
+	if ! terms=$(space_herdr_terminals); then printf 'no-herdr\t\thc ls --all --json did not answer\n'; return 0; fi
+	RECORD=$record ROLE=$role SLUG=$slug node -e '
+		const fs = require("fs");
+		let raw = "";
+		process.stdin.on("data", (c) => (raw += c)).on("end", () => {
+			const emit = (status, term, detail) => {
+				const clean = (v) => String(v == null ? "" : v).replace(/[\t\r\n]+/g, " ");
+				process.stdout.write([status, clean(term), clean(detail)].join("\t") + "\n");
+				process.exit(0);
+			};
+			let r = {}, j = {};
+			try { r = JSON.parse(fs.readFileSync(process.env.RECORD, "utf8")); } catch { return emit("wrong-space", "", "record is unreadable"); }
+			try { j = JSON.parse(raw); } catch { return emit("no-herdr", "", "hc ls answer is not JSON"); }
+			const list = Array.isArray(j.terminals) ? j.terminals : [];
+			const labelsOf = (e) => {
+				const o = {};
+				if (e && e.labels && typeof e.labels === "object")
+					for (const [k, v] of Object.entries(e.labels)) if (typeof v === "string") o[k] = v;
+				return o;
+			};
+			const termOf = (e) => {
+				if (typeof e.address === "string" && e.address.trim()) return e.address.trim();
+				if (typeof e.terminal === "string" && e.terminal.trim()) return e.terminal.trim();
+				if (Array.isArray(e.terminals))
+					for (const t of e.terminals) {
+						const id = typeof t === "string" ? t.trim() : String(t?.terminal ?? t?.id ?? t?.address ?? "").trim();
+						if (id) return id;
+					}
+				return "";
+			};
+			const ownOf = (e) => {
+				const vals = [];
+				for (const k of ["address", "id", "tab", "terminal", "name", "title"])
+					if (typeof e[k] === "string" && e[k].trim()) vals.push(e[k].trim());
+				if (Array.isArray(e.terminals))
+					for (const t of e.terminals) {
+						const id = typeof t === "string" ? t.trim() : String(t?.terminal ?? t?.id ?? t?.address ?? "").trim();
+						if (id) vals.push(id);
+					}
+				const l = labelsOf(e);
+				for (const [k, v] of Object.entries(l)) { vals.push(v); vals.push(k + "=" + v); }
+				if (typeof e.where === "string") {
+					vals.push(e.where.trim());
+					for (const p of e.where.split(" / ").map((x) => x.trim()).filter(Boolean)) vals.push(p);
+				}
+				return vals.filter(Boolean);
+			};
+			const spaceOf = (e) => {
+				const l = labelsOf(e);
+				for (const k of ["herdr.space", "herdr_space", "space"]) if (l[k]) return l[k];
+				if (typeof e.space === "string" && e.space.trim()) return e.space.trim();
+				if (typeof e.where === "string" && e.where.includes(" / ")) return e.where.split(" / ")[0].trim();
+				return "";
+			};
+			const dead = (e) => {
+				const st = String(e.state ?? "").toLowerCase();
+				if (["finished", "dead", "killed", "closed", "gone", "exited"].includes(st)) return true;
+				if (e.exit_code !== null && e.exit_code !== undefined && e.state !== "live") return true;
+				return false;
+			};
+			const cfg = (role) => role === "overleg"
+				? {
+					want: String(r.overleg_tab || "").trim(),
+					name: String(r.overleg || "Overleg").trim() || "Overleg",
+					remembered: (Array.isArray(r.overleg_terminals) ? r.overleg_terminals : []).map((x) => String(x).trim()).filter(Boolean),
+				}
+				: {
+					want: String(r.uberboss_tab || r.boss_tab || "").trim(),
+					name: String(r.boss || "Boss").trim() || "Boss",
+					remembered: [
+						...(Array.isArray(r.terminals) ? r.terminals : []),
+						...(Array.isArray(r.uberboss_terminals) ? r.uberboss_terminals : []),
+					].map((x) => String(x).trim()).filter(Boolean),
+				};
+			const roleCfg = cfg(process.env.ROLE), otherCfg = cfg(process.env.ROLE === "overleg" ? "boss" : "overleg");
+			const entries = list
+				.filter((e) => e && typeof e === "object")
+				.map((e) => ({ e, term: termOf(e), own: ownOf(e), space: spaceOf(e), dead: dead(e) }))
+				.filter((x) => x.term);
+			const wants = (c, x) => Boolean((c.want && x.own.includes(c.want)) || x.own.includes(c.name));
+			const otherWants = (x) => wants(otherCfg, x);
+			const sameSpace = (x) => !x.space || x.space === process.env.SLUG;
+			let cand = entries.filter((x) => wants(roleCfg, x));
+			const foreign = cand.filter((x) => !sameSpace(x));
+			cand = cand.filter(sameSpace);
+			if (roleCfg.want && otherCfg.want && roleCfg.want === otherCfg.want)
+				return emit("wrong-role", "", "the record points both roles at the same tab " + roleCfg.want);
+			if (cand.length && otherCfg.want && cand.every((x) => x.own.includes(otherCfg.want)) && !cand.some((x) => x.own.includes(roleCfg.name)))
+				return emit("wrong-role", cand[0].term, "terminal belongs to the other role in space " + process.env.SLUG);
+			if (!cand.length) {
+				const others = entries.filter((x) => sameSpace(x) && otherWants(x));
+				if (others.length) return emit("wrong-role", others[0].term, "terminal belongs to the other role in space " + process.env.SLUG);
+				if (foreign.length) return emit("wrong-space", foreign[0].term, "terminal belongs to space " + (foreign[0].space || "another space"));
+				cand = entries.filter((x) => sameSpace(x) && (roleCfg.remembered.includes(x.term) || roleCfg.remembered.some((v) => x.own.includes(v))));
+				if (!cand.length) return emit("none", "", "no live " + process.env.ROLE + " tab in space " + process.env.SLUG);
+			}
+			const byTerm = new Map();
+			for (const x of cand) {
+				const prev = byTerm.get(x.term);
+				if (!prev || (prev.dead && !x.dead)) byTerm.set(x.term, x);
+			}
+			const terms = [...byTerm.keys()].sort();
+			if (terms.length > 1) return emit("ambiguous", terms.join(","), "multiple " + process.env.ROLE + " terminals in space " + process.env.SLUG + ": " + terms.join(", "));
+			const hit = byTerm.get(terms[0]);
+			if (hit.dead) return emit("unreachable", terms[0], "terminal is finished/dead");
+			return emit("ok", terms[0], "");
+		});
+	' <<<"$terms" || printf 'no-herdr\t\tcould not parse the terminal list\n'
+}
+
+# space_send_verified <terminal> <text> — send one line and verify its delivery receipt.
+#
+# Exit: 0 receipt verified; 1 hc missing/send rejected; 2 sent but no receipt could be verified.
+# A zero exit from `hc send` alone is not a receipt. Proof is herdr's own post-send facts (turn
+# advanced, pi started working, first_message sent/started, or an explicit receipt/delivered/
+# submitted field) or the text appearing on the terminal screen from `hc read`. Nothing here tries
+# the other role or another space; callers resolve the single terminal first and fail closed.
+space_send_verified() {
+	local terminal=${1:-} text=${2:-} tries pause i before after screen rc
+	[ -n "$terminal" ] && [ -n "$text" ] || return 1
+	command -v hc >/dev/null 2>&1 || return 1
+	tries=${PI_BOSS_VERIFY_TRIES:-${PI_TASK_VERIFY_TRIES:-3}}
+	pause=${PI_BOSS_VERIFY_PAUSE:-${PI_TASK_VERIFY_PAUSE:-1}}
+	case $tries in '' | *[!0-9]* | 0) tries=3 ;; esac
+	case $pause in '' | *[!0-9.]*) pause=1 ;; esac
+	before=$(hc get "$terminal" --json 2>/dev/null) || before=""
+	if ! hc send "$terminal" "$text" >/dev/null 2>&1; then return 1; fi
+	for i in $(seq 1 "$tries"); do
+		after=$(hc get "$terminal" --json 2>/dev/null) || after=""
+		screen=$(hc read "$terminal" 2>/dev/null) || screen=""
+		rc=0
+		SPACE_SEND_BEFORE=$before SPACE_SEND_AFTER=$after SPACE_SEND_SCREEN=$screen SPACE_SEND_TEXT=$text node -e '
+			const parse = (s) => { try { const v = JSON.parse(s); return v && typeof v === "object" ? v : {}; } catch { return {}; } };
+			const before = parse(process.env.SPACE_SEND_BEFORE), after = parse(process.env.SPACE_SEND_AFTER);
+			const statusState = (t) => {
+				const s = t.status;
+				if (typeof s === "string") return s.toLowerCase();
+				if (s && typeof s === "object") return String(s.state || s.status || "").toLowerCase();
+				return "";
+			};
+			const st = String(after.state || "").toLowerCase();
+			if (["finished", "dead", "killed", "closed", "gone", "exited"].includes(st)) process.exit(1);
+			for (const k of ["receipt", "receiptId", "messageId", "accepted", "delivered", "submitted"]) if (after[k]) process.exit(0);
+			if (after.ok === true) process.exit(0);
+			const bt = Number(before.turn || 0), at = Number(after.turn || 0);
+			if (Number.isFinite(bt) && Number.isFinite(at) && at > bt) process.exit(0);
+			const bs = statusState(before), as = statusState(after);
+			if (["working", "starting", "busy", "running"].includes(as) && bs !== as) process.exit(0);
+			const bf = before.first_message, af = after.first_message;
+			if (af && af.started === true && !(bf && bf.started === true)) process.exit(0);
+			if (af && af.sent === true && !(bf && bf.sent === true)) process.exit(0);
+			const clean = (s) => String(s || "").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\s+/g, " ").trim();
+			const want = clean(process.env.SPACE_SEND_TEXT);
+			const seen = clean(process.env.SPACE_SEND_SCREEN);
+			if (want && seen) {
+				if (seen.includes(want)) process.exit(0);
+				if (want.length > 24 && seen.includes(want.slice(0, 24))) process.exit(0);
+			}
+			process.exit(1);
+		' || rc=$?
+		[ "$rc" -eq 0 ] && return 0
+		[ "$i" -ge "$tries" ] || sleep "$pause" 2>/dev/null || true
+	done
+	return 2
+}
+
 # space_boss_send <slug> <text> — one line typed into that space's Boss tab, and whether it went.
 #
-# The only send path either verb uses: resolve the terminal through `space_boss_terminal`, then
-# `hc send`, the same two steps `delegate notify-boss` takes. Prints the terminal on success and
-# nothing when there is none, so the caller words its own refusal.
+# The only send path either verb uses: fail-closed role resolution (`space_role_resolve`), then a
+# receipt-verified send (`space_send_verified`). Prints the terminal on success and nothing when
+# it was not delivered or not confirmed, so the caller words its own refusal.
 space_boss_send() {
-	local slug=$1 text=$2 terms terminal
-	command -v hc >/dev/null 2>&1 || return 1
-	terms=$(space_herdr_terminals) || terms=""
-	terminal=$(printf '%s' "$terms" | space_boss_terminal "$slug")
-	[ -n "$terminal" ] || return 1
-	hc send "$terminal" "$text" >/dev/null 2>&1 || return 1
+	local slug=$1 text=$2 res status terminal detail rc
+	command -v hc >/dev/null 2>&1 || { printf 'space: hc is not on PATH\n' >&2; return 1; }
+	res=$(space_role_resolve "$slug" boss)
+	IFS=$'\t' read -r status terminal detail <<<"$res"
+	case $status in
+	ok) ;;
+	*)
+		printf 'space %s: Boss tab is not usable (%s)%s\n' "$slug" "$status" "${detail:+ — $detail}" >&2
+		return 1
+		;;
+	esac
+	rc=0
+	space_send_verified "$terminal" "$text" || rc=$?
+	if [ "$rc" -eq 1 ]; then
+		printf 'space %s: hc did not accept the message for terminal %s\n' "$slug" "$terminal" >&2
+		return 1
+	fi
+	if [ "$rc" -ne 0 ]; then
+		printf 'space %s: sent to terminal %s but the receipt could not be verified\n' "$slug" "$terminal" >&2
+		return 1
+	fi
 	printf '%s' "$terminal"
 }
 

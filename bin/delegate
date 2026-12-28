@@ -30,6 +30,7 @@ fi
 #   delegate status <slug> [--json]   (one word: working, reported, closed or unknown)
 #   delegate next <slug> [--json]   (the one command that moves this worker forward, or nothing: why)
 #   delegate tell <slug> "<text>"   (send one line to the worker's own terminal)
+#   delegate boss "<text>"   (Overleg -> unique live Werk-Boss handoff; --space/--role/--kind/--thread/--max-hop only for explicit Overleg-to-Overleg)
 #   delegate notify-boss [<slug>|--all]   (tell the Boss tab that a worker has news -- for a boss
 #                  that is not polling; one that is gets its answer from `wait`)
 #   delegate close <slug> [--space SLUG] [--merged PR-URL-OR-NUMBER]
@@ -3353,9 +3354,12 @@ task_probe() {
 			if(t.state==="finished"){console.log("dead");return}
 			if(t.state!=="live"){console.log("unknown");return}
 			const fm=t.first_message;
-			const status=String(t.status||"").toLowerCase();
+			const rawStatus=t.status;
+			let status="";
+			if(typeof rawStatus==="string") status=rawStatus.toLowerCase();
+			else if(rawStatus&&typeof rawStatus==="object") status=String(rawStatus.state||rawStatus.app||"").toLowerCase();
 			const turn=Number(t.turn||0);
-			if(status==="working"||turn>0||(fm&&fm.started===true)){console.log("ok");return}
+			if(status==="working"||status==="starting"||status==="busy"||status==="running"||turn>0||(fm&&fm.started===true)){console.log("ok");return}
 			if(fm&&(fm.sent===false||(fm.sent===true&&fm.started!==true))){console.log("draft");return}
 			const fg=(t.foreground&&t.foreground.argv)||[];
 			const pgm=Array.isArray(fg)?fg.join(" ").toLowerCase():"";
@@ -3390,6 +3394,24 @@ record_task_delivery() {
 	if [ -n "${DELEGATIONS:-}" ] && [ "$DELEGATIONS" != "$file" ] && [ -f "$DELEGATIONS" ]; then
 		records_mutate "$DELEGATIONS" "$script" "$slug" "$state" "$terminal" >/dev/null 2>&1 || true
 	fi
+}
+
+# task_screen_has <terminal> <text> — true when the task text is already visible on the terminal.
+# Used before any send so a task delivered by `tab.new --task` or a draft Enter is never sent twice.
+task_screen_has() {
+	local terminal=${1:-} text=${2:-} screen rc
+	[ -n "$terminal" ] && [ -n "$text" ] || return 1
+	command -v hc >/dev/null 2>&1 || return 1
+	screen=$(hc read "$terminal" 2>/dev/null) || return 1
+	rc=0
+	SPACE_SCREEN=$screen SPACE_TEXT=$text node -e '
+		const clean = (s) => String(s || "").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\s+/g, " ").trim();
+		const want = clean(process.env.SPACE_TEXT), seen = clean(process.env.SPACE_SCREEN);
+		if (!want || !seen) process.exit(1);
+		const head = want.slice(0, Math.min(want.length, 64));
+		process.exit(seen.includes(head) ? 0 : 1);
+	' || rc=$?
+	return "$rc"
 }
 
 # deliver_task <slug> <terminal> <text> — hand the worker's task to pi and verify it arrived.
@@ -3428,6 +3450,12 @@ deliver_task() {
 			draft) hc keys "$terminal" enter >/dev/null 2>&1 || true ;;
 			esac
 		done
+	fi
+	# tab.new --task may already have delivered the task (or a draft Enter did): probe the pane before
+	# sending, so the same start prompt is never typed twice.
+	if [ "$(task_probe "$terminal")" = ok ] || task_screen_has "$terminal" "$text"; then
+		record_task_delivery "$slug" delivered "$terminal"
+		return 0
 	fi
 	if ! hc send "$terminal" "$text" >/dev/null 2>&1; then
 		sleep "$pause" 2>/dev/null || true
@@ -4798,6 +4826,99 @@ What is tracked:  $BIN/delegate list"
 	}
 	record_decision tell "$text" sent "sent to the worker's terminal $terminal; the record is working again from here" false "$slug"
 	printf 'told %s: %s\n' "$slug" "$text"
+}
+
+# cmd_boss "<text>" -- the enforced Overleg -> Werk-Boss handoff of a space.
+#
+# Default: the unique live Werk-Boss tab of the current space, found from the space record's role
+# pointer/name against the live `hc ls --all --json` list. It never consults the worker list or
+# delegations, and an idle/done Boss is still its live tab. Everything fails closed before sending
+# (no Boss, unreachable/finished tab, ambiguity, wrong space/role, missing hc) and success requires
+# a verified receipt from `space_send_verified`, never merely `hc send` exiting 0.
+#
+# `--space SLUG --role overleg --kind K --thread ID --max-hop N` is the one explicit cross-space
+# Overleg-to-Overleg handoff allowed; it validates the target space and role, requires the metadata
+# `agent/space-rules.md` names, carries them in the message, and refuses to send on any gap.
+cmd_boss() {
+	local text="" target="" role=boss kind="" thread="" max_hop="" json=0 self res status terminal detail rc
+	local caller_role max_allowed msg
+	while [ "$#" -gt 0 ]; do
+		case $1 in
+		--space | --to-space | --to) target=${2:-}; shift 2 ;;
+		--role) role=${2:-}; shift 2 ;;
+		--kind) kind=${2:-}; shift 2 ;;
+		--thread | --thread-id) thread=${2:-}; shift 2 ;;
+		--max-hop | --hop) max_hop=${2:-}; shift 2 ;;
+		--json) json=1; shift ;;
+		--) shift; text="${text:+$text }$*"; break ;;
+		-*) die "unknown option $1 — usage: delegate boss [--space SLUG --role overleg --kind KIND --thread ID --max-hop N] \"<text>\"" ;;
+		*) text="${text:+$text }$1"; shift ;;
+		esac
+	done
+	[ -n "${text// /}" ] || die 'usage: delegate boss "<text>"'
+	self=$(space_self "$PWD")
+	[ -n "$self" ] || die "refusing handoff: this folder belongs to no space — nothing sent"
+	[ -n "$target" ] || target=$self
+	case $role in boss | overleg) ;; *) die "refusing handoff: wrong role '$role' — role must be boss or overleg; nothing sent" ;; esac
+	caller_role=${PI_SPACE_ROLE:-${PI_CONTEXT_ROLE:-}}
+	caller_role=$(printf '%s' "$caller_role" | tr '[:upper:]' '[:lower:]')
+	if [ -n "${AGENT_SLUG:-}" ] && [ "$caller_role" != overleg ]; then
+		die "refusing handoff: wrong role (worker $AGENT_SLUG may not hand off to a boss) — nothing sent"
+	fi
+	if [ -n "$caller_role" ] && [ "$caller_role" != overleg ]; then
+		die "refusing handoff: wrong role '$caller_role' — delegate boss is the Overleg handoff, not $caller_role; nothing sent"
+	fi
+	space_valid_slug "$target" || die "refusing handoff: wrong space '$target' — nothing sent"
+	space_exists "$target" || die "refusing handoff: wrong space (no such space: $target — bin/space list) — nothing sent"
+	if [ "$target" != "$self" ] || [ "$role" != boss ]; then
+		[ "$role" = overleg ] && [ "$target" != "$self" ] ||
+			die "refusing handoff: wrong space or role — only an explicit Overleg-to-Overleg handoff may leave the own space's Werk-Boss; nothing sent"
+		[ -n "$caller_role" ] || [ -z "${AGENT_SLUG:-}" ] ||
+			die "refusing handoff: only Overleg may hand off to another space's Overleg — nothing sent"
+		[ -n "${kind// /}" ] || die "refusing handoff: explicit Overleg-to-Overleg handoff needs --kind <kind> — nothing sent"
+		case $kind in *[!a-zA-Z0-9._-]*) die "refusing handoff: invalid --kind '$kind' — nothing sent" ;; esac
+		[ -n "${thread// /}" ] || die "refusing handoff: explicit Overleg-to-Overleg handoff needs --thread <id> — nothing sent"
+		case $thread in *[!A-Za-z0-9._:-]*) die "refusing handoff: invalid --thread '$thread' — nothing sent" ;; esac
+		[ -n "$max_hop" ] || die "refusing handoff: explicit Overleg-to-Overleg handoff needs --max-hop <n> — nothing sent"
+		case $max_hop in '' | *[!0-9]* | 0) die "refusing handoff: --max-hop takes a positive integer, not '$max_hop' — nothing sent" ;; esac
+		max_allowed=${DELEGATE_MAX_HOP:-3}
+		[ "$max_hop" -le "$max_allowed" ] || die "refusing handoff: --max-hop $max_hop exceeds the hop limit $max_allowed — nothing sent"
+		msg="handoff kind=$kind thread=$thread max-hop=$max_hop from=$self to=$target overleg: $text"
+	else
+		if [ -n "$kind$thread$max_hop" ]; then
+			die "refusing handoff: --kind, --thread and --max-hop are only for explicit cross-space Overleg-to-Overleg handoffs — nothing sent"
+		fi
+		msg=$text
+	fi
+	res=$(space_role_resolve "$target" "$role")
+	IFS=$'\t' read -r status terminal detail <<<"$res"
+	case $status in
+	ok) ;;
+	ambiguous) die "refusing handoff: ambiguous $role tabs in space $target ($detail) — nothing sent" ;;
+	no-hc) die "refusing handoff: hc is not on PATH — nothing sent" ;;
+	no-herdr) die "refusing handoff: herdr did not answer hc ls --all --json (${detail:-unavailable}) — nothing sent" ;;
+	wrong-space) die "refusing handoff: wrong space ${detail:-$target} — nothing sent" ;;
+	wrong-role) die "refusing handoff: wrong role — ${detail:-no matching $role tab in space $target} — nothing sent" ;;
+	unreachable) die "refusing handoff: $role terminal $terminal in space $target is unreachable (${detail:-finished/dead}) — nothing sent" ;;
+	none) die "refusing handoff: space $target has no live $role tab — nothing sent" ;;
+	*) die "refusing handoff: could not resolve the $role tab in space $target ($status) — nothing sent" ;;
+	esac
+	rc=0
+	space_send_verified "$terminal" "$msg" || rc=$?
+	if [ "$rc" -eq 1 ]; then
+		die "refusing handoff: hc did not accept the message for $role terminal $terminal in space $target — nothing was said"
+	fi
+	if [ "$rc" -ne 0 ]; then
+		die "handoff to $target $role ($terminal) was sent but the delivery receipt could not be verified — not confirmed"
+	fi
+	use_space "$target"
+	record_decision boss "$msg" sent "handed off to $target $role terminal $terminal; receipt verified" false ""
+	if [ "$json" = 1 ]; then
+		node -e 'const [space,role,terminal,status]=process.argv.slice(1);process.stdout.write(JSON.stringify({space,role,terminal,delivered:true,receipt:"verified",status})+"\n")' \
+			"$target" "$role" "$terminal" sent
+	else
+		say "sent to $target $role ($terminal): $msg"
+	fi
 }
 
 # boss_terminal <space> -- the terminal the space's Boss tab holds right now, or nothing.
@@ -7226,6 +7347,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 	status) shift; cmd_status "$@" ;;
 	next) shift; cmd_next "$@" ;;
 	tell) shift; cmd_tell "$@" ;;
+	boss) shift; cmd_boss "$@" ;;
 	repair) shift; cmd_repair "$@" ;;
 	notify-boss) shift; cmd_notify_boss "$@" ;;
 	close) shift; cmd_close "$@" ;;
@@ -7239,6 +7361,6 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 	finish) shift; cmd_finish "$@" ;;
 	clean) shift; cmd_clean "$@" ;;
 	land) shift; cmd_land "$@" ;;
-	*) die 'usage: delegate spawn|wait|list|status|next|tell|repair|notify-boss|close|stats|sweep|wipe|finish|clean|land ...' ;;
+	*) die 'usage: delegate spawn|wait|list|status|next|tell|boss|repair|notify-boss|close|stats|sweep|wipe|finish|clean|land ...' ;;
 	esac
 fi
