@@ -2829,3 +2829,216 @@ describe("per-call measurement trace: estimate vs provider exact", () => {
 		assert.match(report, /the estimate is ceil\(chars\/4\) over the system prompt, provider-shaped tools and model-visible messages/);
 	});
 });
+
+describe("provider payloads across the Astra/DeepSeek switch and the 16k budget", () => {
+	const customFormat = { type: "grammar", grammar: { syntax: "lark", definition: "start: /.*/" } };
+	const flatTools = [
+		{ name: "read", description: "r".repeat(300), parameters: { type: "object" } },
+		{ name: "codemode", description: "custom tool", parameters: { type: "object" } },
+	];
+	const originalSystem = "system prompt ".repeat(5000);
+
+	function deepseekTools() {
+		return [
+			{ type: "function", function: { name: "read", description: "old", parameters: { type: "object" }, strict: false } },
+			{ type: "custom", custom: { name: "codemode", description: "old custom", format: customFormat } },
+		];
+	}
+	function astraTools() {
+		return [
+			{ type: "function", name: "read", description: "old", parameters: { type: "object" }, strict: false },
+			{ type: "custom", name: "codemode", description: "old custom", format: customFormat },
+		];
+	}
+	function deepseekPayload(messages: any[], system: string) {
+		const out: any[] = [{ role: "system", content: system }];
+		for (const message of messages) {
+			if (!message || typeof message !== "object") continue;
+			if (message.role === "user") out.push({ role: "user", content: String(message.content ?? "") });
+			else if (message.role === "assistant") {
+				const content = Array.isArray(message.content) ? message.content : [];
+				const text = content.filter((b: any) => b.type === "text").map((b: any) => b.text).join("");
+				const calls = content.filter((b: any) => b.type === "toolCall");
+				const msg: any = { role: "assistant", content: text || null };
+				if (calls.length > 0) {
+					msg.tool_calls = calls.map((call: any) => {
+						const custom = call.name === "codemode";
+						return custom
+							? { id: call.id, type: "custom", custom: { name: call.name, input: String(call.arguments?.input ?? "") } }
+							: { id: call.id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.arguments ?? {}) } };
+					});
+				}
+				out.push(msg);
+			} else if (message.role === "toolResult" || message.role === "tool_result") {
+				const content = typeof message.content === "string"
+					? message.content
+					: Array.isArray(message.content)
+						? message.content.map((b: any) => (b.type === "text" ? b.text : "")).join("")
+						: "";
+				out.push({ role: "tool", tool_call_id: message.toolCallId ?? message.tool_call_id, content });
+			}
+		}
+		return { model: "deepseek-flash", messages: out, tools: deepseekTools() };
+	}
+	function astraPayload(messages: any[], system: string) {
+		const input: any[] = [{ role: "developer", content: system }];
+		for (const message of messages) {
+			if (!message || typeof message !== "object") continue;
+			if (message.role === "user") input.push({ role: "user", content: [{ type: "input_text", text: String(message.content ?? "") }] });
+			else if (message.role === "assistant") {
+				const content = Array.isArray(message.content) ? message.content : [];
+				const text = content.filter((b: any) => b.type === "text").map((b: any) => b.text).join("");
+				if (text) input.push({ type: "message", role: "assistant", content: [{ type: "output_text", text }] });
+				for (const call of content.filter((b: any) => b.type === "toolCall")) {
+					const custom = call.name === "codemode";
+					input.push(
+						custom
+							? { type: "custom_tool_call", call_id: call.id, name: call.name, input: String(call.arguments?.input ?? "") }
+							: { type: "function_call", call_id: call.id, name: call.name, arguments: JSON.stringify(call.arguments ?? {}) },
+					);
+				}
+			} else if (message.role === "toolResult" || message.role === "tool_result") {
+				const content = typeof message.content === "string"
+					? message.content
+					: Array.isArray(message.content)
+						? message.content.map((b: any) => (b.type === "text" ? b.text : "")).join("")
+						: "";
+				const id = message.toolCallId ?? message.tool_call_id;
+				const custom = message.toolName === "codemode";
+				input.push(custom ? { type: "custom_tool_call_output", call_id: id, output: content } : { type: "function_call_output", call_id: id, output: content });
+			}
+		}
+		return { model: "gpt-6.3-astra", input, tools: astraTools() };
+	}
+	function assertPairing(kind: "deepseek" | "astra", payload: any) {
+		const calls: string[] = [];
+		const outputs: string[] = [];
+		if (kind === "deepseek") {
+			for (const message of payload.messages as any[]) {
+				for (const call of message.tool_calls ?? []) calls.push(call.id);
+				if (message.role === "tool") outputs.push(message.tool_call_id);
+			}
+		} else {
+			for (const item of payload.input as any[]) {
+				if (item.type === "function_call" || item.type === "custom_tool_call") calls.push(item.call_id);
+				if (item.type === "function_call_output" || item.type === "custom_tool_call_output") outputs.push(item.call_id);
+			}
+		}
+		assert.deepEqual([...calls].sort(), [...outputs].sort(), "every tool call has its matching output id");
+	}
+	function assertValidToolShape(kind: "deepseek" | "astra", tools: any[]) {
+		for (const tool of tools) {
+			assert.equal(typeof tool.type, "string", "provider tool has a type");
+			if (tool.type === "function") {
+				if (kind === "deepseek") {
+					assert.equal(tool.function?.name, "read");
+					assert.equal(typeof tool.function?.description, "string");
+				} else {
+					assert.equal(tool.name, "read");
+					assert.equal(typeof tool.description, "string");
+				}
+			} else {
+				assert.equal(tool.type, "custom");
+				assert.deepEqual(kind === "deepseek" ? tool.custom?.format : tool.format, customFormat);
+			}
+		}
+	}
+	const trimmedMessages = [
+		{ role: "user", content: "old question" },
+		{
+			role: "assistant",
+			content: [
+				{ type: "text", text: "calling tools" },
+				{ type: "toolCall", id: "call_read_1", name: "read", arguments: { path: "/repo/a.ts" } },
+				{ type: "toolCall", id: "call_custom|item_9", name: "codemode", arguments: { input: "console.log(1)" } },
+				{ type: "toolCall", id: "call_read_2", name: "read", arguments: { path: "/repo/b.ts" } },
+			],
+		},
+		{ role: "toolResult", toolName: "read", toolCallId: "call_read_1", content: [{ type: "text", text: "old output ".repeat(1800) }] },
+		{ role: "toolResult", toolName: "codemode", toolCallId: "call_custom|item_9", content: [{ type: "text", text: "old output ".repeat(1800) }] },
+		{ role: "toolResult", toolName: "read", toolCallId: "call_read_2", content: [{ type: "text", text: "old output ".repeat(1800) }] },
+		{ role: "assistant", content: "plain old answer" },
+		{ role: "user", content: "latest question" },
+	];
+	const smallMessages = [
+		{ role: "user", content: "hi" },
+		{ role: "assistant", content: [{ type: "toolCall", id: "call_read_1", name: "read", arguments: { path: "/repo/a.ts" } }] },
+		{ role: "toolResult", toolName: "read", toolCallId: "call_read_1", content: [{ type: "text", text: "ok" }] },
+		{ role: "user", content: "done" },
+	];
+
+	for (const kind of ["deepseek", "astra"] as const) {
+		test(`${kind}: the actual outgoing payload keeps valid provider tools and paired tool ids when trimmed at 16k`, async () => {
+			const h = budgetSetup({
+				projectionMessages: trimmedMessages,
+				system: originalSystem,
+				tools: flatTools,
+				env: { PI_CONTEXT_RETENTION: "0" },
+			});
+			await h.input("hoi");
+			if (kind === "deepseek") {
+				h.ctx.model = DEEPSEEK_MODEL;
+				await h.fake.emit("model_select", { model: h.ctx.model, source: "set" }, h.ctx);
+			}
+			await h.turnStart();
+			assert.equal(h.aborts, 0);
+			assert.ok(h.router.state.requestMessages, "the budget trimmed the transcript");
+			assert.ok(h.router.state.requestTools, "the budget clipped the tool definitions");
+			assert.equal(typeof h.router.state.requestSystem, "string", "the oversized system prompt was shortened");
+			const contextOut = (await h.context(trimmedMessages)).find((result: any) => result);
+			assert.ok(contextOut?.messages, "the trimmed transcript reaches the provider");
+			const payload = kind === "deepseek"
+				? deepseekPayload(contextOut.messages, originalSystem)
+				: astraPayload(contextOut.messages, originalSystem);
+			const sent = (await h.payload(payload)).find((result: any) => result);
+			assert.ok(sent, "the provider payload override is returned");
+			assertValidToolShape(kind, sent.tools);
+			assert.deepEqual(sent.tools.map((t: any) => (kind === "deepseek" ? t.function?.name ?? t.custom?.name : t.name)), ["read", "codemode"]);
+			assert.equal(sent.tools.some((t: any) => t.description === "old" || t.function?.description === "old"), false, "tool descriptions were clipped");
+			assert.equal(kind === "deepseek" ? sent.messages[0].content : sent.input[0].content, h.router.state.requestSystem);
+			assertPairing(kind, sent);
+			assert.ok(JSON.stringify(sent).includes("call_custom|item_9"), "the custom id survives");
+			assert.ok(measurePayload(sent) <= ASTRA_MAX_TOKENS, "the outgoing payload stays inside the 16k limit");
+		});
+
+		test(`${kind}: the actual outgoing payload is valid and paired when it fits without trimming`, async () => {
+			const h = budgetSetup({ projectionMessages: smallMessages, system: "short system", tools: flatTools, env: { PI_CONTEXT_RETENTION: "0" } });
+			await h.input("hoi");
+			if (kind === "deepseek") {
+				h.ctx.model = DEEPSEEK_MODEL;
+				await h.fake.emit("model_select", { model: h.ctx.model, source: "set" }, h.ctx);
+			}
+			await h.turnStart();
+			assert.equal(h.aborts, 0);
+			assert.equal(h.router.state.requestMessages, null);
+			assert.equal(h.router.state.requestTools, null);
+			assert.equal(h.router.state.requestSystem, null);
+			const payload = kind === "deepseek"
+				? deepseekPayload(smallMessages, "short system")
+				: astraPayload(smallMessages, "short system");
+			const results = await h.payload(payload);
+			const sent = results.find((result: any) => result) ?? payload;
+			assertValidToolShape(kind, sent.tools);
+			assert.deepEqual(sent.tools.map((t: any) => (kind === "deepseek" ? t.function?.name ?? t.custom?.name : t.name)), ["read", "codemode"]);
+			assert.equal(JSON.stringify(sent).includes('"missing'), false);
+			assertPairing(kind, sent);
+		});
+
+		test(`${kind}: an over-16k outgoing provider payload is still stopped before dispatch`, async () => {
+			const h = budgetSetup({ projectionMessages: smallMessages, system: "short system", tools: flatTools, env: { PI_CONTEXT_RETENTION: "0" } });
+			await h.input("hoi");
+			if (kind === "deepseek") {
+				h.ctx.model = DEEPSEEK_MODEL;
+				await h.fake.emit("model_select", { model: h.ctx.model, source: "set" }, h.ctx);
+			}
+			await h.turnStart();
+			const payload = kind === "deepseek"
+				? deepseekPayload([{ role: "user", content: "z".repeat(80_000) }], "short system")
+				: astraPayload([{ role: "user", content: "z".repeat(80_000) }], "short system");
+			const results = await h.payload(payload);
+			assert.equal(results.some((result: any) => result !== undefined), false, "no oversized payload is returned for dispatch");
+			assert.equal(h.aborts, 1);
+			assert.ok(h.notices.some((n) => n.message.includes("not sent before dispatch")));
+		});
+	}
+});

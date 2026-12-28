@@ -666,6 +666,94 @@ export function budgetNoticeText(plan: BudgetPlan, limitTokens: number = ASTRA_M
 	return budgetBlockedNoticeText(plan, limitTokens);
 }
 
+/** The name of a tool declaration in either provider's wire shape. */
+function providerToolName(tool: any): string | undefined {
+	if (typeof tool.function?.name === "string") return tool.function.name;
+	if (typeof tool.custom?.name === "string") return tool.custom.name;
+	if (typeof tool.name === "string") return tool.name;
+	return undefined;
+}
+
+/** Whether a payload tool already has a provider wire shape rather than the flat budget shape. */
+function providerShapedTool(tool: any): boolean {
+	return !!tool && typeof tool === "object" && ("type" in tool || "function" in tool || "custom" in tool);
+}
+
+/**
+ * Carry reduced flat declarations onto the provider's existing tool objects. OpenAI Chat
+ * Completions wraps a function as `{type:"function", function:{name,description,parameters}}`;
+ * OpenAI Responses puts `{type:"function", name,description,parameters}` (or a `type:"custom"`
+ * grammar tool) at the top level. Rewriting those with flat objects made the provider reject the
+ * request (`tools[0]: missing field type`), and dropping `type:"custom"` lost grammar tool format.
+ */
+function reduceProviderTools(existing: any[], reduced: any[]): any[] {
+	if (!existing.some(providerShapedTool)) return reduced;
+	const byName = new Map<any, any>();
+	for (const declaration of reduced) {
+		byName.set(declaration?.name, declaration);
+	}
+	const mapped: any[] = [];
+	for (const original of existing) {
+		if (!providerShapedTool(original)) {
+			mapped.push(original);
+			continue;
+		}
+		const name = providerToolName(original);
+		if (name === undefined) {
+			mapped.push(original);
+			continue;
+		}
+		const declaration = byName.get(name);
+		if (!declaration) continue;
+		if (original.function && typeof original.function === "object") {
+			mapped.push({
+				...original,
+				function: {
+					...original.function,
+					name: declaration.name,
+					...(declaration.description !== undefined ? { description: declaration.description } : {}),
+					...(declaration.parameters !== undefined ? { parameters: declaration.parameters } : {}),
+				},
+			});
+			continue;
+		}
+		if (original.custom && typeof original.custom === "object") {
+			mapped.push({
+				...original,
+				custom: {
+					...original.custom,
+					name: declaration.name,
+					...(declaration.description !== undefined ? { description: declaration.description } : {}),
+				},
+			});
+			continue;
+		}
+		const nextTool: any = { ...original, name: declaration.name };
+		if (declaration.description !== undefined) nextTool.description = declaration.description;
+		if (declaration.parameters !== undefined && original.type !== "custom") nextTool.parameters = declaration.parameters;
+		mapped.push(nextTool);
+	}
+	return mapped;
+}
+
+/** Replace the leading system prompt content in a provider message list without touching the rest. */
+function withSystemContent(message: any, system: string): any {
+	if (Array.isArray(message.content)) {
+		const content = message.content.slice();
+		const index = content.findIndex(
+			(block: any) =>
+				block &&
+				typeof block === "object" &&
+				(block.type === "text" || block.type === "input_text") &&
+				typeof block.text === "string",
+		);
+		if (index >= 0) content[index] = { ...content[index], text: system };
+		else content.unshift({ type: "text", text: system });
+		return { ...message, content };
+	}
+	return { ...message, content: system };
+}
+
 /** Apply the turn's trimmed tools/system to the provider payload without mutating the input. */
 export function applyRequestOverrides(payload: unknown, state: RouterState): { payload: unknown; changed: boolean } {
 	if (!payload || typeof payload !== "object") return { payload, changed: false };
@@ -676,7 +764,9 @@ export function applyRequestOverrides(payload: unknown, state: RouterState): { p
 		return next;
 	};
 	if (state.requestTools !== null && Array.isArray((payload as any).tools)) {
-		copy().tools = state.requestTools;
+		const existing = (payload as any).tools as any[];
+		const flatReduced = Array.isArray(state.requestTools) ? state.requestTools : [];
+		copy().tools = reduceProviderTools(existing, flatReduced);
 		changed = true;
 	}
 	if (typeof state.requestSystem === "string") {
@@ -686,6 +776,21 @@ export function applyRequestOverrides(payload: unknown, state: RouterState): { p
 		} else if (typeof (payload as any).instructions === "string") {
 			copy().instructions = state.requestSystem;
 			changed = true;
+		} else {
+			for (const field of ["messages", "input"] as const) {
+				const list = (payload as any)[field];
+				if (!Array.isArray(list)) continue;
+				const index = list.findIndex(
+					(message: any) =>
+						message && typeof message === "object" && (message.role === "system" || message.role === "developer") && message.content !== undefined,
+				);
+				if (index < 0) continue;
+				const patched = list.slice();
+				patched[index] = withSystemContent(list[index], state.requestSystem);
+				copy()[field] = patched;
+				changed = true;
+				break;
+			}
 		}
 	}
 	return { payload: next, changed };
@@ -937,6 +1042,9 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 		if (state.pendingTrace) state.pendingTrace.deferred = true;
 		state.pendingTrace = null;
 		state.omOverride = null;
+		state.requestMessages = null;
+		state.requestTools = null;
+		state.requestSystem = null;
 		notifyBlocked(ctx, plan, limit);
 		stopRequest(ctx);
 	});
