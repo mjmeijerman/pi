@@ -335,9 +335,10 @@ test("typing indicator shows while a sent message awaits a reply and clears on t
 	assert.equal(typingIndicator([{ role: "user", text: "delegate: worker klaar", timestamp: "2026-12-20T10:00:01" }], { sentAt: 1000, now: 500000, working: false }), false);
 	// It still shows when Herdr reports the Boss working on an unanswered user message.
 	assert.equal(typingIndicator([{ role: "user", text: "hoi", timestamp: "2026-12-20T10:00:01" }], { sentAt: 0, working: true }), true);
-	assert.match(MAIN, /typingIndicator\(/);
-	assert.match(MAIN, /aan het typen…/);
-	assert.match(MAIN, /chat-typing/);
+	assert.doesNotMatch(MAIN, /typingIndicator\(/);
+	assert.doesNotMatch(MAIN, /aan het typen…/);
+	assert.doesNotMatch(MAIN, /chat-typing/);
+	assert.match(MAIN, /typingVisible\(\) \{[\s\S]{0,160}return false;/);
 	// The working status is re-read every tick, not only once at boot.
 	assert.match(MAIN, /async poll\(cx\)[\s\S]{0,500}this\.ctx\.agents = await callList\(agents\)/);
 	assert.match(MAIN, /this\.ctx\.terminals = await callList\(terminals\)/);

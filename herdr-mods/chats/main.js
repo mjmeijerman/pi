@@ -1,41 +1,10 @@
 /**
  * chats — the left-bottom sidebar panel: one flat row per space, its Boss chat.
  *
- * Title "Chats"; rows are the space names in the Spaces list's order, with no grouping
- * headers and no second column. Clicking a row selects the space and activates that space's
- * Overleg chat: the Chat mod tab for the Overleg terminal when one is open, otherwise a new chat
- * tab (`tab.new`, mod chat, props {"terminal": <overleg terminal>}, focused), else the Overleg
- * tab and, for a record from the single-tab past, the Boss terminal and tab. The list reads herdr's live `spaces()` and `panes()` on a short timer, and
- * the space records in `~/.pi/state/spaces` for the Boss tab and terminal. Each row shows the
- * number of workers (agents/terminals with a working status) busy in that space, wrapped in a
- * running spinner while it is at least 1 and nothing at 0, and a badge with the unread
- * message count from the Boss chat session since the row was last opened. The unread truth is
- * the sidebar's own seen count in `~/.pi/state/chats-seen.json` (keyed by Boss terminal id):
- * the chat mod advances `lastReadCount` in `~/.pi/state/chat-read.json` on every poll of any
- * open chat, even a hidden tab, so that number alone can never raise a badge. Messages are
- * counted from the same user/assistant text lines the chat mod renders. A fresh or truncated
- * session is baselined by one bounded host exec (node/python reading the file once, at most two
- * per tick) so a huge session has its count and badge on the first poll, with a bounded-chunk
- * fallback across refreshes (never the whole session in one tick). Per-row scan progress
- * (offset, count, pending, baseline) is saved in `~/.pi/state/chats-scan.json` and reloaded on
- * start, so a restart or mod reload resumes instead of rescanning. A count is only trusted once
- * the file's history at discovery has been consumed: an unknown count never writes a zero
- * read/seen state. Seen
- * counts are never updated on a timer while a chat is not opened — only on first sight, on an
- * explicit click, or while a chat is being viewed (active space or visible chat tab). Opening a
- * row clears its badge at once, sets `unreadFrom` only when messages were actually unread
- * (else null) and moves `lastReadCount` to the current count. A separate "Nieuw" section
- * above the Chats list shows only the spaces with unread messages, each with its badge;
- * clicking a row there opens that chat and clears its badge at once, and the section
- * disappears when nothing is unread. A row whose agent or terminal reports an error status
- * (herdr/hc status error, blocked, failed) carries a red "error" badge, live.
- *
- * Placed in a layout block as `{ "mod": "chats" }`; the shipped `agents` block in the
- * layout is replaced by it (the layout, not mod.json, decides which panel shows).
- *
- * Radar basis: #29 Harness quality evaluation — a person finds every space's Boss chat in
- * one flat list instead of hunting through grouped agents, measured by the panel's rows and
- * their click target.
+ * Silent agents: rows carry only the space name; no worker spinner/count, unread badge,
+ * error badge or "Nieuw" section is rendered. Status is visible only on the person's own
+ * initiative by opening the chat. Rows and click/open behaviour stay; the read-state
+ * bookkeeping remains for compatibility, without displaying attention signals.
  */
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
@@ -45,7 +14,6 @@ import {
 	BASELINE_SH,
 	SCAN_VERSION,
 	SEEN_VERSION,
-	SPINNER_FRAMES,
 	applyScanChunk,
 	boundedChunk,
 	bossSessionPath,
@@ -75,10 +43,6 @@ import {
 	serializeScanFile,
 	serializeSeenFile,
 	sessionsDirFor,
-	spaceErrored,
-	spaceWorking,
-	spaceWorkingCount,
-	spinnerFrame,
 	syncSeen,
 	todoGroups,
 	todoOpenCount,
@@ -86,13 +50,11 @@ import {
 	todoRowsFromJson,
 	todoSourceTarget,
 	unreadCount,
-	unreadRows,
 	utf8Length,
 	withInitialRead,
 } from "./chats.mjs";
 
 const REFRESH_MS = 1500;
-const SPIN_MS = 120;
 // Counting a session never reads or parses more than a bounded chunk at a time: the app
 // interrupts a task that runs too long ("interrupted" on a promise continuation), so a big
 // Boss session is scanned in slices across refreshes and the progress is saved each slice.
@@ -162,6 +124,9 @@ async function listDir(dir) {
 		.filter(Boolean);
 }
 
+// Silent agents: no row spinner/count, unread badge, error badge or "Nieuw"
+// section is rendered. The rows, click/open and read-state persistence stay; status is
+// visible only on the person's own initiative by opening the space.
 export default class Chats extends View {
 	init(_props, cx) {
 		this.handle = cx.focus_handle();
@@ -176,7 +141,6 @@ export default class Chats extends View {
 		this.seen = {};
 		this.seenRaw = null;
 		this.seenWrites = 0;
-		this.spinTick = 0;
 		this.counts = {};
 		this.sessionFiles = {};
 		this.sessionStates = {};
@@ -222,18 +186,6 @@ export default class Chats extends View {
 
 		this.refresh(cx);
 		cx.timer.every(REFRESH_MS, (cx) => this.refresh(cx));
-		cx.timer.every(SPIN_MS, (cx) => {
-			if (!this.anyWorking()) return;
-			this.spinTick = (this.spinTick + 1) % SPINNER_FRAMES.length;
-			cx.notify();
-		});
-	}
-
-	/** Whether any row is working; the spinner timer only repaints then. */
-	anyWorking() {
-		return chatRows(this.spaces, this.records).some((row) =>
-			spaceWorking(row.space, row.record, this.panes, this.agents, this.terminals),
-		);
 	}
 
 	refresh(cx) {
@@ -761,7 +713,7 @@ export default class Chats extends View {
 		return overlegTerminal(row.record, this.panes, row.space) || bossTerminal(row.record, this.panes, row.space) || row.id;
 	}
 
-	/** The unread count of a row from the sidebar's own seen count; unknown count is 0. */
+	/** Internal unread count used by tests/read state; never rendered as a badge. */
 	unreadFor(row) {
 		const total = this.counts[row.id];
 		if (typeof total !== "number") return 0;
@@ -829,13 +781,9 @@ export default class Chats extends View {
 		this.persistReads(cx);
 	}
 
-	rowView(row, t, cx, at, zone = "row") {
-		const workingCount = spaceWorkingCount(row.space, row.record, this.panes, this.agents, this.terminals);
-		const errored = spaceErrored(row.space, row.record, this.panes, this.agents, this.terminals);
-		const unread = this.unreadFor(row);
-		const prefix = zone === "new" ? "chats-new" : "chats";
+	rowView(row, t, cx, at) {
 		return h_flex()
-			.id(`${prefix}-row-${at}`)
+			.id(`chats-row-${at}`)
 			.w_full()
 			.items_center()
 			.gap(8)
@@ -846,45 +794,7 @@ export default class Chats extends View {
 			.hover((s) => s.bg(t.hover))
 			.cursor_pointer()
 			.on_click((_e, cx) => this.open(row, cx))
-			.when(workingCount > 0, (el) =>
-				el.child(
-					div()
-						.id(`${prefix}-activity-${at}`)
-						.flex_none()
-						.text_size(12)
-						.text_color(t.working)
-						.child(
-							`${spinnerFrame(this.spinTick)} ${workingCount} ${spinnerFrame((this.spinTick + 1) % SPINNER_FRAMES.length)}`,
-						),
-				),
-			)
-			.child(div().flex_1().min_w(0).truncate().text_size(12.5).child(row.label))
-			.when(errored, (el) =>
-				el.child(
-					div()
-						.id(`${prefix}-error-${at}`)
-						.px(5)
-						.py(1)
-						.rounded(9)
-						.bg(t.blocked)
-						.text_size(9)
-						.text_color(t.background)
-						.child("error"),
-				),
-			)
-			.when(unread > 0, (el) =>
-				el.child(
-					div()
-						.id(`${prefix}-unread-${at}`)
-						.px(6)
-						.py(1)
-						.rounded(9)
-						.bg(t.selected)
-						.text_size(10)
-						.text_color(t.foreground)
-						.child(String(unread)),
-				),
-			);
+			.child(div().flex_1().min_w(0).truncate().text_size(12.5).child(row.label));
 	}
 
 	/** The global Mijn taken view: every space's open todos, with counts and a jump to its space. */
@@ -1000,7 +910,6 @@ export default class Chats extends View {
 	render(cx) {
 		const t = theme();
 		const rows = chatRows(this.spaces, this.records);
-		const fresh = unreadRows(rows, (row) => this.unreadFor(row));
 		return v_flex()
 			.id("chats-root")
 			.size_full()
@@ -1032,24 +941,6 @@ export default class Chats extends View {
 					),
 			)
 			.when(this.view === "todos", (el) => el.child(this.todosView(t, cx)))
-			.when(fresh.length > 0 && this.view !== "todos", (el) =>
-				el.child(
-					v_flex()
-						.id("chats-new-section")
-						.w_full()
-						.gap(2)
-						.px(4)
-						.pb(6)
-						.child(
-							h_flex()
-								.w_full()
-								.px(10)
-								.py(4)
-								.child(div().text_size(11).font_semibold().text_color(t.accent).child("Nieuw")),
-						)
-						.children(fresh.map((row, at) => this.rowView(row, t, cx, at, "new"))),
-				),
-			)
 			.when(this.view !== "todos", (el) =>
 				el.child(
 					v_flex()

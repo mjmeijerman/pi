@@ -15,7 +15,7 @@ Zero dependencies: `node --test` (Node ≥ 22, dev'd against v26) with native Ty
 | `secret-guard.ts` | every high-confidence pattern as a data table, secret-path blocking for `read`/`write`/`edit`, secret values in commands and file content, `tool_result` redaction, `user_bash`, `/secretguard allow|block|status`, `SECRET_GUARD_PASSTHROUGH=1`, session reset, system-prompt rules, audit log never contains values |
 | `usage-footer.ts` | `fmtTokens`/`fmtCost`/`fmtCostPart` boundaries, token/cost/cache-hit aggregation over a fake session branch, provider-reported vs. computed vs. DeepSeek peak/off-peak cost, counts line, `/usage-footer` toggle, TUI-only install |
 | `desktop-notify.ts` | exact `gdbus` argv for `agent_settled` and `ui_prompt_start`, urgency 1 vs 2, Escape suppression, `HERDR_PANE_ID` suffix |
-| `herdr-agent-state.ts` | enable gate, TUI-only root session, `pane.report_agent_session` + `pane.report_agent` payloads, absolute-vs-id session ref, working/idle/blocked transitions incl. nested blocked counting, dedupe, monotonic `seq` |
+| `herdr-agent-state.ts` | enable gate, TUI-only root session, `pane.report_agent_session` payload with absolute-vs-id session ref; `pane.report_agent` statuses only for the Overleg role, never for Boss/worker/learner |
 
 Each test loads the **real extension module**. Only the pi platform is doubled:
 
@@ -23,7 +23,7 @@ Each test loads the **real extension module**. Only the pi platform is doubled:
 - `stubs/pi-ai.mjs`, `stubs/pi-tui.mjs` — delegate to the real packages found in the pnpm store (`calculateCost`, `visibleWidth`, `truncateToWidth`), with a local fallback. `usage-footer.test.ts` asserts the real ones were used; set `PI_REAL_PACKAGES_DIR` if the store moves.
 - `stubs/pi-coding-agent.mjs` — hand-written copies of `getAgentDir`, `isToolCallEventType`, `isBashToolResult`, `withFileMutationQueue`.
 - `helpers/fake-pi.ts` — fake `ExtensionAPI`/`ExtensionContext` that records handlers, notifications, statuses, footers and `sendUserMessage` calls.
-- `desktop-notify` uses a real `execFile` against a fake `gdbus` on `PATH`; `herdr-agent-state` talks to a real unix socket server; `not-boss-marker` is pure and tested directly.
+- `desktop-notify` loads with a fake `gdbus` on `PATH` and proves no invocation; `herdr-agent-state` talks to a real unix socket server; `not-boss-marker` is pure and tested directly.
 
 ## Deliberately not covered
 
@@ -41,4 +41,4 @@ Each test loads the **real extension module**. Only the pi platform is doubled:
 2. `secret-guard`: `BLOCK_WRITE_PATTERNS` excludes `secret-assignment` on purpose, so `password = "…"` can be written into any file by `write`/`edit`.
 3. `secret-guard`: redaction of user input is unconditional, so `password = "changeme"` is redacted even though it is a placeholder (the SAFE_RE filter only applies to blocking).
 4. `usage-footer`: `fmtTokens(999_999)` renders `1000k` instead of `1.0M`; `fmtCost(99.999)` renders `$100.000`.
-5. `herdr-agent-state`: the state queue is latest-wins, so a `working` state can be coalesced away if a blocked prompt is reported before the queue drains — herdr may never see `working` for very fast turns.
+5. `herdr-agent-state`: agent-caused Herdr push statuses are silent for Werk-Boss, workers and learners; only the role-bound Overleg exception may send `pane.report_agent`.
