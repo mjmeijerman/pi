@@ -45,6 +45,8 @@
 //   PI_HERDR_RESUME_WAIT_MS    how long to wait for the core (default 120000)
 //   PI_HERDR_RESUME_ENTRY_MS   per-terminal wait for the recovered shell (20000)
 //   PI_HERDR_RESUME_START_MS   after a send, how long to wait for it to start (15000)
+//   PI_HERDR_RESUME_SPACES     space records folder (default ~/.pi/state/spaces)
+//   PI_HERDR_RESUME_PI_BARE    bare Boss wrapper (default ../bin/pi-bare; a test hook)
 import { execFileSync } from "node:child_process";
 import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -52,7 +54,7 @@ import { fileURLToPath } from "node:url";
 // The argv judgement and the line it implies are one reading, shared with `bin/guard`: a second
 // copy is how two programs start disagreeing about whether a terminal is a shell. See
 // `scripts/herdr-terminal.mjs`.
-import { isQuietShell, isShellArgv, piWitness, resumeLine, runningProgram, shellFamily, startedWitness } from "./herdr-terminal.mjs";
+import { isQuietShell, isShellArgv, piWitness, programName, resumeLine, runningProgram, shellFamily, startedWitness } from "./herdr-terminal.mjs";
 /**
  * The Boss's model, pinned to its provider before a restored session is started.
  *
@@ -99,7 +101,10 @@ const hcBin = env.PI_HERDR_RESUME_HC || "hc";
 const waitMs = Number(env.PI_HERDR_RESUME_WAIT_MS || "120000");
 const entryMs = Number(env.PI_HERDR_RESUME_ENTRY_MS || "20000");
 const startMs = Number(env.PI_HERDR_RESUME_START_MS || "15000");
+const spacesDir = env.PI_HERDR_RESUME_SPACES || join(home, ".pi", "state", "spaces");
+const piBare = env.PI_HERDR_RESUME_PI_BARE || fileURLToPath(new URL("../bin/pi-bare", import.meta.url));
 const dryRun = process.argv.includes("--dry-run");
+const ROLE_WRAPPERS = new Set(["pi-bare", "pi-sandboxed", "pi-nonet", "pisandbox", "pi-sandbox.sh"]);
 
 /** One line per decision: journal for the person, file for the next reader. */
 function log(message) {
@@ -242,6 +247,115 @@ function readEntries() {
 		.filter(Boolean);
 }
 
+/** The space records: a role tab is identified by its labels and its space record. */
+function readSpaceRecords() {
+	if (!existsSync(spacesDir)) return [];
+	const out = [];
+	for (const name of readdirSync(spacesDir).sort()) {
+		const file = join(spacesDir, name, "space.json");
+		if (!existsSync(file)) continue;
+		try {
+			const record = JSON.parse(readFileSync(file, "utf8"));
+			if (record && typeof record === "object") out.push(record);
+		} catch {
+			// An unreadable space record is not a restore decision.
+		}
+	}
+	return out;
+}
+
+function entrySpace(entry) {
+	const labels = entry && typeof entry.labels === "object" && entry.labels !== null ? entry.labels : {};
+	const space = typeof entry.space === "string" ? entry.space : typeof labels["herdr.space"] === "string" ? labels["herdr.space"] : typeof labels.space === "string" ? labels.space : "";
+	const tab = typeof entry.tab === "string" ? entry.tab : typeof labels["herdr.tab"] === "string" ? labels["herdr.tab"] : typeof labels.tab === "string" ? labels.tab : "";
+	const where = typeof labels.where === "string" ? labels.where : "";
+	return { space, tab, where };
+}
+
+function findSpaceRecord(entry, records) {
+	const { space, tab, where } = entrySpace(entry);
+	const whereSpace = where.split("/").map((part) => part.trim())[0] || "";
+	return (
+		records.find((record) => record.id === space) ||
+		records.find((record) => record.name === whereSpace) ||
+		records.find((record) => Array.isArray(record.terminals) && record.terminals.includes(entry.terminal)) ||
+		records.find((record) => Array.isArray(record.overleg_terminals) && record.overleg_terminals.includes(entry.terminal)) ||
+		records.find(
+			(record) =>
+				(tab && record.overleg_tab === tab) ||
+				(tab && record.boss_claim && record.boss_claim.tab === tab) ||
+				(tab && record.uberboss_tab === tab),
+		) ||
+		null
+	);
+}
+
+function roleForEntry(entry, record) {
+	const { where, tab } = entrySpace(entry);
+	const parts = where.split("/").map((part) => part.trim().toLowerCase()).filter(Boolean);
+	const whereRole = parts.length > 1 ? parts[parts.length - 1] : "";
+	const bossName = String(record?.boss ?? "Boss").toLowerCase();
+	const overlegName = String(record?.overleg ?? "Overleg").toLowerCase();
+	if (whereRole && (whereRole === overlegName || whereRole === "overleg")) return "overleg";
+	if (whereRole && (whereRole === bossName || whereRole === "boss")) return "boss";
+	if (record) {
+		if (Array.isArray(record.overleg_terminals) && record.overleg_terminals.includes(entry.terminal)) return "overleg";
+		if (typeof record.overleg_tab === "string" && tab && record.overleg_tab === tab) return "overleg";
+		if (Array.isArray(record.terminals) && record.terminals.includes(entry.terminal)) return "boss";
+		if (tab && record.boss_claim && typeof record.boss_claim.tab === "string" && record.boss_claim.tab === tab) return "boss";
+		if (tab && typeof record.uberboss_tab === "string" && record.uberboss_tab === tab) return "boss";
+	}
+	return "";
+}
+
+function roleRecordArgv(record, role) {
+	if (!record) return [];
+	const direct = role === "overleg" ? record.overleg_argv : record.boss_argv;
+	if (Array.isArray(direct) && direct.length > 0) return direct;
+	const wanted = String(role === "overleg" ? (record.overleg ?? "Overleg") : (record.boss ?? "Boss")).toLowerCase();
+	if (Array.isArray(record.tabs)) {
+		const tab = record.tabs.find((item) => item && typeof item.name === "string" && item.name.toLowerCase() === wanted);
+		if (tab && Array.isArray(tab.argv) && tab.argv.length > 0) return tab.argv;
+	}
+	return [];
+}
+
+function stripSessionArgs(argv) {
+	const out = [];
+	const words = Array.isArray(argv) ? argv : [];
+	for (let index = 0; index < words.length; index += 1) {
+		const arg = String(words[index]);
+		if (arg === "--session" || arg === "--session-id" || arg === "--fork") {
+			index += 1;
+			continue;
+		}
+		if (/^--(session|session-id|fork)=/.test(arg)) continue;
+		if (arg === "-c" || arg === "--continue" || arg === "-r" || arg === "--resume") continue;
+		out.push(words[index]);
+	}
+	return out;
+}
+
+function piArgsOf(argv) {
+	const words = stripSessionArgs(argv);
+	if (words.length === 0) return [];
+	const name = programName(words[0]);
+	if (name === "node" && words.length > 2 && /\.[cm]?js$/i.test(String(words[1]))) return words.slice(2);
+	if (name === "cli.js" || name === "pi" || ROLE_WRAPPERS.has(name)) return words.slice(1);
+	return words;
+}
+
+/** A Boss/Overleg tab never restores as plain pi: the record's wrapper, or bin/pi-bare, wins. */
+export function resolveRoleEntry(entry, records = readSpaceRecords()) {
+	const record = findSpaceRecord(entry, records);
+	const role = roleForEntry(entry, record);
+	if (!role) return entry;
+	const fromRecord = roleRecordArgv(record, role);
+	const wrapped = fromRecord.length > 0 && ROLE_WRAPPERS.has(programName(fromRecord[0]));
+	const argv = fromRecord.length > 0 ? (wrapped ? stripSessionArgs(fromRecord) : [piBare, ...piArgsOf(fromRecord)]) : [piBare, ...piArgsOf(entry.argv)];
+	return { ...entry, argv, mode: "bare", wrapper: argv[0] };
+}
+
 /**
  * A dead entry is deleted, not skipped once per boot forever: nothing else ever
  * removes one, so the folder would grow by one file per hc terminal, always.
@@ -285,6 +399,7 @@ function main() {
 		return 0;
 	}
 	const boot = bootId();
+	const records = readSpaceRecords();
 
 	if (!waitForCore()) {
 		log(`skip all: hc did not answer within ${waitMs} ms (${hcBin} server status)`);
@@ -334,12 +449,13 @@ function main() {
 			pruned += 1;
 			continue;
 		}
-		if (!Array.isArray(entry.argv) || entry.argv.length === 0) {
-			log(`skip ${where}: entry has no launch argv (mode ${entry.mode ?? "unknown"})`);
+		const effective = resolveRoleEntry(entry, records);
+		if (!Array.isArray(effective.argv) || effective.argv.length === 0) {
+			log(`skip ${where}: entry has no launch argv (mode ${effective.mode ?? "unknown"})`);
 			continue;
 		}
-		if (!runnable(String(entry.argv[0]))) {
-			log(`skip ${where}: not executable: ${entry.argv[0]}`);
+		if (!runnable(String(effective.argv[0]))) {
+			log(`skip ${where}: not executable: ${effective.argv[0]}`);
 			continue;
 		}
 		if (boot && entry.restored_boot_id === boot) {
@@ -388,7 +504,7 @@ function main() {
 			log(`skip ${where}: hc still holds the launch argv (${(facts.argv ?? []).join(" ")}), not a recovered shell`);
 			continue;
 		}
-		const line = resumeLine({ ...entry, argv: resumeArgv(entry.argv) }, facts);
+		const line = resumeLine({ ...effective, argv: resumeArgv(effective.argv) }, facts);
 		if (dryRun) {
 			log(`would send ${where}: ${line}`);
 			continue;
@@ -414,13 +530,13 @@ function main() {
 				// The line went into something that was not a shell — a live program that
 				// ignores pasted text. Marked for this boot, never retried on every pass.
 				log(`failed ${where}: the line was typed into something that is not a shell (${piWitness(after) || (after.foreground?.argv ?? []).join(" ")}), marked for this boot`);
-				markAttempted(path, entry, boot);
+				markAttempted(path, effective, boot);
 				continue;
 			}
 			log(`failed ${where}: nothing started after two attempts, entry left unmarked`);
 			continue;
 		}
-		markRestored(path, entry, boot);
+		markRestored(path, effective, boot);
 		restored += 1;
 		log(`restored ${where}: ${line}`);
 	}

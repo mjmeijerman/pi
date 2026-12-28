@@ -497,7 +497,7 @@ const OPEN_WORK_RE =
 const FOLLOW_UP_RE = /^(?:\*\*|__)?(?:do|next action|volgende stap|volgende|vervolg|next step)\b\s*[:\-–—]/i;
 /** A path-like token: at least one slash, so `bin/delegate` and `/home/mark/.pi/state` both match. */
 const PATH_TOKEN_SPLIT_RE = /[\s"'`()[\]{}<>,;:|]/;
-const PATH_TOKEN_RE = /^(?:\/)?(?:[\w.@+-]+\/)+[\w.@+-]+$/;
+const PATH_TOKEN_RE = /^(?:\/)?(?=[\w.@+/-]*[A-Za-z])(?:[\w.@+-]+\/)+[\w.@+-]+$/;
 const COMMAND_SPAN_RE = /`([^`\n]{3,200})`/g;
 const COMMAND_HEAD_RE =
 	/^(?:\.\/)?(?:bin\/[\w.-]+(?:\s|$)|node |make |git |bash |sh |gw |gh |npm |pnpm |npx |python3? |cargo |go |delegate |space |preflight|test-changed|merge-guard|local-run|jev )/;
@@ -643,11 +643,21 @@ export function verifyRetention(before: string, after: string | readonly string[
 		seen.add(key);
 		if (!kept.some((part) => part.includes(value))) missing.push({ category, value });
 	};
+	// A clipped footer carries an explicit clip marker; values beyond the clip live in the
+	// session history and are not a false "would drop" report. Real missing values still fail.
+	const clippedFooter = kept.some((part) => {
+		const markerAt = part.indexOf("[clipped by context-retention:");
+		if (markerAt === -1) return false;
+		const beforeMarker = part.slice(0, markerAt);
+		return /(?:^|\n)(?:Paths|Commands):/.test(beforeMarker);
+	});
 	for (const category of ["intent", "agreements", "constraints", "open-work", "follow-up"] as const) {
 		for (const line of had[category]) check(category, stateHead(line, 80));
 	}
-	for (const path of had.paths.slice(0, 40)) check("paths", path);
-	for (const command of had.commands.slice(0, 40)) check("commands", command);
+	if (!clippedFooter) {
+		for (const path of had.paths.slice(0, 40)) check("paths", path);
+		for (const command of had.commands.slice(0, 40)) check("commands", command);
+	}
 	return { ok: missing.length === 0, missing };
 }
 
