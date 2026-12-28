@@ -12,8 +12,8 @@
  *   4. the circuit breaker resets when the window ends, and a fresh failure may notify again;
  *   5. non-Overleg roles (Werk-Boss, workers, no session) are untouched;
  *   6. `PI_OVERLEG_ROUTER=0` is an explicit opt-out that turns every hook into a no-op;
- *   7. one human-typed turn spends at most two Astra calls (turn_start continuations included);
- *      the third and later continuation calls run on DeepSeek Flash high with one notice, and
+ *   7. one human-typed turn spends at most three Astra calls (turn_start continuations included);
+ *      the fourth and later continuation calls run on DeepSeek Flash high with one notice, and
  *      automated turns are never counted as Astra.
  */
 import "./helpers/hooks.ts";
@@ -520,14 +520,14 @@ describe("automated routing", () => {
 });
 
 describe("Astra call cap per human turn", () => {
-	test("the cap is two calls, and the notice names it and DeepSeek Flash high", () => {
-		assert.equal(MAX_ASTRA_CALLS, 2);
-		assert.match(capNoticeText(), /2 Astra calls/);
+	test("the cap is three calls, and the notice names it and DeepSeek Flash high", () => {
+		assert.equal(MAX_ASTRA_CALLS, 3);
+		assert.match(capNoticeText(), /3 Astra calls/);
 		assert.match(capNoticeText(), /DeepSeek Flash high/);
-		assert.match(capNoticeText(3), /3 Astra calls/);
+		assert.match(capNoticeText(4), /4 Astra calls/);
 	});
 
-	test("two Astra calls per human turn are allowed and counted", async () => {
+	test("three Astra calls per human turn are allowed and counted", async () => {
 		const h = setup();
 		await h.input("hoi");
 		assert.equal(h.router.state.astraCalls, 0);
@@ -540,27 +540,33 @@ describe("Astra call cap per human turn", () => {
 		assert.equal(h.ctx.model.id, "gpt-6.3-astra");
 		assert.equal(h.ctx.thinkingLevel, "medium");
 		assert.equal(h.router.state.astraCalls, 2);
+		await h.turnStart(2);
+		assert.equal(h.ctx.model.provider, "openai");
+		assert.equal(h.ctx.model.id, "gpt-6.3-astra");
+		assert.equal(h.ctx.thinkingLevel, "medium");
+		assert.equal(h.router.state.astraCalls, 3);
 		assert.equal(h.notices.length, 0);
 	});
 
-	test("the third call of a human turn is routed to DeepSeek Flash high with one notice", async () => {
+	test("the fourth call of a human turn is routed to DeepSeek Flash high with one notice", async () => {
 		const h = setup();
 		await h.input("hoi");
 		await h.turnStart(0);
 		await h.turnStart(1);
 		await h.turnStart(2);
+		await h.turnStart(3);
 		assert.equal(h.ctx.model.provider, "deepseek");
 		assert.equal(h.ctx.model.id, "deepseek-flash");
 		assert.equal(h.ctx.thinkingLevel, "high");
-		assert.equal(h.router.state.astraCalls, 2);
+		assert.equal(h.router.state.astraCalls, 3);
 		assert.equal(h.notices.length, 1);
 		assert.equal(h.notices[0].level, "warning");
-		assert.match(h.notices[0].message, /2 Astra calls/);
+		assert.match(h.notices[0].message, /3 Astra calls/);
 		// Further continuations stay on DeepSeek without a second notice.
-		await h.turnStart(3);
 		await h.turnStart(4);
+		await h.turnStart(5);
 		assert.equal(h.ctx.model.provider, "deepseek");
-		assert.equal(h.router.state.astraCalls, 2);
+		assert.equal(h.router.state.astraCalls, 3);
 		assert.equal(h.notices.length, 1);
 	});
 
@@ -570,6 +576,7 @@ describe("Astra call cap per human turn", () => {
 		await h.turnStart(0);
 		await h.turnStart(1);
 		await h.turnStart(2);
+		await h.turnStart(3);
 		assert.equal(h.ctx.model.provider, "deepseek");
 		await h.input("tweede");
 		assert.equal(h.ctx.model.provider, "openai");
@@ -578,8 +585,9 @@ describe("Astra call cap per human turn", () => {
 		assert.equal(h.router.state.astraCalls, 0);
 		await h.turnStart(0);
 		await h.turnStart(1);
+		await h.turnStart(2);
 		assert.equal(h.ctx.model.provider, "openai");
-		assert.equal(h.router.state.astraCalls, 2);
+		assert.equal(h.router.state.astraCalls, 3);
 		assert.equal(h.notices.length, 1);
 	});
 
@@ -608,6 +616,7 @@ describe("Astra call cap per human turn", () => {
 		await h.turnStart(0);
 		await h.turnStart(1);
 		await h.turnStart(2);
+		await h.turnStart(3);
 		assert.equal(h.notices.length, 1);
 		await h.input("delegate: w1 is reported — go", { source: "extension" });
 		assert.equal(h.router.state.astraCalls, 0);
@@ -1995,15 +2004,15 @@ describe("the router enforces the 16,000-token limit before every Astra call", (
 		assert.equal(h.notices.length, 2, "one notice per human turn");
 	});
 
-	test("two Astra calls per human turn still hold, and automated turns are gated on DeepSeek too", async () => {
+	test("three Astra calls per human turn still hold, and automated turns are gated on DeepSeek too", async () => {
 		const h = budgetSetup({ entries: [] });
 		await h.input("hoi");
-		for (let i = 0; i < 2; i++) {
+		for (let i = 0; i < 3; i++) {
 			await h.turnStart(i);
 			assert.equal(h.ctx.model.provider, "openai", `call ${i}`);
 		}
-		assert.equal(h.router.state.astraCalls, 2);
-		await h.turnStart(2);
+		assert.equal(h.router.state.astraCalls, 3);
+		await h.turnStart(3);
 		assert.equal(h.ctx.model.provider, "deepseek");
 		const capNotice = h.notices.find((n) => n.message.includes("Astra calls for this turn reached"));
 		assert.ok(capNotice);
@@ -2552,7 +2561,7 @@ describe("model choice before the hard 16,000 gate on every model and path", () 
 		"2026-01-01T00:00:00  plain obs " +
 		"q".repeat(4000);
 
-	test("cap switch happens before the gate: the third continuation is gated on DeepSeek with no stale override", async () => {
+	test("cap switch happens before the gate: the fourth continuation is gated on DeepSeek with no stale override", async () => {
 		const entries = compactionEntry(bigOmSummary());
 		const h = budgetSetup({ entries });
 		await h.input("hoi");
@@ -2561,15 +2570,16 @@ describe("model choice before the hard 16,000 gate on every model and path", () 
 		assert.ok(h.router.state.omOverride);
 		assert.equal(h.notices.length, 1);
 		await h.turnStart(1);
-		assert.equal(h.router.state.astraCalls, 2);
-		// The third call hits the cap before the gate; replace the transcript with a small one.
+		await h.turnStart(2);
+		assert.equal(h.router.state.astraCalls, 3);
+		// The fourth call hits the cap before the gate; replace the transcript with a small one.
 		entries.length = 0;
 		entries.push({ type: "message", message: { role: "user", content: "hi" } });
-		await h.turnStart(2);
+		await h.turnStart(3);
 		assert.equal(h.ctx.model.provider, "deepseek", "the cap switch lands before the gate");
 		assert.equal(h.ctx.thinkingLevel, "high");
 		assert.equal(h.ctx.model.id, "deepseek-flash");
-		assert.equal(h.router.state.astraCalls, 2);
+		assert.equal(h.router.state.astraCalls, 3);
 		assert.equal(h.router.state.omOverride, null, "no stale Astra override survives the switch");
 		assert.equal(h.aborts, 0);
 		assert.equal(h.notices.filter((n) => n.message.includes("Observational Memory condensed")).length, 1);
