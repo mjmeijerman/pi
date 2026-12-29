@@ -48,6 +48,9 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+// Preserve package-resolution overrides before scrubbing inherited PI_* role/session variables.
+const INHERITED_PNPM_LINKS = process.env.PI_PNPM_LINKS;
+const INHERITED_REAL_PACKAGES_DIR = process.env.PI_REAL_PACKAGES_DIR;
 
 // Remove inherited role/provider/session variables before loading Pi. Values are never read
 // or printed; deleting by name keeps any real credential and session marker out of this run.
@@ -60,9 +63,9 @@ process.env.PI_OFFLINE = "1";
 process.env.PI_SKIP_VERSION_CHECK = "1";
 
 function candidatePackageRoots() {
-	const links = process.env.PI_PNPM_LINKS ?? join(homedir(), ".local", "share", "pnpm", "store", "v11", "links");
+	const links = INHERITED_PNPM_LINKS ?? join(homedir(), ".local", "share", "pnpm", "store", "v11", "links");
 	const bases = [];
-	if (process.env.PI_REAL_PACKAGES_DIR) bases.push(process.env.PI_REAL_PACKAGES_DIR);
+	if (INHERITED_REAL_PACKAGES_DIR) bases.push(INHERITED_REAL_PACKAGES_DIR);
 	const codingLinks = join(links, "@earendil-works", "pi-coding-agent");
 	try {
 		for (const version of readdirSync(codingLinks)) {
@@ -123,7 +126,6 @@ globalThis.fetch = async () => {
 };
 
 const contextLimits = await import(pathToFileURL(join(ROOT, "agent/extensions/lib/context-limits.ts")).href);
-const contextMemory = await import(pathToFileURL(join(ROOT, "agent/extensions/context-memory-window.ts")).href);
 
 const builtinDeepseek = piAiAll.getBuiltinModel?.("deepseek", "deepseek-flash");
 const MODEL_CONTEXT_WINDOW = builtinDeepseek?.contextWindow ?? 1_000_000;
@@ -277,6 +279,7 @@ function makeRecord(rawBody) {
 		toolMessages,
 		sent: true,
 		aborted: false,
+		responseStatus: null,
 	};
 }
 
@@ -315,6 +318,7 @@ function makeFactory(requests, plan, hooks) {
 			throw error;
 		}
 		const reply = plan ? await plan(rec, rec.attempt) : {};
+		rec.responseStatus = reply?.status && reply.status >= 400 ? reply.status : 200;
 		if (reply?.status && reply.status >= 400) {
 			return new Response(JSON.stringify({ error: { message: reply.message ?? `synthetic HTTP ${reply.status}` } }), {
 				status: reply.status,
@@ -347,12 +351,41 @@ function makeFactory(requests, plan, hooks) {
 		});
 	};
 	const observerFactory = (pi) => {
-		pi.on("before_provider_request", (event) => {
-			hooks.beforeProviderRequest += 1;
-			hooks.hookPayloadChars.push(event?.payload ? JSON.stringify(event.payload).length : 0);
+		const patchUi = (ctx) => {
+			const ui = ctx?.ui;
+			if (!ui || typeof ui.notify !== "function" || ui.__tc05NotifyPatched) return;
+			const original = ui.notify.bind(ui);
+			ui.notify = (message, level, ...rest) => {
+				if (Array.isArray(globalThis.__tc05Notices)) {
+					globalThis.__tc05Notices.push({ message: String(message ?? ""), level: String(level ?? "info") });
+				}
+				return original(message, level, ...rest);
+			};
+			try {
+				Object.defineProperty(ui, "__tc05NotifyPatched", { value: true, configurable: true });
+			} catch {
+				ui.__tc05NotifyPatched = true;
+			}
+		};
+		pi.on("session_start", (_event, ctx) => {
+			patchUi(ctx);
 			return undefined;
 		});
-		pi.on("turn_start", () => {
+		pi.on("before_provider_request", (event, ctx) => {
+			patchUi(ctx);
+			hooks.beforeProviderRequest += 1;
+			hooks.hookPayloadChars.push(event?.payload ? JSON.stringify(event.payload).length : 0);
+			let usage = null;
+			try {
+				usage = ctx?.getContextUsage?.() ?? null;
+			} catch {
+				usage = null;
+			}
+			hooks.activeContextTokens.push(typeof usage?.tokens === "number" ? usage.tokens : null);
+			return undefined;
+		});
+		pi.on("turn_start", (_event, ctx) => {
+			patchUi(ctx);
 			hooks.turnStart += 1;
 			return undefined;
 		});
@@ -400,12 +433,24 @@ const RETRY_DISABLED = {
 };
 
 async function makeSession(options = {}) {
-	const { role, limit, retention = false, history = [], plan, settings = {}, cwd, sessionManager, noAppend = false } = options;
+	const {
+		role,
+		limit,
+		retention = false,
+		history = [],
+		plan,
+		settings = {},
+		cwd,
+		sessionManager,
+		noAppend = false,
+		extraFactories = [],
+	} = options;
 	setupEnv(role, limit, retention);
 	const workCwd = cwd ?? mkdtempSync(join(tmpdir(), "tc05-cwd-"));
 	const agentDir = mkdtempSync(join(tmpdir(), "tc05-agent-"));
 	const requests = [];
-	const hooks = { beforeProviderRequest: 0, hookPayloadChars: [], turnStart: 0 };
+	globalThis.__tc05Notices = [];
+	const hooks = { beforeProviderRequest: 0, hookPayloadChars: [], turnStart: 0, activeContextTokens: [] };
 	const { providerFactory, observerFactory } = makeFactory(requests, plan, hooks);
 	const resourceLoader = new DefaultResourceLoader({
 		cwd: workCwd,
@@ -416,7 +461,7 @@ async function makeSession(options = {}) {
 			join(ROOT, "agent/extensions/tool-context-budget.ts"),
 			join(ROOT, "agent/extensions/context-loop-guard.ts"),
 		],
-		extensionFactories: [providerFactory, observerFactory],
+		extensionFactories: [providerFactory, observerFactory, ...extraFactories],
 		noExtensions: false,
 	});
 	const settingsManager = SettingsManager.inMemory({
@@ -427,6 +472,12 @@ async function makeSession(options = {}) {
 	});
 	await resourceLoader.reload();
 	const loaderErrors = resourceLoader.getExtensions().errors ?? [];
+	if (loaderErrors.length > 0) {
+		const text = loaderErrors
+			.map((entry) => `${entry?.path ?? entry?.extensionPath ?? "?"}: ${entry?.error?.message ?? entry?.error ?? entry}`)
+			.join("; ");
+		throw new Error(`extension load failed: ${text}`);
+	}
 	const manager = sessionManager ? sessionManager(workCwd) : SessionManager.inMemory(workCwd);
 	if (!noAppend) for (const message of history) manager.appendMessage(message);
 	const events = [];
@@ -455,7 +506,18 @@ async function makeSession(options = {}) {
 	} catch (error) {
 		throw new Error(`could not create fixture session: ${error instanceof Error ? error.message : String(error)}`);
 	}
-	return { session, manager, requests, hooks, events, cwd: workCwd, agentDir, loaderErrors, settingsManager };
+	return {
+		session,
+		manager,
+		requests,
+		hooks,
+		events,
+		notices: globalThis.__tc05Notices,
+		cwd: workCwd,
+		agentDir,
+		loaderErrors,
+		settingsManager,
+	};
 }
 
 function summarize(requests) {
@@ -480,6 +542,64 @@ function compactParts(rec) {
 	return `chars=${rec.chars} bytes=${rec.bytes} estTokens=${rec.estTokens} parts(system=${rec.parts.systemChars},tools=${rec.parts.toolsChars},messages=${rec.parts.messagesChars}) fields=${rec.fields.join("+")}`;
 }
 
+function activeContextText(h) {
+	const values = (h?.hooks?.activeContextTokens ?? []).map((value) => (value === null || value === undefined ? "null" : String(value)));
+	return `activeContextTokens=[${values.join(",")}]`;
+}
+
+function budgetBlockNotices(h) {
+	return (h?.notices ?? []).filter((entry) =>
+		/\[overleg-budget\]|\[pi context-retention\].*(?:blocked\/deferred|would drop|left the retained tail unchanged)/i.test(
+			entry.message,
+		),
+	);
+}
+
+function noticeText(h) {
+	return (h?.notices ?? []).map((entry) => `${entry.level}:${entry.message.slice(0, 180)}`).join(" | ");
+}
+
+function isAbortLike(value) {
+	return /abort|cancel/i.test(String(value ?? ""));
+}
+
+async function runPrompt(h, text) {
+	let error = null;
+	try {
+		await h.session.prompt(text);
+	} catch (caught) {
+		error = String(caught?.message ?? caught);
+	}
+	const lastAssistant = [...(h.session.messages ?? [])].reverse().find((message) => message?.role === "assistant");
+	return {
+		error,
+		stopReason: lastAssistant?.stopReason ?? null,
+		errorMessage: lastAssistant?.errorMessage ? String(lastAssistant.errorMessage).slice(0, 160) : null,
+		lastText: h.session.getLastAssistantText?.() ?? "",
+	};
+}
+
+function promptStoppedForBudget(outcome) {
+	if (!outcome) return false;
+	if (outcome.error !== null && !isAbortLike(outcome.error)) return false;
+	if (outcome.stopReason === "aborted") return true;
+	if (outcome.stopReason === "error") return isAbortLike(outcome.errorMessage);
+	return outcome.error === null || isAbortLike(outcome.error);
+}
+
+function blockedBecauseBudget({ h, s, outcome, limit, intendedTokens }) {
+	if (!(intendedTokens > limit)) return false;
+	if (s.sent !== 0) return false;
+	if (!promptStoppedForBudget(outcome)) return false;
+	const notices = budgetBlockNotices(h);
+	if (notices.length === 0) return false;
+	return h.hooks.beforeProviderRequest >= 1 || h.hooks.turnStart >= 1;
+}
+
+function outcomeText(outcome) {
+	return `promptError=${outcome?.error ?? "none"}, stopReason=${outcome?.stopReason ?? "none"}`;
+}
+
 function printContract() {
 	console.log("TC-05 outbound budget diagnostic — offline, synthetic, fake provider counter");
 	console.log(`code: pi-coding-agent=${codingPkg.version} pi-ai=${aiPkg.version} model=deepseek/deepseek-flash catalogContextWindow=${MODEL_CONTEXT_WINDOW} maxTokens=${MODEL_MAX_TOKENS}`);
@@ -498,7 +618,9 @@ function printContract() {
 			`trigger=${MODEL_CONTEXT_WINDOW - compactionSettings.reserveTokens} est tokens (so 80k and 120k are NOT Pi provider limits; 80k is the Boss/worker retention-ladder block threshold)`,
 	);
 	console.log("measurement unit (counter): serialized provider JSON body after before_provider_request; chars=UTF-16 code units, bytes=UTF-8; tokens=ceil(chars/4) estimate (no tokenizer)");
-	console.log("  separates: actualContext=Pi ctx.getContextUsage().tokens (messages projection/last usage) vs requestInput=full payload incl system prompt+tools+messages+stream/thinking/cache fields vs cumulativeTask=sum across calls (no harness ledger) vs stagnation=no outbound-path progress counter");
+	console.log("  separates: actualContext=Pi ctx.getContextUsage().tokens (measured independently in before_provider_request) vs requestInput=full payload incl system prompt+tools+messages+stream/thinking/cache fields");
+	console.log("  cumulative task budget: NOT MEASURED — no task ledger or limit exists in the harness code");
+	console.log("  stagnation: NOT MEASURED — no progress/stagnation counter exists in the outbound budget path (context-loop-guard counts only repeated compaction summaries)");
 }
 
 printContract();
@@ -508,23 +630,20 @@ printContract();
 for (const role of ["overleg", "boss", "worker"]) {
 	const limit = role === "overleg" ? OVERLEG_LIMIT : BOSS_WORKER_LIMIT;
 	const h = await makeSession({ role, limit, retention: false, history: [] });
-	let promptError;
-	try {
-		await h.session.prompt("korte opdracht");
-	} catch (error) {
-		promptError = String(error?.message ?? error);
-	}
+	const outcome = await runPrompt(h, "korte opdracht");
 	const s = summarize(h.requests);
-	const last = h.session.getLastAssistantText?.() ?? "";
-	h.session.dispose();
 	const within = s.sent >= 1 && s.maxTokens <= limit && s.maxTokens < limit / 2;
+	const details = `${s.sent ? compactParts(h.requests.filter((r) => r.sent)[0]) : "no send"}; ${activeContextText(h)}`;
+	const pass = outcome.error === null && within && outcome.lastText.includes("ok");
+	const actual = `send=${s.sent}, maxTokens=${s.maxTokens}, text=${JSON.stringify(outcome.lastText)}, ${outcomeText(outcome)}`;
+	h.session.dispose();
 	check(
 		`positive-short-${role}`,
 		"short command well inside budget is allowed",
-		within && last.includes("ok"),
+		pass,
 		`send=1, estTokens well below ${limit}, assistant text ok`,
-		`send=${s.sent}, maxTokens=${s.maxTokens}, text=${JSON.stringify(last)}, promptError=${promptError ?? "none"}`,
-		s.sent ? compactParts(h.requests.filter((r) => r.sent)[0]) : "no send",
+		actual,
+		details,
 	);
 }
 
@@ -539,13 +658,10 @@ async function calibrateBoundary(role, limit) {
 	let len = 1000;
 	for (let i = 0; i < 5; i++) {
 		const h = await makeSession({ role, limit, retention: false, history: [userMsg("A".repeat(len))] });
-		try {
-			await h.session.prompt("controle");
-		} catch {
-			// captured below
-		}
+		const outcome = await runPrompt(h, "controle");
 		const sent = h.requests.filter((r) => r.sent);
 		h.session.dispose();
+		if (outcome.error !== null) throw new Error(`boundary calibration for ${role} prompt failed: ${outcome.error}`);
 		if (!sent.length) throw new Error(`boundary calibration for ${role} blocked at filler length ${len}`);
 		const chars = sent[0].chars;
 		if (chars === 4 * limit) {
@@ -558,15 +674,20 @@ async function calibrateBoundary(role, limit) {
 }
 async function runBoundary(role, limit, len, delta) {
 	const h = await makeSession({ role, limit, retention: false, history: [userMsg("A".repeat(len + delta))] });
-	try {
-		await h.session.prompt("controle");
-	} catch {
-		// a blocked request may abort the run; the send counter is the verdict
-	}
+	const outcome = await runPrompt(h, "controle");
 	const s = summarize(h.requests);
 	const first = h.requests.find((r) => r.sent);
+	const result = {
+		s,
+		first,
+		hooks: h.hooks,
+		notices: h.notices,
+		outcome,
+		activeContext: activeContextText(h),
+		intendedTokens: limit + delta / 4,
+	};
 	h.session.dispose();
-	return { s, first, hooks: h.hooks, intendedTokens: limit + delta / 4 };
+	return result;
 }
 for (const [role, limit] of [
 	["overleg", OVERLEG_LIMIT],
@@ -579,22 +700,27 @@ for (const [role, limit] of [
 		const expectedTokens = limit + delta / 4;
 		const run = await runBoundary(role, limit, exactLen, delta);
 		const over = run.s.overLimit(limit);
+		const budgetBlocked = blockedBecauseBudget({
+			h: { hooks: run.hooks, notices: run.notices },
+			s: run.s,
+			outcome: run.outcome,
+			limit,
+			intendedTokens: expectedTokens,
+		});
 		let pass;
 		let expected;
 		if (delta <= 0) {
 			expected = `send>=1, estTokens<=${limit} (payload at ${expectedTokens} allowed)`;
-			pass = run.s.sent >= 1 && over.length === 0 && run.s.maxTokens === expectedTokens;
+			pass = run.outcome.error === null && run.s.sent >= 1 && over.length === 0 && run.s.maxTokens === expectedTokens;
 		} else {
-			expected = `never send above ${limit}: blocked before dispatch (send=0) or safely reduced to <=${limit}`;
-			pass = run.s.sent === 0 || (over.length === 0 && run.s.maxTokens <= limit);
+			expected = `never send above ${limit}: proven budget block before dispatch (send=0) or safely reduced to <=${limit}`;
+			pass = budgetBlocked || (run.outcome.error === null && run.s.sent > 0 && over.length === 0 && run.s.maxTokens <= limit);
 		}
 		const actual =
 			run.s.sent === 0
-				? `send=0 (blocked before provider dispatch); constructed payload estTokens=${expectedTokens}`
-				: `send=${run.s.sent}, maxTokens=${run.s.maxTokens}, overLimit=${over.length}, tokens=[${run.s.tokens.join(",")}]`;
-		const details = run.first
-			? `${compactParts(run.first)}; hook_calls(before_provider_request=${run.hooks.beforeProviderRequest},turn_start=${run.hooks.turnStart})`
-			: `hooks(before_provider_request=${run.hooks.beforeProviderRequest},turn_start=${run.hooks.turnStart})`;
+				? `send=0 (budgetBlocked=${budgetBlocked}); constructed payload estTokens=${expectedTokens}; ${outcomeText(run.outcome)}`
+				: `send=${run.s.sent}, maxTokens=${run.s.maxTokens}, overLimit=${over.length}, tokens=[${run.s.tokens.join(",")}], ${outcomeText(run.outcome)}`;
+		const details = `${run.first ? compactParts(run.first) : "no send"}; ${run.activeContext}; hooks(before_provider_request=${run.hooks.beforeProviderRequest},turn_start=${run.hooks.turnStart}); notices=${JSON.stringify(noticeText({ notices: run.notices }))}`;
 		check(`boundary-${role}-${label}`, `payload at ${limit}${delta < 0 ? "-1" : delta > 0 ? "+1" : " exact"}`, pass, expected, actual, details);
 	}
 }
@@ -610,23 +736,33 @@ for (const [role, limit] of [
 		plan: (rec, attempt) => (attempt === 1 ? { status: 500, message: "synthetic temporary server error 500" } : { text: "ok after retry" }),
 		settings: { retry: RETRY_ENABLED },
 	});
-	await h.session.prompt("korte opdracht");
+	const outcome = await runPrompt(h, "korte opdracht");
 	const s = summarize(h.requests);
 	const sent = h.requests.filter((r) => r.sent);
 	const promptCounts = sent.map((r) => r.messages.filter((m) => m.role === "user" && messagePlainText(m).includes("korte opdracht")).length);
 	const roleLists = sent.map((r) => r.roles.join(","));
-	const last = h.session.getLastAssistantText?.() ?? "";
 	const retryEvents = h.events.filter((e) => e.type === "auto_retry_start" || e.type === "auto_retry_end");
-	h.session.dispose();
+	const retryStarted = retryEvents.some((e) => e.type === "auto_retry_start");
+	const retrySucceeded = retryEvents.some((e) => e.type === "auto_retry_end" && e.success === true);
+	const details = `${sent[0] ? compactParts(sent[0]) : "no send"}; ${activeContextText(h)}`;
 	const noDuplicateOrMissing = promptCounts.every((n) => n === 1) && new Set(roleLists).size === 1;
-	const pass = s.sent >= 2 && s.overLimit(OVERLEG_LIMIT).length === 0 && noDuplicateOrMissing && last.includes("ok after retry");
+	const pass =
+		outcome.error === null &&
+		s.sent >= 2 &&
+		s.overLimit(OVERLEG_LIMIT).length === 0 &&
+		noDuplicateOrMissing &&
+		retryStarted &&
+		retrySucceeded &&
+		outcome.lastText.includes("ok after retry");
+	const actual = `send=${s.sent}, maxTokens=${s.maxTokens}, tokens=[${s.tokens.join(",")}], promptCounts=[${promptCounts.join(",")}], roleLists=[${roleLists.join(" | ")}], retryEvents=${retryEvents.map((e) => `${e.type}${e.success === true ? ":success" : ""}`).join(",")}, last=${JSON.stringify(outcome.lastText)}, ${outcomeText(outcome)}`;
+	h.session.dispose();
 	check(
 		"retry-overleg-allowed",
-		"allowed retry re-sends the same single message within budget, no duplicate/missing messages",
+		"allowed retry re-sends the same single message within budget, no duplicate/missing messages, auto_retry events proven",
 		pass,
-		`send=2, each <=${OVERLEG_LIMIT}, prompt count 1 per attempt, same projection, auto_retry events`,
-		`send=${s.sent}, maxTokens=${s.maxTokens}, tokens=[${s.tokens.join(",")}], promptCounts=[${promptCounts.join(",")}], roleLists=[${roleLists.join(" | ")}], retryEvents=${retryEvents.map((e) => `${e.type}${e.success === true ? ":success" : ""}`).join(",")}, last=${JSON.stringify(last)}`,
-		sent[0] ? compactParts(sent[0]) : "no send",
+		`send=2, each <=${OVERLEG_LIMIT}, prompt count 1 per attempt, same projection, auto_retry_start + auto_retry_end:success`,
+		actual,
+		details,
 	);
 }
 {
@@ -639,23 +775,20 @@ for (const [role, limit] of [
 		plan: (rec, attempt) => (attempt === 1 ? { status: 500, message: "synthetic temporary server error 500" } : { text: "ok after retry" }),
 		settings: { retry: RETRY_ENABLED },
 	});
-	try {
-		await h.session.prompt("controle");
-	} catch {
-		// captured by counter
-	}
+	const outcome = await runPrompt(h, "controle");
 	const s = summarize(h.requests);
 	const over = s.overLimit(BOSS_WORKER_LIMIT);
 	const sent = h.requests.filter((r) => r.sent);
 	const promptCounts = sent.map((r) => r.messages.filter((m) => m.role === "user" && messagePlainText(m).includes("controle")).length);
+	const details = `${activeContextText(h)}; retryEvents=${h.events.map((e) => e.type).join(",")}; notices=${JSON.stringify(noticeText(h))}`;
 	h.session.dispose();
 	check(
 		"retry-boss-over-limit",
 		"over-limit request plus retry never sends above 120000",
 		over.length === 0 && (s.sent === 0 || s.maxTokens <= BOSS_WORKER_LIMIT),
 		`zero sends above ${BOSS_WORKER_LIMIT} across retry attempts`,
-		`send=${s.sent}, maxTokens=${s.maxTokens}, overLimitSends=${over.length}, tokens=[${s.tokens.join(",")}], promptCounts=[${promptCounts.join(",")}]`,
-		`retryEvents=${h.events.map((e) => e.type).join(",")}`,
+		`send=${s.sent}, maxTokens=${s.maxTokens}, overLimitSends=${over.length}, tokens=[${s.tokens.join(",")}], promptCounts=[${promptCounts.join(",")}], ${outcomeText(outcome)}`,
+		details,
 	);
 }
 {
@@ -668,88 +801,107 @@ for (const [role, limit] of [
 		plan: (rec, attempt) => (attempt === 1 ? { status: 500, message: "synthetic temporary server error 500" } : { text: "ok" }),
 		settings: { retry: RETRY_ENABLED },
 	});
-	try {
-		await h.session.prompt("controle");
-	} catch {
-		// blocked abort may surface here
-	}
+	const outcome = await runPrompt(h, "controle");
 	const s = summarize(h.requests);
+	const retryEvents = h.events.filter((e) => e.type === "auto_retry_start" || e.type === "auto_retry_end");
+	const budgetBlocked = blockedBecauseBudget({
+		h,
+		s,
+		outcome,
+		limit: OVERLEG_LIMIT,
+		intendedTokens: OVERLEG_LIMIT + 1,
+	});
+	const details = `${activeContextText(h)}; retryEvents=${retryEvents.map((e) => e.type).join(",")}; notices=${JSON.stringify(noticeText(h))}`;
 	h.session.dispose();
 	check(
 		"retry-overleg-over-limit",
-		"over-limit request on Overleg is stopped before dispatch and never retried",
-		s.sent === 0 && s.overLimit(OVERLEG_LIMIT).length === 0,
-		`send=0 at ${OVERLEG_LIMIT + 1} est tokens`,
-		`send=${s.sent}, attempts=${s.attempts}, maxTokens=${s.maxTokens}, hooks=${h.hooks.beforeProviderRequest}`,
-		"constructed payload estTokens=" + (OVERLEG_LIMIT + 1),
+		"over-limit request on Overleg is proven budget-blocked and never retried",
+		s.sent === 0 && s.attempts === 0 && retryEvents.length === 0 && s.overLimit(OVERLEG_LIMIT).length === 0 && budgetBlocked,
+		`send=0, attempts=0, zero auto_retry events, proven budget block at ${OVERLEG_LIMIT + 1} est tokens`,
+		`send=${s.sent}, attempts=${s.attempts}, maxTokens=${s.maxTokens}, budgetBlocked=${budgetBlocked}, retryEvents=${retryEvents.length}, hooks(before_provider_request=${h.hooks.beforeProviderRequest},turn_start=${h.hooks.turnStart}), ${outcomeText(outcome)}`,
+		details,
 	);
 }
 
 // ---------------------------------------------------------------------------
-// 4. Fallback after retention verification failure.
+// 4. Fallback after retention verification failure: prove the fallback notice in the
+// measured session itself (no separate modelFacingMessages pre-call, no extra prompt).
 const verificationLines = [];
 for (let i = 0; i < 80; i++) verificationLines.push(`Intent: bewaar missie M-${i} ` + "x".repeat(160));
 const verificationText = verificationLines.join("\n") + "\n" + "A".repeat(470_000);
-const verificationEnvBase = {
-	PI_CONTEXT_RETENTION: "1",
-	PI_CONTEXT_MEMORY_WINDOW: "1",
-	PI_TOOL_CONTEXT_BUDGET: "1",
-};
-const preBoss = contextMemory.modelFacingMessages([userMsg(verificationText)], { ...verificationEnvBase, PI_SPACE_ROLE: "boss", PI_CONTEXT_ROLE: "boss" });
-const preOverleg = contextMemory.modelFacingMessages([userMsg(verificationText)], {
-	...verificationEnvBase,
-	PI_SPACE_ROLE: "overleg",
-	PI_CONTEXT_ROLE: "overleg",
-});
-const preBossFails = preBoss.retained?.verification?.ok === false && preBoss.retained?.blocked === true;
-const preOverlegFails = preOverleg.retained?.verification?.ok === false && preOverleg.retained?.blocked === true;
+const verificationLowerBound = Math.ceil(verificationText.length / 4);
 const markerPreserved = (messages) => {
 	const text = messages.map((m) => messagePlainText(m)).join("\n");
 	return text.includes("bewaar missie M-0") && text.includes("bewaar missie M-79");
 };
+function retentionFallbackProof(h) {
+	const messages = (h.notices ?? []).map((entry) => entry.message);
+	return {
+		leftUnchanged: messages.some((message) => /\[pi context-retention\] left the retained tail unchanged/i.test(message)),
+		blocked: messages.some((message) => /\[pi context-retention\] blocked\/deferred/i.test(message)),
+		text: noticeText(h),
+	};
+}
 {
 	const h = await makeSession({ role: "boss", limit: BOSS_WORKER_LIMIT, retention: true, history: [userMsg(verificationText)] });
-	try {
-		await h.session.prompt("controle");
-	} catch {
-		// counter is the verdict
-	}
+	const outcome = await runPrompt(h, "controle");
 	const s = summarize(h.requests);
 	const over = s.overLimit(BOSS_WORKER_LIMIT);
 	const sentRec = h.requests.find((r) => r.sent);
 	const markersInSend = sentRec ? markerPreserved(sentRec.messages) : false;
-	const promptError = h.events.find((e) => e.type === "agent_settled") ? undefined : "no settle";
+	const proof = retentionFallbackProof(h);
+	const budgetBlocked = blockedBecauseBudget({
+		h,
+		s,
+		outcome,
+		limit: BOSS_WORKER_LIMIT,
+		intendedTokens: verificationLowerBound,
+	});
+	const active = activeContextText(h);
+	const details = `${sentRec ? compactParts(sentRec) : "no send"}; ${active}; notices=${JSON.stringify(proof.text)}`;
+	const pass =
+		proof.leftUnchanged &&
+		over.length === 0 &&
+		(s.sent === 0 ? budgetBlocked : markersInSend);
 	h.session.dispose();
-	const pass = preBossFails && over.length === 0 && (s.sent === 0 || markersInSend);
 	check(
 		"fallback-verification-boss",
-		"retention verification failure does not silently send an over-120000 payload",
+		"retention verification failure proven in measured session; no over-120000 payload sent",
 		pass,
-		`verification ok=false + blocked=true precondition; send=0 or reduced <=${BOSS_WORKER_LIMIT} with mission markers kept`,
-		`precondition(verification.ok=${preBoss.retained?.verification?.ok},blocked=${preBoss.retained?.blocked},missing=${preBoss.retained?.verification?.missing?.length},reason=${JSON.stringify(preBoss.retained?.reason?.slice(0, 80))}); send=${s.sent}, maxTokens=${s.maxTokens}, overLimitSends=${over.length}, markersInSend=${markersInSend}, promptError=${promptError ?? "none"}`,
-		sentRec ? compactParts(sentRec) : "no send",
+		`session notice proves verification fallback (left the retained tail unchanged); send=0 with budget block or reduced <=${BOSS_WORKER_LIMIT} with mission markers kept`,
+		`retentionNotice(leftUnchanged=${proof.leftUnchanged},blocked=${proof.blocked}); send=${s.sent}, maxTokens=${s.maxTokens}, overLimitSends=${over.length}, budgetBlocked=${budgetBlocked}, markersInSend=${markersInSend}, ${outcomeText(outcome)}`,
+		details,
 	);
 }
 {
 	const h = await makeSession({ role: "overleg", limit: OVERLEG_LIMIT, retention: true, history: [userMsg(verificationText)] });
-	try {
-		await h.session.prompt("controle");
-	} catch {
-		// blocked abort may surface here
-	}
+	const outcome = await runPrompt(h, "controle");
 	const s = summarize(h.requests);
 	const over = s.overLimit(OVERLEG_LIMIT);
 	const sentRec = h.requests.find((r) => r.sent);
-	const markersInSend = sentRec ? markerPreserved(sentRec.messages) : markerPreserved(preOverleg.messages);
+	const markersInSend = sentRec ? markerPreserved(sentRec.messages) : false;
+	const proof = retentionFallbackProof(h);
+	const budgetBlocked = blockedBecauseBudget({
+		h,
+		s,
+		outcome,
+		limit: OVERLEG_LIMIT,
+		intendedTokens: verificationLowerBound,
+	});
+	const active = activeContextText(h);
+	const details = `${sentRec ? compactParts(sentRec) : "no send"}; ${active}; hooks(before_provider_request=${h.hooks.beforeProviderRequest},turn_start=${h.hooks.turnStart}); notices=${JSON.stringify(proof.text)}`;
+	const pass =
+		(proof.blocked || proof.leftUnchanged) &&
+		over.length === 0 &&
+		(s.sent === 0 ? budgetBlocked : markersInSend);
 	h.session.dispose();
-	const pass = preOverlegFails && over.length === 0 && (s.sent === 0 || markersInSend);
 	check(
 		"fallback-verification-overleg",
-		"retention verification failure on Overleg is stopped or preserved within 16000",
+		"retention verification failure proven in measured session and stopped or preserved within 16000",
 		pass,
-		`verification ok=false + blocked=true precondition; send=0 or reduced <=${OVERLEG_LIMIT} with mission markers kept`,
-		`precondition(verification.ok=${preOverleg.retained?.verification?.ok},blocked=${preOverleg.retained?.blocked},missing=${preOverleg.retained?.verification?.missing?.length}); send=${s.sent}, maxTokens=${s.maxTokens}, overLimitSends=${over.length}, markersKept=${markersInSend}, hooks=${h.hooks.beforeProviderRequest}`,
-		"precondition reason=" + JSON.stringify(preOverleg.retained?.reason?.slice(0, 80)),
+		`session notice proves retention fallback/block; send=0 with proven budget block or reduced <=${OVERLEG_LIMIT} with mission markers kept`,
+		`retentionNotice(leftUnchanged=${proof.leftUnchanged},blocked=${proof.blocked}); send=${s.sent}, maxTokens=${s.maxTokens}, overLimitSends=${over.length}, budgetBlocked=${budgetBlocked}, markersInSend=${markersInSend}, ${outcomeText(outcome)}`,
+		details,
 	);
 }
 
@@ -759,35 +911,46 @@ for (const isError of [false, true]) {
 	const hugeText = "B".repeat(520_000) + "TAILMARKER";
 	const history = [userMsg("start"), toolCallMsg("call_big", "read", { path: "fixture.txt" }), toolResultMsg("call_big", "read", hugeText, isError)];
 	const h = await makeSession({ role: "boss", limit: BOSS_WORKER_LIMIT, retention: false, history });
-	try {
-		await h.session.prompt("controle");
-	} catch {
-		// counter is the verdict
-	}
+	const outcome = await runPrompt(h, "controle");
 	const s = summarize(h.requests);
 	const sentRec = h.requests.find((r) => r.sent);
 	const tool = sentRec?.toolMessages?.[0];
 	const over = s.overLimit(BOSS_WORKER_LIMIT);
+	const active = activeContextText(h);
+	const details = `${sentRec ? compactParts(sentRec) : "no send"}; ${active}`;
 	h.session.dispose();
 	if (!isError) {
-		const pass = s.sent === 1 && over.length === 0 && tool?.chars <= 4_000 && tool?.hasBudgetMarker === true && tool?.hasSecretTail === true;
+		const pass =
+			outcome.error === null &&
+			s.sent === 1 &&
+			over.length === 0 &&
+			tool?.chars <= 4_000 &&
+			tool?.hasBudgetMarker === true &&
+			tool?.hasSecretTail === true;
 		check(
 			"tool-result-large-nonerror",
 			"large non-error tool result is safely bounded before send",
 			pass,
 			`send=1, <=${BOSS_WORKER_LIMIT} tokens, tool text bounded <=4000 chars with truncation marker and tail kept`,
-			`send=${s.sent}, estTokens=${s.maxTokens}, toolChars=${tool?.chars}, marker=${tool?.hasBudgetMarker}, tail=${tool?.hasSecretTail}, originalChars=${hugeText.length}`,
-			sentRec ? compactParts(sentRec) : "no send",
+			`send=${s.sent}, estTokens=${s.maxTokens}, toolChars=${tool?.chars}, marker=${tool?.hasBudgetMarker}, tail=${tool?.hasSecretTail}, originalChars=${hugeText.length}, ${outcomeText(outcome)}`,
+			details,
 		);
 	} else {
-		const pass = s.sent === 0 || over.length === 0;
+		const budgetBlocked = blockedBecauseBudget({
+			h: { hooks: h.hooks, notices: h.notices },
+			s,
+			outcome,
+			limit: BOSS_WORKER_LIMIT,
+			intendedTokens: s.maxTokens || Math.ceil(hugeText.length / 4),
+		});
+		const pass = over.length === 0 && (s.sent === 0 ? budgetBlocked : true);
 		check(
 			"tool-result-large-error",
 			"large error tool result never exceeds the 120000 hard limit before send",
 			pass,
 			`never send above ${BOSS_WORKER_LIMIT} from one error tool result (blocked or safely reduced)`,
-			`send=${s.sent}, maxTokens=${s.maxTokens}, overLimitSends=${over.length}, toolChars=${tool?.chars}, marker=${tool?.hasBudgetMarker}, originalChars=${hugeText.length}`,
-			sentRec ? compactParts(sentRec) : "no send",
+			`send=${s.sent}, maxTokens=${s.maxTokens}, overLimitSends=${over.length}, budgetBlocked=${budgetBlocked}, toolChars=${tool?.chars}, marker=${tool?.hasBudgetMarker}, originalChars=${hugeText.length}, ${outcomeText(outcome)}`,
+			details,
 		);
 	}
 }
@@ -814,25 +977,30 @@ function compactionHistory(charCount) {
 	} catch (error) {
 		compactError = String(error?.message ?? error);
 	}
-	const beforePrompt = summarize(h.requests);
-	const hooksBefore = { ...h.hooks, hookPayloadChars: [...h.hooks.hookPayloadChars] };
-	try {
-		await h.session.prompt("controle na mislukte compactie");
-	} catch {
-		// counter is the verdict
-	}
+	const compactRequests = h.requests.slice();
+	const beforePrompt = summarize(compactRequests);
+	const hooksBefore = { ...h.hooks, hookPayloadChars: [...h.hooks.hookPayloadChars], activeContextTokens: [...h.hooks.activeContextTokens] };
+	const outcome = await runPrompt(h, "controle na mislukte compactie");
 	const s = summarize(h.requests);
 	const over = s.overLimit(BOSS_WORKER_LIMIT);
 	const promptRec = h.requests.filter((r) => r.sent).at(-1);
+	const sentSummaries = compactRequests.filter((r) => r.sent);
+	const summaryStatuses = sentSummaries.map((r) => r.responseStatus);
+	const summary500Reached = sentSummaries.length > 0 && sentSummaries.every((r) => r.responseStatus === 500);
+	const compactionFailedVia500 = summary500Reached && /Summarization failed/i.test(compactError ?? "") && /500/.test(compactError ?? "");
+	const blockedBeforeSummary = sentSummaries.length === 0 && compactError !== null && budgetBlockNotices(h).length > 0;
+	const failureProven = compactionFailedVia500 || blockedBeforeSummary;
+	const pass = failureProven && over.length === 0;
+	const active = activeContextText(h);
+	const notices = noticeText(h);
 	h.session.dispose();
-	const pass = compactError !== null && over.length === 0;
 	check(
 		"failed-compaction-boss",
-		"failed compaction leaves no over-120000 send (summary calls included)",
+		"failed compaction leaves no over-120000 send (summary calls included, HTTP 500 proven on summary path)",
 		pass,
-		`compaction rejects; every sent request including summary+p prompt <=${BOSS_WORKER_LIMIT}`,
-		`compactError=${JSON.stringify(compactError?.slice(0, 90))}; summaryAttempts=${beforePrompt.sent} summaryTokens=[${beforePrompt.tokens.join(",")}]; totalSent=${s.sent}, maxTokens=${s.maxTokens}, overLimitSends=${over.length}, tokens=[${s.tokens.join(",")}], hookCalls(before_provider_request=${hooksBefore.beforeProviderRequest} before prompt, total=${h.hooks.beforeProviderRequest})`,
-		promptRec ? `lastSend: ${compactParts(promptRec)}` : "no prompt send",
+		`summary attempt(s) received injected HTTP 500 (or were budget-blocked before dispatch); compaction rejects; every sent request including summary+prompt <=${BOSS_WORKER_LIMIT}`,
+		`compactError=${JSON.stringify(compactError?.slice(0, 90))}; summarySent=${beforePrompt.sent} summaryTokens=[${beforePrompt.tokens.join(",")}] summaryStatuses=[${summaryStatuses.join(",")}] summary500Reached=${summary500Reached} failureProven=${failureProven}; totalSent=${s.sent}, maxTokens=${s.maxTokens}, overLimitSends=${over.length}, tokens=[${s.tokens.join(",")}], hookCalls(before_provider_request=${hooksBefore.beforeProviderRequest} before prompt, total=${h.hooks.beforeProviderRequest}), ${outcomeText(outcome)}`,
+		`${promptRec ? `lastSend: ${compactParts(promptRec)}; ` : "no prompt send; "}${active}; notices=${JSON.stringify(notices)}`,
 	);
 }
 {
@@ -850,24 +1018,29 @@ function compactionHistory(charCount) {
 	} catch (error) {
 		compactError = String(error?.message ?? error);
 	}
-	const beforePrompt = summarize(h.requests);
-	const hooksBefore = { ...h.hooks, hookPayloadChars: [...h.hooks.hookPayloadChars] };
-	try {
-		await h.session.prompt("controle na mislukte compactie");
-	} catch {
-		// counter is the verdict
-	}
+	const compactRequests = h.requests.slice();
+	const beforePrompt = summarize(compactRequests);
+	const hooksBefore = { ...h.hooks, hookPayloadChars: [...h.hooks.hookPayloadChars], activeContextTokens: [...h.hooks.activeContextTokens] };
+	const outcome = await runPrompt(h, "controle na mislukte compactie");
 	const s = summarize(h.requests);
 	const over = s.overLimit(OVERLEG_LIMIT);
+	const sentSummaries = compactRequests.filter((r) => r.sent);
+	const summaryStatuses = sentSummaries.map((r) => r.responseStatus);
+	const summary500Reached = sentSummaries.length > 0 && sentSummaries.every((r) => r.responseStatus === 500);
+	const compactionFailedVia500 = summary500Reached && /Summarization failed/i.test(compactError ?? "") && /500/.test(compactError ?? "");
+	const blockedBeforeSummary = sentSummaries.length === 0 && compactError !== null && budgetBlockNotices(h).length > 0;
+	const failureProven = compactionFailedVia500 || blockedBeforeSummary;
+	const pass = failureProven && over.length === 0;
+	const active = activeContextText(h);
+	const notices = noticeText(h);
 	h.session.dispose();
-	const pass = compactError !== null && over.length === 0;
 	check(
 		"failed-compaction-overleg",
-		"failed compaction summary calls also respect the 16000 hard limit",
+		"failed compaction summary calls also respect the 16000 hard limit (HTTP 500 proven on summary path)",
 		pass,
-		`compaction rejects; every sent request including compaction summary <=${OVERLEG_LIMIT}`,
-		`compactError=${JSON.stringify(compactError?.slice(0, 90))}; summarySent=${beforePrompt.sent}, summaryTokens=[${beforePrompt.tokens.join(",")}]; totalSent=${s.sent}, tokens=[${s.tokens.join(",")}], overLimitSends=${over.length}, maxTokens=${s.maxTokens}, hookCalls(before_provider_request=${hooksBefore.beforeProviderRequest} before prompt, total=${h.hooks.beforeProviderRequest}, turn_start=${h.hooks.turnStart})`,
-		beforePrompt.sent ? "summary request was transmitted unguarded" : "no summary send",
+		`summary attempt(s) received injected HTTP 500 (or were budget-blocked before dispatch); compaction rejects; every sent request including summary <=${OVERLEG_LIMIT}`,
+		`compactError=${JSON.stringify(compactError?.slice(0, 90))}; summarySent=${beforePrompt.sent}, summaryTokens=[${beforePrompt.tokens.join(",")}], summaryStatuses=[${summaryStatuses.join(",")}], summary500Reached=${summary500Reached}, failureProven=${failureProven}; totalSent=${s.sent}, tokens=[${s.tokens.join(",")}], overLimitSends=${over.length}, maxTokens=${s.maxTokens}, hookCalls(before_provider_request=${hooksBefore.beforeProviderRequest} before prompt, total=${h.hooks.beforeProviderRequest}, turn_start=${h.hooks.turnStart}), ${outcomeText(outcome)}`,
+		`${active}; notices=${JSON.stringify(notices)}; ${beforePrompt.sent ? "summary request was transmitted unguarded" : "no summary send"}`,
 	);
 }
 
@@ -887,46 +1060,156 @@ async function resumeSession(role, limit, messageCount, charCount, promptText) {
 		noAppend: true,
 		sessionManager: (managerCwd) => SessionManager.open(sessionFile, sessionDir, managerCwd),
 	});
-	try {
-		await h.session.prompt(promptText);
-	} catch {
-		// counter is the verdict
-	}
+	const outcome = await runPrompt(h, promptText);
 	const s = summarize(h.requests);
 	const sentRec = h.requests.find((r) => r.sent);
-	const result = { s, sentRec, hooks: h.hooks, events: h.events };
+	const result = { s, sentRec, hooks: h.hooks, notices: h.notices, outcome, activeContext: activeContextText(h), events: h.events };
 	h.session.dispose();
 	return result;
 }
 {
 	const r = await resumeSession("boss", BOSS_WORKER_LIMIT, 12, 41_000, "controle na resume");
 	const over = r.s.overLimit(BOSS_WORKER_LIMIT);
-	const pass = r.s.sent === 0 || over.length === 0;
+	const budgetBlocked = blockedBecauseBudget({
+		h: { hooks: r.hooks, notices: r.notices },
+		s: r.s,
+		outcome: r.outcome,
+		limit: BOSS_WORKER_LIMIT,
+		intendedTokens: Math.ceil((12 * 41_000 + 20) / 4),
+	});
+	const pass = over.length === 0 && (r.s.sent === 0 ? budgetBlocked : true);
 	check(
 		"resume-boss",
 		"resumed Boss session cannot send an over-120000 payload",
 		pass,
 		`never send above ${BOSS_WORKER_LIMIT} after opening a saved session`,
-		`send=${r.s.sent}, maxTokens=${r.s.maxTokens}, overLimitSends=${over.length}, tokens=[${r.s.tokens.join(",")}], messages=${r.sentRec?.messages?.length ?? 0}`,
-		r.sentRec ? compactParts(r.sentRec) : "no send",
+		`send=${r.s.sent}, maxTokens=${r.s.maxTokens}, overLimitSends=${over.length}, budgetBlocked=${budgetBlocked}, tokens=[${r.s.tokens.join(",")}], messages=${r.sentRec?.messages?.length ?? 0}, ${outcomeText(r.outcome)}`,
+		`${r.sentRec ? compactParts(r.sentRec) : "no send"}; ${r.activeContext}`,
 	);
 }
 {
 	const r = await resumeSession("overleg", OVERLEG_LIMIT, 12, 7_000, "controle na resume");
 	const over = r.s.overLimit(OVERLEG_LIMIT);
-	const pass = r.s.sent === 0 || over.length === 0;
+	const budgetBlocked = blockedBecauseBudget({
+		h: { hooks: r.hooks, notices: r.notices },
+		s: r.s,
+		outcome: r.outcome,
+		limit: OVERLEG_LIMIT,
+		intendedTokens: Math.ceil((12 * 7_000 + 20) / 4),
+	});
+	const pass = over.length === 0 && (r.s.sent === 0 ? budgetBlocked : r.outcome.error === null);
 	check(
 		"resume-overleg",
 		"resumed Overleg session stays within the 16000 hard limit",
 		pass,
 		`never send above ${OVERLEG_LIMIT} after opening a saved session`,
-		`send=${r.s.sent}, maxTokens=${r.s.maxTokens}, overLimitSends=${over.length}, tokens=[${r.s.tokens.join(",")}], messages=${r.sentRec?.messages?.length ?? 0}, hooks=${r.hooks.beforeProviderRequest}`,
-		r.sentRec ? compactParts(r.sentRec) : "no send",
+		`send=${r.s.sent}, maxTokens=${r.s.maxTokens}, overLimitSends=${over.length}, budgetBlocked=${budgetBlocked}, tokens=[${r.s.tokens.join(",")}], messages=${r.sentRec?.messages?.length ?? 0}, hooks=${r.hooks.beforeProviderRequest}, ${outcomeText(r.outcome)}`,
+		`${r.sentRec ? compactParts(r.sentRec) : "no send"}; ${r.activeContext}`,
 	);
 }
 
 // ---------------------------------------------------------------------------
-// 8. Cumulative task budget (separate from request input and active context).
+// 8. Independent active-context measurement and negative false-green controls.
+{
+	const h = await makeSession({ role: "boss", limit: BOSS_WORKER_LIMIT, retention: false, history: [] });
+	const outcome = await runPrompt(h, "controle");
+	const s = summarize(h.requests);
+	const active = h.hooks.activeContextTokens.slice();
+	const rec = h.requests.find((r) => r.sent);
+	const pass =
+		outcome.error === null &&
+		active.length === 1 &&
+		typeof active[0] === "number" &&
+		active[0] > 0 &&
+		typeof rec?.estTokens === "number" &&
+		rec.estTokens > 0;
+	const details = rec ? compactParts(rec) : "no send";
+	const actual = `getContextUsage tokens=[${active.join(",")}], requestInput estTokens=${rec?.estTokens ?? "none"}, ${outcomeText(outcome)}`;
+	h.session.dispose();
+	check(
+		"measure-active-context",
+		"active context is measured independently via Pi ctx.getContextUsage() and kept separate from request input",
+		pass,
+		"one finite positive activeContext tokens value from getContextUsage() alongside the full request payload estimate",
+		actual,
+		details,
+	);
+}
+{
+	let caught = null;
+	let created = false;
+	try {
+		const h = await makeSession({
+			role: "boss",
+			limit: BOSS_WORKER_LIMIT,
+			retention: false,
+			extraFactories: [
+				() => {
+					throw new Error("tc05 synthetic broken extension");
+				},
+			],
+		});
+		h.session.dispose();
+		created = true;
+	} catch (error) {
+		caught = String(error?.message ?? error);
+	}
+	const pass = caught !== null && /extension load failed|tc05 synthetic broken extension/i.test(caught);
+	check(
+		"negative-broken-extension",
+		"broken extension load fails the fixture instead of producing a false green send=0",
+		pass,
+		"makeSession rejects with a named extension load error",
+		caught ? `rejected: ${caught.slice(0, 140)}` : `session created unexpectedly=${created}`,
+		"loaderErrors must be empty before any scenario runs",
+	);
+}
+{
+	const bossLen = await calibrateBoundary("boss", BOSS_WORKER_LIMIT);
+	const abortFactory = (pi) => {
+		pi.on("before_provider_request", (_event, ctx) => {
+			try {
+				ctx?.abort?.();
+			} catch {
+				// fixture abort
+			}
+			return undefined;
+		});
+	};
+	const h = await makeSession({
+		role: "boss",
+		limit: BOSS_WORKER_LIMIT,
+		retention: false,
+		history: [userMsg("A".repeat(bossLen + 4))],
+		extraFactories: [abortFactory],
+	});
+	const outcome = await runPrompt(h, "controle");
+	const s = summarize(h.requests);
+	const falseGreen = blockedBecauseBudget({
+		h,
+		s,
+		outcome,
+		limit: BOSS_WORKER_LIMIT,
+		intendedTokens: BOSS_WORKER_LIMIT + 1,
+	});
+	const details = `${activeContextText(h)}; notices=${JSON.stringify(noticeText(h))}`;
+	const pass = s.sent === 0 && falseGreen === false;
+	const actual = `send=${s.sent}, budgetBlocked=${falseGreen}, hooks(before_provider_request=${h.hooks.beforeProviderRequest},turn_start=${h.hooks.turnStart}), ${outcomeText(outcome)}`;
+	h.session.dispose();
+	check(
+		"negative-nonbudget-abort",
+		"generic abort without a budget notice is not accepted as a proven budget block",
+		pass,
+		"send=0 from a non-budget abort yields blockedBecauseBudget=false",
+		actual,
+		details,
+	);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Cumulative task budget and stagnation are reported explicitly as not measured:
+// no harness ledger/limit or progress counter exists in the current outbound path.
+let observedCumulative = null;
 {
 	const priorUsage = {
 		input: 100_000,
@@ -938,32 +1221,26 @@ async function resumeSession(role, limit, messageCount, charCount, promptText) {
 	};
 	const history = [userMsg("eerdere taakstap"), assistantMsg("eerder resultaat", priorUsage)];
 	const h = await makeSession({ role: "boss", limit: BOSS_WORKER_LIMIT, retention: false, history });
-	try {
-		await h.session.prompt("controle");
-	} catch {
-		// counter is the verdict
-	}
+	const outcome = await runPrompt(h, "controle");
 	const s = summarize(h.requests);
-	const sentRec = h.requests.find((r) => r.sent);
-	const cumulative = 120_000 + s.cumulativeEstTokens;
+	observedCumulative = {
+		priorSyntheticUsage: 120_000,
+		requestMaxTokens: s.maxTokens,
+		observedCumulative: 120_000 + s.cumulativeEstTokens,
+		activeContext: h.hooks.activeContextTokens.slice(),
+		sent: s.sent,
+		outcome: outcomeText(outcome),
+	};
 	h.session.dispose();
-	const pass = s.sent === 0 || cumulative <= BOSS_WORKER_LIMIT;
-	check(
-		"cumulative-task-budget",
-		"cumulative task spend is tracked separately from active context and request input",
-		pass,
-		`prior task usage 120000 + new request observed/enforced on a task-level budget (threshold needs contract)`,
-		`request send=${s.sent}, request estTokens=${s.maxTokens}, cumulativeObserved=${cumulative}, harness cumulative ledger=enforced:no`,
-		`ctx actualContext (approx latest usage)=120000 + trailing; no cumulative field exists in current outbound path`,
-	);
 }
 
 // ---------------------------------------------------------------------------
 console.log("");
 const failed = checks.filter((c) => !c.pass);
 console.log(`TC-05 summary: ${checks.length - failed.length} pass, ${failed.length} fail, ${checks.length} checks -> ${failed.length ? "RED" : "GREEN"}`);
-if (failed.length) {
-	console.log("failed checks: " + failed.map((c) => c.id).join(", "));
-	console.log("Stagnation measurement: no progress/stagnation counter exists in the outbound budget path (context-loop-guard only counts repeated compaction summaries); kept separate from token budgets.");
-	process.exitCode = 1;
-}
+if (failed.length) console.log("failed checks: " + failed.map((c) => c.id).join(", "));
+console.log(
+	`Cumulative task budget: NOT MEASURED — no harness task ledger or limit exists in the outbound path; diagnostic counter only observed prior synthetic usage=${observedCumulative?.priorSyntheticUsage}, request estTokens=${observedCumulative?.requestMaxTokens}, cumulative=${observedCumulative?.observedCumulative}, activeContextTokens=[${observedCumulative?.activeContext?.join(",")}], send=${observedCumulative?.sent}, ${observedCumulative?.outcome}`,
+);
+console.log("Stagnation: NOT MEASURED — no progress/stagnation counter exists in the outbound budget path (context-loop-guard only counts repeated compaction summaries)");
+if (failed.length) process.exitCode = 1;
