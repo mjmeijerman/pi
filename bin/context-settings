@@ -12,6 +12,11 @@
 #
 # Keys:
 #   savings                     1 or 0  — the seven context savings default on (1)
+#   retention                   1 or 0  — the retention ladder default on (1); 0 emits
+#                               PI_CONTEXT_RETENTION=0 only for harness sessions. The value is
+#                               computed per space and emitted explicitly: only a harness space
+#                               with retention=0 gets 0, and any inherited PI_CONTEXT_RETENTION
+#                               is cleared for every other space or setting so it cannot leak.
 #   max_context_tokens          integer — Werk-Boss and workers (default 120000)
 #   overleg_max_context_tokens  integer — the Overleg tab (default 16000)
 #
@@ -24,8 +29,10 @@
 #                                               print `export K=V` lines for the launch paths
 #   --help                                      this text
 #
-# PI_CONTEXT_SAVINGS=0 is the explicit opt-out: `env` prints nothing, so tests and canary
-# comparisons run without any default. An explicit PI_CONTEXT_MAX_TOKENS in the caller's
+# PI_CONTEXT_SAVINGS=0 is the explicit opt-out: `env` prints no savings exports, so tests and
+# canary comparisons run without any default. The destination and the settings are still
+# validated first: an unknown explicit --cwd or a broken settings file fails nonzero with
+# nothing on stdout, opt-out or not. An explicit PI_CONTEXT_MAX_TOKENS in the caller's
 # environment is kept, so bin/context-audit compare and one-off runs override per run without a write.
 #
 # Live resolution: the effective value is always read from these files, never from a process's
@@ -65,8 +72,8 @@ usage: $PROG <command> [options]
                                         print export lines for the launch paths
   --help                                this text
 
-keys: savings (0|1), max_context_tokens, overleg_max_context_tokens
-defaults: savings=1 max_context_tokens=$DEFAULT_MAX_CONTEXT overleg_max_context_tokens=$DEFAULT_OVERLEG_MAX_CONTEXT
+keys: savings (0|1), retention (0|1), max_context_tokens, overleg_max_context_tokens
+defaults: savings=1 retention=1 max_context_tokens=$DEFAULT_MAX_CONTEXT overleg_max_context_tokens=$DEFAULT_OVERLEG_MAX_CONTEXT
 PI_CONTEXT_SAVINGS=0 turns every default off. An existing PI_CONTEXT_MAX_TOKENS is kept at launch, but
 context-loop-guard resolves the compaction threshold live from these files (per-space, then global,
 then default) and the Overleg role always follows them, so a stale env never holds it at 40000.
@@ -78,12 +85,20 @@ die() {
 	exit 2
 }
 
+# need_node — the settings are JSON, so every read/write/environment action needs node; a
+# missing interpreter is a named failure, never an empty answer that a caller mistakes for
+# "no settings".
+need_node() {
+	command -v node >/dev/null 2>&1 || die "node is not on PATH — the context settings cannot be read or written"
+}
+
 # norm_key <key> — one spelling per setting.
 norm_key() {
 	case ${1:-} in
 	max_context_tokens | max-context-tokens | max-context) printf 'max_context_tokens' ;;
 	overleg_max_context_tokens | overleg-max-context-tokens | overleg-max-context) printf 'overleg_max_context_tokens' ;;
 	savings) printf 'savings' ;;
+	retention) printf 'retention' ;;
 	*) return 1 ;;
 	esac
 }
@@ -106,8 +121,8 @@ file_for() {
 validate_value() {
 	local key=$1 value=$2
 	case $key in
-	savings)
-		case $value in 0 | 1) ;; *) die "savings must be 0 or 1 (got '$value')" ;; esac
+	savings | retention)
+		case $value in 0 | 1) ;; *) die "$key must be 0 or 1 (got '$value')" ;; esac
 		;;
 	*)
 		case $value in '' | *[!0-9]*) die "$key must be a positive integer (got '$value')" ;; esac
@@ -116,33 +131,81 @@ validate_value() {
 	esac
 }
 
-# cmd_read — node implementation shared by show/get/env; prints the JSON document the action needs.
+# cmd_show — node implementation shared by show/get/env; prints the document the action needs.
+# A missing settings file is an ordinary "no settings" (defaults apply). An existing file that
+# cannot be read, is not valid JSON or does not hold a JSON object is a named failure on stderr
+# (path and reason, never the contents), nonzero, with nothing printed on stdout — never a
+# silent {}. Validation happens in node for both reads and writes so there is one rule.
 cmd_show() {
 	local space=${1:-} json=${2:-0}
+	need_node
 	SPACE_FILE=$([ -n "$space" ] && space_file "$space" || printf '')
 	JSON=$json \
-	GLOBAL=$( [ -f "$GLOBAL_FILE" ] && cat "$GLOBAL_FILE" || printf '{}') \
-	SPACE=$( [ -n "${SPACE_FILE:-}" ] && [ -f "$SPACE_FILE" ] && cat "$SPACE_FILE" || printf '{}') \
+	GLOBAL_FILE=$GLOBAL_FILE SPACE_FILE=$SPACE_FILE SETTINGS_PROG=$PROG \
 	MAX_DEF=$DEFAULT_MAX_CONTEXT OVER_DEF=$DEFAULT_OVERLEG_MAX_CONTEXT node -e '
-		const parse = (s) => { try { const v = JSON.parse(s); return v && typeof v === "object" && !Array.isArray(v) ? v : {}; } catch { return {}; } };
-		const g = parse(process.env.GLOBAL), s = parse(process.env.SPACE);
-		const num = (v) => (Number.isInteger(v) && v > 0 ? v : undefined);
-		const pick = (key, def) => {
-			if (num(s[key]) !== undefined) return { value: num(s[key]), source: "space" };
-			if (s[key] === 0 || s[key] === 1) return { value: s[key], source: "space" };
-			if (num(g[key]) !== undefined) return { value: num(g[key]), source: "global" };
-			if (g[key] === 0 || g[key] === 1) return { value: g[key], source: "global" };
-			return { value: def, source: "default" };
+		const fs = require("fs");
+		const typeName = (v) => (v === null ? "null" : Array.isArray(v) ? "array" : typeof v);
+		const badRoot = (v, label, path) => {
+			if (v && typeof v === "object" && !Array.isArray(v)) return true;
+			process.stderr.write(`${process.env.SETTINGS_PROG}: invalid ${label} context settings ${path}: root must be a JSON object, got ${typeName(v)}\n`);
+			process.exit(2);
+		};
+		const load = (path, label) => {
+			if (!path) return {};
+			let raw;
+			try {
+				raw = fs.readFileSync(path, "utf8");
+			} catch (e) {
+				if (e && e.code === "ENOENT") return {};
+				process.stderr.write(`${process.env.SETTINGS_PROG}: cannot read ${label} context settings ${path}: ${(e && e.code) || "read failed"}\n`);
+				process.exit(2);
+			}
+			let v;
+			try {
+				v = JSON.parse(raw);
+			} catch {
+				process.stderr.write(`${process.env.SETTINGS_PROG}: invalid JSON in ${label} context settings ${path}\n`);
+				process.exit(2);
+			}
+			badRoot(v, label, path);
+			return v;
+		};
+		const g = load(process.env.GLOBAL_FILE, "global"), s = load(process.env.SPACE_FILE, "space");
+		const flag = (v) => v === 0 || v === 1;
+		const num = (v) => Number.isInteger(v) && v > 0;
+		const specs = {
+			savings: { ok: flag, want: "0 or 1", def: 1 },
+			retention: { ok: flag, want: "0 or 1", def: 1 },
+			max_context_tokens: { ok: num, want: "a positive integer", def: Number(process.env.MAX_DEF) },
+			overleg_max_context_tokens: { ok: num, want: "a positive integer", def: Number(process.env.OVER_DEF) },
+		};
+		// Validate every present value in both layers before selecting any effective value: an
+		// invalid value is corrupt settings even when the other layer overrides it. Name the
+		// layer, file and key (never the contents), exit 2, print nothing on stdout.
+		for (const [doc, label, path] of [[s, "space", process.env.SPACE_FILE], [g, "global", process.env.GLOBAL_FILE]]) {
+			for (const [key, spec] of Object.entries(specs)) {
+				if (!(key in doc)) continue;
+				if (spec.ok(doc[key])) continue;
+				process.stderr.write(`${process.env.SETTINGS_PROG}: invalid ${label} context settings ${path}: ${key} must be ${spec.want}\n`);
+				process.exit(2);
+			}
+		}
+		const pick = (key) => {
+			const spec = specs[key];
+			if (key in s) return { value: s[key], source: "space" };
+			if (key in g) return { value: g[key], source: "global" };
+			return { value: spec.def, source: "default" };
 		};
 		const out = {
-			savings: pick("savings", 1),
-			max_context_tokens: pick("max_context_tokens", Number(process.env.MAX_DEF)),
-			overleg_max_context_tokens: pick("overleg_max_context_tokens", Number(process.env.OVER_DEF)),
+			savings: pick("savings"),
+			retention: pick("retention"),
+			max_context_tokens: pick("max_context_tokens"),
+			overleg_max_context_tokens: pick("overleg_max_context_tokens"),
 		};
 		if (process.env.JSON === "1") {
-			process.stdout.write(JSON.stringify({ savings: out.savings.value, max_context_tokens: out.max_context_tokens.value, overleg_max_context_tokens: out.overleg_max_context_tokens.value, sources: { savings: out.savings.source, max_context_tokens: out.max_context_tokens.source, overleg_max_context_tokens: out.overleg_max_context_tokens.source } }, null, 2) + "\n");
+			process.stdout.write(JSON.stringify({ savings: out.savings.value, retention: out.retention.value, max_context_tokens: out.max_context_tokens.value, overleg_max_context_tokens: out.overleg_max_context_tokens.value, sources: { savings: out.savings.source, retention: out.retention.source, max_context_tokens: out.max_context_tokens.source, overleg_max_context_tokens: out.overleg_max_context_tokens.source } }, null, 2) + "\n");
 		} else {
-			for (const k of ["savings", "max_context_tokens", "overleg_max_context_tokens"]) {
+			for (const k of ["savings", "retention", "max_context_tokens", "overleg_max_context_tokens"]) {
 				process.stdout.write(`${k}=${out[k].value} (${out[k].source})\n`);
 			}
 		}
@@ -152,7 +215,8 @@ cmd_show() {
 cmd_get() {
 	local space=${1:-} key=$2
 	local raw
-	raw=$(cmd_show "$space" 1)
+	need_node
+	raw=$(cmd_show "$space" 1) || die "cannot read the context settings for ${space:-global}"
 	NODE_KEY=$key node -e '
 		const j = JSON.parse(process.argv[1]);
 		const v = j[process.env.NODE_KEY];
@@ -161,15 +225,37 @@ cmd_get() {
 	' "$raw"
 }
 
-# write_file <file> <node-transform> — lock, apply, temp+rename so a reader never sees half a file.
+# write_setting <file> <key> <value> [unset] — temp+rename so a reader never sees half a file.
+# Never silently replaces a file that exists but is unreadable, not JSON or not a JSON object.
 write_setting() {
 	local file=$1 key=$2 value=$3 unset=${4:-0}
+	need_node
 	mkdir -p "$(dirname -- "$file")" || die "cannot create $(dirname -- "$file")"
-	FILE=$file KEY=$key VALUE=$value UNSET=$unset node -e '
+	FILE=$file KEY=$key VALUE=$value UNSET=$unset SETTINGS_PROG=$PROG node -e '
 		const fs = require("fs"), path = require("path");
+		const typeName = (v) => (v === null ? "null" : Array.isArray(v) ? "array" : typeof v);
 		let j = {};
-		try { j = JSON.parse(fs.readFileSync(process.env.FILE, "utf8")); } catch {}
-		if (!j || typeof j !== "object" || Array.isArray(j)) j = {};
+		let raw = null;
+		try {
+			raw = fs.readFileSync(process.env.FILE, "utf8");
+		} catch (e) {
+			if (!e || e.code !== "ENOENT") {
+				process.stderr.write(`${process.env.SETTINGS_PROG}: cannot read context settings ${process.env.FILE}: ${(e && e.code) || "read failed"}\n`);
+				process.exit(2);
+			}
+		}
+		if (raw !== null) {
+			try {
+				j = JSON.parse(raw);
+			} catch {
+				process.stderr.write(`${process.env.SETTINGS_PROG}: invalid JSON in context settings ${process.env.FILE}\n`);
+				process.exit(2);
+			}
+			if (!j || typeof j !== "object" || Array.isArray(j)) {
+				process.stderr.write(`${process.env.SETTINGS_PROG}: invalid context settings ${process.env.FILE}: root must be a JSON object, got ${typeName(j)}\n`);
+				process.exit(2);
+			}
+		}
 		if (process.env.UNSET === "1") delete j[process.env.KEY];
 		else {
 			const raw = process.env.VALUE;
@@ -198,34 +284,57 @@ space_for_cwd() {
 }
 
 cmd_env() {
-	local space="" cwd="" role="boss"
+	local space="" cwd="" cwd_explicit=0 role="boss"
 	while [ "$#" -gt 0 ]; do
 		case $1 in
 		--space) [ "$#" -ge 2 ] || die "--space needs a slug"; space=$2; shift 2 ;;
-		--cwd) [ "$#" -ge 2 ] || die "--cwd needs a directory"; cwd=$2; shift 2 ;;
+		--cwd) [ "$#" -ge 2 ] || die "--cwd needs a directory"; cwd=$2; cwd_explicit=1; shift 2 ;;
 		--role) [ "$#" -ge 2 ] || die "--role needs a role"; role=$2; shift 2 ;;
 		*) die "unknown env option: $1" ;;
 		esac
 	done
 	case $role in boss | worker | overleg) ;; *) die "role must be boss, worker or overleg (got '$role')" ;; esac
-	# Explicit opt-out: nothing at all, so plain runs, tests and canary comparisons stay opt-in.
-	[ "${PI_CONTEXT_SAVINGS:-}" = "0" ] && return 0
+	# Destination precedence: an explicit --space wins, then an explicit --cwd resolved to the
+	# recorded space that owns it, and only then the inherited PI_SPACE_SLUG. An explicit --cwd
+	# that belongs to no recorded space is a named failure: falling back to an inherited harness
+	# slug would silently turn a project session into a harness session (and with retention=0
+	# hand it the harness opt-out). Without any explicit destination the inherited slug, then
+	# $PWD's recorded space, work as before.
 	if [ -z "$space" ]; then
-		if [ -n "${PI_SPACE_SLUG:-}" ]; then space=$PI_SPACE_SLUG
+		if [ "$cwd_explicit" = 1 ]; then
+			space=$(space_for_cwd "$cwd")
+			if [ -z "$space" ]; then
+				die "--cwd $cwd is not the project of a recorded space (bin/space list); refusing to fall back to an inherited space"
+			fi
+		elif [ -n "${PI_SPACE_SLUG:-}" ]; then space=$PI_SPACE_SLUG
 		else
-			[ -n "$cwd" ] || cwd=$PWD
+			cwd=$PWD
 			space=$(space_for_cwd "$cwd")
 		fi
 	fi
 	if [ -n "$space" ]; then
 		space_valid_slug "$space" && space_exists "$space" || space=""
 	fi
-	local raw savings maxc over
-	raw=$(cmd_show "$space" 1)
-	read -r savings maxc over < <(node -e '
+	local raw savings retention maxc over val
+	raw=$(cmd_show "$space" 1) || die "cannot read the context settings for ${space:-global}"
+	val=$(node -e '
 		const j = JSON.parse(process.argv[1]);
-		process.stdout.write([j.savings === 1 ? 1 : 0, j.max_context_tokens, j.overleg_max_context_tokens].join(" ") + "\n");
-	' "$raw")
+		if (!j || typeof j !== "object") process.exit(1);
+		process.stdout.write([j.savings === 1 ? 1 : 0, j.retention === 0 ? 0 : 1, j.max_context_tokens, j.overleg_max_context_tokens].join(" ") + "\n");
+	' "$raw") || die "cannot read the context settings for ${space:-global}"
+	read -r savings retention maxc over <<<"$val"
+	case ${savings:-} in 0 | 1) ;; *) die "the context settings for ${space:-global} did not resolve to a usable value (${val:-empty})" ;; esac
+	case ${retention:-} in 0 | 1) ;; *) die "the context settings for ${space:-global} did not resolve to a usable value (${val:-empty})" ;; esac
+	case ${maxc:-} in '' | *[!0-9]*) die "the context settings for ${space:-global} did not resolve to a usable value (${val:-empty})" ;; esac
+	case ${over:-} in '' | *[!0-9]*) die "the context settings for ${space:-global} did not resolve to a usable value (${val:-empty})" ;; esac
+	# Explicit opt-out: destination and settings were validated above (an unknown --cwd or a
+	# broken settings file already failed nonzero with nothing on stdout), and only then does
+	# the opt-out print no savings exports and turn itself into no leak — an inherited
+	# PI_CONTEXT_RETENTION is cleared so a baseline run is never tainted by it either.
+	if [ "${PI_CONTEXT_SAVINGS:-}" = "0" ]; then
+		[ -z "${PI_CONTEXT_RETENTION:-}" ] || printf 'unset PI_CONTEXT_RETENTION\n'
+		return 0
+	fi
 	local var
 	if [ "${savings:-1}" = "1" ]; then
 		for var in PI_TOOL_CONTEXT_BUDGET PI_CONTEXT_USAGE_METER PI_CONTEXT_READ_WINDOW PI_CONTEXT_MEMORY_WINDOW PI_CONTEXT_RETRIEVAL PI_CONTEXT_LOOP_GUARD PI_CONTEXT_SKILL_ROUTING; do
@@ -233,11 +342,26 @@ cmd_env() {
 			printf 'export %s=1\n' "$var"
 		done
 	fi
+	# Local retention rescue, computed per space and emitted explicitly: the inherited
+	# PI_CONTEXT_RETENTION is never trusted. Only a harness space with retention=0 gets the
+	# opt-out; every other space, every other setting or role gets the correct value too — an
+	# inherited PI_CONTEXT_RETENTION is unset — so a value exported in a harness session cannot
+	# leak into another space or role through a child process.
+	if [ "${retention:-1}" = "0" ] && [ -n "$space" ] && [ "$(space_kind "$space")" = "harness" ]; then
+		printf 'export PI_CONTEXT_RETENTION=0\n'
+	elif [ -n "${PI_CONTEXT_RETENTION:-}" ]; then
+		printf 'unset PI_CONTEXT_RETENTION\n'
+	fi
 	local tokens=$maxc
 	[ "$role" = "overleg" ] && tokens=$over
 	if [ -z "${PI_CONTEXT_MAX_TOKENS:-}" ] && [ -n "${tokens:-}" ]; then
 		printf 'export PI_CONTEXT_MAX_TOKENS=%s\n' "$tokens"
 	fi
+	# The settings were read. One no-op `:` line proves it to the launcher: an `env` that prints
+	# nothing at all is then a failure (an old or broken script), never a valid empty answer,
+	# while `eval` of `: ...` changes nothing in the child. The PI_CONTEXT_SAVINGS=0 opt-out above
+	# is the one path that returns before this line; bin/pi-bare knows it by that variable.
+	printf ': context-settings-ok\n'
 	return 0
 }
 

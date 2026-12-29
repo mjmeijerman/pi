@@ -198,7 +198,7 @@ expect_rc 0
 expect_out 'ENV PI_TOOL_CONTEXT_BUDGET=1'
 expect_out 'ENV PI_CONTEXT_USAGE_METER=1'
 expect_out 'ENV PI_BARE=1'
-expect_out 'ENV PI_WORKER=1'
+expect_out 'ENV PI_WORKER=<unset>'
 if grep -qF 'export const ENABLE_ENV = "PI_TOOL_CONTEXT_BUDGET"' "$TOOL_EXT"; then
 	pass 'tool-context-budget reads PI_TOOL_CONTEXT_BUDGET'
 else
