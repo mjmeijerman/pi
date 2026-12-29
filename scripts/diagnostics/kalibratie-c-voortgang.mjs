@@ -13,6 +13,21 @@
 //   node scripts/diagnostics/kalibratie-c-voortgang.mjs
 //   node scripts/diagnostics/kalibratie-c-voortgang.mjs --aggregate /path/to/aggregate.json
 //
+// Aggregate interface `kalibratie-a-aggregate/v1` (aggregated counts only, no raw events):
+//   {
+//     schema: "kalibratie-a-aggregate/v1",
+//     generatedBy: "<source label>",
+//     cases: [{
+//       id: "<case id>",
+//       maxIdenticalRepeat: <int >= 0>,        // max identical repeat count seen in this case
+//       maxNoProgressStreak: <int >= 0>,       // max checks without progress seen in this case
+//       blockedRepeatAttempts?: <int >= 0>,    // explicitly observed next attempts blocked
+//       blockedReorientationAttempts?: <int>=0 // explicitly observed next attempts blocked
+//     }]
+//   }
+// Reaching the limit (>=3 or >=8) is only threshold range; a proven block requires an explicit
+// blocked next-attempt count. Missing, empty or invalid input is ONBEKEND.
+//
 // Status labels: FEIT = measured in this synthetic run; SCHATTING = proposal/threshold or
 // synthetic projection, not measured from real sessions; ONBEKEND = no data yet.
 
@@ -90,80 +105,154 @@ function expandChecks(event) {
 	}));
 }
 
-/** Decide whether the next event may run. A stopped trace never executes another event. */
-export function decide(state, event, policy = POLICY) {
+/** Plan the next event against a provisional state; nested codemode checks are sequential and atomic. */
+function plan(state, event, policy = POLICY) {
 	if (state.stopped) return { allow: false, reason: state.stopped.message };
-	if (event.type !== "check") return { allow: true };
+	if (event.type === "progress") {
+		if (!PROGRESS_KINDS.includes(event.kind)) {
+			return { allow: false, invalid: true, reason: "invalid progress kind" };
+		}
+		return { allow: true, progress: true };
+	}
+	if (event.type !== "check") return { allow: true, progress: false };
+
 	const checks = expandChecks(event);
+	const repeats = new Map();
+	for (const [key, value] of state.repeats) repeats.set(key, { ...value });
+	let noProgress = state.noProgress;
+
 	for (const chk of checks) {
 		const key = checkKey(chk.toolName, chk.input);
-		const record = state.repeats.get(key);
+		const prior = repeats.get(key);
 		const descriptor = checkDescriptor(chk.toolName, chk.input, policy.descriptorChars);
-		if (record && record.count >= policy.repeatLimit) {
+		if (prior && prior.count >= policy.repeatLimit) {
 			return {
 				allow: false,
 				reason:
-					`loop-brake: repeated check ${descriptor} returned identical output ${record.count}× with no progress: ` +
-					`"${record.snippet}". Stopped, not retried automatically; change the input, fix the cause first, ` +
+					`loop-brake: repeated check ${descriptor} returned identical output ${prior.count}× with no progress: ` +
+					`"${prior.snippet}". Stopped, not retried automatically; change the input, fix the cause first, ` +
 					"or report a concrete blocker.",
 			};
 		}
+		if (noProgress >= policy.reorientationLimit) {
+			return {
+				allow: false,
+				reason:
+					`loop-brake: ${policy.reorientationLimit} checks without new progress (bounded reorientation exhausted). ` +
+					"Stopped, not retried automatically; record a new cause, excluded hypothesis, change, passing test, or concrete blocker.",
+			};
+		}
+		const outcome = hash(
+			`${key}\n${chk.isError === true ? "error" : "ok"}\n${String(chk.resultText ?? "")}`,
+		);
+		const snippet = clip(chk.resultText, policy.snippetChars);
+		if (prior && prior.outcome === outcome) {
+			prior.count += 1;
+			prior.snippet = snippet;
+			prior.descriptor = descriptor;
+		} else {
+			repeats.set(key, { outcome, count: 1, descriptor, snippet });
+		}
+		noProgress += 1;
 	}
-	if (state.noProgress >= policy.reorientationLimit) {
-		return {
-			allow: false,
-			reason:
-				`loop-brake: ${policy.reorientationLimit} checks without new progress (bounded reorientation exhausted). ` +
-				"Stopped, not retried automatically; record a new cause, excluded hypothesis, change, passing test, or concrete blocker.",
-		};
-	}
-	return { allow: true };
+	return { allow: true, progress: false, repeats, noProgress };
 }
 
-/** Record a finished event; returns {allowed, progress, braked?}. */
+/** Decide whether the next event may run. A stopped trace never executes another event. */
+export function decide(state, event, policy = POLICY) {
+	const p = plan(state, event, policy);
+	return p.allow ? { allow: true } : { allow: false, reason: p.reason };
+}
+
+/** Record a finished event; nested batches commit only when every nested check passes. */
 export function record(state, event, policy = POLICY) {
-	const decision = decide(state, event, policy);
-	if (!decision.allow) {
-		state.blocked += 1;
-		state.stopped = { reason: "brake", message: decision.reason };
-		return { allowed: false, reason: decision.reason };
-	}
-	if (event.type === "progress") {
-		if (!PROGRESS_KINDS.includes(event.kind)) {
-			return { allowed: false, reason: `invalid progress kind: ${String(event.kind)}` };
+	const p = plan(state, event, policy);
+	if (!p.allow) {
+		if (!p.invalid) {
+			state.blocked += 1;
+			state.stopped = { reason: "brake", message: p.reason };
 		}
+		return { allowed: false, reason: p.reason };
+	}
+	if (p.progress) {
 		state.repeats.clear();
 		state.noProgress = 0;
 		state.executed += 1;
 		return { allowed: true, progress: true };
 	}
-	for (const chk of expandChecks(event)) {
-		const key = checkKey(chk.toolName, chk.input);
-		const descriptor = checkDescriptor(chk.toolName, chk.input, policy.descriptorChars);
-		const outcome = hash(
-			`${key}\n${chk.isError === true ? "error" : "ok"}\n${String(chk.resultText ?? "")}`,
-		);
-		const snippet = clip(chk.resultText, policy.snippetChars);
-		const prev = state.repeats.get(key);
-		if (prev && prev.outcome === outcome) {
-			prev.count += 1;
-			prev.snippet = snippet;
-		} else {
-			state.repeats.set(key, {
-				outcome,
-				count: 1,
-				descriptor,
-				snippet,
-			});
-		}
-		state.noProgress += 1;
-	}
+	if (p.repeats) state.repeats = p.repeats;
+	if (typeof p.noProgress === "number") state.noProgress = p.noProgress;
 	state.executed += 1;
 	return { allowed: true, progress: false };
 }
 
 function readEvent(path, text, extra = {}) {
 	return { type: "check", toolName: "read", input: { path }, resultText: text, ...extra };
+}
+
+function isCount(value) {
+	return Number.isInteger(value) && value >= 0;
+}
+
+/** Evaluate only the explicit aggregated interface from workstream A; never raw events/logs. */
+export function evaluateAggregate(doc) {
+	if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+		return { status: "ONBEKEND", reason: "geen geldig document" };
+	}
+	if (doc.schema !== AGGREGATE_SCHEMA) {
+		return { status: "ONBEKEND", reason: "schema ongeldig of niet ondersteund" };
+	}
+	if (!Array.isArray(doc.cases) || doc.cases.length === 0) {
+		return { status: "ONBEKEND", reason: "cases ontbreekt of is leeg" };
+	}
+	for (const c of doc.cases) {
+		if (!c || typeof c !== "object" || Array.isArray(c)) {
+			return { status: "ONBEKEND", reason: "aggregate case is geen object" };
+		}
+		if (typeof c.id !== "string" || c.id.trim() === "") {
+			return { status: "ONBEKEND", reason: "aggregate case mist geldige id" };
+		}
+		if (!isCount(c.maxIdenticalRepeat) || !isCount(c.maxNoProgressStreak)) {
+			return { status: "ONBEKEND", reason: "aggregate case mist niet-negatieve gehele aantallen" };
+		}
+		for (const key of ["blockedRepeatAttempts", "blockedReorientationAttempts"]) {
+			if (c[key] !== undefined && !isCount(c[key])) {
+				return { status: "ONBEKEND", reason: "aggregate case heeft ongeldig geblokkeerd-aantal" };
+			}
+		}
+	}
+	const rows = doc.cases;
+	const repeatThresholdCases = rows.filter((c) => c.maxIdenticalRepeat >= POLICY.repeatLimit).length;
+	const reorientationThresholdCases = rows.filter(
+		(c) => c.maxNoProgressStreak >= POLICY.reorientationLimit,
+	).length;
+	const eitherThresholdCases = rows.filter(
+		(c) =>
+			c.maxIdenticalRepeat >= POLICY.repeatLimit || c.maxNoProgressStreak >= POLICY.reorientationLimit,
+	).length;
+	const provenRepeatBlockCases = rows.filter((c) => (c.blockedRepeatAttempts ?? 0) >= 1).length;
+	const provenReorientationBlockCases = rows.filter((c) => (c.blockedReorientationAttempts ?? 0) >= 1).length;
+	const provenBlockCases = rows.filter(
+		(c) => (c.blockedRepeatAttempts ?? 0) >= 1 || (c.blockedReorientationAttempts ?? 0) >= 1,
+	).length;
+	return {
+		status: "FEIT",
+		cases: rows.length,
+		repeatThresholdCases,
+		reorientationThresholdCases,
+		eitherThresholdCases,
+		provenRepeatBlockCases,
+		provenReorientationBlockCases,
+		provenBlockCases,
+	};
+}
+
+export function emptyAggregate() {
+	return {
+		schema: AGGREGATE_SCHEMA,
+		generatedBy: "workstream A (nog niet geleverd)",
+		cases: [],
+	};
 }
 
 export function runControls() {
@@ -268,29 +357,50 @@ export function runControls() {
 		return `checks=${n} progress=15 executed=${s.executed} blocked=0`;
 	});
 
-	control("C08 codemode geneste identieke read wordt eveneens geremd", () => {
-		const s = newState();
-		const nested = (text) => ({
-			type: "check",
-			via: "codemode",
-			nested: [
-				{ toolName: "read", input: { path: "spec.md" }, resultText: text },
-				{ toolName: "read", input: { path: "spec.md" }, resultText: text },
-			],
-		});
-		// First codemode event contains two identical nested checks; third nested occurrence
-		// reaches the limit, so the next codemode call with that same nested read is blocked.
-		record(s, nested("zelfde"));
-		const second = record(s, nested("zelfde"));
-		assert(second.allowed, `second codemode call unexpectedly blocked: ${second.reason}`);
-		assert(s.blocked === 0, "codemode nested block too early");
-		const third = record(s, nested("zelfde"));
-		assert(!third.allowed, "third codemode call with identical nested read was allowed");
-		assert(third.reason.includes("read: spec.md"), "codemode message lacks nested descriptor");
-		return "nested identical repeats=4 -> third codemode call blocked";
+	const nestedReads = (text) => ({
+		type: "check",
+		via: "codemode",
+		nested: [
+			{ toolName: "read", input: { path: "spec.md" }, resultText: text },
+			{ toolName: "read", input: { path: "spec.md" }, resultText: text },
+		],
 	});
 
-	control("C09 voortgangskind-validatie accepteert de vijf soorten en weigert onbekend", () => {
+	control("C08 codemode geneste batch is atomair begrensd: 2 identical toegestaan, volgende batch vóór uitvoering geblokkeerd", () => {
+		const s = newState();
+		const first = record(s, nestedReads("zelfde"));
+		assert(first.allowed, `first codemode batch unexpectedly blocked: ${first.reason}`);
+		assert(s.executed === 1 && s.noProgress === 2, `after batch counts ${s.executed}/${s.noProgress}`);
+		const second = record(s, nestedReads("zelfde"));
+		assert(!second.allowed, "second codemode batch with 4th identical read was allowed");
+		assert(second.reason.includes("read: spec.md"), "codemode message lacks nested descriptor");
+		assert(second.reason.includes("3×"), "codemode message lacks nested repeat count");
+		assert(s.executed === 1 && s.noProgress === 2 && s.blocked === 1, `counts ${s.executed}/${s.noProgress}/${s.blocked}`);
+		return "first batch executed=1 noProgress=2; second batch atomically blocked; 4e read never uitgevoerd";
+	});
+
+	control("C09 positieve codemode-batch met verschillende geneste reads wordt toegestaan", () => {
+		const s = newState();
+		const batch = (prefix) => ({
+			type: "check",
+			via: "codemode",
+			nested: ["a", "b", "c", "d"].map((name) => ({
+				toolName: "read",
+				input: { path: `${prefix}-${name}.md` },
+				resultText: `${prefix} ${name}`,
+			})),
+		});
+		const first = record(s, batch("eerste"));
+		assert(first.allowed && s.executed === 1 && s.noProgress === 4, "first distinct nested batch blocked");
+		const progress = record(s, { type: "progress", kind: "cause-reproduced" });
+		assert(progress.allowed && progress.progress, "progress after nested batch rejected");
+		const second = record(s, batch("tweede"));
+		assert(second.allowed, `second distinct nested batch blocked: ${second.reason}`);
+		assert(s.executed === 3 && s.noProgress === 4 && s.blocked === 0, `counts ${s.executed}/${s.noProgress}/${s.blocked}`);
+		return "two verschillende batches + progress toegestaan; executed=3 noProgress=4 blocked=0";
+	});
+
+	control("C10 voortgangskind-validatie accepteert de vijf soorten en weigert onbekend", () => {
 		for (const kind of PROGRESS_KINDS) {
 			const s = newState();
 			const r = record(s, { type: "progress", kind });
@@ -298,56 +408,78 @@ export function runControls() {
 		}
 		const bad = record(newState(), { type: "progress", kind: "status-only" });
 		assert(!bad.allowed, "unknown progress kind was accepted");
-		return `accepted=${PROGRESS_KINDS.join(",")} rejected=status-only`;
+		return `accepted=${PROGRESS_KINDS.join(",")} rejected=onbekend`;
+	});
+
+	control("C11 negatieve tegenproef: ontbrekende, lege en ongeldige aggregate is altijd ONBEKEND", () => {
+		const invalid = [
+			null,
+			{},
+			{ schema: "verkeerd", cases: [{ id: "x", maxIdenticalRepeat: 0, maxNoProgressStreak: 0 }] },
+			{ schema: AGGREGATE_SCHEMA, cases: [] },
+			emptyAggregate(),
+			{ schema: AGGREGATE_SCHEMA, cases: [{ id: "x", maxIdenticalRepeat: -1, maxNoProgressStreak: 0 }] },
+			{ schema: AGGREGATE_SCHEMA, cases: [{ id: "x", maxIdenticalRepeat: 1.5, maxNoProgressStreak: 0 }] },
+			{ schema: AGGREGATE_SCHEMA, cases: [{ id: "", maxIdenticalRepeat: 0, maxNoProgressStreak: 0 }] },
+			{ schema: AGGREGATE_SCHEMA, cases: [{ id: "x", maxIdenticalRepeat: 0, maxNoProgressStreak: 0, blockedRepeatAttempts: -2 }] },
+			{ schema: AGGREGATE_SCHEMA, cases: [{ id: "x", maxIdenticalRepeat: 0, maxNoProgressStreak: 0, blockedReorientationAttempts: 0.5 }] },
+		];
+		for (const doc of invalid) {
+			const out = evaluateAggregate(doc);
+			assert(out.status === "ONBEKEND", `invalid aggregate was not ONBEKEND: ${JSON.stringify(out)}`);
+		}
+		return `invalid variants=${invalid.length} all ONBEKEND`;
+	});
+
+	control("C12 negatieve tegenproef: drempelbereik is geen bewezen blokkade", () => {
+		const out = evaluateAggregate({
+			schema: AGGREGATE_SCHEMA,
+			generatedBy: "synthetisch",
+			cases: [
+				{ id: "range-repeat", maxIdenticalRepeat: 3, maxNoProgressStreak: 0 },
+				{ id: "range-reorient", maxIdenticalRepeat: 0, maxNoProgressStreak: 8 },
+				{ id: "below", maxIdenticalRepeat: 2, maxNoProgressStreak: 7 },
+			],
+		});
+		assert(out.status === "FEIT", "valid range aggregate not FEIT");
+		assert(out.repeatThresholdCases === 1 && out.reorientationThresholdCases === 1, "threshold counts wrong");
+		assert(out.eitherThresholdCases === 2, "either threshold count wrong");
+		assert(out.provenBlockCases === 0 && out.provenRepeatBlockCases === 0 && out.provenReorientationBlockCases === 0, "threshold range was falsely reported as proven block");
+		return "thresholdCases(repeat=1,reorient=1,either=2) provenBlockCases=0";
+	});
+
+	control("C13 expliciet geblokkeerde volgende poging telt wel als bewezen blokkade", () => {
+		const out = evaluateAggregate({
+			schema: AGGREGATE_SCHEMA,
+			generatedBy: "synthetisch",
+			cases: [
+				{ id: "proven-repeat", maxIdenticalRepeat: 3, maxNoProgressStreak: 0, blockedRepeatAttempts: 1 },
+				{ id: "proven-reorient", maxIdenticalRepeat: 0, maxNoProgressStreak: 8, blockedReorientationAttempts: 2 },
+				{ id: "none", maxIdenticalRepeat: 1, maxNoProgressStreak: 1 },
+			],
+		});
+		assert(out.status === "FEIT", "valid proven aggregate not FEIT");
+		assert(out.provenRepeatBlockCases === 1 && out.provenReorientationBlockCases === 1 && out.provenBlockCases === 2, "proven block counts wrong");
+		return "provenRepeatBlockCases=1 provenReorientationBlockCases=1 provenBlockCases=2";
+	});
+
+	control("C14 foutuitvoer is inhoudsvrij: ongeldige aggregate en progress-kind lekken geen waarden", () => {
+		const marker = "GEHEIM-MARKER-123";
+		const agg = evaluateAggregate({ schema: marker, generatedBy: marker, cases: [] });
+		const text = JSON.stringify(agg);
+		assert(agg.status === "ONBEKEND" && !text.includes(marker), "aggregate error leaked input content");
+		const r = record(newState(), { type: "progress", kind: marker });
+		assert(!r.allowed && !String(r.reason).includes(marker), "progress error leaked input content");
+		return "status=ONBEKEND; geen marker in foutreden";
 	});
 
 	return results;
 }
 
-/** Evaluate only the explicit aggregated interface from workstream A; never raw events/logs. */
-export function evaluateAggregate(doc) {
-	if (!doc || typeof doc !== "object") return { status: "ONBEKEND", reason: "geen document" };
-	if (doc.schema !== AGGREGATE_SCHEMA) {
-		return { status: "ONBEKEND", reason: `schema is ${String(doc.schema)}, verwacht ${AGGREGATE_SCHEMA}` };
-	}
-	if (!Array.isArray(doc.cases)) return { status: "ONBEKEND", reason: "cases ontbreekt" };
-	const rows = doc.cases.filter(
-		(c) =>
-			c &&
-			typeof c.id === "string" &&
-			Number.isFinite(c.maxIdenticalRepeat) &&
-			Number.isFinite(c.maxNoProgressStreak),
-	);
-	if (rows.length !== doc.cases.length) {
-		return { status: "ONBEKEND", reason: "aggregate cases missen verplichte numerieke velden" };
-	}
-	const repeatedBrakeCases = rows.filter((c) => c.maxIdenticalRepeat >= POLICY.repeatLimit).length;
-	const reorientationBrakeCases = rows.filter((c) => c.maxNoProgressStreak >= POLICY.reorientationLimit).length;
-	const either = rows.filter(
-		(c) =>
-			c.maxIdenticalRepeat >= POLICY.repeatLimit || c.maxNoProgressStreak >= POLICY.reorientationLimit,
-	).length;
-	return {
-		status: "FEIT",
-		cases: rows.length,
-		repeatBrakeCases: repeatedBrakeCases,
-		reorientationBrakeCases,
-		eitherBrakeCases: either,
-		source: String(doc.generatedBy ?? "workstream A (niet gespecificeerd)"),
-	};
-}
-
-export function emptyAggregate() {
-	return {
-		schema: AGGREGATE_SCHEMA,
-		generatedBy: "workstream A (nog niet geleverd)",
-		cases: [],
-	};
-}
-
 function main(argv) {
 	const idx = argv.indexOf("--aggregate");
 	let doc = null;
+	let loadFailed = false;
 	if (idx !== -1) {
 		const file = argv[idx + 1];
 		if (!file) {
@@ -355,7 +487,11 @@ function main(argv) {
 			process.exitCode = 2;
 			return;
 		}
-		doc = JSON.parse(readFileSync(file, "utf8"));
+		try {
+			doc = JSON.parse(readFileSync(file, "utf8"));
+		} catch {
+			loadFailed = true;
+		}
 	}
 	console.log("kalibratie-c voortgangscontroles — offline, synthetisch, geen provider/logs/sessies");
 	console.log(`FEIT: dit commando raakt geen productiecode, provider, ruwe log of sessie; alleen synthetische traces.`);
@@ -371,14 +507,22 @@ function main(argv) {
 		console.log(`  actual: ${r.detail}`);
 	}
 	console.log(`controles: ${results.length - failed}/${results.length} PASS, ${failed} FAIL`);
-	if (doc) {
+	if (loadFailed) {
+		console.log(
+			`aggregate A (${AGGREGATE_SCHEMA}): ONBEKEND — aggregate-document ontbreekt, is leeg, ongeldig of niet leesbaar (inhoud niet weergegeven).`,
+		);
+	} else if (doc !== null) {
 		const agg = evaluateAggregate(doc);
 		console.log(`aggregate A (${AGGREGATE_SCHEMA}): ${agg.status} ${JSON.stringify(agg)}`);
+		console.log(
+			"let op: repeatThresholdCases/reorientationThresholdCases zijn alleen drempelbereik (>=3/>=8), " +
+				"geen bewezen blokkade; alleen proven*BlockCases tellen expliciet geblokkeerde volgende pogingen.",
+		);
 	} else {
 		console.log(
 			`aggregate A (${AGGREGATE_SCHEMA}): ONBEKEND — werkstroom A heeft nog geen geaggregeerd document ` +
-				"geleverd; interface verwacht {schema, generatedBy, cases:[{id,maxIdenticalRepeat,maxNoProgressStreak,...}]}. " +
-				"Geen tweede logscan uitgevoerd.",
+				"geleverd; interface verwacht {schema, generatedBy, cases:[{id,maxIdenticalRepeat,maxNoProgressStreak," +
+				"blockedRepeatAttempts?,blockedReorientationAttempts?}]}. Geen tweede logscan uitgevoerd.",
 		);
 	}
 	console.log("scheiding: FEIT = hier gemeten synthetische controle; SCHATTING = voorgestelde drempel; ONBEKEND = echte sessie-incidentie/afstelling zonder A-data.");
