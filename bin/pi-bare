@@ -2,8 +2,9 @@
 # Worker mode: bare. Host access, no sandbox, no network restrictions.
 # Only when Jev says the work needs what the sandbox refuses.
 #
-# PI_BARE says "not sandboxed"; PI_WORKER says "this session is the worker, not the boss", which
-# is what the boss-side write guard reads to let the worker write in the workspace.
+# PI_BARE says "not sandboxed"; PI_WORKER says "this session is the worker, not the boss" and is set
+# only for a real worker (a delegate worker carries AGENT_SLUG or another not-a-boss marker), never
+# for Boss or Overleg: Overleg must be recognised by the Overleg router.
 #
 # Where pi is lives in bin/pi-resolve.sh, shared with the two sandboxed modes: this file carries no
 # home directory, so the same wrapper starts pi on Linux, macOS and Git Bash on Windows.
@@ -54,21 +55,43 @@ boss_oauth_gate() {
 }
 
 boss_oauth_gate "$@" || exit 1
-export PI_BARE=1 PI_WORKER=1
+
+# Role before markers: a real worker (delegate sets AGENT_SLUG, a learner or worker tab carries its
+# marker) keeps PI_WORKER=1; Boss and Overleg never carry it, and Overleg is named explicitly so
+# overleg-router's isOverlegRole is active. Inherited PI_WORKER from a worker shell is cleared for
+# Boss/Overleg rather than leaking a worker identity into a role session.
+ctx_role=${PI_CONTEXT_ROLE:-${PI_SPACE_ROLE:-boss}}
+ctx_role=${ctx_role,,}
+ctx_worker=0
+for ctx_m in AGENT_SLUG PI_WORKER_PORT PI_WORKER_PORTS PI_SELF_LEARN PI_SELF_LEARN_SLUG PI_DELEGATE_SLUG; do
+	ctx_v=${!ctx_m:-}
+	[ -n "$ctx_v" ] || continue
+	if [ "$ctx_m" = "PI_SELF_LEARN" ] && [ "$ctx_v" != "1" ]; then continue; fi
+	ctx_worker=1
+done
+if [ "$ctx_worker" = "1" ]; then
+	ctx_role=worker
+else
+	for ctx_arg in "$@"; do
+		case $ctx_arg in *overleg.jsonl | *overleg.jsonl=*) ctx_role=overleg ;; esac
+	done
+	case $ctx_role in overleg | boss) ;; *) ctx_role=boss ;; esac
+fi
+if [ "$ctx_role" = "worker" ]; then
+	export PI_BARE=1 PI_WORKER=1
+else
+	export PI_BARE=1
+	unset PI_WORKER
+fi
+export PI_CONTEXT_ROLE=$ctx_role PI_SPACE_ROLE=$ctx_role
 
 # One central default for the seven context savings and the max-context threshold: the effective
 # global/per-space values from bin/context-settings become environment for this child only.
 # PI_CONTEXT_SAVINGS=0 opts out completely (tests, canary comparisons); an explicit
 # PI_CONTEXT_MAX_TOKENS already in the environment wins per run (bin/context-audit compare).
-# Role: the Overleg tab is recognised by its own saved session file, and PI_CONTEXT_ROLE can
-# name the role directly. Space: found from this process's project folder in the space records.
+# Space: found from this process's project folder in the space records.
 if [ -x "$here/context-settings" ]; then
-	ctx_role=${PI_CONTEXT_ROLE:-boss}
-	for ctx_arg in "$@"; do
-		case $ctx_arg in *overleg.jsonl | *overleg.jsonl=*) ctx_role=overleg ;; esac
-	done
 	ctx_env=$("$here/context-settings" env --cwd "$PWD" --role "$ctx_role" 2>/dev/null) || ctx_env=""
 	[ -z "$ctx_env" ] || eval "$ctx_env"
-	export PI_CONTEXT_ROLE=$ctx_role
 fi
 pi_exec "$@"

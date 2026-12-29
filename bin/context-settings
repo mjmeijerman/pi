@@ -12,6 +12,8 @@
 #
 # Keys:
 #   savings                     1 or 0  — the seven context savings default on (1)
+#   retention                   1 or 0  — the retention ladder default on (1); 0 emits
+#                               PI_CONTEXT_RETENTION=0 only for harness sessions
 #   max_context_tokens          integer — Werk-Boss and workers (default 120000)
 #   overleg_max_context_tokens  integer — the Overleg tab (default 16000)
 #
@@ -65,8 +67,8 @@ usage: $PROG <command> [options]
                                         print export lines for the launch paths
   --help                                this text
 
-keys: savings (0|1), max_context_tokens, overleg_max_context_tokens
-defaults: savings=1 max_context_tokens=$DEFAULT_MAX_CONTEXT overleg_max_context_tokens=$DEFAULT_OVERLEG_MAX_CONTEXT
+keys: savings (0|1), retention (0|1), max_context_tokens, overleg_max_context_tokens
+defaults: savings=1 retention=1 max_context_tokens=$DEFAULT_MAX_CONTEXT overleg_max_context_tokens=$DEFAULT_OVERLEG_MAX_CONTEXT
 PI_CONTEXT_SAVINGS=0 turns every default off. An existing PI_CONTEXT_MAX_TOKENS is kept at launch, but
 context-loop-guard resolves the compaction threshold live from these files (per-space, then global,
 then default) and the Overleg role always follows them, so a stale env never holds it at 40000.
@@ -84,6 +86,7 @@ norm_key() {
 	max_context_tokens | max-context-tokens | max-context) printf 'max_context_tokens' ;;
 	overleg_max_context_tokens | overleg-max-context-tokens | overleg-max-context) printf 'overleg_max_context_tokens' ;;
 	savings) printf 'savings' ;;
+	retention) printf 'retention' ;;
 	*) return 1 ;;
 	esac
 }
@@ -106,8 +109,8 @@ file_for() {
 validate_value() {
 	local key=$1 value=$2
 	case $key in
-	savings)
-		case $value in 0 | 1) ;; *) die "savings must be 0 or 1 (got '$value')" ;; esac
+	savings | retention)
+		case $value in 0 | 1) ;; *) die "$key must be 0 or 1 (got '$value')" ;; esac
 		;;
 	*)
 		case $value in '' | *[!0-9]*) die "$key must be a positive integer (got '$value')" ;; esac
@@ -136,13 +139,14 @@ cmd_show() {
 		};
 		const out = {
 			savings: pick("savings", 1),
+			retention: pick("retention", 1),
 			max_context_tokens: pick("max_context_tokens", Number(process.env.MAX_DEF)),
 			overleg_max_context_tokens: pick("overleg_max_context_tokens", Number(process.env.OVER_DEF)),
 		};
 		if (process.env.JSON === "1") {
-			process.stdout.write(JSON.stringify({ savings: out.savings.value, max_context_tokens: out.max_context_tokens.value, overleg_max_context_tokens: out.overleg_max_context_tokens.value, sources: { savings: out.savings.source, max_context_tokens: out.max_context_tokens.source, overleg_max_context_tokens: out.overleg_max_context_tokens.source } }, null, 2) + "\n");
+			process.stdout.write(JSON.stringify({ savings: out.savings.value, retention: out.retention.value, max_context_tokens: out.max_context_tokens.value, overleg_max_context_tokens: out.overleg_max_context_tokens.value, sources: { savings: out.savings.source, retention: out.retention.source, max_context_tokens: out.max_context_tokens.source, overleg_max_context_tokens: out.overleg_max_context_tokens.source } }, null, 2) + "\n");
 		} else {
-			for (const k of ["savings", "max_context_tokens", "overleg_max_context_tokens"]) {
+			for (const k of ["savings", "retention", "max_context_tokens", "overleg_max_context_tokens"]) {
 				process.stdout.write(`${k}=${out[k].value} (${out[k].source})\n`);
 			}
 		}
@@ -220,11 +224,11 @@ cmd_env() {
 	if [ -n "$space" ]; then
 		space_valid_slug "$space" && space_exists "$space" || space=""
 	fi
-	local raw savings maxc over
+	local raw savings retention maxc over
 	raw=$(cmd_show "$space" 1)
-	read -r savings maxc over < <(node -e '
+	read -r savings retention maxc over < <(node -e '
 		const j = JSON.parse(process.argv[1]);
-		process.stdout.write([j.savings === 1 ? 1 : 0, j.max_context_tokens, j.overleg_max_context_tokens].join(" ") + "\n");
+		process.stdout.write([j.savings === 1 ? 1 : 0, j.retention === 0 ? 0 : 1, j.max_context_tokens, j.overleg_max_context_tokens].join(" ") + "\n");
 	' "$raw")
 	local var
 	if [ "${savings:-1}" = "1" ]; then
@@ -232,6 +236,10 @@ cmd_env() {
 			[ -z "${!var:-}" ] || continue
 			printf 'export %s=1\n' "$var"
 		done
+	fi
+	# Local retention rescue: only harness sessions get the explicit opt-out, never other projects.
+	if [ "${retention:-1}" = "0" ] && [ -n "$space" ] && [ "$(space_kind "$space")" = "harness" ] && [ -z "${PI_CONTEXT_RETENTION:-}" ]; then
+		printf 'export PI_CONTEXT_RETENTION=0\n'
 	fi
 	local tokens=$maxc
 	[ "$role" = "overleg" ] && tokens=$over
