@@ -173,22 +173,34 @@ cmd_show() {
 		const g = load(process.env.GLOBAL_FILE, "global"), s = load(process.env.SPACE_FILE, "space");
 		const flag = (v) => v === 0 || v === 1;
 		const num = (v) => Number.isInteger(v) && v > 0;
-		// A key that is present with a wrong value is corrupt settings, never silently ignored
-		// or swapped for a default: name the file, the key and what was expected, exit 2.
-		const pick = (key, def, ok, want) => {
-			for (const [doc, label, path, source] of [[s, "space", process.env.SPACE_FILE, "space"], [g, "global", process.env.GLOBAL_FILE, "global"]]) {
+		const specs = {
+			savings: { ok: flag, want: "0 or 1", def: 1 },
+			retention: { ok: flag, want: "0 or 1", def: 1 },
+			max_context_tokens: { ok: num, want: "a positive integer", def: Number(process.env.MAX_DEF) },
+			overleg_max_context_tokens: { ok: num, want: "a positive integer", def: Number(process.env.OVER_DEF) },
+		};
+		// Validate every present value in both layers before selecting any effective value: an
+		// invalid value is corrupt settings even when the other layer overrides it. Name the
+		// layer, file and key (never the contents), exit 2, print nothing on stdout.
+		for (const [doc, label, path] of [[s, "space", process.env.SPACE_FILE], [g, "global", process.env.GLOBAL_FILE]]) {
+			for (const [key, spec] of Object.entries(specs)) {
 				if (!(key in doc)) continue;
-				if (ok(doc[key])) return { value: doc[key], source };
-				process.stderr.write(`${process.env.SETTINGS_PROG}: invalid ${label} context settings ${path}: ${key} must be ${want}\n`);
+				if (spec.ok(doc[key])) continue;
+				process.stderr.write(`${process.env.SETTINGS_PROG}: invalid ${label} context settings ${path}: ${key} must be ${spec.want}\n`);
 				process.exit(2);
 			}
-			return { value: def, source: "default" };
+		}
+		const pick = (key) => {
+			const spec = specs[key];
+			if (key in s) return { value: s[key], source: "space" };
+			if (key in g) return { value: g[key], source: "global" };
+			return { value: spec.def, source: "default" };
 		};
 		const out = {
-			savings: pick("savings", 1, flag, "0 or 1"),
-			retention: pick("retention", 1, flag, "0 or 1"),
-			max_context_tokens: pick("max_context_tokens", Number(process.env.MAX_DEF), num, "a positive integer"),
-			overleg_max_context_tokens: pick("overleg_max_context_tokens", Number(process.env.OVER_DEF), num, "a positive integer"),
+			savings: pick("savings"),
+			retention: pick("retention"),
+			max_context_tokens: pick("max_context_tokens"),
+			overleg_max_context_tokens: pick("overleg_max_context_tokens"),
 		};
 		if (process.env.JSON === "1") {
 			process.stdout.write(JSON.stringify({ savings: out.savings.value, retention: out.retention.value, max_context_tokens: out.max_context_tokens.value, overleg_max_context_tokens: out.overleg_max_context_tokens.value, sources: { savings: out.savings.source, retention: out.retention.source, max_context_tokens: out.max_context_tokens.source, overleg_max_context_tokens: out.overleg_max_context_tokens.source } }, null, 2) + "\n");

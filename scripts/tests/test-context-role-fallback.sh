@@ -672,5 +672,118 @@ expect_err "$M2GLOBAL"
 expect_err 'invalid JSON'
 if [ "$(cat "$M2GLOBAL")" = "$before_global" ]; then pass 'the broken file was left untouched'; else fail 'set overwrote the broken file'; fi
 
+
+new_case 'M1: every present value in both layers is validated before selection (per key)'
+M1="$WORK/m1-layers"
+mkdir -p "$M1/state/spaces/harness" "$M1/state/spaces/other" "$M1/harness" "$M1/other"
+printf '{"name":"harness","kind":"harness","project":"%s"}\n' "$M1/harness" >"$M1/state/spaces/harness/space.json"
+printf '{"name":"other","kind":"project","project":"%s"}\n' "$M1/other" >"$M1/state/spaces/other/space.json"
+M1G="$M1/state/context-settings.json"
+M1S="$M1/state/spaces/harness/context-settings.json"
+set_m1() { printf '{"%s": %s}\n' "$2" "$3" >"$1"; }
+for spec in \
+	'savings 0 1 1 7' \
+	'retention 0 1 1 7' \
+	'max_context_tokens 91000 92000 120000 0' \
+	'overleg_max_context_tokens 17000 18000 16000 -1'; do
+	read -r key sval gval def invnum <<<"$spec"
+	for inv in "$invnum" '"do-not-print"'; do
+		# Valid space behind an invalid global: the global value is overridden but still
+		# corrupt, so show, env and the opt-out env all fail nonzero with no stdout.
+		set_m1 "$M1S" "$key" "$sval"
+		set_m1 "$M1G" "$key" "$inv"
+		run_settings_env PI_SPACE_ROOT="$M1" -- show --space harness --json
+		expect_rc 2
+		expect_no_out "$key"
+		expect_err 'invalid global context settings'
+		expect_err "$M1G"
+		expect_err "$key must be"
+		case $ERR in
+		*do-not-print*) fail "stderr echoed $key contents" "$ERR" ;;
+		*) pass "stderr carries no $key contents" ;;
+		esac
+		run_settings_env PI_SPACE_ROOT="$M1" -- env --space harness --role boss
+		expect_rc 2
+		expect_no_out 'export '
+		expect_no_out ': context-settings-ok'
+		expect_err "$M1G"
+		expect_err "$key must be"
+		run_settings_env PI_SPACE_ROOT="$M1" PI_CONTEXT_SAVINGS=0 PI_CONTEXT_RETENTION=0 \
+			-- env --space harness --role boss
+		expect_rc 2
+		expect_no_out 'export '
+		expect_no_out 'unset PI_CONTEXT_RETENTION'
+		expect_err "$M1G"
+
+		# Invalid space behind a valid global: the space value is overridden by selection
+		# only if valid; corrupt space fails named, with no partial output.
+		set_m1 "$M1S" "$key" "$inv"
+		set_m1 "$M1G" "$key" "$gval"
+		run_settings_env PI_SPACE_ROOT="$M1" -- show --space harness --json
+		expect_rc 2
+		expect_no_out "$key"
+		expect_err 'invalid space context settings'
+		expect_err "$M1S"
+		expect_err "$key must be"
+		run_settings_env PI_SPACE_ROOT="$M1" -- env --space harness --role boss
+		expect_rc 2
+		expect_no_out 'export '
+		expect_no_out ': context-settings-ok'
+		expect_err "$M1S"
+		expect_err "$key must be"
+	done
+
+	# Both layers valid and different: the space value and its source win; removing the space
+	# key falls back to global, removing both falls back to the default.
+	set_m1 "$M1S" "$key" "$sval"
+	set_m1 "$M1G" "$key" "$gval"
+	run_settings_env PI_SPACE_ROOT="$M1" -- show --space harness
+	expect_rc 0
+	expect_out "$key=$sval (space)"
+	rm -f "$M1S"
+	run_settings_env PI_SPACE_ROOT="$M1" -- show --space harness
+	expect_rc 0
+	expect_out "$key=$gval (global)"
+	rm -f "$M1G"
+	run_settings_env PI_SPACE_ROOT="$M1" -- show --space harness
+	expect_rc 0
+	expect_out "$key=$def (default)"
+done
+
+new_case 'M1: env honours the valid space value per key and still validates under the opt-out'
+set_m1 "$M1S" savings 0
+set_m1 "$M1G" savings 1
+run_settings_env PI_SPACE_ROOT="$M1" -- env --space harness --role boss
+expect_rc 0
+expect_no_out 'export PI_TOOL_CONTEXT_BUDGET=1'
+set_m1 "$M1S" savings 1
+set_m1 "$M1G" savings 0
+run_settings_env PI_SPACE_ROOT="$M1" -- env --space harness --role boss
+expect_rc 0
+expect_out 'export PI_TOOL_CONTEXT_BUDGET=1'
+set_m1 "$M1S" retention 0
+set_m1 "$M1G" retention 1
+run_settings_env PI_SPACE_ROOT="$M1" -- env --space harness --role boss
+expect_rc 0
+expect_out 'export PI_CONTEXT_RETENTION=0'
+printf '{"max_context_tokens": 91000, "overleg_max_context_tokens": 17000}\n' >"$M1S"
+printf '{"max_context_tokens": 92000, "overleg_max_context_tokens": 18000}\n' >"$M1G"
+run_settings_env PI_SPACE_ROOT="$M1" -- env --space harness --role boss
+expect_rc 0
+expect_out 'export PI_CONTEXT_MAX_TOKENS=91000'
+run_settings_env PI_SPACE_ROOT="$M1" -- env --space harness --role overleg
+expect_rc 0
+expect_out 'export PI_CONTEXT_MAX_TOKENS=17000'
+rm -f "$M1S"
+run_settings_env PI_SPACE_ROOT="$M1" PI_CONTEXT_SAVINGS=0 PI_CONTEXT_RETENTION=0 -- env --space harness --role boss
+expect_rc 0
+expect_no_out 'export '
+expect_out 'unset PI_CONTEXT_RETENTION'
+rm -f "$M1G"
+run_settings_env PI_SPACE_ROOT="$M1" -- env --space harness --role boss
+expect_rc 0
+expect_out 'export PI_TOOL_CONTEXT_BUDGET=1'
+expect_out 'export PI_CONTEXT_MAX_TOKENS=120000'
+
 printf '\n%s: %d passed, %d failed\n' "${0##*/}" "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]
