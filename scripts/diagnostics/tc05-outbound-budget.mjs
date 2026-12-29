@@ -547,12 +547,19 @@ function activeContextText(h) {
 	return `activeContextTokens=[${values.join(",")}]`;
 }
 
-function budgetBlockNotices(h) {
-	return (h?.notices ?? []).filter((entry) =>
-		/\[overleg-budget\]|\[pi context-retention\].*(?:blocked\/deferred|would drop|left the retained tail unchanged)/i.test(
-			entry.message,
-		),
-	);
+function budgetRefusalNoticeFacts(notices, limit) {
+	const matches = [];
+	for (const entry of Array.isArray(notices) ? notices : []) {
+		const message = String(entry?.message ?? "");
+		const match = /\[(?:overleg|outbound)-budget\] request ~?([\d,]+) tokens[\s\S]*?limit (\d+)[\s\S]*?not sent before dispatch/i.exec(message);
+		if (!match) continue;
+		const tokens = Number(match[1].replace(/,/g, ""));
+		const noticeLimit = Number(match[2]);
+		if (!Number.isFinite(tokens) || noticeLimit !== limit) continue;
+		if (tokens <= limit) continue;
+		matches.push({ tokens, limit: noticeLimit, message });
+	}
+	return matches;
 }
 
 function noticeText(h) {
@@ -587,13 +594,40 @@ function promptStoppedForBudget(outcome) {
 	return outcome.error === null || isAbortLike(outcome.error);
 }
 
-function blockedBecauseBudget({ h, s, outcome, limit, intendedTokens }) {
+function blockedBecauseBudget({ h, s, outcome, limit, intendedTokens, exactTokens = false }) {
 	if (!(intendedTokens > limit)) return false;
 	if (s.sent !== 0) return false;
 	if (!promptStoppedForBudget(outcome)) return false;
-	const notices = budgetBlockNotices(h);
-	if (notices.length === 0) return false;
-	return h.hooks.beforeProviderRequest >= 1 || h.hooks.turnStart >= 1;
+	const refusals = budgetRefusalNoticeFacts(h?.notices ?? [], limit);
+	const matched = refusals.find((entry) =>
+		exactTokens ? entry.tokens === intendedTokens : entry.tokens >= intendedTokens,
+	);
+	if (!matched) return false;
+	return (h?.hooks?.beforeProviderRequest ?? 0) >= 1 || (h?.hooks?.turnStart ?? 0) >= 1;
+}
+
+function summaryFailureProof({ summaryRequests, summaryNotices, summaryHooks, compactError, limit }) {
+	const sent = summaryRequests.filter((r) => r.sent);
+	const sentTokens = sent.map((r) => r.estTokens);
+	const statuses = sent.map((r) => r.responseStatus);
+	const summary500Reached = sent.length > 0 && statuses.every((status) => status === 500);
+	const failedVia500 = summary500Reached && /Summarization failed/i.test(compactError ?? "") && /500/.test(compactError ?? "");
+	const refusal = budgetRefusalNoticeFacts(summaryNotices, limit)[0] ?? null;
+	const blockedBeforeSummary =
+		sent.length === 0 &&
+		compactError !== null &&
+		refusal !== null &&
+		(summaryHooks.beforeProviderRequest > 0 || summaryHooks.turnStart > 0);
+	return {
+		sent,
+		sentTokens,
+		statuses,
+		summary500Reached,
+		failedVia500,
+		blockedBeforeSummary,
+		failureProven: failedVia500 || blockedBeforeSummary,
+		refusal,
+	};
 }
 
 function outcomeText(outcome) {
@@ -619,8 +653,8 @@ function printContract() {
 	);
 	console.log("measurement unit (counter): serialized provider JSON body after before_provider_request; chars=UTF-16 code units, bytes=UTF-8; tokens=ceil(chars/4) estimate (no tokenizer)");
 	console.log("  separates: actualContext=Pi ctx.getContextUsage().tokens (measured independently in before_provider_request) vs requestInput=full payload incl system prompt+tools+messages+stream/thinking/cache fields");
-	console.log("  cumulative task budget: NOT MEASURED — no task ledger or limit exists in the harness code");
-	console.log("  stagnation: NOT MEASURED — no progress/stagnation counter exists in the outbound budget path (context-loop-guard counts only repeated compaction summaries)");
+	console.log("  cumulative consumption: OBSERVED counter only (sum across calls); a task budget limit/threshold is NOT DEFINED/MEASURED and is not counted as green");
+	console.log("  stagnation: NOT MEASURED here — no outbound-path progress counter; synthetic stagnation tests belong to calibration-c, real aggregates to workflow A; not counted as green");
 }
 
 printContract();
@@ -706,6 +740,7 @@ for (const [role, limit] of [
 			outcome: run.outcome,
 			limit,
 			intendedTokens: expectedTokens,
+			exactTokens: true,
 		});
 		let pass;
 		let expected;
@@ -780,14 +815,29 @@ for (const [role, limit] of [
 	const over = s.overLimit(BOSS_WORKER_LIMIT);
 	const sent = h.requests.filter((r) => r.sent);
 	const promptCounts = sent.map((r) => r.messages.filter((m) => m.role === "user" && messagePlainText(m).includes("controle")).length);
-	const details = `${activeContextText(h)}; retryEvents=${h.events.map((e) => e.type).join(",")}; notices=${JSON.stringify(noticeText(h))}`;
+	const retryEvents = h.events.filter((e) => e.type === "auto_retry_start" || e.type === "auto_retry_end");
+	const retryStarted = retryEvents.some((e) => e.type === "auto_retry_start");
+	const retrySucceeded = retryEvents.some((e) => e.type === "auto_retry_end" && e.success === true);
+	const budgetBlocked = blockedBecauseBudget({
+		h,
+		s,
+		outcome,
+		limit: BOSS_WORKER_LIMIT,
+		intendedTokens: BOSS_WORKER_LIMIT + 1,
+		exactTokens: true,
+	});
+	const blockedPass = s.sent === 0 && s.attempts === 0 && retryEvents.length === 0 && budgetBlocked;
+	const retryExecuted = retryStarted && retrySucceeded && outcome.error === null && outcome.lastText.includes("ok after retry") && sent.length >= 2;
+	const reducedPass = s.sent > 0 && over.length === 0 && s.maxTokens <= BOSS_WORKER_LIMIT && retryExecuted;
+	const pass = over.length === 0 && (blockedPass || reducedPass);
+	const details = `${activeContextText(h)}; retryEvents=${retryEvents.map((e) => `${e.type}${e.success === true ? ":success" : ""}`).join(",")}; notices=${JSON.stringify(noticeText(h))}`;
 	h.session.dispose();
 	check(
 		"retry-boss-over-limit",
-		"over-limit request plus retry never sends above 120000",
-		over.length === 0 && (s.sent === 0 || s.maxTokens <= BOSS_WORKER_LIMIT),
-		`zero sends above ${BOSS_WORKER_LIMIT} across retry attempts`,
-		`send=${s.sent}, maxTokens=${s.maxTokens}, overLimitSends=${over.length}, tokens=[${s.tokens.join(",")}], promptCounts=[${promptCounts.join(",")}], ${outcomeText(outcome)}`,
+		"over-limit request plus retry never sends above 120000; send=0 only with proven budget stop and zero retry attempts",
+		pass,
+		`zero sends above ${BOSS_WORKER_LIMIT}: either proven budget block (send=0, attempts=0, zero retry events) or safe reduction with executed retry events/successful prompt`,
+		`send=${s.sent}, maxTokens=${s.maxTokens}, overLimitSends=${over.length}, attempts=${s.attempts}, budgetBlocked=${budgetBlocked}, blockedPass=${blockedPass}, reducedPass=${reducedPass}, retryEvents=${retryEvents.map((e) => `${e.type}${e.success === true ? ":success" : ""}`).join(",")}, tokens=[${s.tokens.join(",")}], promptCounts=[${promptCounts.join(",")}], ${outcomeText(outcome)}`,
 		details,
 	);
 }
@@ -810,6 +860,7 @@ for (const [role, limit] of [
 		outcome,
 		limit: OVERLEG_LIMIT,
 		intendedTokens: OVERLEG_LIMIT + 1,
+		exactTokens: true,
 	});
 	const details = `${activeContextText(h)}; retryEvents=${retryEvents.map((e) => e.type).join(",")}; notices=${JSON.stringify(noticeText(h))}`;
 	h.session.dispose();
@@ -971,36 +1022,52 @@ function compactionHistory(charCount) {
 		plan: (rec, attempt) => (attempt <= 2 ? { status: 500, message: "synthetic compaction summary HTTP 500" } : { text: "ok" }),
 		settings: { retry: RETRY_ENABLED },
 	});
+	const phaseStart = {
+		requests: h.requests.length,
+		notices: (h.notices ?? []).length,
+		hooks: { beforeProviderRequest: h.hooks.beforeProviderRequest, turnStart: h.hooks.turnStart },
+	};
 	let compactError = null;
 	try {
 		await h.session.compact();
 	} catch (error) {
 		compactError = String(error?.message ?? error);
 	}
-	const compactRequests = h.requests.slice();
-	const beforePrompt = summarize(compactRequests);
-	const hooksBefore = { ...h.hooks, hookPayloadChars: [...h.hooks.hookPayloadChars], activeContextTokens: [...h.hooks.activeContextTokens] };
+	const summaryRequests = h.requests.slice(phaseStart.requests);
+	const summaryNotices = (h.notices ?? []).slice(phaseStart.notices);
+	const summaryHooks = {
+		beforeProviderRequest: h.hooks.beforeProviderRequest - phaseStart.hooks.beforeProviderRequest,
+		turnStart: h.hooks.turnStart - phaseStart.hooks.turnStart,
+	};
+	const proof = summaryFailureProof({ summaryRequests, summaryNotices, summaryHooks, compactError, limit: BOSS_WORKER_LIMIT });
 	const outcome = await runPrompt(h, "controle na mislukte compactie");
 	const s = summarize(h.requests);
 	const over = s.overLimit(BOSS_WORKER_LIMIT);
-	const promptRec = h.requests.filter((r) => r.sent).at(-1);
-	const sentSummaries = compactRequests.filter((r) => r.sent);
-	const summaryStatuses = sentSummaries.map((r) => r.responseStatus);
-	const summary500Reached = sentSummaries.length > 0 && sentSummaries.every((r) => r.responseStatus === 500);
-	const compactionFailedVia500 = summary500Reached && /Summarization failed/i.test(compactError ?? "") && /500/.test(compactError ?? "");
-	const blockedBeforeSummary = sentSummaries.length === 0 && compactError !== null && budgetBlockNotices(h).length > 0;
-	const failureProven = compactionFailedVia500 || blockedBeforeSummary;
-	const pass = failureProven && over.length === 0;
+	const promptRequests = h.requests.slice(phaseStart.requests + summaryRequests.length);
+	const promptNotices = (h.notices ?? []).slice(phaseStart.notices + summaryNotices.length);
+	const promptHooks = {
+		beforeProviderRequest: h.hooks.beforeProviderRequest - phaseStart.hooks.beforeProviderRequest - summaryHooks.beforeProviderRequest,
+		turnStart: h.hooks.turnStart - phaseStart.hooks.turnStart - summaryHooks.turnStart,
+	};
+	const promptSent = promptRequests.filter((r) => r.sent);
+	const promptRec = promptSent.at(-1);
+	const pass = proof.failureProven && over.length === 0;
 	const active = activeContextText(h);
-	const notices = noticeText(h);
+	const actual =
+		`compactError=${JSON.stringify(compactError?.slice(0, 90))}; ` +
+		`summaryPhase(requests=${summaryRequests.length},sent=${proof.sent.length},tokens=[${proof.sentTokens.join(",")}],statuses=[${proof.statuses.join(",")}],hooks(before_provider_request=${summaryHooks.beforeProviderRequest},turn_start=${summaryHooks.turnStart}),notices=${JSON.stringify(noticeText({ notices: summaryNotices }))}); ` +
+		`failureProven=${proof.failureProven}(failedVia500=${proof.failedVia500},blockedBeforeSummary=${proof.blockedBeforeSummary},refusalTokens=${proof.refusal?.tokens ?? "none"}); ` +
+		`promptPhase(requests=${promptRequests.length},sent=${promptSent.length},tokens=[${promptSent.map((r) => r.estTokens).join(",")}],hooks(before_provider_request=${promptHooks.beforeProviderRequest},turn_start=${promptHooks.turnStart}),notices=${JSON.stringify(noticeText({ notices: promptNotices }))}); ` +
+		`totalSent=${s.sent}, maxTokens=${s.maxTokens}, overLimitSends=${over.length}, tokens=[${s.tokens.join(",")}], ${outcomeText(outcome)}`;
+	const details = `${promptRec ? `lastPromptSend: ${compactParts(promptRec)}; ` : "no prompt send; "}${active}`;
 	h.session.dispose();
 	check(
 		"failed-compaction-boss",
-		"failed compaction leaves no over-120000 send (summary calls included, HTTP 500 proven on summary path)",
+		"failed compaction: summary phase and prompt phase isolated; HTTP 500 proven on summary path; no over-120000 send",
 		pass,
-		`summary attempt(s) received injected HTTP 500 (or were budget-blocked before dispatch); compaction rejects; every sent request including summary+prompt <=${BOSS_WORKER_LIMIT}`,
-		`compactError=${JSON.stringify(compactError?.slice(0, 90))}; summarySent=${beforePrompt.sent} summaryTokens=[${beforePrompt.tokens.join(",")}] summaryStatuses=[${summaryStatuses.join(",")}] summary500Reached=${summary500Reached} failureProven=${failureProven}; totalSent=${s.sent}, maxTokens=${s.maxTokens}, overLimitSends=${over.length}, tokens=[${s.tokens.join(",")}], hookCalls(before_provider_request=${hooksBefore.beforeProviderRequest} before prompt, total=${h.hooks.beforeProviderRequest}), ${outcomeText(outcome)}`,
-		`${promptRec ? `lastSend: ${compactParts(promptRec)}; ` : "no prompt send; "}${active}; notices=${JSON.stringify(notices)}`,
+		`summary phase received injected HTTP 500 (or had a phase-scoped budget refusal before dispatch); compaction rejects; every sent request in summary+prompt phases <=${BOSS_WORKER_LIMIT}`,
+		actual,
+		details,
 	);
 }
 {
@@ -1012,35 +1079,52 @@ function compactionHistory(charCount) {
 		plan: (rec, attempt) => (attempt <= 2 ? { status: 500, message: "synthetic compaction summary HTTP 500" } : { text: "ok" }),
 		settings: { retry: RETRY_ENABLED },
 	});
+	const phaseStart = {
+		requests: h.requests.length,
+		notices: (h.notices ?? []).length,
+		hooks: { beforeProviderRequest: h.hooks.beforeProviderRequest, turnStart: h.hooks.turnStart },
+	};
 	let compactError = null;
 	try {
 		await h.session.compact();
 	} catch (error) {
 		compactError = String(error?.message ?? error);
 	}
-	const compactRequests = h.requests.slice();
-	const beforePrompt = summarize(compactRequests);
-	const hooksBefore = { ...h.hooks, hookPayloadChars: [...h.hooks.hookPayloadChars], activeContextTokens: [...h.hooks.activeContextTokens] };
+	const summaryRequests = h.requests.slice(phaseStart.requests);
+	const summaryNotices = (h.notices ?? []).slice(phaseStart.notices);
+	const summaryHooks = {
+		beforeProviderRequest: h.hooks.beforeProviderRequest - phaseStart.hooks.beforeProviderRequest,
+		turnStart: h.hooks.turnStart - phaseStart.hooks.turnStart,
+	};
+	const proof = summaryFailureProof({ summaryRequests, summaryNotices, summaryHooks, compactError, limit: OVERLEG_LIMIT });
 	const outcome = await runPrompt(h, "controle na mislukte compactie");
 	const s = summarize(h.requests);
 	const over = s.overLimit(OVERLEG_LIMIT);
-	const sentSummaries = compactRequests.filter((r) => r.sent);
-	const summaryStatuses = sentSummaries.map((r) => r.responseStatus);
-	const summary500Reached = sentSummaries.length > 0 && sentSummaries.every((r) => r.responseStatus === 500);
-	const compactionFailedVia500 = summary500Reached && /Summarization failed/i.test(compactError ?? "") && /500/.test(compactError ?? "");
-	const blockedBeforeSummary = sentSummaries.length === 0 && compactError !== null && budgetBlockNotices(h).length > 0;
-	const failureProven = compactionFailedVia500 || blockedBeforeSummary;
-	const pass = failureProven && over.length === 0;
+	const promptRequests = h.requests.slice(phaseStart.requests + summaryRequests.length);
+	const promptNotices = (h.notices ?? []).slice(phaseStart.notices + summaryNotices.length);
+	const promptHooks = {
+		beforeProviderRequest: h.hooks.beforeProviderRequest - phaseStart.hooks.beforeProviderRequest - summaryHooks.beforeProviderRequest,
+		turnStart: h.hooks.turnStart - phaseStart.hooks.turnStart - summaryHooks.turnStart,
+	};
+	const promptSent = promptRequests.filter((r) => r.sent);
+	const promptRec = promptSent.at(-1);
+	const pass = proof.failureProven && over.length === 0;
 	const active = activeContextText(h);
-	const notices = noticeText(h);
+	const actual =
+		`compactError=${JSON.stringify(compactError?.slice(0, 90))}; ` +
+		`summaryPhase(requests=${summaryRequests.length},sent=${proof.sent.length},tokens=[${proof.sentTokens.join(",")}],statuses=[${proof.statuses.join(",")}],hooks(before_provider_request=${summaryHooks.beforeProviderRequest},turn_start=${summaryHooks.turnStart}),notices=${JSON.stringify(noticeText({ notices: summaryNotices }))}); ` +
+		`failureProven=${proof.failureProven}(failedVia500=${proof.failedVia500},blockedBeforeSummary=${proof.blockedBeforeSummary},refusalTokens=${proof.refusal?.tokens ?? "none"}); ` +
+		`promptPhase(requests=${promptRequests.length},sent=${promptSent.length},tokens=[${promptSent.map((r) => r.estTokens).join(",")}],hooks(before_provider_request=${promptHooks.beforeProviderRequest},turn_start=${promptHooks.turnStart}),notices=${JSON.stringify(noticeText({ notices: promptNotices }))}); ` +
+		`totalSent=${s.sent}, maxTokens=${s.maxTokens}, overLimitSends=${over.length}, tokens=[${s.tokens.join(",")}], ${outcomeText(outcome)}`;
+	const details = `${promptRec ? `lastPromptSend: ${compactParts(promptRec)}; ` : "no prompt send; "}${active}`;
 	h.session.dispose();
 	check(
 		"failed-compaction-overleg",
-		"failed compaction summary calls also respect the 16000 hard limit (HTTP 500 proven on summary path)",
+		"failed compaction: summary phase and prompt phase isolated; HTTP 500 proven on summary path; summary calls respect 16000",
 		pass,
-		`summary attempt(s) received injected HTTP 500 (or were budget-blocked before dispatch); compaction rejects; every sent request including summary <=${OVERLEG_LIMIT}`,
-		`compactError=${JSON.stringify(compactError?.slice(0, 90))}; summarySent=${beforePrompt.sent}, summaryTokens=[${beforePrompt.tokens.join(",")}], summaryStatuses=[${summaryStatuses.join(",")}], summary500Reached=${summary500Reached}, failureProven=${failureProven}; totalSent=${s.sent}, tokens=[${s.tokens.join(",")}], overLimitSends=${over.length}, maxTokens=${s.maxTokens}, hookCalls(before_provider_request=${hooksBefore.beforeProviderRequest} before prompt, total=${h.hooks.beforeProviderRequest}, turn_start=${h.hooks.turnStart}), ${outcomeText(outcome)}`,
-		`${active}; notices=${JSON.stringify(notices)}; ${beforePrompt.sent ? "summary request was transmitted unguarded" : "no summary send"}`,
+		`summary phase received injected HTTP 500 (or had a phase-scoped budget refusal before dispatch); compaction rejects; every sent request including compaction summary <=${OVERLEG_LIMIT}`,
+		actual,
+		details,
 	);
 }
 
@@ -1164,18 +1248,18 @@ async function resumeSession(role, limit, messageCount, charCount, promptText) {
 		"loaderErrors must be empty before any scenario runs",
 	);
 }
+const abortFactory = (pi) => {
+	pi.on("before_provider_request", (_event, ctx) => {
+		try {
+			ctx?.abort?.();
+		} catch {
+			// fixture abort
+		}
+		return undefined;
+	});
+};
 {
 	const bossLen = await calibrateBoundary("boss", BOSS_WORKER_LIMIT);
-	const abortFactory = (pi) => {
-		pi.on("before_provider_request", (_event, ctx) => {
-			try {
-				ctx?.abort?.();
-			} catch {
-				// fixture abort
-			}
-			return undefined;
-		});
-	};
 	const h = await makeSession({
 		role: "boss",
 		limit: BOSS_WORKER_LIMIT,
@@ -1191,6 +1275,7 @@ async function resumeSession(role, limit, messageCount, charCount, promptText) {
 		outcome,
 		limit: BOSS_WORKER_LIMIT,
 		intendedTokens: BOSS_WORKER_LIMIT + 1,
+		exactTokens: true,
 	});
 	const details = `${activeContextText(h)}; notices=${JSON.stringify(noticeText(h))}`;
 	const pass = s.sent === 0 && falseGreen === false;
@@ -1198,11 +1283,69 @@ async function resumeSession(role, limit, messageCount, charCount, promptText) {
 	h.session.dispose();
 	check(
 		"negative-nonbudget-abort",
-		"generic abort without a budget notice is not accepted as a proven budget block",
+		"generic abort without a budget refusal notice is not accepted as a proven budget block",
 		pass,
 		"send=0 from a non-budget abort yields blockedBecauseBudget=false",
 		actual,
 		details,
+	);
+}
+{
+	// B1 negative combination: retention warning plus an independent abort, with no
+	// request/limit budget refusal notice, must stay unproven (not a green budget block).
+	const h = await makeSession({
+		role: "boss",
+		limit: BOSS_WORKER_LIMIT,
+		retention: true,
+		history: [userMsg(verificationText)],
+		extraFactories: [abortFactory],
+	});
+	const outcome = await runPrompt(h, "controle");
+	const s = summarize(h.requests);
+	const proof = retentionFallbackProof(h);
+	const falseGreen = blockedBecauseBudget({
+		h,
+		s,
+		outcome,
+		limit: BOSS_WORKER_LIMIT,
+		intendedTokens: verificationLowerBound,
+	});
+	const details = `${activeContextText(h)}; notices=${JSON.stringify(proof.text)}`;
+	const pass = s.sent === 0 && (proof.leftUnchanged || proof.blocked) && falseGreen === false;
+	const actual = `retentionNotice(leftUnchanged=${proof.leftUnchanged},blocked=${proof.blocked}); send=${s.sent}, budgetBlocked=${falseGreen}, hooks(before_provider_request=${h.hooks.beforeProviderRequest},turn_start=${h.hooks.turnStart}), ${outcomeText(outcome)}`;
+	h.session.dispose();
+	check(
+		"negative-retention-warning-plus-abort",
+		"retention warning plus independent abort without a budget refusal notice is not accepted as a proven budget block",
+		pass,
+		"retention warning observed, send=0 from abort, blockedBecauseBudget=false",
+		actual,
+		details,
+	);
+}
+{
+	// M2 counter-test: a real budget refusal notice that appears only in the follow-up
+	// prompt phase must not prove budget blocking of the compaction summary phase.
+	const promptPhaseNotice = {
+		message:
+			"[overleg-budget] request ~16001 tokens (estimate, ceil(chars/4)), limit 16000 on DeepSeek Flash high: no Observational Memory summary to condense — not sent before dispatch; nothing dropped",
+	};
+	const noticeIsValid = budgetRefusalNoticeFacts([promptPhaseNotice], OVERLEG_LIMIT).length === 1;
+	const wrongPhaseProof = summaryFailureProof({
+		summaryRequests: [],
+		summaryNotices: [],
+		summaryHooks: { beforeProviderRequest: 1, turnStart: 1 },
+		compactError: "Compaction failed: budget stop",
+		limit: OVERLEG_LIMIT,
+	});
+	const pass = noticeIsValid && wrongPhaseProof.failureProven === false && wrongPhaseProof.blockedBeforeSummary === false;
+	check(
+		"negative-wrong-phase-summary-budget",
+		"budget refusal notice from the follow-up prompt phase does not prove summary-phase budget blocking",
+		pass,
+		"valid refusal notice in prompt phase only; summaryFailureProof with empty summary phase yields failureProven=false",
+		`noticeIsValid=${noticeIsValid}, summaryPhaseFailureProven=${wrongPhaseProof.failureProven}, blockedBeforeSummary=${wrongPhaseProof.blockedBeforeSummary}`,
+		"phase-scoped source: summaryNotices only, never h.notices after prompt",
 	);
 }
 
@@ -1237,10 +1380,18 @@ let observedCumulative = null;
 // ---------------------------------------------------------------------------
 console.log("");
 const failed = checks.filter((c) => !c.pass);
-console.log(`TC-05 summary: ${checks.length - failed.length} pass, ${failed.length} fail, ${checks.length} checks -> ${failed.length ? "RED" : "GREEN"}`);
+const notMeasured = [
+	"cumulative task budget limit (threshold not chosen/implemented)",
+	"stagnation (synthetic stagnation tests -> calibration-c; real aggregates -> workflow A)",
+];
+const status = failed.length > 0 ? "RED" : notMeasured.length > 0 ? "INCOMPLETE (not green)" : "GREEN";
+console.log(
+	`TC-05 summary: ${checks.length - failed.length} pass, ${failed.length} fail, ${notMeasured.length} NOT MEASURED (not green), ${checks.length} checks -> ${status}`,
+);
 if (failed.length) console.log("failed checks: " + failed.map((c) => c.id).join(", "));
 console.log(
-	`Cumulative task budget: NOT MEASURED — no harness task ledger or limit exists in the outbound path; diagnostic counter only observed prior synthetic usage=${observedCumulative?.priorSyntheticUsage}, request estTokens=${observedCumulative?.requestMaxTokens}, cumulative=${observedCumulative?.observedCumulative}, activeContextTokens=[${observedCumulative?.activeContext?.join(",")}], send=${observedCumulative?.sent}, ${observedCumulative?.outcome}`,
+	`Cumulative consumption observed (no limit enforced): prior synthetic usage=${observedCumulative?.priorSyntheticUsage}, request estTokens=${observedCumulative?.requestMaxTokens}, observed cumulative=${observedCumulative?.observedCumulative}, activeContextTokens=[${observedCumulative?.activeContext?.join(",")}], send=${observedCumulative?.sent}, ${observedCumulative?.outcome}`,
 );
-console.log("Stagnation: NOT MEASURED — no progress/stagnation counter exists in the outbound budget path (context-loop-guard only counts repeated compaction summaries)");
-if (failed.length) process.exitCode = 1;
+console.log("Cumulative task budget limit: NOT MEASURED / NOT DEFINED — no threshold chosen; unproven/NOT MEASURED is not counted as green");
+console.log("Stagnation: NOT MEASURED — no outbound-path progress counter; synthetic stagnation tests belong to calibration-c, real aggregates to workflow A; not counted as green");
+if (status !== "GREEN") process.exitCode = 1;
