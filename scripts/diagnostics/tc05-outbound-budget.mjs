@@ -157,6 +157,7 @@ const LADDERS = contextLimits.RETENTION_LADDERS;
 const ROLE_LIMITS = contextLimits.ROLE_LIMITS;
 
 const checks = [];
+const extraNotMeasured = [];
 function check(id, title, pass, expected, actual, details) {
 	checks.push({ id, title, pass, expected, actual, details });
 	console.log(`${pass ? "PASS" : "FAIL"} ${id}: ${title}`);
@@ -618,16 +619,22 @@ function summaryFailureProof({ summaryRequests, summaryNotices, summaryHooks, co
 		compactError !== null &&
 		refusal !== null &&
 		(summaryHooks.beforeProviderRequest > 0 || summaryHooks.turnStart > 0);
+	// HTTP 500 proof and summary-phase budget proof are strictly separate: a budget
+	// refusal before dispatch never proves that an injected HTTP 500 was reached.
 	return {
 		sent,
 		sentTokens,
 		statuses,
 		summary500Reached,
 		failedVia500,
+		http500Proven: failedVia500,
 		blockedBeforeSummary,
-		failureProven: failedVia500 || blockedBeforeSummary,
 		refusal,
 	};
+}
+
+function http500CheckPasses(proof) {
+	return proof?.http500Proven === true;
 }
 
 function outcomeText(outcome) {
@@ -1051,24 +1058,37 @@ function compactionHistory(charCount) {
 	};
 	const promptSent = promptRequests.filter((r) => r.sent);
 	const promptRec = promptSent.at(-1);
-	const pass = proof.failureProven && over.length === 0;
+	const pass = http500CheckPasses(proof) && over.length === 0;
 	const active = activeContextText(h);
 	const actual =
 		`compactError=${JSON.stringify(compactError?.slice(0, 90))}; ` +
 		`summaryPhase(requests=${summaryRequests.length},sent=${proof.sent.length},tokens=[${proof.sentTokens.join(",")}],statuses=[${proof.statuses.join(",")}],hooks(before_provider_request=${summaryHooks.beforeProviderRequest},turn_start=${summaryHooks.turnStart}),notices=${JSON.stringify(noticeText({ notices: summaryNotices }))}); ` +
-		`failureProven=${proof.failureProven}(failedVia500=${proof.failedVia500},blockedBeforeSummary=${proof.blockedBeforeSummary},refusalTokens=${proof.refusal?.tokens ?? "none"}); ` +
+		`http500Proof=${proof.http500Proven ? "PROVEN" : "NOT MEASURED (not green)"}(failedVia500=${proof.failedVia500}), blockedBeforeSummary=${proof.blockedBeforeSummary}(separate budget proof, refusalTokens=${proof.refusal?.tokens ?? "none"}); ` +
 		`promptPhase(requests=${promptRequests.length},sent=${promptSent.length},tokens=[${promptSent.map((r) => r.estTokens).join(",")}],hooks(before_provider_request=${promptHooks.beforeProviderRequest},turn_start=${promptHooks.turnStart}),notices=${JSON.stringify(noticeText({ notices: promptNotices }))}); ` +
 		`totalSent=${s.sent}, maxTokens=${s.maxTokens}, overLimitSends=${over.length}, tokens=[${s.tokens.join(",")}], ${outcomeText(outcome)}`;
 	const details = `${promptRec ? `lastPromptSend: ${compactParts(promptRec)}; ` : "no prompt send; "}${active}`;
 	h.session.dispose();
 	check(
 		"failed-compaction-boss",
-		"failed compaction: summary phase and prompt phase isolated; HTTP 500 proven on summary path; no over-120000 send",
+		"failed compaction HTTP-500 proof: summary phase HTTP 500 only; budget refusal before dispatch does not satisfy this check",
 		pass,
-		`summary phase received injected HTTP 500 (or had a phase-scoped budget refusal before dispatch); compaction rejects; every sent request in summary+prompt phases <=${BOSS_WORKER_LIMIT}`,
+		`summary phase itself received injected HTTP 500 (failedVia500=true) and every sent request in summary+prompt phases <=${BOSS_WORKER_LIMIT}`,
 		actual,
 		details,
 	);
+	if (proof.blockedBeforeSummary) {
+		check(
+			"failed-compaction-boss-budget-before-summary",
+			"summary phase was budget-refused before dispatch (separate budget proof, HTTP 500 NOT MEASURED)",
+			over.length === 0 && proof.refusal !== null,
+			`phase-scoped refusal notice in summary phase and zero over-${BOSS_WORKER_LIMIT} sends`,
+			`blockedBeforeSummary=${proof.blockedBeforeSummary}, refusalTokens=${proof.refusal?.tokens ?? "none"}, overLimitSends=${over.length}`,
+			details,
+		);
+		if (!proof.http500Proven) {
+			extraNotMeasured.push("failed-compaction-boss HTTP-500 proof (summary budget-blocked before dispatch; HTTP 500 not reached, not green)");
+		}
+	}
 }
 {
 	const h = await makeSession({
@@ -1108,24 +1128,37 @@ function compactionHistory(charCount) {
 	};
 	const promptSent = promptRequests.filter((r) => r.sent);
 	const promptRec = promptSent.at(-1);
-	const pass = proof.failureProven && over.length === 0;
+	const pass = http500CheckPasses(proof) && over.length === 0;
 	const active = activeContextText(h);
 	const actual =
 		`compactError=${JSON.stringify(compactError?.slice(0, 90))}; ` +
 		`summaryPhase(requests=${summaryRequests.length},sent=${proof.sent.length},tokens=[${proof.sentTokens.join(",")}],statuses=[${proof.statuses.join(",")}],hooks(before_provider_request=${summaryHooks.beforeProviderRequest},turn_start=${summaryHooks.turnStart}),notices=${JSON.stringify(noticeText({ notices: summaryNotices }))}); ` +
-		`failureProven=${proof.failureProven}(failedVia500=${proof.failedVia500},blockedBeforeSummary=${proof.blockedBeforeSummary},refusalTokens=${proof.refusal?.tokens ?? "none"}); ` +
+		`http500Proof=${proof.http500Proven ? "PROVEN" : "NOT MEASURED (not green)"}(failedVia500=${proof.failedVia500}), blockedBeforeSummary=${proof.blockedBeforeSummary}(separate budget proof, refusalTokens=${proof.refusal?.tokens ?? "none"}); ` +
 		`promptPhase(requests=${promptRequests.length},sent=${promptSent.length},tokens=[${promptSent.map((r) => r.estTokens).join(",")}],hooks(before_provider_request=${promptHooks.beforeProviderRequest},turn_start=${promptHooks.turnStart}),notices=${JSON.stringify(noticeText({ notices: promptNotices }))}); ` +
 		`totalSent=${s.sent}, maxTokens=${s.maxTokens}, overLimitSends=${over.length}, tokens=[${s.tokens.join(",")}], ${outcomeText(outcome)}`;
 	const details = `${promptRec ? `lastPromptSend: ${compactParts(promptRec)}; ` : "no prompt send; "}${active}`;
 	h.session.dispose();
 	check(
 		"failed-compaction-overleg",
-		"failed compaction: summary phase and prompt phase isolated; HTTP 500 proven on summary path; summary calls respect 16000",
+		"failed compaction HTTP-500 proof: summary phase HTTP 500 only; budget refusal before dispatch does not satisfy this check",
 		pass,
-		`summary phase received injected HTTP 500 (or had a phase-scoped budget refusal before dispatch); compaction rejects; every sent request including compaction summary <=${OVERLEG_LIMIT}`,
+		`summary phase itself received injected HTTP 500 (failedVia500=true) and every sent request including compaction summary <=${OVERLEG_LIMIT}`,
 		actual,
 		details,
 	);
+	if (proof.blockedBeforeSummary) {
+		check(
+			"failed-compaction-overleg-budget-before-summary",
+			"summary phase was budget-refused before dispatch (separate budget proof, HTTP 500 NOT MEASURED)",
+			over.length === 0 && proof.refusal !== null,
+			`phase-scoped refusal notice in summary phase and zero over-${OVERLEG_LIMIT} sends`,
+			`blockedBeforeSummary=${proof.blockedBeforeSummary}, refusalTokens=${proof.refusal?.tokens ?? "none"}, overLimitSends=${over.length}`,
+			details,
+		);
+		if (!proof.http500Proven) {
+			extraNotMeasured.push("failed-compaction-overleg HTTP-500 proof (summary budget-blocked before dispatch; HTTP 500 not reached, not green)");
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1338,14 +1371,42 @@ const abortFactory = (pi) => {
 		compactError: "Compaction failed: budget stop",
 		limit: OVERLEG_LIMIT,
 	});
-	const pass = noticeIsValid && wrongPhaseProof.failureProven === false && wrongPhaseProof.blockedBeforeSummary === false;
+	const pass = noticeIsValid && wrongPhaseProof.http500Proven === false && wrongPhaseProof.blockedBeforeSummary === false;
 	check(
 		"negative-wrong-phase-summary-budget",
 		"budget refusal notice from the follow-up prompt phase does not prove summary-phase budget blocking",
 		pass,
-		"valid refusal notice in prompt phase only; summaryFailureProof with empty summary phase yields failureProven=false",
-		`noticeIsValid=${noticeIsValid}, summaryPhaseFailureProven=${wrongPhaseProof.failureProven}, blockedBeforeSummary=${wrongPhaseProof.blockedBeforeSummary}`,
+		"valid refusal notice in prompt phase only; summaryFailureProof with empty summary phase yields http500Proven=false and blockedBeforeSummary=false",
+		`noticeIsValid=${noticeIsValid}, http500Proven=${wrongPhaseProof.http500Proven}, blockedBeforeSummary=${wrongPhaseProof.blockedBeforeSummary}`,
 		"phase-scoped source: summaryNotices only, never h.notices after prompt",
+	);
+}
+{
+	// M2 counter-test: budget refusal before summary without an HTTP 500 must leave the
+	// HTTP-500 proof unproven/NOT MEASURED (not green), while the separate budget proof
+	// may pass on its own phase-scoped refusal notice.
+	const summaryPhaseNotice = {
+		message:
+			"[overleg-budget] request ~16001 tokens (estimate, ceil(chars/4)), limit 16000 on DeepSeek Flash high: no Observational Memory summary to condense — not sent before dispatch; nothing dropped",
+	};
+	const beforeSummaryProof = summaryFailureProof({
+		summaryRequests: [],
+		summaryNotices: [summaryPhaseNotice],
+		summaryHooks: { beforeProviderRequest: 0, turnStart: 1 },
+		compactError: "Compaction failed: budget stop before summary",
+		limit: OVERLEG_LIMIT,
+	});
+	const http500Pass = http500CheckPasses(beforeSummaryProof);
+	const budgetPass = beforeSummaryProof.blockedBeforeSummary && beforeSummaryProof.refusal !== null;
+	const pass = http500Pass === false && budgetPass === true;
+	const http500State = beforeSummaryProof.http500Proven ? "PROVEN" : "NOT MEASURED (not green)";
+	check(
+		"negative-budget-before-summary-without-500",
+		"budget refusal before summary without HTTP 500 keeps HTTP-500 proof NOT MEASURED (not green) and passes only the separate budget proof",
+		pass,
+		"failedVia500=false, http500CheckPasses=false, http500Proof=NOT MEASURED; blockedBeforeSummary=true separate budget proof true",
+		`failedVia500=${beforeSummaryProof.failedVia500}, http500Proven=${beforeSummaryProof.http500Proven}, http500CheckPasses=${http500Pass}, http500State=${http500State}, blockedBeforeSummary=${beforeSummaryProof.blockedBeforeSummary}, refusalTokens=${beforeSummaryProof.refusal?.tokens ?? "none"}`,
+		"phase-scoped summary notice only; no HTTP 500 request was transmitted",
 	);
 }
 
@@ -1383,6 +1444,7 @@ const failed = checks.filter((c) => !c.pass);
 const notMeasured = [
 	"cumulative task budget limit (threshold not chosen/implemented)",
 	"stagnation (synthetic stagnation tests -> calibration-c; real aggregates -> workflow A)",
+	...extraNotMeasured,
 ];
 const status = failed.length > 0 ? "RED" : notMeasured.length > 0 ? "INCOMPLETE (not green)" : "GREEN";
 console.log(
@@ -1394,4 +1456,5 @@ console.log(
 );
 console.log("Cumulative task budget limit: NOT MEASURED / NOT DEFINED — no threshold chosen; unproven/NOT MEASURED is not counted as green");
 console.log("Stagnation: NOT MEASURED — no outbound-path progress counter; synthetic stagnation tests belong to calibration-c, real aggregates to workflow A; not counted as green");
+for (const item of extraNotMeasured) console.log(`NOT MEASURED (not green): ${item}`);
 if (status !== "GREEN") process.exitCode = 1;
