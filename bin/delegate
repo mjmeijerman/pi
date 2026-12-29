@@ -4326,9 +4326,32 @@ wait_tick_seconds() {
 	printf '%s' "$t"
 }
 
+# wait_now_us — the wait clock in microseconds. Bash 5's EPOCHREALTIME has sub-second resolution,
+# which is what lets a sleep be shortened by the time a slow status probe already spent; an older
+# shell falls back to whole seconds (padded), so the clock stays real and merely coarser.
+wait_now_us() {
+	local t=${EPOCHREALTIME:-}
+	t=${t/./}
+	t=${t/,/}
+	case $t in
+	'' | *[!0-9]*) printf '%s000000' "$(date +%s 2>/dev/null || printf 0)" ;;
+	*) printf '%s' "$t" ;;
+	esac
+}
+
+# wait_sleep_seconds <microseconds> — the duration argument `sleep` takes. A positive slice stays
+# positive: a deadline already behind us is caught up in the arithmetic, not by a spin.
+wait_sleep_seconds() {
+	local us=${1:-0}
+	[ "$us" -ge 50000 ] || us=50000
+	printf '%d.%06d' "$((us / 1000000))" "$((us % 1000000))"
+}
+
 cmd_wait() {
 	local slug=${1:-} timeout=600 forever=0 space_opt="" report json_out=0
-	local tick_s t0=0 elapsed last_tick=0 turns=0 slice due left known state
+	local tick_s t0=0 elapsed last_tick=0 turns=0 known state
+	local t0_us=0 now_us elapsed_us last_tick_us=0 next_tick_us next_poll_us due_us slice_us left_us
+	local poll_interval_us=2000000 tick_interval_us=0
 	[ -n "$slug" ] || die 'usage: delegate wait <slug> [--space SLUG] [--timeout SECONDS] [--forever] [--json]'
 	shift || true
 	while [ "$#" -gt 0 ]; do
@@ -4419,7 +4442,8 @@ cmd_wait() {
 			fi
 			# The tick is the proof the wait is alive: stderr, once per PI_WAIT_TICK seconds, so a
 			# caller capturing stdout is unchanged. `turn` counts ticks, which is what a reader asks
-			# when the same worker name has been on screen for ten minutes.
+			# when the same worker name has been on screen for ten minutes. The clock is read
+			# here, after the status probe, so a slow probe cannot make a tick misname its second.
 			elapsed=$((SECONDS - t0))
 			if [ "$tick_s" -gt 0 ] && [ $((elapsed - last_tick)) -ge "$tick_s" ]; then
 				turns=$((turns + 1))
@@ -4456,14 +4480,22 @@ Its last terminal was $(delegation_field "$slug" terminal), and $(delegation_fie
 		die "$slug is gone: its recorded herdr terminal $(delegation_field "$slug" terminal) is no longer listed and it never wrote $report — waiting cannot make it report. Check the space, then spawn the task again or write the report by hand (--forever restarts it for you)"
 	fi
 	command -v timeout >/dev/null 2>&1 || die "timeout not found"
-	# The clock is `$SECONDS` and not a counter of sleeps: a tick has to land on the second it says
-	# it landed on, and a sleep that is shortened to meet a tick must not shorten the timeout.
-	t0=$SECONDS
+	# The clock is real elapsed time, read again after every probe and used again when the sleep is
+	# planned. A status probe (herdr through node) can take most of a tick: an elapsed read once at
+	# the top of the loop hid that time from the tick, the timeout and the sleep, so every pass slept
+	# a whole interval on top of the probe and drifted further behind. Deadlines advance by the tick
+	# interval and the two-second poll, and the sleep is only what remains of them; a late probe is
+	# therefore counted once instead of becoming cumulative drift or a burst of catch-up ticks. A
+	# tick is printed only when the real clock says one is due, at most once per pass, with the
+	# elapsed time it actually measures.
+	t0_us=$(wait_now_us)
+	tick_interval_us=$((tick_s * 1000000))
+	last_tick_us=0
 	while :; do
-		elapsed=$((SECONDS - t0))
 		# `worker_reported`, not `report_written`: a told worker's old file is not an answer, and
 		# returning on it is the publish-a-half-finished-branch bug this exists to stop.
 		if worker_reported "$slug"; then
+			elapsed=$((($(wait_now_us) - t0_us) / 1000000))
 			todo_sync_all || true
 			if [ "$json_out" = 1 ]; then
 				printf '{"slug":"%s","state":"reported","waited_seconds":%d,"report":"%s"}\n' \
@@ -4492,27 +4524,37 @@ Its last terminal was $(delegation_field "$slug" terminal), and $(delegation_fie
 		# The same refusal a --forever run makes: a herdr that does not answer is not a worker
 		# that is slow, so the timeout is not spent on a question nobody is answering.
 		state=$(worker_state "$slug")
+		now_us=$(wait_now_us)
+		elapsed_us=$((now_us - t0_us))
+		elapsed=$((elapsed_us / 1000000))
 		if [ "$state" = unknown ]; then
 			die "$HERDR_REPAIR — then $BIN/delegate wait $slug again. Nothing was waited for: without herdr this cannot tell a live worker from a dead one."
 		fi
 		[ "$elapsed" -lt "$timeout" ] ||
 			die "$slug has not reported after ${timeout}s — ask the user whether to keep waiting (--forever waits and restarts it)"
-		if [ "$tick_s" -gt 0 ] && [ $((elapsed - last_tick)) -ge "$tick_s" ]; then
+		if [ "$tick_s" -gt 0 ] && [ $((elapsed_us - last_tick_us)) -ge "$tick_interval_us" ]; then
 			turns=$((turns + 1))
 			printf 'waiting %s — %s %s (turn %d)\n' "$(fmt_wait_elapsed "$elapsed")" "$slug" "$state" "$turns" >&2
-			last_tick=$elapsed
+			# Forget deadlines the loop ran past without printing them: one tick per pass, never a
+			# catch-up burst, and the next one is due a full interval from its own schedule.
+			last_tick_us=$(((elapsed_us / tick_interval_us) * tick_interval_us))
 		fi
-		# Two seconds is a poll and not a spin; the slice is shortened when a tick is due sooner,
-		# so PI_WAIT_TICK=1 ticks every second and PI_WAIT_TICK=60 still polls every two.
-		slice=2
+		# Two seconds is the poll and not a spin; the sleep is shortened when a tick is due sooner,
+		# so PI_WAIT_TICK=1 ticks every second and PI_WAIT_TICK=60 still polls every two. Both
+		# deadlines are measured from t0_us, so time already spent in the probe counts against the
+		# interval instead of being slept a second time.
+		slice_us=$poll_interval_us
+		next_poll_us=$(((elapsed_us / poll_interval_us + 1) * poll_interval_us))
+		due_us=$((next_poll_us - elapsed_us))
+		[ "$due_us" -lt "$slice_us" ] && slice_us=$due_us
 		if [ "$tick_s" -gt 0 ]; then
-			due=$((tick_s - (elapsed - last_tick)))
-			[ "$due" -ge 2 ] || slice=$due
+			next_tick_us=$((last_tick_us + tick_interval_us))
+			due_us=$((next_tick_us - elapsed_us))
+			[ "$due_us" -lt "$slice_us" ] && slice_us=$due_us
 		fi
-		left=$((timeout - elapsed))
-		[ "$left" -ge "$slice" ] || slice=$left
-		[ "$slice" -ge 1 ] || slice=1
-		sleep "$slice"
+		left_us=$((timeout * 1000000 - elapsed_us))
+		[ "$left_us" -lt "$slice_us" ] && slice_us=$left_us
+		sleep "$(wait_sleep_seconds "$slice_us")"
 	done
 }
 

@@ -43,7 +43,12 @@ for tool in node jq; do
 done
 
 WORK="$(mktemp -d)"
-trap 'rm -rf -- "$WORK"' EXIT
+WRITER=""
+cleanup() {
+	[ -z "${WRITER:-}" ] || { kill "$WRITER" 2>/dev/null || true; wait "$WRITER" 2>/dev/null || true; }
+	rm -rf -- "$WORK"
+}
+trap cleanup EXIT
 export HOME="$WORK/home"
 export PI_SPACE_ROOT="$WORK/root"
 export PI_BOSS_ROOT="$WORK/root"
@@ -109,12 +114,21 @@ last_line() { printf '%s\n' "$OUT" | tail -1; }
 # ------------------------------------------- 1. the ticks, and the total ----
 new_case 'a wait that ticks once a second'
 rm -f "$REPORT"
-( sleep 3; write_report 'the answer, three seconds later' ) &
-WRITER=$!
 ERR="$WORK/err-tick"
+: >"$ERR"
+(
+	deadline=$((SECONDS + 15))
+	while [ "$(grep -Fc -- 'waiting ' "$ERR" 2>/dev/null || true)" -lt 2 ]; do
+		[ "$SECONDS" -lt "$deadline" ] || break
+		sleep 0.1
+	done
+	write_report 'the answer, three seconds later'
+) &
+WRITER=$!
 OUT=$(PI_WAIT_TICK=1 "$DELEGATE" wait w1 --timeout 30 2>"$ERR")
 RC=$?
-wait "$WRITER" 2>/dev/null
+kill "$WRITER" 2>/dev/null || true
+wait "$WRITER" 2>/dev/null || true
 TICKS=$(stderr_count 'waiting ')
 if [ "$RC" -eq 0 ]; then pass 'the wait returns on the report'; else fail "the wait did not return (exit $RC)" "$OUT"; fi
 if [ "$TICKS" -ge 2 ] && [ "$TICKS" -le 3 ]; then
