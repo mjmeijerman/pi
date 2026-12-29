@@ -4317,6 +4317,30 @@ fmt_wait_elapsed() {
 	printf '%dm%02ds' "$((s / 60))" "$((s % 60))"
 }
 
+# wait_decimal_seconds <text> — decimal seconds for an accepted numeric wait/tick argument.
+# Optional surrounding whitespace, a leading `+`, and leading zeros are accepted (the numeric test
+# operator takes +08/010 that way, and Bash arithmetic would read them as octal or fail). A value
+# above 1_000_000_000 seconds (about 31 years) is capped there so seconds*1_000_000 and every
+# deadline expression stay inside signed 64-bit integers and a positive tick can never wrap to zero.
+# Nonzero when <text> is not a non-negative integer; the caller keeps its old invalid handling.
+wait_decimal_seconds() {
+	local t=${1:-} zeros val max=1000000000
+	t=${t#"${t%%[![:space:]]*}"}
+	t=${t%"${t##*[![:space:]]}"}
+	case $t in +*) t=${t#+} ;; esac
+	case $t in '' | *[!0-9]*) return 1 ;; esac
+	zeros=${t%%[!0]*}
+	t=${t#"$zeros"}
+	[ -n "$t" ] || t=0
+	if [ "${#t}" -gt 10 ]; then
+		val=$max
+	else
+		val=$((10#$t))
+		[ "$val" -le "$max" ] || val=$max
+	fi
+	printf '%s' "$val"
+}
+
 # wait_tick_seconds — how often a blocking wait says it is alive, from PI_WAIT_TICK. `0` turns the
 # ticks off for a caller that wants silence; anything that is not a number falls back to the default
 # rather than turning a wait silent because of a typo in an export.
@@ -4324,7 +4348,7 @@ wait_tick_seconds() {
 	local t=${PI_WAIT_TICK-60}
 	case $t in
 	'' | *[!0-9]*) t=60 ;;
-	*) t=$((10#$t)) ;;
+	*) t=$(wait_decimal_seconds "$t") ;;
 	esac
 	printf '%s' "$t"
 }
@@ -4351,7 +4375,7 @@ wait_sleep_seconds() {
 }
 
 cmd_wait() {
-	local slug=${1:-} timeout=600 forever=0 space_opt="" report json_out=0
+	local slug=${1:-} timeout=600 forever=0 space_opt="" report json_out=0 norm=""
 	local tick_s t0=0 elapsed last_tick=0 turns=0 known state
 	local t0_us=0 now_us elapsed_us last_tick_us=0 next_tick_us next_poll_us due_us slice_us left_us
 	local poll_interval_us=2000000 tick_interval_us=0 tick_min_gap_us=0 ticked=0
@@ -4367,12 +4391,10 @@ cmd_wait() {
 		esac
 	done
 	[ -n "$slug" ] || die 'usage: delegate wait <slug> [--space SLUG] [--timeout SECONDS] [--forever] [--json]'
-	# A leading zero is not octal here: decimal seconds are what the option promises, and the
-	# microsecond arithmetic below would read 08 as an invalid octal value or 010 as 8.
-	case $timeout in
-	'' | *[!0-9]*) ;;
-	*) timeout=$((10#$timeout)) ;;
-	esac
+	# A leading zero or plus is not octal here: decimal seconds are what the option promises, and
+	# the microsecond arithmetic below would read 08 as an invalid octal value or 010 as 8. Invalid
+	# input is left as it was so the existing numeric comparison refuses it the same way.
+	if norm=$(wait_decimal_seconds "$timeout"); then timeout=$norm; fi
 	tick_s=$(wait_tick_seconds)
 	# A worker never waits: the only worker under its slug is the one running this command, and the
 	# report it would wait for is the one it has to write. Both refusals happen here, before a poll
