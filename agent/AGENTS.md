@@ -1,7 +1,7 @@
 # Global rules
 
 - Antwoord altijd in het Nederlands.
-- Use codemode for 2+ tool calls (one script beats separate calls); single calls go direct.
+- Use codemode for 2+ tool calls; single calls go direct.
 
 ## Every turn says what to do
 
@@ -12,19 +12,20 @@
 
 ## Workflow: three layers, three human gates
 
-- Layers: human sets intent, bounds, acceptance; Overleg tab (Astra) writes specs, hands them to Werk-Boss via `delegate tell`, never spawns, delegates, publishes, edits files; Werk-Boss (DeepSeek Flash) spawns, watches notifications, runs gates and publishes; workers on DeepSeek, own worktree; reviewer always Astra; gates are truth.
+- Layers: human sets intent, bounds, acceptance; Overleg tab (Astra) writes specs, hands them to Werk-Boss via `delegate tell`, never spawns, delegates, publishes, edits files; Werk-Boss (DeepSeek Flash) spawns, gates and publishes; workers on DeepSeek, own worktree; reviewer always Astra; gates are truth.
 - Steps, gates, handoff, cross-space: `agent/space-rules.md`.
 
 ## Sandbox
 
-- `pi` runs sandboxed (`install.sh` wraps it); `pi-bare` quits it; `pisandbox --no-net` is for repo scripts, not agents — no net means no model (blip 1). Windows (no bwrap) runs bare.
+- `pi` runs sandboxed (`install.sh` wraps it); `pi-bare` quits it; `pisandbox --no-net` is for repo scripts, not agents (no net = no model, blip 1); Windows (no bwrap) runs bare.
 
 ## Landing changes
 
-- Never merge, push to main, or commit on main without explicit yes — except a green `Review tier: Low` PR (checks green, `MERGEABLE`, findings answered) auto-merged by `merge-guard` (blip 17), fail closed otherwise. Medium/High need a yes (`/mergeguard allow`); High is never auto-merged. Green CI is not permission.
-- Body gates: `make pr-check BODY=<file>` — same `pr-tier` verdict; tier in body (blips 17, 42): High = `agent/extensions/`, `agent/AGENTS.md`, `.github/`, `git-hooks/`, `sandbox/`, auth, secrets, money, deletion → read line by line, never auto-merged; Medium = code, tests, migrations → diff read, tests green; Low = docs, comments, formatting → CI green, skim. Literal `Mission:` line (20+ chars); harness path = High.
+- Never merge, push or commit on main without explicit yes — except a green `Review tier: Low` PR (checks green, `MERGEABLE`, findings answered) auto-merged by `merge-guard` (blip 17), fail closed otherwise. Medium/High need a yes (`/mergeguard allow`); High is never auto-merged. Green CI is not permission.
+- Body gates: `make pr-check BODY=<file>` — same `pr-tier` verdict; tier in body (blips 17, 42): High = `agent/extensions/`, `agent/AGENTS.md`, `.github/`, `git-hooks/`, `sandbox/`, auth, secrets, money, deletion → read line by line; Medium = code, tests, migrations → diff read, tests green; Low = docs, comments, formatting → CI green, skim. Literal `Mission:` line (20+ chars); harness path = High.
 - `gh pr checks` prose proves nothing; local CI gates hand-over: `bin/preflight --ci`; `delegate finish` refuses without it. A worker starting or reporting is not news.
 - Vague request, >1 file or design choice → `/grill` first; no code before answers (blip 13).
+- Work agreements (`agent/space-rules.md`): small changes; max 2 correction rounds per change (worker switch does not reset), then rethink; no scope creep; out-of-diff problems separate; gates and findings kept; no merge exceptions.
 
 ## Harness sources
 
