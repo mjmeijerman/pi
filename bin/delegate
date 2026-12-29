@@ -4322,7 +4322,10 @@ fmt_wait_elapsed() {
 # rather than turning a wait silent because of a typo in an export.
 wait_tick_seconds() {
 	local t=${PI_WAIT_TICK-60}
-	case $t in '' | *[!0-9]*) t=60 ;; esac
+	case $t in
+	'' | *[!0-9]*) t=60 ;;
+	*) t=$((10#$t)) ;;
+	esac
 	printf '%s' "$t"
 }
 
@@ -4364,6 +4367,12 @@ cmd_wait() {
 		esac
 	done
 	[ -n "$slug" ] || die 'usage: delegate wait <slug> [--space SLUG] [--timeout SECONDS] [--forever] [--json]'
+	# A leading zero is not octal here: decimal seconds are what the option promises, and the
+	# microsecond arithmetic below would read 08 as an invalid octal value or 010 as 8.
+	case $timeout in
+	'' | *[!0-9]*) ;;
+	*) timeout=$((10#$timeout)) ;;
+	esac
 	tick_s=$(wait_tick_seconds)
 	# A worker never waits: the only worker under its slug is the one running this command, and the
 	# report it would wait for is the one it has to write. Both refusals happen here, before a poll
@@ -4538,13 +4547,6 @@ Its last terminal was $(delegation_field "$slug" terminal), and $(delegation_fie
 		if [ "$tick_s" -gt 0 ] && [ "$elapsed_us" -ge "$next_tick_us" ]; then
 			turns=$((turns + 1))
 			printf 'waiting %s — %s %s (turn %d)\n' "$(fmt_wait_elapsed "$elapsed")" "$slug" "$state" "$turns" >&2
-			# Keep the next deadline on the absolute tick grid anchored at t0, but skip any
-			# boundary too close to where this tick actually landed: a late tick must not be
-			# chased by the next one (and one tick per pass is still the ceiling, no burst).
-			last_tick_us=$elapsed_us
-			next_tick_us=$(((last_tick_us / tick_interval_us + 1) * tick_interval_us))
-			[ $((next_tick_us - last_tick_us)) -ge "$tick_min_gap_us" ] ||
-				next_tick_us=$((next_tick_us + tick_interval_us))
 			ticked=1
 		fi
 		# Measure again right before planning the sleep: the status check, timeout check and tick
@@ -4555,9 +4557,11 @@ Its last terminal was $(delegation_field "$slug" terminal), and $(delegation_fie
 		elapsed=$((elapsed_us / 1000000))
 		[ "$elapsed" -lt "$timeout" ] ||
 			die "$slug has not reported after ${timeout}s — ask the user whether to keep waiting (--forever waits and restarts it)"
-		if [ "$tick_s" -gt 0 ] && [ "$ticked" -eq 1 ] && [ "$elapsed_us" -ge "$next_tick_us" ]; then
-			# This pass already ticked and its output outran the next deadline: drop the tick
-			# boundaries behind us instead of ticking again in this pass or spinning at a zero slice.
+		if [ "$tick_s" -gt 0 ] && [ "$ticked" -eq 1 ]; then
+			# The tick actually landed when its output finished: take that fresh measurement as the
+			# emission time, keep the next deadline on the absolute grid anchored at t0, and skip
+			# any boundary closer than the minimum gap even when the deadline was not yet past.
+			# That covers slow formatting/blocked stderr too; one tick per pass stays the ceiling.
 			last_tick_us=$elapsed_us
 			next_tick_us=$(((last_tick_us / tick_interval_us + 1) * tick_interval_us))
 			[ $((next_tick_us - last_tick_us)) -ge "$tick_min_gap_us" ] ||
