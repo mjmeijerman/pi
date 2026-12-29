@@ -16,7 +16,7 @@
 // Aggregate interface `kalibratie-a-aggregate/v1` (aggregated counts only, no raw events):
 //   {
 //     schema: "kalibratie-a-aggregate/v1",
-//     generatedBy: "<source label>",
+//     generatedBy: "<safe source label: /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/>",
 //     cases: [{
 //       id: "<case id>",
 //       maxIdenticalRepeat: <int >= 0>,        // max identical repeat count seen in this case
@@ -26,7 +26,8 @@
 //     }]
 //   }
 // Reaching the limit (>=3 or >=8) is only threshold range; a proven block requires an explicit
-// blocked next-attempt count. Missing, empty or invalid input is ONBEKEND.
+// blocked next-attempt count AND the matching threshold must be reached (otherwise ONBEKEND).
+// Missing, empty or invalid input/source metadata is ONBEKEND; generatedBy is never printed raw.
 //
 // Status labels: FEIT = measured in this synthetic run; SCHATTING = proposal/threshold or
 // synthetic projection, not measured from real sessions; ONBEKEND = no data yet.
@@ -121,25 +122,37 @@ function plan(state, event, policy = POLICY) {
 	for (const [key, value] of state.repeats) repeats.set(key, { ...value });
 	let noProgress = state.noProgress;
 
-	for (const chk of checks) {
+	for (let batchIndex = 0; batchIndex < checks.length; batchIndex++) {
+		const chk = checks[batchIndex];
 		const key = checkKey(chk.toolName, chk.input);
 		const prior = repeats.get(key);
 		const descriptor = checkDescriptor(chk.toolName, chk.input, policy.descriptorChars);
+		const provisional = batchIndex > 0 || checks.length > 1;
 		if (prior && prior.count >= policy.repeatLimit) {
+			const detail = provisional
+				? `planned batch repeats check ${descriptor} identically (${prior.count}× provisional including unexecuted nested checks; ` +
+					`${state.noProgress} checks actually executed with no progress): "${prior.snippet}". ` +
+					"Whole batch stopped before execution, not retried automatically;"
+				: `repeated check ${descriptor} already returned identical output ${prior.count}× with no progress: ` +
+					`"${prior.snippet}". Stopped before execution, not retried automatically;`;
 			return {
 				allow: false,
 				reason:
-					`loop-brake: repeated check ${descriptor} returned identical output ${prior.count}× with no progress: ` +
-					`"${prior.snippet}". Stopped, not retried automatically; change the input, fix the cause first, ` +
+					`loop-brake: ${detail} change the input, fix the cause first, ` +
 					"or report a concrete blocker.",
 			};
 		}
 		if (noProgress >= policy.reorientationLimit) {
+			const detail = provisional
+				? `planned batch would exhaust bounded reorientation (${noProgress} provisional no-progress checks, ` +
+					`${state.noProgress} actually executed). Whole batch stopped before execution, not retried automatically;`
+				: `${policy.reorientationLimit} checks without new progress actually executed (bounded reorientation exhausted). ` +
+					"Stopped before execution, not retried automatically;";
 			return {
 				allow: false,
 				reason:
-					`loop-brake: ${policy.reorientationLimit} checks without new progress (bounded reorientation exhausted). ` +
-					"Stopped, not retried automatically; record a new cause, excluded hypothesis, change, passing test, or concrete blocker.",
+					`loop-brake: ${detail} ` +
+					"record a new cause, excluded hypothesis, change, passing test, or concrete blocker.",
 			};
 		}
 		const outcome = hash(
@@ -195,12 +208,17 @@ function isCount(value) {
 }
 
 /** Evaluate only the explicit aggregated interface from workstream A; never raw events/logs. */
+const SAFE_SOURCE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
 export function evaluateAggregate(doc) {
 	if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
 		return { status: "ONBEKEND", reason: "geen geldig document" };
 	}
 	if (doc.schema !== AGGREGATE_SCHEMA) {
 		return { status: "ONBEKEND", reason: "schema ongeldig of niet ondersteund" };
+	}
+	if (typeof doc.generatedBy !== "string" || !SAFE_SOURCE_RE.test(doc.generatedBy)) {
+		return { status: "ONBEKEND", reason: "bronmetadata generatedBy ontbreekt of heeft onveilige vorm" };
 	}
 	if (!Array.isArray(doc.cases) || doc.cases.length === 0) {
 		return { status: "ONBEKEND", reason: "cases ontbreekt of is leeg" };
@@ -219,6 +237,12 @@ export function evaluateAggregate(doc) {
 			if (c[key] !== undefined && !isCount(c[key])) {
 				return { status: "ONBEKEND", reason: "aggregate case heeft ongeldig geblokkeerd-aantal" };
 			}
+		}
+		if ((c.blockedRepeatAttempts ?? 0) > 0 && c.maxIdenticalRepeat < POLICY.repeatLimit) {
+			return { status: "ONBEKEND", reason: "tegenstrijdige meting: repeat-blokkade zonder repeat-drempel" };
+		}
+		if ((c.blockedReorientationAttempts ?? 0) > 0 && c.maxNoProgressStreak < POLICY.reorientationLimit) {
+			return { status: "ONBEKEND", reason: "tegenstrijdige meting: reorientatie-blokkade zonder reorientatie-drempel" };
 		}
 	}
 	const rows = doc.cases;
@@ -250,7 +274,7 @@ export function evaluateAggregate(doc) {
 export function emptyAggregate() {
 	return {
 		schema: AGGREGATE_SCHEMA,
-		generatedBy: "workstream A (nog niet geleverd)",
+		generatedBy: "workstream-a-pending",
 		cases: [],
 	};
 }
@@ -374,9 +398,10 @@ export function runControls() {
 		const second = record(s, nestedReads("zelfde"));
 		assert(!second.allowed, "second codemode batch with 4th identical read was allowed");
 		assert(second.reason.includes("read: spec.md"), "codemode message lacks nested descriptor");
-		assert(second.reason.includes("3×"), "codemode message lacks nested repeat count");
-		assert(s.executed === 1 && s.noProgress === 2 && s.blocked === 1, `counts ${s.executed}/${s.noProgress}/${s.blocked}`);
-		return "first batch executed=1 noProgress=2; second batch atomically blocked; 4e read never uitgevoerd";
+		assert(second.reason.includes("provisional"), "codemode message must distinguish provisional from executed reads");
+		assert(second.reason.includes("2 checks actually executed"), "codemode message must report actual executed no-progress count");
+		assert(s.executed === 1 && s.noProgress === 2 && s.blocked === 1 && s.repeats.get(checkKey("read", { path: "spec.md" })).count === 2, `final state ${s.executed}/${s.noProgress}/${s.blocked}`);
+		return "first batch executed=1 noProgress=2; second batch atomically blocked; final executed=1 noProgress=2 blocked=1 repeatCount=2; message onderscheidt provisional van werkelijk uitgevoerd";
 	});
 
 	control("C09 positieve codemode-batch met verschillende geneste reads wordt toegestaan", () => {
@@ -463,14 +488,58 @@ export function runControls() {
 		return "provenRepeatBlockCases=1 provenReorientationBlockCases=1 provenBlockCases=2";
 	});
 
-	control("C14 foutuitvoer is inhoudsvrij: ongeldige aggregate en progress-kind lekken geen waarden", () => {
+	control("C14 foutuitvoer en geldige bronmetadata zijn inhoudsvrij: marker nooit ruw getoond", () => {
 		const marker = "GEHEIM-MARKER-123";
+		const valid = evaluateAggregate({
+			schema: AGGREGATE_SCHEMA,
+			generatedBy: marker,
+			cases: [{ id: "x", maxIdenticalRepeat: 0, maxNoProgressStreak: 0 }],
+		});
+		assert(valid.status === "FEIT" && !JSON.stringify(valid).includes(marker), "valid source label leaked into output");
+		const invalid = evaluateAggregate({ schema: AGGREGATE_SCHEMA, generatedBy: `${marker}\nruw`, cases: [{ id: "x", maxIdenticalRepeat: 0, maxNoProgressStreak: 0 }] });
+		assert(invalid.status === "ONBEKEND" && !JSON.stringify(invalid).includes(marker), "invalid generatedBy leaked into error");
 		const agg = evaluateAggregate({ schema: marker, generatedBy: marker, cases: [] });
-		const text = JSON.stringify(agg);
-		assert(agg.status === "ONBEKEND" && !text.includes(marker), "aggregate error leaked input content");
+		assert(agg.status === "ONBEKEND" && !JSON.stringify(agg).includes(marker), "aggregate error leaked input content");
 		const r = record(newState(), { type: "progress", kind: marker });
 		assert(!r.allowed && !String(r.reason).includes(marker), "progress error leaked input content");
-		return "status=ONBEKEND; geen marker in foutreden";
+		return "geldige bron niet getoond; ONBEKEND/error zonder marker";
+	});
+
+	control("C15 negatieve tegenproef: blokkade-aantal zonder bereikte drempel is tegenstrijdig en ONBEKEND", () => {
+		const cases = [
+			[{ id: "x", maxIdenticalRepeat: 0, maxNoProgressStreak: 0, blockedRepeatAttempts: 1 }],
+			[{ id: "x", maxIdenticalRepeat: 0, maxNoProgressStreak: 0, blockedReorientationAttempts: 1 }],
+			[{ id: "x", maxIdenticalRepeat: 2, maxNoProgressStreak: 7, blockedRepeatAttempts: 1, blockedReorientationAttempts: 1 }],
+		];
+		for (const cs of cases) {
+			const out = evaluateAggregate({ schema: AGGREGATE_SCHEMA, generatedBy: "synthetic-fixture", cases: cs });
+			assert(out.status === "ONBEKEND", `inconsistent block count accepted: ${JSON.stringify(out)}`);
+		}
+		return "3 tegenstrijdige blokkade/zonder-drempel varianten ONBEKEND";
+	});
+
+	control("C16 negatieve tegenproef: ontbrekende of ongeldige generatedBy bij verder geldig document is ONBEKEND", () => {
+		const base = { schema: AGGREGATE_SCHEMA, cases: [{ id: "x", maxIdenticalRepeat: 1, maxNoProgressStreak: 1 }] };
+		const invalidSources = [
+			undefined,
+			"",
+			"   ",
+			123,
+			"has space",
+			"line\nbreak",
+			"slash/pad",
+			"<script>",
+			"a".repeat(65),
+		];
+		for (const generatedBy of invalidSources) {
+			const doc = { ...base };
+			if (generatedBy !== undefined) doc.generatedBy = generatedBy;
+			const out = evaluateAggregate(doc);
+			assert(out.status === "ONBEKEND", `invalid generatedBy accepted: ${String(generatedBy)}`);
+		}
+		const ok = evaluateAggregate({ ...base, generatedBy: "workstream-a-2026" });
+		assert(ok.status === "FEIT", "valid generatedBy rejected");
+		return `ongeldige/ontbrekende bronvarianten=${invalidSources.length} ONBEKEND; geldige bron FEIT`;
 	});
 
 	return results;
