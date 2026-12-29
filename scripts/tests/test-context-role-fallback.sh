@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
-# Regression tests for the three review findings on PR #472 (Radar Vol. 35 blip 29):
+# Regression tests for the review findings on PR #472 and its delta (Radar Vol. 35 blip 29):
 #   1. role resolution in bin/pi-bare is explicit-role-first: an explicit PI_CONTEXT_ROLE or
 #      PI_SPACE_ROLE (boss/overleg) is never overwritten by inherited worker markers, those
 #      markers and PI_WORKER are cleared for Boss/Overleg, a real worker marker keeps worker,
 #      and the no-marker case is the documented, explicitly exported Boss default (no silent
-#      grant, an unknown explicit role fails closed to worker);
+#      grant); the explicit value is validated as written, before normalising or defaulting,
+#      so internal whitespace, tabs, whitespace-only, empty, unknown or conflicting roles fail
+#      closed to worker with a warning and never fall back to Boss (m1);
 #   2. no PI_CONTEXT_RETENTION leak outside the harness: bin/context-settings computes and emits
 #      the value per space instead of trusting an inherited PI_CONTEXT_RETENTION, so only a
 #      harness space with retention=0 gets 0 and every other space or setting clears an
-#      inherited value;
+#      inherited value; explicit --space wins, then an explicit --cwd resolved to its recorded
+#      space, then inherited PI_SPACE_SLUG, and an unknown explicit --cwd is a named failure (M1);
 #   3. the silent config fallback is gone: a missing or failing `context-settings env` warns on
 #      stderr and fails closed (exit 1) without starting pi; PI_CONTEXT_SAVINGS=0 stays the one
-#      explicit opt-out.
+#      explicit opt-out; a missing settings file uses defaults while an existing unreadable,
+#      invalid-JSON or non-object root file is a named failure with its path and reason, never a
+#      silent {} and never a partial export (M2).
 # Everything runs against a stub pi and synthetic space records under one mktemp -d: no network,
 # no model call, nothing touched outside $WORK.
 set -uo pipefail
@@ -184,6 +189,59 @@ expect_out 'ENV PI_SPACE_ROLE=worker'
 expect_err 'unknown role ops'
 expect_err 'treating this session as worker'
 
+new_case 'm1: explicit roles are validated as written, never whitespace-normalised or defaulted to boss'
+for rv in PI_CONTEXT_ROLE PI_SPACE_ROLE; do
+	for bad in 'b oss' $'bo\tss' $'\t' '   ' '' ' boss' 'boss ' $'boss\t' 'OVER LEG' 'ops'; do
+		run_bare "$WORK/harness" "$rv=$bad" --thinking low
+		expect_rc 0
+		expect_started
+		expect_out 'ENV PI_WORKER=1'
+		expect_out 'ENV PI_CONTEXT_ROLE=worker'
+		expect_out 'ENV PI_SPACE_ROLE=worker'
+		expect_out 'ENV PI_CONTEXT_MAX_TOKENS=120000'
+		expect_err 'treating this session as worker'
+	done
+	for good in boss overleg worker BOSS Overleg; do
+		run_bare "$WORK/harness" "$rv=$good" --thinking low
+		expect_rc 0
+		expect_started
+		case $good in
+		[Oo][Vv][Ee][Rr][Ll][Ee][Gg]) want=overleg ;;
+		[Bb][Oo][Ss][Ss]) want=boss ;;
+		*) want=worker ;;
+		esac
+		expect_out "ENV PI_CONTEXT_ROLE=$want"
+		expect_out "ENV PI_SPACE_ROLE=$want"
+		if [ "$want" = boss ]; then expect_out 'ENV PI_WORKER=<unset>'; fi
+		if [ "$want" = overleg ]; then expect_out 'ENV PI_WORKER=<unset>'; expect_out 'ENV PI_CONTEXT_MAX_TOKENS=16000'; fi
+		if [ "$want" = worker ]; then expect_out 'ENV PI_WORKER=1'; fi
+	done
+done
+
+new_case 'm1: conflicting explicit roles fail closed to worker, agreeing roles are accepted'
+for pair in 'boss overleg' 'overleg worker' 'worker boss'; do
+	read -r pa pb <<<"$pair"
+	run_bare "$WORK/harness" "PI_CONTEXT_ROLE=$pa" "PI_SPACE_ROLE=$pb" --thinking low
+	expect_rc 0
+	expect_out 'ENV PI_WORKER=1'
+	expect_out 'ENV PI_CONTEXT_ROLE=worker'
+	expect_out 'ENV PI_SPACE_ROLE=worker'
+	expect_err 'conflicting roles'
+	expect_err 'treating this session as worker'
+done
+run_bare "$WORK/harness" PI_CONTEXT_ROLE=boss PI_SPACE_ROLE=overleg AGENT_SLUG=wrk5 PI_WORKER_PORT=3410 --thinking low
+expect_rc 0
+expect_out 'ENV PI_WORKER=1'
+expect_out 'ENV PI_CONTEXT_ROLE=worker'
+expect_err 'conflicting roles'
+for role in boss overleg worker; do
+	run_bare "$WORK/harness" "PI_CONTEXT_ROLE=$role" "PI_SPACE_ROLE=$role" --thinking low
+	expect_rc 0
+	expect_started
+	expect_out "ENV PI_CONTEXT_ROLE=$role"
+	expect_out "ENV PI_SPACE_ROLE=$role"
+done
+
 # ---------------------------------------- 2. a real worker marker keeps the worker identity ---
 new_case 'without an explicit role a worker marker keeps the session a worker'
 for marker in AGENT_SLUG=wrk3 PI_WORKER_PORT=3410 PI_WORKER_PORTS=3419 \
@@ -283,6 +341,56 @@ expect_out 'unset PI_CONTEXT_RETENTION'
 run_settings set retention 0 --space harness
 expect_rc 0
 
+new_case 'M1: explicit --space leads, then explicit --cwd, then inherited PI_SPACE_SLUG; unknown --cwd is named'
+before=$(cd "$WORK/root" && find . -type f -printf '%p %s\n' | sort)
+# --space is leading even when both --cwd and PI_SPACE_SLUG conflict.
+run_settings_env PI_SPACE_SLUG=other PI_CONTEXT_RETENTION=0 -- env --space harness --cwd "$WORK/other" --role boss
+expect_rc 0
+expect_out 'export PI_CONTEXT_RETENTION=0'
+expect_out 'export PI_CONTEXT_MAX_TOKENS=120000'
+run_settings_env PI_SPACE_SLUG=harness PI_CONTEXT_RETENTION=0 -- env --space other --role boss
+expect_rc 0
+expect_out 'unset PI_CONTEXT_RETENTION'
+expect_no_out 'export PI_CONTEXT_RETENTION=0'
+# Explicit --cwd beats an inherited slug, in both directions.
+run_settings_env PI_SPACE_SLUG=other PI_CONTEXT_RETENTION=1 -- env --cwd "$WORK/harness" --role boss
+expect_rc 0
+expect_out 'export PI_CONTEXT_RETENTION=0'
+run_settings_env PI_SPACE_SLUG=harness PI_CONTEXT_RETENTION=0 -- env --cwd "$WORK/other" --role boss
+expect_rc 0
+expect_no_out 'export PI_CONTEXT_RETENTION=0'
+expect_out 'unset PI_CONTEXT_RETENTION'
+expect_out 'export PI_CONTEXT_MAX_TOKENS=120000'
+# An unknown explicit --cwd is a named failure, never the inherited harness.
+run_settings_env PI_SPACE_SLUG=harness PI_CONTEXT_RETENTION=0 -- env --cwd "$WORK/not-a-space" --role boss
+expect_rc 2
+expect_no_out 'export '
+expect_no_out 'unset PI_CONTEXT_RETENTION'
+expect_err 'not the project of a recorded space'
+expect_err "$WORK/not-a-space"
+# Without an explicit destination the inherited slug, then PWD, still work.
+run_settings_env PI_SPACE_SLUG=harness -- env --role boss
+expect_rc 0
+expect_out 'export PI_CONTEXT_RETENTION=0'
+run_settings_env PI_SPACE_SLUG=other PI_CONTEXT_RETENTION=0 -- env --role boss
+expect_rc 0
+expect_no_out 'export PI_CONTEXT_RETENTION=0'
+expect_out 'unset PI_CONTEXT_RETENTION'
+run_settings_env PI_CONTEXT_RETENTION=0 -- env --role boss
+expect_rc 0
+expect_out 'export PI_TOOL_CONTEXT_BUDGET=1'
+expect_out 'unset PI_CONTEXT_RETENTION'
+# Valid overrides still apply with a destination.
+run_settings_env PI_SPACE_SLUG=harness PI_CONTEXT_MAX_TOKENS=7777 -- env --cwd "$WORK/harness" --role boss
+expect_rc 0
+expect_no_out 'export PI_CONTEXT_MAX_TOKENS'
+expect_out 'export PI_CONTEXT_LOOP_GUARD=1'
+run_settings_env PI_SPACE_SLUG=harness PI_CONTEXT_SAVINGS=0 -- env --cwd "$WORK/other" --role boss
+expect_rc 0
+expect_no_out 'export '
+after=$(cd "$WORK/root" && find . -type f -printf '%p %s\n' | sort)
+if [ "$before" = "$after" ]; then pass 'env calls changed no space settings file'; else fail 'env calls wrote to the space settings' "$before" "$after"; fi
+
 new_case 'PI_CONTEXT_SAVINGS=0 stays the explicit opt-out and clears an inherited retention too'
 run_settings_env PI_CONTEXT_SAVINGS=0 PI_CONTEXT_RETENTION=0 -- env --space harness --role boss
 expect_rc 0
@@ -361,6 +469,135 @@ ERR=$(cat "$WORK/err")
 expect_rc 2
 expect_err 'node is not on PATH'
 expect_no_out 'PI_CONTEXT_RETENTION'
+
+# ------------------------------------- 6. settings files: missing is default, broken is named ---
+M2="$WORK/m2"
+mkdir -p "$M2/state/spaces/harness" "$M2/state/spaces/other" "$M2/harness" "$M2/other"
+printf '{"name":"harness","kind":"harness","project":"%s"}\n' "$M2/harness" >"$M2/state/spaces/harness/space.json"
+printf '{"name":"other","kind":"project","project":"%s"}\n' "$M2/other" >"$M2/state/spaces/other/space.json"
+M2GLOBAL="$M2/state/context-settings.json"
+M2SPACE="$M2/state/spaces/harness/context-settings.json"
+
+new_case 'M2: missing optional settings files use defaults and pi starts (positive control)'
+rm -f "$M2GLOBAL" "$M2SPACE"
+run_settings_env PI_SPACE_ROOT="$M2" -- show --space harness
+expect_rc 0
+expect_out 'savings=1 (default)'
+expect_out 'max_context_tokens=120000 (default)'
+run_settings_env PI_SPACE_ROOT="$M2" -- env --space harness --role boss
+expect_rc 0
+expect_out 'export PI_TOOL_CONTEXT_BUDGET=1'
+expect_out 'export PI_CONTEXT_MAX_TOKENS=120000'
+run_bare "$M2/harness" PI_SPACE_ROOT="$M2" --thinking low
+expect_rc 0
+expect_started
+expect_out 'ENV PI_CONTEXT_MAX_TOKENS=120000'
+
+new_case 'M2: valid global and space settings files are read (positive control)'
+printf '{"max_context_tokens": 91000}\n' >"$M2GLOBAL"
+printf '{"max_context_tokens": 92000, "overleg_max_context_tokens": 17000}\n' >"$M2SPACE"
+run_settings_env PI_SPACE_ROOT="$M2" -- env --space harness --role boss
+expect_rc 0
+expect_out 'export PI_CONTEXT_MAX_TOKENS=92000'
+run_settings_env PI_SPACE_ROOT="$M2" -- env --space harness --role overleg
+expect_rc 0
+expect_out 'export PI_CONTEXT_MAX_TOKENS=17000'
+run_bare "$M2/harness" PI_SPACE_ROOT="$M2" --thinking low
+expect_rc 0
+expect_started
+expect_out 'ENV PI_CONTEXT_MAX_TOKENS=92000'
+
+new_case 'M2: invalid JSON in the global file is a named failure, never a silent {} or partial export'
+printf '{"secret-body":"do-not-print", broken' >"$M2GLOBAL"
+rm -f "$M2SPACE"
+run_settings_env PI_SPACE_ROOT="$M2" -- env --space harness --role boss
+expect_rc 2
+expect_no_out 'export '
+expect_err "$M2GLOBAL"
+expect_err 'invalid JSON'
+case $ERR in
+*do-not-print*) fail 'stderr echoed the file contents' "$ERR" ;;
+*) pass 'stderr carries no file contents' ;;
+esac
+run_settings_env PI_SPACE_ROOT="$M2" -- show --space harness
+expect_rc 2
+expect_no_out 'savings='
+run_bare "$M2/harness" PI_SPACE_ROOT="$M2" --thinking low
+expect_rc 1
+expect_not_started
+expect_err "$M2GLOBAL"
+
+new_case 'M2: invalid JSON in the space file is a named failure and pi does not start'
+printf '{"max_context_tokens": 91000}\n' >"$M2GLOBAL"
+printf '{"space-body":"do-not-print", broken' >"$M2SPACE"
+run_settings_env PI_SPACE_ROOT="$M2" -- env --space harness --role boss
+expect_rc 2
+expect_no_out 'export '
+expect_err "$M2SPACE"
+expect_err 'invalid JSON'
+case $ERR in
+*do-not-print*) fail 'stderr echoed the space file contents' "$ERR" ;;
+*) pass 'stderr carries no space file contents' ;;
+esac
+run_bare "$M2/harness" PI_SPACE_ROOT="$M2" --thinking low
+expect_rc 1
+expect_not_started
+expect_err "$M2SPACE"
+
+new_case 'M2: a non-object root is refused for the global and space files and pi does not start'
+for body in '[1,2,3]' '"text"' 'null' '42' 'true'; do
+	printf '%s\n' "$body" >"$M2GLOBAL"
+	rm -f "$M2SPACE"
+	run_settings_env PI_SPACE_ROOT="$M2" -- env --space harness --role boss
+	expect_rc 2
+	expect_no_out 'export '
+	expect_err "$M2GLOBAL"
+	expect_err 'root must be a JSON object'
+	run_bare "$M2/harness" PI_SPACE_ROOT="$M2" --thinking low
+	expect_rc 1
+	expect_not_started
+done
+printf '{"max_context_tokens": 91000}\n' >"$M2GLOBAL"
+printf '[1,2,3]\n' >"$M2SPACE"
+run_settings_env PI_SPACE_ROOT="$M2" -- env --space harness --role boss
+expect_rc 2
+expect_err "$M2SPACE"
+expect_err 'root must be a JSON object'
+run_bare "$M2/harness" PI_SPACE_ROOT="$M2" --thinking low
+expect_rc 1
+expect_not_started
+expect_err "$M2SPACE"
+
+new_case 'M2: an existing unreadable settings file is a named failure, never a silent {}'
+for target in global space; do
+	printf '{"max_context_tokens": 91000}\n' >"$M2GLOBAL"
+	printf '{"max_context_tokens": 92000}\n' >"$M2SPACE"
+	if [ "$target" = global ]; then file=$M2GLOBAL; else file=$M2SPACE; fi
+	chmod 000 "$file"
+	if [ -r "$file" ]; then
+		pass "unreadable $target fixture not enforced (privileged reader)"
+	else
+		run_settings_env PI_SPACE_ROOT="$M2" -- env --space harness --role boss
+		expect_rc 2
+		expect_no_out 'export '
+		expect_err "$file"
+		expect_err 'cannot read'
+		run_bare "$M2/harness" PI_SPACE_ROOT="$M2" --thinking low
+		expect_rc 1
+		expect_not_started
+		expect_err "$file"
+	fi
+	chmod 600 "$file"
+done
+
+new_case 'M2: set refuses an invalid settings file and leaves it untouched'
+printf '{"secret-body":"do-not-print", broken' >"$M2GLOBAL"
+before_global=$(cat "$M2GLOBAL")
+run_settings_env PI_SPACE_ROOT="$M2" -- set max_context_tokens 50000
+expect_rc 2
+expect_err "$M2GLOBAL"
+expect_err 'invalid JSON'
+if [ "$(cat "$M2GLOBAL")" = "$before_global" ]; then pass 'the broken file was left untouched'; else fail 'set overwrote the broken file'; fi
 
 printf '\n%s: %d passed, %d failed\n' "${0##*/}" "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]

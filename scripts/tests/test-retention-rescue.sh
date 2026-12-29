@@ -5,10 +5,10 @@
 #   - bin/pi-bare recognises Boss and Overleg (Overleg router active) while a real worker stays
 #     worker and keeps PI_WORKER=1 for its write protections;
 #   - tool budget, sandbox, guards and the 16k Overleg hard limit stay active, >16k is refused;
-#   - a synthetic main task >48k tokens survives 20/20 with retention off (PI_CONTEXT_RETENTION=0);
-#     the historical 0/20 with retention on is measured and logged only (Mark's test decision), and
-#     an independent structural test pins that retention on drops the task tail until the
-#     retainTail structural fix lands, when both 20/20 must hold.
+#   - a synthetic main task >48k tokens keeps its marker 20/20 with retention off
+#     (PI_CONTEXT_RETENTION=0); the retention-on count is measured and logged only, so an
+#     improved retention-on result never breaks this rescue suite. The standalone offline P0
+#     probe scripts/tests/retention-mission-regression.mjs checks the retention-on side.
 # Everything uses synthetic space records and stubs under one mktemp -d: no network, no pi.
 set -uo pipefail
 unset AGENT_SLUG PI_WORKER PI_WORKER_PORT PI_WORKER_PORTS PI_SELF_LEARN PI_SELF_LEARN_SLUG \
@@ -295,11 +295,10 @@ assert.equal(refused.allowed, false);
 assert.equal(refused.reason, "request-too-large");
 assert.ok(refused.finalTokens > 16000);
 
-// Synthetic main task >48k tokens: replay with retention (ladder active) loses the task tail 0/20;
-// without retention (the launcher env PI_CONTEXT_RETENTION=0) the task survives 20/20. Per Mark's
-// test decision the historical 0/20 is measured and logged only; 20/20 without retention is
-// required, and the structural defect is pinned by its own independent test below (red for the
-// structure, not for the historical count — after the retainTail fix it flips with onPass 20/20).
+// Synthetic main task >48k tokens: with retention off (the launcher env PI_CONTEXT_RETENTION=0)
+// the marker must be kept 20/20. The retention-on count is measured and logged only (never
+// asserted), so a future repair of retention on cannot break this rescue suite; the standalone
+// offline P0 probe scripts/tests/retention-mission-regression.mjs checks the retention-on side.
 const MARKER = "MAIN-TASK-TAIL-9f3a";
 const mainTask = "Mission: synthetic main task >48k tokens\n" + "x".repeat(196000) + "\n" + MARKER;
 const messages = [{ role: "user", content: mainTask }];
@@ -309,22 +308,22 @@ const onOptions = limits.readRetentionOptions(withRetentionEnv, "/s/boss.jsonl")
 const offOptions = limits.readRetentionOptions(boss, "/s/boss.jsonl");
 assert.equal(limits.payloadTokens(messages) > 48000, true);
 const textOf = (r) => r.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
-// Independent red structural test: with retention on, one deterministic replay already drops the
-// main task tail. It is not the historical 0/20 count — it fails for the structure and must be
-// flipped to "kept" together with onPass 20/20 when retainTail itself is fixed.
-assert.equal(
-	textOf(limits.retainTail(messages, onOptions)).includes(MARKER),
-	false,
-	"structural: retention on drops the main task tail",
-);
 let onPass = 0;
 let offPass = 0;
 for (let i = 0; i < 20; i += 1) {
 	if (textOf(limits.retainTail(messages, onOptions)).includes(MARKER)) onPass += 1;
 	if (textOf(limits.retainTail(messages, offOptions)).includes(MARKER)) offPass += 1;
 }
-console.log(`retention replay main task >48k: with retention ${onPass}/20, without retention ${offPass}/20`);
-assert.equal(offPass, 20);
+const rescueCheck = (onKept, offKept) => ({
+	line: `retention replay main task >48k: with retention ${onKept}/20, without retention ${offKept}/20`,
+	ok: offKept === 20,
+});
+const measured = rescueCheck(onPass, offPass);
+console.log(measured.line);
+assert.equal(measured.ok, true);
+// An improved retention-on result cannot break this emergency test: the predicate reads only
+// the retention-off count, so retention on 20/20 (after a real repair) keeps it green.
+assert.equal(rescueCheck(20, offPass).ok, measured.ok);
 JS
 OUT=$(node "$WORK/verify.mjs" "$ROOT" "$WORK/env-boss.txt" "$WORK/env-overleg.txt" "$WORK/env-worker.txt" 2>&1)
 RC=$?

@@ -129,17 +129,46 @@ validate_value() {
 	esac
 }
 
-# cmd_read — node implementation shared by show/get/env; prints the JSON document the action needs.
+# cmd_show — node implementation shared by show/get/env; prints the document the action needs.
+# A missing settings file is an ordinary "no settings" (defaults apply). An existing file that
+# cannot be read, is not valid JSON or does not hold a JSON object is a named failure on stderr
+# (path and reason, never the contents), nonzero, with nothing printed on stdout — never a
+# silent {}. Validation happens in node for both reads and writes so there is one rule.
 cmd_show() {
 	local space=${1:-} json=${2:-0}
 	need_node
 	SPACE_FILE=$([ -n "$space" ] && space_file "$space" || printf '')
 	JSON=$json \
-	GLOBAL=$( [ -f "$GLOBAL_FILE" ] && cat "$GLOBAL_FILE" || printf '{}') \
-	SPACE=$( [ -n "${SPACE_FILE:-}" ] && [ -f "$SPACE_FILE" ] && cat "$SPACE_FILE" || printf '{}') \
+	GLOBAL_FILE=$GLOBAL_FILE SPACE_FILE=$SPACE_FILE SETTINGS_PROG=$PROG \
 	MAX_DEF=$DEFAULT_MAX_CONTEXT OVER_DEF=$DEFAULT_OVERLEG_MAX_CONTEXT node -e '
-		const parse = (s) => { try { const v = JSON.parse(s); return v && typeof v === "object" && !Array.isArray(v) ? v : {}; } catch { return {}; } };
-		const g = parse(process.env.GLOBAL), s = parse(process.env.SPACE);
+		const fs = require("fs");
+		const typeName = (v) => (v === null ? "null" : Array.isArray(v) ? "array" : typeof v);
+		const badRoot = (v, label, path) => {
+			if (v && typeof v === "object" && !Array.isArray(v)) return true;
+			process.stderr.write(`${process.env.SETTINGS_PROG}: invalid ${label} context settings ${path}: root must be a JSON object, got ${typeName(v)}\n`);
+			process.exit(2);
+		};
+		const load = (path, label) => {
+			if (!path) return {};
+			let raw;
+			try {
+				raw = fs.readFileSync(path, "utf8");
+			} catch (e) {
+				if (e && e.code === "ENOENT") return {};
+				process.stderr.write(`${process.env.SETTINGS_PROG}: cannot read ${label} context settings ${path}: ${(e && e.code) || "read failed"}\n`);
+				process.exit(2);
+			}
+			let v;
+			try {
+				v = JSON.parse(raw);
+			} catch {
+				process.stderr.write(`${process.env.SETTINGS_PROG}: invalid JSON in ${label} context settings ${path}\n`);
+				process.exit(2);
+			}
+			badRoot(v, label, path);
+			return v;
+		};
+		const g = load(process.env.GLOBAL_FILE, "global"), s = load(process.env.SPACE_FILE, "space");
 		const num = (v) => (Number.isInteger(v) && v > 0 ? v : undefined);
 		const pick = (key, def) => {
 			if (num(s[key]) !== undefined) return { value: num(s[key]), source: "space" };
@@ -177,16 +206,37 @@ cmd_get() {
 	' "$raw"
 }
 
-# write_file <file> <node-transform> — lock, apply, temp+rename so a reader never sees half a file.
+# write_setting <file> <key> <value> [unset] — temp+rename so a reader never sees half a file.
+# Never silently replaces a file that exists but is unreadable, not JSON or not a JSON object.
 write_setting() {
 	local file=$1 key=$2 value=$3 unset=${4:-0}
 	need_node
 	mkdir -p "$(dirname -- "$file")" || die "cannot create $(dirname -- "$file")"
-	FILE=$file KEY=$key VALUE=$value UNSET=$unset node -e '
+	FILE=$file KEY=$key VALUE=$value UNSET=$unset SETTINGS_PROG=$PROG node -e '
 		const fs = require("fs"), path = require("path");
+		const typeName = (v) => (v === null ? "null" : Array.isArray(v) ? "array" : typeof v);
 		let j = {};
-		try { j = JSON.parse(fs.readFileSync(process.env.FILE, "utf8")); } catch {}
-		if (!j || typeof j !== "object" || Array.isArray(j)) j = {};
+		let raw = null;
+		try {
+			raw = fs.readFileSync(process.env.FILE, "utf8");
+		} catch (e) {
+			if (!e || e.code !== "ENOENT") {
+				process.stderr.write(`${process.env.SETTINGS_PROG}: cannot read context settings ${process.env.FILE}: ${(e && e.code) || "read failed"}\n`);
+				process.exit(2);
+			}
+		}
+		if (raw !== null) {
+			try {
+				j = JSON.parse(raw);
+			} catch {
+				process.stderr.write(`${process.env.SETTINGS_PROG}: invalid JSON in context settings ${process.env.FILE}\n`);
+				process.exit(2);
+			}
+			if (!j || typeof j !== "object" || Array.isArray(j)) {
+				process.stderr.write(`${process.env.SETTINGS_PROG}: invalid context settings ${process.env.FILE}: root must be a JSON object, got ${typeName(j)}\n`);
+				process.exit(2);
+			}
+		}
 		if (process.env.UNSET === "1") delete j[process.env.KEY];
 		else {
 			const raw = process.env.VALUE;
@@ -215,11 +265,11 @@ space_for_cwd() {
 }
 
 cmd_env() {
-	local space="" cwd="" role="boss"
+	local space="" cwd="" cwd_explicit=0 role="boss"
 	while [ "$#" -gt 0 ]; do
 		case $1 in
 		--space) [ "$#" -ge 2 ] || die "--space needs a slug"; space=$2; shift 2 ;;
-		--cwd) [ "$#" -ge 2 ] || die "--cwd needs a directory"; cwd=$2; shift 2 ;;
+		--cwd) [ "$#" -ge 2 ] || die "--cwd needs a directory"; cwd=$2; cwd_explicit=1; shift 2 ;;
 		--role) [ "$#" -ge 2 ] || die "--role needs a role"; role=$2; shift 2 ;;
 		*) die "unknown env option: $1" ;;
 		esac
@@ -231,10 +281,21 @@ cmd_env() {
 		[ -z "${PI_CONTEXT_RETENTION:-}" ] || printf 'unset PI_CONTEXT_RETENTION\n'
 		return 0
 	fi
+	# Destination precedence: an explicit --space wins, then an explicit --cwd resolved to the
+	# recorded space that owns it, and only then the inherited PI_SPACE_SLUG. An explicit --cwd
+	# that belongs to no recorded space is a named failure: falling back to an inherited harness
+	# slug would silently turn a project session into a harness session (and with retention=0
+	# hand it the harness opt-out). Without any explicit destination the inherited slug, then
+	# $PWD's recorded space, work as before.
 	if [ -z "$space" ]; then
-		if [ -n "${PI_SPACE_SLUG:-}" ]; then space=$PI_SPACE_SLUG
+		if [ "$cwd_explicit" = 1 ]; then
+			space=$(space_for_cwd "$cwd")
+			if [ -z "$space" ]; then
+				die "--cwd $cwd is not the project of a recorded space (bin/space list); refusing to fall back to an inherited space"
+			fi
+		elif [ -n "${PI_SPACE_SLUG:-}" ]; then space=$PI_SPACE_SLUG
 		else
-			[ -n "$cwd" ] || cwd=$PWD
+			cwd=$PWD
 			space=$(space_for_cwd "$cwd")
 		fi
 	fi

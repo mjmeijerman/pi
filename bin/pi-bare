@@ -66,7 +66,10 @@ ctx_worker_markers=(AGENT_SLUG PI_WORKER_PORT PI_WORKER_PORTS PI_SELF_LEARN PI_S
 
 # 1. An explicit PI_CONTEXT_ROLE or PI_SPACE_ROLE (boss|overleg|worker) wins over everything the
 #    session inherited. A Boss or Overleg tab started from a worker shell keeps its named role:
-#    inherited worker markers must never rewrite it to worker.
+#    inherited worker markers must never rewrite it to worker. The explicit value is validated as
+#    written, before any normalising or defaulting: case is folded only for the three exact names,
+#    internal or surrounding whitespace is never stripped, and an empty, whitespace-only, unknown
+#    or conflicting value fails closed to worker with a warning — never a silent Boss default.
 # 2. Without an explicit role:
 #    a. one of the six worker markers (AGENT_SLUG, PI_WORKER_PORT, PI_WORKER_PORTS,
 #       PI_SELF_LEARN=1, PI_SELF_LEARN_SLUG, PI_DELEGATE_SLUG) keeps the session a worker — a
@@ -79,23 +82,37 @@ ctx_worker_markers=(AGENT_SLUG PI_WORKER_PORT PI_WORKER_PORTS PI_SELF_LEARN PI_S
 #       no marker. This default is explicit, not silent — the role is written into
 #       PI_CONTEXT_ROLE and PI_SPACE_ROLE below, it never overrides an explicit role and no
 #       positive worker signal (2a, 2c) is discarded to reach it.
-# 3. An explicit role that names none of the three fails closed to worker with a warning, instead
-#    of quietly becoming a Boss.
+# 3. An explicit role that names none of the three, is empty/whitespace-only, or where the two
+#    variables disagree, fails closed to worker with a warning instead of quietly becoming a Boss.
 # For boss/overleg the inherited worker markers and PI_WORKER are removed from the child, so the
 # worker identity cannot leak into a role tab; Overleg is named explicitly so overleg-router's
 # isOverlegRole is active.
-ctx_role_explicit=${PI_CONTEXT_ROLE:-${PI_SPACE_ROLE:-}}
-ctx_role=$(printf '%s' "$ctx_role_explicit" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
-if [ -n "$ctx_role" ]; then
-	case $ctx_role in
-	worker) ;; # a named worker
-	boss | overleg) ;;
-	*)
-		printf '%s: unknown role %s in PI_CONTEXT_ROLE/PI_SPACE_ROLE — refusing the Boss identity and treating this session as worker\n' "${0##*/}" "$ctx_role_explicit" >&2
-		ctx_role=worker
+ctx_role=""
+ctx_role_seen=0
+ctx_role_bad=""
+for ctx_rv in PI_CONTEXT_ROLE PI_SPACE_ROLE; do
+	case ${!ctx_rv+x} in x) ;; *) continue ;; esac
+	ctx_role_seen=1
+	ctx_raw=${!ctx_rv}
+	# Fold case only; no whitespace is removed, so "b oss", tabs, a leading/trailing space,
+	# whitespace-only and the empty string can never match one of the three names.
+	ctx_folded=$(printf '%s' "$ctx_raw" | tr '[:upper:]' '[:lower:]')
+	case $ctx_folded in
+	boss | overleg | worker)
+		if [ -z "$ctx_role" ]; then
+			ctx_role=$ctx_folded
+		elif [ "$ctx_role" != "$ctx_folded" ]; then
+			ctx_role_bad="conflicting roles in PI_CONTEXT_ROLE/PI_SPACE_ROLE ($ctx_role vs $ctx_folded)"
+		fi
 		;;
+	*) ctx_role_bad="unknown role $ctx_raw in $ctx_rv" ;;
 	esac
-else
+done
+if [ "$ctx_role_seen" = 1 ] && { [ -n "$ctx_role_bad" ] || [ -z "$ctx_role" ]; }; then
+	printf '%s: %s — refusing the Boss identity and treating this session as worker\n' "${0##*/}" "${ctx_role_bad:-unknown role in PI_CONTEXT_ROLE/PI_SPACE_ROLE}" >&2
+	ctx_role=worker
+fi
+if [ -z "$ctx_role" ]; then
 	ctx_role=""
 	for ctx_m in "${ctx_worker_markers[@]}"; do
 		ctx_v=${!ctx_m:-}
@@ -140,7 +157,28 @@ ctx_err_file=$(mktemp "${TMPDIR:-/tmp}/pi-bare-ctx.XXXXXX" 2>/dev/null) || {
 	printf '%s: cannot create a temp file for context-settings stderr — refusing to start pi without the context settings\n' "${0##*/}" >&2
 	exit 1
 }
-ctx_env=$("$here/context-settings" env --cwd "$PWD" --role "$ctx_role" 2>"$ctx_err_file")
+# Pass --cwd only when $PWD is exactly the project of a recorded space. An explicit --cwd that
+# names no recorded space is a named failure in context-settings, so a launch from a folder
+# outside every space (a canary scratch dir, a subdirectory, a copy without space-lib.sh) leaves
+# --cwd out and keeps the no-explicit-destination rule: inherited PI_SPACE_SLUG, then $PWD's
+# recorded space, then global settings. A recorded space still wins over an inherited slug
+# (harness tab in another space, other space in a harness shell) because then --cwd is passed.
+ctx_cwd_args=()
+if [ -f "$here/space-lib.sh" ]; then
+	# shellcheck source=bin/space-lib.sh
+	. "$here/space-lib.sh"
+	ctx_pwd=$(readlink -f -- "$PWD" 2>/dev/null || printf '%s' "$PWD")
+	for ctx_slug in $(space_slugs); do
+		ctx_proj=$(space_field "$ctx_slug" project)
+		[ -n "$ctx_proj" ] || continue
+		ctx_proj=$(readlink -f -- "$ctx_proj" 2>/dev/null || printf '%s' "$ctx_proj")
+		if [ "$ctx_proj" = "$ctx_pwd" ]; then
+			ctx_cwd_args=(--cwd "$PWD")
+			break
+		fi
+	done
+fi
+ctx_env=$("$here/context-settings" env ${ctx_cwd_args[@]+"${ctx_cwd_args[@]}"} --role "$ctx_role" 2>"$ctx_err_file")
 ctx_rc=$?
 if [ "$ctx_rc" -ne 0 ]; then
 	printf '%s: context-settings env failed (exit %s) — refusing to start pi without the context settings\n' "${0##*/}" "$ctx_rc" >&2
