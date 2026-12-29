@@ -13,7 +13,10 @@
 # Keys:
 #   savings                     1 or 0  — the seven context savings default on (1)
 #   retention                   1 or 0  — the retention ladder default on (1); 0 emits
-#                               PI_CONTEXT_RETENTION=0 only for harness sessions
+#                               PI_CONTEXT_RETENTION=0 only for harness sessions. The value is
+#                               computed per space and emitted explicitly: only a harness space
+#                               with retention=0 gets 0, and any inherited PI_CONTEXT_RETENTION
+#                               is cleared for every other space or setting so it cannot leak.
 #   max_context_tokens          integer — Werk-Boss and workers (default 120000)
 #   overleg_max_context_tokens  integer — the Overleg tab (default 16000)
 #
@@ -80,6 +83,13 @@ die() {
 	exit 2
 }
 
+# need_node — the settings are JSON, so every read/write/environment action needs node; a
+# missing interpreter is a named failure, never an empty answer that a caller mistakes for
+# "no settings".
+need_node() {
+	command -v node >/dev/null 2>&1 || die "node is not on PATH — the context settings cannot be read or written"
+}
+
 # norm_key <key> — one spelling per setting.
 norm_key() {
 	case ${1:-} in
@@ -122,6 +132,7 @@ validate_value() {
 # cmd_read — node implementation shared by show/get/env; prints the JSON document the action needs.
 cmd_show() {
 	local space=${1:-} json=${2:-0}
+	need_node
 	SPACE_FILE=$([ -n "$space" ] && space_file "$space" || printf '')
 	JSON=$json \
 	GLOBAL=$( [ -f "$GLOBAL_FILE" ] && cat "$GLOBAL_FILE" || printf '{}') \
@@ -156,7 +167,8 @@ cmd_show() {
 cmd_get() {
 	local space=${1:-} key=$2
 	local raw
-	raw=$(cmd_show "$space" 1)
+	need_node
+	raw=$(cmd_show "$space" 1) || die "cannot read the context settings for ${space:-global}"
 	NODE_KEY=$key node -e '
 		const j = JSON.parse(process.argv[1]);
 		const v = j[process.env.NODE_KEY];
@@ -168,6 +180,7 @@ cmd_get() {
 # write_file <file> <node-transform> — lock, apply, temp+rename so a reader never sees half a file.
 write_setting() {
 	local file=$1 key=$2 value=$3 unset=${4:-0}
+	need_node
 	mkdir -p "$(dirname -- "$file")" || die "cannot create $(dirname -- "$file")"
 	FILE=$file KEY=$key VALUE=$value UNSET=$unset node -e '
 		const fs = require("fs"), path = require("path");
@@ -212,8 +225,12 @@ cmd_env() {
 		esac
 	done
 	case $role in boss | worker | overleg) ;; *) die "role must be boss, worker or overleg (got '$role')" ;; esac
-	# Explicit opt-out: nothing at all, so plain runs, tests and canary comparisons stay opt-in.
-	[ "${PI_CONTEXT_SAVINGS:-}" = "0" ] && return 0
+	# Explicit opt-out: no savings exports, and the opt-out itself does not turn into a leak — an
+	# inherited PI_CONTEXT_RETENTION is cleared so a baseline run is never tainted by it either.
+	if [ "${PI_CONTEXT_SAVINGS:-}" = "0" ]; then
+		[ -z "${PI_CONTEXT_RETENTION:-}" ] || printf 'unset PI_CONTEXT_RETENTION\n'
+		return 0
+	fi
 	if [ -z "$space" ]; then
 		if [ -n "${PI_SPACE_SLUG:-}" ]; then space=$PI_SPACE_SLUG
 		else
@@ -224,12 +241,18 @@ cmd_env() {
 	if [ -n "$space" ]; then
 		space_valid_slug "$space" && space_exists "$space" || space=""
 	fi
-	local raw savings retention maxc over
-	raw=$(cmd_show "$space" 1)
-	read -r savings retention maxc over < <(node -e '
+	local raw savings retention maxc over val
+	raw=$(cmd_show "$space" 1) || die "cannot read the context settings for ${space:-global}"
+	val=$(node -e '
 		const j = JSON.parse(process.argv[1]);
+		if (!j || typeof j !== "object") process.exit(1);
 		process.stdout.write([j.savings === 1 ? 1 : 0, j.retention === 0 ? 0 : 1, j.max_context_tokens, j.overleg_max_context_tokens].join(" ") + "\n");
-	' "$raw")
+	' "$raw") || die "cannot read the context settings for ${space:-global}"
+	read -r savings retention maxc over <<<"$val"
+	case ${savings:-} in 0 | 1) ;; *) die "the context settings for ${space:-global} did not resolve to a usable value (${val:-empty})" ;; esac
+	case ${retention:-} in 0 | 1) ;; *) die "the context settings for ${space:-global} did not resolve to a usable value (${val:-empty})" ;; esac
+	case ${maxc:-} in '' | *[!0-9]*) die "the context settings for ${space:-global} did not resolve to a usable value (${val:-empty})" ;; esac
+	case ${over:-} in '' | *[!0-9]*) die "the context settings for ${space:-global} did not resolve to a usable value (${val:-empty})" ;; esac
 	local var
 	if [ "${savings:-1}" = "1" ]; then
 		for var in PI_TOOL_CONTEXT_BUDGET PI_CONTEXT_USAGE_METER PI_CONTEXT_READ_WINDOW PI_CONTEXT_MEMORY_WINDOW PI_CONTEXT_RETRIEVAL PI_CONTEXT_LOOP_GUARD PI_CONTEXT_SKILL_ROUTING; do
@@ -237,15 +260,26 @@ cmd_env() {
 			printf 'export %s=1\n' "$var"
 		done
 	fi
-	# Local retention rescue: only harness sessions get the explicit opt-out, never other projects.
-	if [ "${retention:-1}" = "0" ] && [ -n "$space" ] && [ "$(space_kind "$space")" = "harness" ] && [ -z "${PI_CONTEXT_RETENTION:-}" ]; then
+	# Local retention rescue, computed per space and emitted explicitly: the inherited
+	# PI_CONTEXT_RETENTION is never trusted. Only a harness space with retention=0 gets the
+	# opt-out; every other space, every other setting or role gets the correct value too — an
+	# inherited PI_CONTEXT_RETENTION is unset — so a value exported in a harness session cannot
+	# leak into another space or role through a child process.
+	if [ "${retention:-1}" = "0" ] && [ -n "$space" ] && [ "$(space_kind "$space")" = "harness" ]; then
 		printf 'export PI_CONTEXT_RETENTION=0\n'
+	elif [ -n "${PI_CONTEXT_RETENTION:-}" ]; then
+		printf 'unset PI_CONTEXT_RETENTION\n'
 	fi
 	local tokens=$maxc
 	[ "$role" = "overleg" ] && tokens=$over
 	if [ -z "${PI_CONTEXT_MAX_TOKENS:-}" ] && [ -n "${tokens:-}" ]; then
 		printf 'export PI_CONTEXT_MAX_TOKENS=%s\n' "$tokens"
 	fi
+	# The settings were read. One no-op `:` line proves it to the launcher: an `env` that prints
+	# nothing at all is then a failure (an old or broken script), never a valid empty answer,
+	# while `eval` of `: ...` changes nothing in the child. The PI_CONTEXT_SAVINGS=0 opt-out above
+	# is the one path that returns before this line; bin/pi-bare knows it by that variable.
+	printf ': context-settings-ok\n'
 	return 0
 }
 

@@ -4,7 +4,8 @@
 #
 # PI_BARE says "not sandboxed"; PI_WORKER says "this session is the worker, not the boss" and is set
 # only for a real worker (a delegate worker carries AGENT_SLUG or another not-a-boss marker), never
-# for Boss or Overleg: Overleg must be recognised by the Overleg router.
+# for Boss or Overleg: Overleg must be recognised by the Overleg router. The role is resolved below
+# with an explicit PI_CONTEXT_ROLE/PI_SPACE_ROLE first, and exported explicitly either way.
 #
 # Where pi is lives in bin/pi-resolve.sh, shared with the two sandboxed modes: this file carries no
 # home directory, so the same wrapper starts pi on Linux, macOS and Git Bash on Windows.
@@ -56,42 +57,101 @@ boss_oauth_gate() {
 
 boss_oauth_gate "$@" || exit 1
 
-# Role before markers: a real worker (delegate sets AGENT_SLUG, a learner or worker tab carries its
-# marker) keeps PI_WORKER=1; Boss and Overleg never carry it, and Overleg is named explicitly so
-# overleg-router's isOverlegRole is active. Inherited PI_WORKER from a worker shell is cleared for
-# Boss/Overleg rather than leaking a worker identity into a role session.
-ctx_role=${PI_CONTEXT_ROLE:-${PI_SPACE_ROLE:-boss}}
-ctx_role=${ctx_role,,}
-ctx_worker=0
-for ctx_m in AGENT_SLUG PI_WORKER_PORT PI_WORKER_PORTS PI_SELF_LEARN PI_SELF_LEARN_SLUG PI_DELEGATE_SLUG; do
-	ctx_v=${!ctx_m:-}
-	[ -n "$ctx_v" ] || continue
-	if [ "$ctx_m" = "PI_SELF_LEARN" ] && [ "$ctx_v" != "1" ]; then continue; fi
-	ctx_worker=1
-done
-if [ "$ctx_worker" = "1" ]; then
-	ctx_role=worker
+# --- role: explicit role first, marker second, fail-closed on an unknown explicit role ---------
+#
+# Every marker a delegate worker, a learner or a worker tab carries (the same list as
+# agent/extensions/lib/not-boss-marker.ts). bin/delegate:4126/4261 export AGENT_SLUG on every
+# worker tab, so a real worker always has one.
+ctx_worker_markers=(AGENT_SLUG PI_WORKER_PORT PI_WORKER_PORTS PI_SELF_LEARN PI_SELF_LEARN_SLUG PI_DELEGATE_SLUG)
+
+# 1. An explicit PI_CONTEXT_ROLE or PI_SPACE_ROLE (boss|overleg|worker) wins over everything the
+#    session inherited. A Boss or Overleg tab started from a worker shell keeps its named role:
+#    inherited worker markers must never rewrite it to worker.
+# 2. Without an explicit role:
+#    a. one of the six worker markers (AGENT_SLUG, PI_WORKER_PORT, PI_WORKER_PORTS,
+#       PI_SELF_LEARN=1, PI_SELF_LEARN_SLUG, PI_DELEGATE_SLUG) keeps the session a worker — a
+#       delegate worker always carries AGENT_SLUG, so a real worker marker is definitive;
+#    b. else an argv naming overleg.jsonl is Overleg: that is how the Overleg tab is started, and
+#       an inherited PI_WORKER=1 from a shell it was opened from does not turn it into a worker;
+#    c. else an inherited PI_WORKER=1 keeps the session a worker (a sandboxed worker from
+#       bin/pi-sandboxed carries no marker, only PI_WORKER, and it must stay a worker);
+#    d. else Boss: the shape of a Boss tab, which Herdr starts with the record's own command and
+#       no marker. This default is explicit, not silent — the role is written into
+#       PI_CONTEXT_ROLE and PI_SPACE_ROLE below, it never overrides an explicit role and no
+#       positive worker signal (2a, 2c) is discarded to reach it.
+# 3. An explicit role that names none of the three fails closed to worker with a warning, instead
+#    of quietly becoming a Boss.
+# For boss/overleg the inherited worker markers and PI_WORKER are removed from the child, so the
+# worker identity cannot leak into a role tab; Overleg is named explicitly so overleg-router's
+# isOverlegRole is active.
+ctx_role_explicit=${PI_CONTEXT_ROLE:-${PI_SPACE_ROLE:-}}
+ctx_role=$(printf '%s' "$ctx_role_explicit" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+if [ -n "$ctx_role" ]; then
+	case $ctx_role in
+	worker) ;; # a named worker
+	boss | overleg) ;;
+	*)
+		printf '%s: unknown role %s in PI_CONTEXT_ROLE/PI_SPACE_ROLE — refusing the Boss identity and treating this session as worker\n' "${0##*/}" "$ctx_role_explicit" >&2
+		ctx_role=worker
+		;;
+	esac
 else
-	for ctx_arg in "$@"; do
-		case $ctx_arg in *overleg.jsonl | *overleg.jsonl=*) ctx_role=overleg ;; esac
+	ctx_role=""
+	for ctx_m in "${ctx_worker_markers[@]}"; do
+		ctx_v=${!ctx_m:-}
+		[ -n "$ctx_v" ] || continue
+		if [ "$ctx_m" = "PI_SELF_LEARN" ] && [ "$ctx_v" != "1" ]; then continue; fi
+		ctx_role=worker
+		break
 	done
-	case $ctx_role in overleg | boss) ;; *) ctx_role=boss ;; esac
+	if [ -z "$ctx_role" ]; then
+		ctx_role=boss
+		for ctx_arg in "$@"; do
+			case $ctx_arg in *overleg.jsonl | *overleg.jsonl=*) ctx_role=overleg ;; esac
+		done
+		if [ "$ctx_role" = boss ] && [ -n "${PI_WORKER:-}" ]; then ctx_role=worker; fi
+	fi
 fi
 if [ "$ctx_role" = "worker" ]; then
 	export PI_BARE=1 PI_WORKER=1
 else
+	for ctx_m in "${ctx_worker_markers[@]}" PI_WORKER; do unset "$ctx_m"; done
 	export PI_BARE=1
-	unset PI_WORKER
 fi
 export PI_CONTEXT_ROLE=$ctx_role PI_SPACE_ROLE=$ctx_role
 
-# One central default for the seven context savings and the max-context threshold: the effective
-# global/per-space values from bin/context-settings become environment for this child only.
-# PI_CONTEXT_SAVINGS=0 opts out completely (tests, canary comparisons); an explicit
-# PI_CONTEXT_MAX_TOKENS already in the environment wins per run (bin/context-audit compare).
-# Space: found from this process's project folder in the space records.
-if [ -x "$here/context-settings" ]; then
-	ctx_env=$("$here/context-settings" env --cwd "$PWD" --role "$ctx_role" 2>/dev/null) || ctx_env=""
-	[ -z "$ctx_env" ] || eval "$ctx_env"
+# One central default for the seven context savings, the max-context threshold and the harness
+# retention opt-out: the effective global/per-space values from bin/context-settings become
+# environment for this child only. PI_CONTEXT_SAVINGS=0 opts out completely (tests, canary
+# comparisons); an explicit PI_CONTEXT_MAX_TOKENS already in the environment wins per run
+# (bin/context-audit compare). Space: found from this process's project folder in the space
+# records.
+#
+# Fail closed, never silent: a missing context-settings, a non-zero exit from `env`, or empty
+# output when the caller did not opt out is a clear stderr warning and exit 1, without starting
+# pi. Continuing with an empty ctx_env would leave the retention ladder on and lose the main task
+# tail again — the failure this rescue exists for — so fail-closed is the documented choice here
+# rather than a quiet empty-environment fallback.
+if [ ! -x "$here/context-settings" ]; then
+	printf '%s: no context-settings at %s — refusing to start pi without the context settings\n' "${0##*/}" "$here/context-settings" >&2
+	exit 1
 fi
+ctx_err_file=$(mktemp "${TMPDIR:-/tmp}/pi-bare-ctx.XXXXXX" 2>/dev/null) || {
+	printf '%s: cannot create a temp file for context-settings stderr — refusing to start pi without the context settings\n' "${0##*/}" >&2
+	exit 1
+}
+ctx_env=$("$here/context-settings" env --cwd "$PWD" --role "$ctx_role" 2>"$ctx_err_file")
+ctx_rc=$?
+if [ "$ctx_rc" -ne 0 ]; then
+	printf '%s: context-settings env failed (exit %s) — refusing to start pi without the context settings\n' "${0##*/}" "$ctx_rc" >&2
+	[ ! -s "$ctx_err_file" ] || sed 's/^/  /' "$ctx_err_file" >&2
+	rm -f -- "$ctx_err_file"
+	exit 1
+fi
+rm -f -- "$ctx_err_file"
+if [ -z "$ctx_env" ] && [ "${PI_CONTEXT_SAVINGS:-}" != "0" ]; then
+	printf '%s: context-settings env printed nothing (exit 0) — refusing to start pi without the context settings; set PI_CONTEXT_SAVINGS=0 to opt out explicitly\n' "${0##*/}" >&2
+	exit 1
+fi
+[ -z "$ctx_env" ] || eval "$ctx_env"
 pi_exec "$@"

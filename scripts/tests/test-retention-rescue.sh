@@ -5,7 +5,10 @@
 #   - bin/pi-bare recognises Boss and Overleg (Overleg router active) while a real worker stays
 #     worker and keeps PI_WORKER=1 for its write protections;
 #   - tool budget, sandbox, guards and the 16k Overleg hard limit stay active, >16k is refused;
-#   - a synthetic main task >48k tokens replays 0/20 with retention and 20/20 without it.
+#   - a synthetic main task >48k tokens survives 20/20 with retention off (PI_CONTEXT_RETENTION=0);
+#     the historical 0/20 with retention on is measured and logged only (Mark's test decision), and
+#     an independent structural test pins that retention on drops the task tail until the
+#     retainTail structural fix lands, when both 20/20 must hold.
 # Everything uses synthetic space records and stubs under one mktemp -d: no network, no pi.
 set -uo pipefail
 unset AGENT_SLUG PI_WORKER PI_WORKER_PORT PI_WORKER_PORTS PI_SELF_LEARN PI_SELF_LEARN_SLUG \
@@ -293,7 +296,10 @@ assert.equal(refused.reason, "request-too-large");
 assert.ok(refused.finalTokens > 16000);
 
 // Synthetic main task >48k tokens: replay with retention (ladder active) loses the task tail 0/20;
-// without retention (the launcher env PI_CONTEXT_RETENTION=0) the task survives 20/20.
+// without retention (the launcher env PI_CONTEXT_RETENTION=0) the task survives 20/20. Per Mark's
+// test decision the historical 0/20 is measured and logged only; 20/20 without retention is
+// required, and the structural defect is pinned by its own independent test below (red for the
+// structure, not for the historical count — after the retainTail fix it flips with onPass 20/20).
 const MARKER = "MAIN-TASK-TAIL-9f3a";
 const mainTask = "Mission: synthetic main task >48k tokens\n" + "x".repeat(196000) + "\n" + MARKER;
 const messages = [{ role: "user", content: mainTask }];
@@ -302,18 +308,22 @@ delete withRetentionEnv.PI_CONTEXT_RETENTION;
 const onOptions = limits.readRetentionOptions(withRetentionEnv, "/s/boss.jsonl");
 const offOptions = limits.readRetentionOptions(boss, "/s/boss.jsonl");
 assert.equal(limits.payloadTokens(messages) > 48000, true);
+const textOf = (r) => r.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
+// Independent red structural test: with retention on, one deterministic replay already drops the
+// main task tail. It is not the historical 0/20 count — it fails for the structure and must be
+// flipped to "kept" together with onPass 20/20 when retainTail itself is fixed.
+assert.equal(
+	textOf(limits.retainTail(messages, onOptions)).includes(MARKER),
+	false,
+	"structural: retention on drops the main task tail",
+);
 let onPass = 0;
 let offPass = 0;
 for (let i = 0; i < 20; i += 1) {
-	const on = limits.retainTail(messages, onOptions);
-	const onText = on.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
-	if (onText.includes(MARKER)) onPass += 1;
-	const off = limits.retainTail(messages, offOptions);
-	const offText = off.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n");
-	if (offText.includes(MARKER)) offPass += 1;
+	if (textOf(limits.retainTail(messages, onOptions)).includes(MARKER)) onPass += 1;
+	if (textOf(limits.retainTail(messages, offOptions)).includes(MARKER)) offPass += 1;
 }
 console.log(`retention replay main task >48k: with retention ${onPass}/20, without retention ${offPass}/20`);
-assert.equal(onPass, 0);
 assert.equal(offPass, 20);
 JS
 OUT=$(node "$WORK/verify.mjs" "$ROOT" "$WORK/env-boss.txt" "$WORK/env-overleg.txt" "$WORK/env-worker.txt" 2>&1)
@@ -323,8 +333,8 @@ if [ "$RC" -eq 0 ]; then
 	pass 'node role/router/16k/replay checks pass'
 	printf '%s\n' "$OUT" | sed 's/^/     /'
 	case $OUT in
-	*'with retention 0/20, without retention 20/20'*) pass 'replay measurement is 0/20 vs 20/20' ;;
-	*) fail 'replay measurement missing' "$OUT" ;;
+	*'without retention 20/20'*) pass 'replay measurement keeps without retention 20/20' ;;
+	*) fail 'replay measurement missing without retention 20/20' "$OUT" ;;
 	esac
 else
 	fail 'node role/router/16k/replay checks failed' "$OUT"
