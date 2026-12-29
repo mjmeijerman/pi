@@ -8,7 +8,7 @@
 #   - a synthetic main task >48k tokens keeps its marker 20/20 with retention off
 #     (PI_CONTEXT_RETENTION=0); the retention-on count is measured and logged only, so an
 #     improved retention-on result never breaks this rescue suite. The standalone offline P0
-#     probe scripts/tests/retention-mission-regression.mjs checks the retention-on side.
+#     probe scripts/diagnostics/retention-mission-regression.mjs checks the retention-on side.
 # Everything uses synthetic space records and stubs under one mktemp -d: no network, no pi.
 set -uo pipefail
 unset AGENT_SLUG PI_WORKER PI_WORKER_PORT PI_WORKER_PORTS PI_SELF_LEARN PI_SELF_LEARN_SLUG \
@@ -298,7 +298,7 @@ assert.ok(refused.finalTokens > 16000);
 // Synthetic main task >48k tokens: with retention off (the launcher env PI_CONTEXT_RETENTION=0)
 // the marker must be kept 20/20. The retention-on count is measured and logged only (never
 // asserted), so a future repair of retention on cannot break this rescue suite; the standalone
-// offline P0 probe scripts/tests/retention-mission-regression.mjs checks the retention-on side.
+// offline P0 probe scripts/diagnostics/retention-mission-regression.mjs checks the retention-on side.
 const MARKER = "MAIN-TASK-TAIL-9f3a";
 const mainTask = "Mission: synthetic main task >48k tokens\n" + "x".repeat(196000) + "\n" + MARKER;
 const messages = [{ role: "user", content: mainTask }];

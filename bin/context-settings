@@ -29,8 +29,10 @@
 #                                               print `export K=V` lines for the launch paths
 #   --help                                      this text
 #
-# PI_CONTEXT_SAVINGS=0 is the explicit opt-out: `env` prints nothing, so tests and canary
-# comparisons run without any default. An explicit PI_CONTEXT_MAX_TOKENS in the caller's
+# PI_CONTEXT_SAVINGS=0 is the explicit opt-out: `env` prints no savings exports, so tests and
+# canary comparisons run without any default. The destination and the settings are still
+# validated first: an unknown explicit --cwd or a broken settings file fails nonzero with
+# nothing on stdout, opt-out or not. An explicit PI_CONTEXT_MAX_TOKENS in the caller's
 # environment is kept, so bin/context-audit compare and one-off runs override per run without a write.
 #
 # Live resolution: the effective value is always read from these files, never from a process's
@@ -169,19 +171,24 @@ cmd_show() {
 			return v;
 		};
 		const g = load(process.env.GLOBAL_FILE, "global"), s = load(process.env.SPACE_FILE, "space");
-		const num = (v) => (Number.isInteger(v) && v > 0 ? v : undefined);
-		const pick = (key, def) => {
-			if (num(s[key]) !== undefined) return { value: num(s[key]), source: "space" };
-			if (s[key] === 0 || s[key] === 1) return { value: s[key], source: "space" };
-			if (num(g[key]) !== undefined) return { value: num(g[key]), source: "global" };
-			if (g[key] === 0 || g[key] === 1) return { value: g[key], source: "global" };
+		const flag = (v) => v === 0 || v === 1;
+		const num = (v) => Number.isInteger(v) && v > 0;
+		// A key that is present with a wrong value is corrupt settings, never silently ignored
+		// or swapped for a default: name the file, the key and what was expected, exit 2.
+		const pick = (key, def, ok, want) => {
+			for (const [doc, label, path, source] of [[s, "space", process.env.SPACE_FILE, "space"], [g, "global", process.env.GLOBAL_FILE, "global"]]) {
+				if (!(key in doc)) continue;
+				if (ok(doc[key])) return { value: doc[key], source };
+				process.stderr.write(`${process.env.SETTINGS_PROG}: invalid ${label} context settings ${path}: ${key} must be ${want}\n`);
+				process.exit(2);
+			}
 			return { value: def, source: "default" };
 		};
 		const out = {
-			savings: pick("savings", 1),
-			retention: pick("retention", 1),
-			max_context_tokens: pick("max_context_tokens", Number(process.env.MAX_DEF)),
-			overleg_max_context_tokens: pick("overleg_max_context_tokens", Number(process.env.OVER_DEF)),
+			savings: pick("savings", 1, flag, "0 or 1"),
+			retention: pick("retention", 1, flag, "0 or 1"),
+			max_context_tokens: pick("max_context_tokens", Number(process.env.MAX_DEF), num, "a positive integer"),
+			overleg_max_context_tokens: pick("overleg_max_context_tokens", Number(process.env.OVER_DEF), num, "a positive integer"),
 		};
 		if (process.env.JSON === "1") {
 			process.stdout.write(JSON.stringify({ savings: out.savings.value, retention: out.retention.value, max_context_tokens: out.max_context_tokens.value, overleg_max_context_tokens: out.overleg_max_context_tokens.value, sources: { savings: out.savings.source, retention: out.retention.source, max_context_tokens: out.max_context_tokens.source, overleg_max_context_tokens: out.overleg_max_context_tokens.source } }, null, 2) + "\n");
@@ -275,12 +282,6 @@ cmd_env() {
 		esac
 	done
 	case $role in boss | worker | overleg) ;; *) die "role must be boss, worker or overleg (got '$role')" ;; esac
-	# Explicit opt-out: no savings exports, and the opt-out itself does not turn into a leak — an
-	# inherited PI_CONTEXT_RETENTION is cleared so a baseline run is never tainted by it either.
-	if [ "${PI_CONTEXT_SAVINGS:-}" = "0" ]; then
-		[ -z "${PI_CONTEXT_RETENTION:-}" ] || printf 'unset PI_CONTEXT_RETENTION\n'
-		return 0
-	fi
 	# Destination precedence: an explicit --space wins, then an explicit --cwd resolved to the
 	# recorded space that owns it, and only then the inherited PI_SPACE_SLUG. An explicit --cwd
 	# that belongs to no recorded space is a named failure: falling back to an inherited harness
@@ -314,6 +315,14 @@ cmd_env() {
 	case ${retention:-} in 0 | 1) ;; *) die "the context settings for ${space:-global} did not resolve to a usable value (${val:-empty})" ;; esac
 	case ${maxc:-} in '' | *[!0-9]*) die "the context settings for ${space:-global} did not resolve to a usable value (${val:-empty})" ;; esac
 	case ${over:-} in '' | *[!0-9]*) die "the context settings for ${space:-global} did not resolve to a usable value (${val:-empty})" ;; esac
+	# Explicit opt-out: destination and settings were validated above (an unknown --cwd or a
+	# broken settings file already failed nonzero with nothing on stdout), and only then does
+	# the opt-out print no savings exports and turn itself into no leak — an inherited
+	# PI_CONTEXT_RETENTION is cleared so a baseline run is never tainted by it either.
+	if [ "${PI_CONTEXT_SAVINGS:-}" = "0" ]; then
+		[ -z "${PI_CONTEXT_RETENTION:-}" ] || printf 'unset PI_CONTEXT_RETENTION\n'
+		return 0
+	fi
 	local var
 	if [ "${savings:-1}" = "1" ]; then
 		for var in PI_TOOL_CONTEXT_BUDGET PI_CONTEXT_USAGE_METER PI_CONTEXT_READ_WINDOW PI_CONTEXT_MEMORY_WINDOW PI_CONTEXT_RETRIEVAL PI_CONTEXT_LOOP_GUARD PI_CONTEXT_SKILL_ROUTING; do

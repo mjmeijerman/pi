@@ -95,8 +95,11 @@ for ctx_rv in PI_CONTEXT_ROLE PI_SPACE_ROLE; do
 	ctx_role_seen=1
 	ctx_raw=${!ctx_rv}
 	# Fold case only; no whitespace is removed, so "b oss", tabs, a leading/trailing space,
-	# whitespace-only and the empty string can never match one of the three names.
-	ctx_folded=$(printf '%s' "$ctx_raw" | tr '[:upper:]' '[:lower:]')
+	# whitespace-only and the empty string can never match one of the three names. The value is
+	# folded through a trailing sentinel, because a bare `$(...)` would strip trailing newline(s)
+	# and let "boss\n" pass as a valid name; the sentinel is removed again before the match.
+	ctx_folded=$(printf '%s.x' "$ctx_raw" | tr '[:upper:]' '[:lower:]')
+	ctx_folded=${ctx_folded%.x}
 	case $ctx_folded in
 	boss | overleg | worker)
 		if [ -z "$ctx_role" ]; then

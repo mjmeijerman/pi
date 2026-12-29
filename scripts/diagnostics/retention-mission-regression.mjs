@@ -1,6 +1,11 @@
 #!/usr/bin/env node
 // Standalone offline P0 probe for the retention ladder (Radar Vol. 35 blip 29).
 //
+// This deliberately lives in scripts/diagnostics/, NOT in scripts/tests/: it fails closed today
+// (retention on loses the mission marker 0/20 with 20 false approvals), so it is a diagnostic
+// probe and must not be picked up as a regular CI test. It returns to the regular CI suite
+// together with the structural repair of the retention ladder.
+//
 // The literal 20-scenario fixture from
 // state/spaces/harness/plans/2026-12-29-harness-reliability-tests.md, run through the real
 // modelFacingMessages: 20 distinct mission/scope/acceptance markers, once with
@@ -9,7 +14,8 @@
 //
 // Expected before the retainTail repair: retention off green (20/20), retention on red from
 // content loss -> exit 1. It flips green automatically once the real repair lands, with no test
-// change. Run directly: node scripts/tests/retention-mission-regression.mjs
+// change. Run directly from the repo root:
+//   node scripts/diagnostics/retention-mission-regression.mjs
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 

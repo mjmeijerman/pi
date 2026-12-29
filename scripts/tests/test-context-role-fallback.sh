@@ -6,12 +6,15 @@
 #      and the no-marker case is the documented, explicitly exported Boss default (no silent
 #      grant); the explicit value is validated as written, before normalising or defaulting,
 #      so internal whitespace, tabs, whitespace-only, empty, unknown or conflicting roles fail
-#      closed to worker with a warning and never fall back to Boss (m1);
+#      closed to worker with a warning and never fall back to Boss (m1); a trailing newline or CR
+#      on an otherwise valid name is validated before the case fold, so it fails closed too (m1);
 #   2. no PI_CONTEXT_RETENTION leak outside the harness: bin/context-settings computes and emits
 #      the value per space instead of trusting an inherited PI_CONTEXT_RETENTION, so only a
 #      harness space with retention=0 gets 0 and every other space or setting clears an
 #      inherited value; explicit --space wins, then an explicit --cwd resolved to its recorded
 #      space, then inherited PI_SPACE_SLUG, and an unknown explicit --cwd is a named failure (M1);
+#      the same destination and settings validation runs before the PI_CONTEXT_SAVINGS=0
+#      opt-out, so an unknown --cwd or broken file fails nonzero with no exports and no pi start;
 #   3. the silent config fallback is gone: a missing or failing `context-settings env` warns on
 #      stderr and fails closed (exit 1) without starting pi; PI_CONTEXT_SAVINGS=0 stays the one
 #      explicit opt-out; a missing settings file uses defaults while an existing unreadable,
@@ -191,7 +194,8 @@ expect_err 'treating this session as worker'
 
 new_case 'm1: explicit roles are validated as written, never whitespace-normalised or defaulted to boss'
 for rv in PI_CONTEXT_ROLE PI_SPACE_ROLE; do
-	for bad in 'b oss' $'bo\tss' $'\t' '   ' '' ' boss' 'boss ' $'boss\t' 'OVER LEG' 'ops'; do
+	for bad in 'b oss' $'bo\tss' $'\t' '   ' '' ' boss' 'boss ' $'boss\t' 'OVER LEG' 'ops' \
+		$'boss\n' $'boss\n\n' $'overleg\n' $'worker\n' $'boss\r' $'overleg\r' $'worker\r' $'boss\noverleg'; do
 		run_bare "$WORK/harness" "$rv=$bad" --thinking low
 		expect_rc 0
 		expect_started
@@ -397,9 +401,78 @@ expect_rc 0
 expect_no_out 'PI_TOOL_CONTEXT_BUDGET'
 expect_no_out 'export PI_CONTEXT_RETENTION=0'
 expect_out 'unset PI_CONTEXT_RETENTION'
+run_settings_env PI_CONTEXT_SAVINGS=0 PI_CONTEXT_RETENTION=1 -- env --space harness --role boss
+expect_rc 0
+expect_no_out 'export'
+expect_out 'unset PI_CONTEXT_RETENTION'
 run_settings_env PI_CONTEXT_SAVINGS=0 -- env --space harness --role boss
 expect_rc 0
 expect_no_out 'export'
+expect_no_out 'unset PI_CONTEXT_RETENTION'
+# Savings on (explicitly 1) with the same inputs still exports the harness retention opt-out and
+# the savings defaults: the opt-out is isolated to PI_CONTEXT_SAVINGS=0, not to retention=0.
+run_settings_env PI_CONTEXT_SAVINGS=1 PI_CONTEXT_RETENTION=1 -- env --space harness --role boss
+expect_rc 0
+expect_out 'export PI_CONTEXT_RETENTION=0'
+expect_out 'export PI_TOOL_CONTEXT_BUDGET=1'
+expect_no_out 'unset PI_CONTEXT_RETENTION'
+# Conflicting inheritance: PI_SPACE_SLUG=other under the opt-out exports nothing at all.
+run_settings_env PI_CONTEXT_SAVINGS=0 PI_SPACE_SLUG=other PI_CONTEXT_RETENTION=1 -- env --role boss
+expect_rc 0
+expect_no_out 'export'
+expect_out 'unset PI_CONTEXT_RETENTION'
+
+new_case 'M1: PI_CONTEXT_SAVINGS=0 still validates the destination and the settings first'
+# Unknown explicit --cwd fails nonzero without any export, also under the opt-out.
+run_settings_env PI_CONTEXT_SAVINGS=0 PI_SPACE_SLUG=harness PI_CONTEXT_RETENTION=0 \
+	-- env --cwd "$WORK/not-a-space" --role boss
+expect_rc 2
+expect_no_out 'export'
+expect_no_out 'PI_CONTEXT_RETENTION'
+expect_err 'not the project of a recorded space'
+expect_err "$WORK/not-a-space"
+# A broken settings file is still a named failure, never a silent empty opt-out, and pi is not
+# started: the opt-out is not a way to skip reading the configuration.
+SAVINGS_BROKEN="$WORK/savings-broken"
+mkdir -p "$SAVINGS_BROKEN/state/spaces/harness" "$SAVINGS_BROKEN/harness"
+printf '{"name":"harness","kind":"harness","project":"%s"}\n' "$SAVINGS_BROKEN/harness" >"$SAVINGS_BROKEN/state/spaces/harness/space.json"
+for body in '{"secret-body":"do-not-print", broken' '[1,2,3]'; do
+	printf '%s\n' "$body" >"$SAVINGS_BROKEN/state/spaces/harness/context-settings.json"
+	run_settings_env PI_SPACE_ROOT="$SAVINGS_BROKEN" PI_CONTEXT_SAVINGS=0 PI_CONTEXT_RETENTION=0 \
+		-- env --space harness --role boss
+	expect_rc 2
+	expect_no_out 'export'
+	expect_no_out 'unset PI_CONTEXT_RETENTION'
+	expect_err "$SAVINGS_BROKEN/state/spaces/harness/context-settings.json"
+	: >"$PI_STUB_LOG"
+	OUT=$(cd "$SAVINGS_BROKEN/harness" && env PI_STUB_LOG="$PI_STUB_LOG" PI_SPACE_ROOT="$SAVINGS_BROKEN" \
+		PI_CONTEXT_SAVINGS=0 PI_CONTEXT_RETENTION=0 "$BARE" --thinking low 2>"$WORK/err")
+	RC=$?
+	ERR=$(cat "$WORK/err")
+	expect_rc 1
+	expect_not_started
+	expect_err "$SAVINGS_BROKEN/state/spaces/harness/context-settings.json"
+done
+# A corrupt value (retention=7) is also validated under the opt-out, not silently ignored.
+printf '{"retention": 7}\n' >"$SAVINGS_BROKEN/state/spaces/harness/context-settings.json"
+run_settings_env PI_SPACE_ROOT="$SAVINGS_BROKEN" PI_CONTEXT_SAVINGS=0 PI_CONTEXT_RETENTION=0 \
+	-- env --space harness --role boss
+expect_rc 2
+expect_no_out 'export'
+expect_err 'retention must be 0 or 1'
+expect_err "$SAVINGS_BROKEN/state/spaces/harness/context-settings.json"
+# The same corrupt value fails without the opt-out too: validation does not depend on savings.
+run_settings_env PI_SPACE_ROOT="$SAVINGS_BROKEN" -- env --space harness --role boss
+expect_rc 2
+expect_no_out 'export'
+expect_err 'retention must be 0 or 1'
+# Positive control: a valid opt-out on the same valid settings still succeeds and exports nothing.
+rm -f "$SAVINGS_BROKEN/state/spaces/harness/context-settings.json"
+run_settings_env PI_SPACE_ROOT="$SAVINGS_BROKEN" PI_CONTEXT_SAVINGS=0 PI_CONTEXT_RETENTION=0 \
+	-- env --space harness --role boss
+expect_rc 0
+expect_no_out 'export'
+expect_out 'unset PI_CONTEXT_RETENTION'
 
 # --------------------------------------------- 5. context-settings failing fails closed, loudly --
 new_case 'a failing context-settings env refuses the launch with a warning, never an empty env'
