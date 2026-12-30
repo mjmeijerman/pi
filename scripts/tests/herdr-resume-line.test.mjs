@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { resumeArgv, resumeLine, shellFamily } from "../herdr-resume.mjs";
+import { roleEnvPrefix, roleNotCarried, stripSessionArgs } from "../herdr-terminal.mjs";
 
 const cliJs = "C:\\Users\\markm\\AppData\\Roaming\\npm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js";
 const sessionFile = "C:\\Users\\markm\\.pi\\agent\\sessions\\--C--Users-markm--\\2026-11-23T17-59-08-737Z_01a2098f.jsonl";
@@ -145,4 +146,84 @@ test("every shell that herdr hands back is placed in one family", () => {
 	assert.equal(shellFamily(["/usr/bin/zsh"]), "posix");
 	assert.equal(shellFamily(["/bin/bash"]), "posix");
 	assert.equal(shellFamily(undefined), "posix");
+});
+
+test("a registered role travels explicitly on a POSIX resume line", () => {
+	const overleg = resumeLine({ ...posixEntry, role: "overleg" }, shellThatIs("/bin/bash"), "overleg");
+	assert.equal(
+		overleg,
+		`exec /usr/bin/env PI_CONTEXT_ROLE=overleg PI_SPACE_ROLE=overleg /home/m/.local/bin/pi --session /home/m/.pi/agent/sessions/x.jsonl`,
+	);
+	const boss = resumeLine({ ...posixEntry, role: "boss" }, shellThatIs("/bin/zsh"));
+	assert.ok(boss.startsWith("exec /usr/bin/env PI_CONTEXT_ROLE=boss PI_SPACE_ROLE=boss "), boss);
+	const none = resumeLine(posixEntry, shellThatIs("/bin/bash"));
+	assert.equal(none, `exec /home/m/.local/bin/pi --session /home/m/.pi/agent/sessions/x.jsonl`);
+	assert.doesNotMatch(none, /PI_CONTEXT_ROLE|PI_SPACE_ROLE/);
+});
+
+test("a role the launcher does not accept is never put on the line", () => {
+	for (const role of ["", "admin", "OVERLEG", "boss worker", undefined, null]) {
+		assert.equal(roleEnvPrefix(role, "posix"), "", `role ${String(role)} must not be passed`);
+		assert.equal(roleNotCarried(role, "cmd"), "", `role ${String(role)} is not a registered role at all`);
+	}
+	assert.equal(roleEnvPrefix("overleg", "posix"), "/usr/bin/env PI_CONTEXT_ROLE=overleg PI_SPACE_ROLE=overleg ");
+	assert.equal(roleEnvPrefix("overleg", "powershell"), "", "PowerShell sets the role inside the block");
+	assert.equal(roleEnvPrefix("overleg", "cmd"), "", "cmd has no safe per-command environment");
+	assert.equal(roleNotCarried("overleg", "cmd"), "cmd cannot carry an explicit environment");
+	assert.equal(roleNotCarried("boss", "posix"), "");
+	assert.equal(roleNotCarried("boss", "powershell"), "");
+});
+
+test("stale session selection is stripped so the line names exactly one session", () => {
+	const entry = {
+		argv: ["pi-bare", "--session", "/old.jsonl", "--session-id=/x", "--fork", "/y", "-c", "--continue", "-r", "--resume", "--model", "m"],
+		session_path: "/new.jsonl",
+	};
+	const line = resumeLine(entry, shellThatIs("/bin/bash"));
+	assert.equal(line, `exec pi-bare --model m --session /new.jsonl`);
+	assert.equal((line.match(/--session/g) || []).length, 1);
+	assert.deepEqual(stripSessionArgs(entry.argv), ["pi-bare", "--model", "m"]);
+});
+
+test("PowerShell carries the role in a scriptblock with local saved variables and a finally", () => {
+	const facts = shellThatIs("C:\\Program Files\\PowerShell\\7\\pwsh.exe");
+	const line = resumeLine(windowsEntry, facts, "overleg");
+	assert.ok(line.startsWith("& { "), line);
+	assert.ok(line.includes("try { "), "save and set happen inside try");
+	assert.ok(line.includes("$piResumeRoleCtxSet=$false"), "local flags start unset before try");
+	assert.ok(line.includes("$piResumeRoleChanged=$false"), "the change-phase flag starts false before try");
+	assert.ok(line.includes("if (Test-Path Env:PI_CONTEXT_ROLE) { $piResumeRoleCtx=$env:PI_CONTEXT_ROLE; $piResumeRoleCtxSet=$true }"), line);
+	assert.ok(line.includes("if (Test-Path Env:PI_SPACE_ROLE) { $piResumeRoleSpace=$env:PI_SPACE_ROLE; $piResumeRoleSpaceSet=$true }"), line);
+	assert.ok(
+		line.indexOf("$piResumeRoleSpaceSet=$true") < line.indexOf("$piResumeRoleChanged=$true") &&
+			line.indexOf("$piResumeRoleChanged=$true") < line.indexOf("$env:PI_CONTEXT_ROLE="),
+		"both originals are inventoried before the change phase starts",
+	);
+	assert.ok(line.includes("$piResumeRoleChanged=$true; $env:PI_CONTEXT_ROLE='overleg'; $env:PI_SPACE_ROLE='overleg'; & "), line);
+	assert.ok(line.includes("$piResumeRoleExit=$LASTEXITCODE"), "the launched program's real exit code is kept");
+	assert.ok(line.includes("} finally { "), line);
+	assert.ok(
+		line.includes(
+			"if ($piResumeRoleChanged) { if ($piResumeRoleCtxSet) { $env:PI_CONTEXT_ROLE=$piResumeRoleCtx } else { Remove-Item Env:PI_CONTEXT_ROLE -ErrorAction SilentlyContinue }; if ($piResumeRoleSpaceSet) { $env:PI_SPACE_ROLE=$piResumeRoleSpace } else { Remove-Item Env:PI_SPACE_ROLE -ErrorAction SilentlyContinue } }",
+		),
+		"finally restores only after the change phase was reached",
+	);
+	assert.ok(line.includes("if ($null -ne $piResumeRoleExit) { $global:LASTEXITCODE=$piResumeRoleExit }"), line);
+	assert.doesNotMatch(line, /\$r1|\$r2/, "the user's $r1/$r2 are never touched");
+	assert.doesNotMatch(line, /\bexec\b/);
+	assert.equal((line.match(/--session/g) || []).length, 1);
+	assert.ok(line.trimEnd().endsWith("} }"), line);
+});
+
+test("a PowerShell entry without a role stays the plain call it was", () => {
+	const line = resumeLine(windowsEntry, shellThatIs("C:\\Program Files\\PowerShell\\7\\pwsh.exe"));
+	assert.ok(line.startsWith("& "), line);
+	assert.doesNotMatch(line, /PI_CONTEXT_ROLE|PI_SPACE_ROLE|try \{|finally/);
+});
+
+test("cmd.exe never gets a role environment on its line", () => {
+	const plain = resumeLine(windowsEntry, shellThatIs("C:\\WINDOWS\\system32\\cmd.exe"));
+	const registered = resumeLine(windowsEntry, shellThatIs("C:\\WINDOWS\\system32\\cmd.exe"), "overleg");
+	assert.equal(registered, plain, "cmd has no safe env prefix: the line stays as it was");
+	assert.doesNotMatch(registered, /PI_CONTEXT_ROLE|PI_SPACE_ROLE/);
 });

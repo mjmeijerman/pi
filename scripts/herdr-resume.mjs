@@ -54,7 +54,7 @@ import { fileURLToPath } from "node:url";
 // The argv judgement and the line it implies are one reading, shared with `bin/guard`: a second
 // copy is how two programs start disagreeing about whether a terminal is a shell. See
 // `scripts/herdr-terminal.mjs`.
-import { appStatus, isPiArgv, isPlainShellArgv, isQuietShell, isShellArgv, piWitness, programAlive, programName, resumeLine, runningProgram, shellFamily, startedWitness } from "./herdr-terminal.mjs";
+import { appStatus, isPiArgv, isPlainShellArgv, isQuietShell, isShellArgv, piWitness, programAlive, programName, resumeLine, roleEnvPrefix, roleNotCarried, runningProgram, shellFamily, startedWitness, stripSessionArgs } from "./herdr-terminal.mjs";
 /**
  * The Boss's model, pinned to its provider before a restored session is started.
  *
@@ -88,7 +88,7 @@ export function resumeArgv(argv) {
 	return words;
 }
 
-export { resumeLine, shellFamily, startedWitness };
+export { resumeLine, roleEnvPrefix, roleNotCarried, shellFamily, startedWitness, stripSessionArgs };
 
 const env = process.env;
 const home = env.HOME ?? "";
@@ -290,48 +290,52 @@ function readSpaceRecords() {
 	return out;
 }
 
+/** A usable space, tab or terminal identifier: present, a string, and not only whitespace. */
+function identifier(value) {
+	return typeof value === "string" && value.trim() !== "" ? value : "";
+}
+
 function entrySpace(entry) {
-	const labels = entry && typeof entry.labels === "object" && entry.labels !== null ? entry.labels : {};
-	const space = typeof entry.space === "string" ? entry.space : typeof labels["herdr.space"] === "string" ? labels["herdr.space"] : typeof labels.space === "string" ? labels.space : "";
-	const tab = typeof entry.tab === "string" ? entry.tab : typeof labels["herdr.tab"] === "string" ? labels["herdr.tab"] : typeof labels.tab === "string" ? labels.tab : "";
-	const where = typeof labels.where === "string" ? labels.where : "";
-	return { space, tab, where };
+	// The primary `space` and `tab` fields are the required identity. Labels are never an identity
+	// source: a missing or whitespace-only primary value must not be repaired by a leftover
+	// `herdr.space`/`herdr.tab` label, because that would make an incomplete registration look valid.
+	const space = identifier(entry?.space);
+	const tab = identifier(entry?.tab);
+	return { space, tab };
 }
 
-function findSpaceRecord(entry, records) {
-	const { space, tab, where } = entrySpace(entry);
-	const whereSpace = where.split("/").map((part) => part.trim())[0] || "";
-	return (
-		records.find((record) => record.id === space) ||
-		records.find((record) => record.name === whereSpace) ||
-		records.find((record) => Array.isArray(record.terminals) && record.terminals.includes(entry.terminal)) ||
-		records.find((record) => Array.isArray(record.overleg_terminals) && record.overleg_terminals.includes(entry.terminal)) ||
-		records.find(
-			(record) =>
-				(tab && record.overleg_tab === tab) ||
-				(tab && record.boss_claim && record.boss_claim.tab === tab) ||
-				(tab && record.uberboss_tab === tab),
-		) ||
-		null
-	);
-}
-
-function roleForEntry(entry, record) {
-	const { where, tab } = entrySpace(entry);
-	const parts = where.split("/").map((part) => part.trim().toLowerCase()).filter(Boolean);
-	const whereRole = parts.length > 1 ? parts[parts.length - 1] : "";
-	const bossName = String(record?.boss ?? "Boss").toLowerCase();
-	const overlegName = String(record?.overleg ?? "Overleg").toLowerCase();
-	if (whereRole && (whereRole === overlegName || whereRole === "overleg")) return "overleg";
-	if (whereRole && (whereRole === bossName || whereRole === "boss")) return "boss";
-	if (record) {
-		if (Array.isArray(record.overleg_terminals) && record.overleg_terminals.includes(entry.terminal)) return "overleg";
-		if (typeof record.overleg_tab === "string" && tab && record.overleg_tab === tab) return "overleg";
-		if (Array.isArray(record.terminals) && record.terminals.includes(entry.terminal)) return "boss";
-		if (tab && record.boss_claim && typeof record.boss_claim.tab === "string" && record.boss_claim.tab === tab) return "boss";
-		if (tab && typeof record.uberboss_tab === "string" && record.uberboss_tab === tab) return "boss";
-	}
-	return "";
+/**
+ * The role of a resume entry, read from ONE space record's registration only — `overleg_tab` /
+ * `overleg_terminals` for Overleg, `boss_claim.tab` / `uberboss_tab` / `terminals` for Werk-Boss.
+ *
+ * The entry's own primary `space` and `tab` fields select the record; the `where` label, other
+ * labels (`herdr.space`/`herdr.tab`), a tab name and a terminal id are never used to pick a space
+ * or a record, and a missing or whitespace-only primary id is not repaired by a label. An entry
+ * without a usable space id is a manual session and gets no role. A space id with no record, with
+ * more than one record (the order in the folder must never decide a role), or with a record
+ * registering it as both Boss and Overleg gives no role at all and a message — never silently
+ * `overleg` or `worker`. Whitespace-only identifiers are not evidence.
+ */
+export function roleForEntry(entry, records) {
+	const { space, tab } = entrySpace(entry);
+	const terminal = identifier(entry?.terminal);
+	if (!space) return { role: "", problem: "no space id", record: null };
+	const matches = records.filter((record) => record.id === space);
+	if (matches.length === 0) return { role: "", problem: `no space record with id ${space}`, record: null };
+	if (matches.length > 1) return { role: "", problem: `more than one space record with id ${space}`, record: null };
+	const record = matches[0];
+	const overleg =
+		(Array.isArray(record.overleg_terminals) && terminal !== "" && record.overleg_terminals.includes(terminal)) ||
+		(typeof record.overleg_tab === "string" && tab !== "" && record.overleg_tab === tab);
+	const boss =
+		(Array.isArray(record.terminals) && terminal !== "" && record.terminals.includes(terminal)) ||
+		(tab !== "" && record.boss_claim && typeof record.boss_claim.tab === "string" && record.boss_claim.tab === tab) ||
+		(tab !== "" && typeof record.uberboss_tab === "string" && record.uberboss_tab === tab);
+	if (overleg && boss) return { role: "", problem: "registered as both Boss and Overleg", record: null };
+	if (overleg) return { role: "overleg", problem: "", record };
+	if (boss) return { role: "boss", problem: "", record };
+	if (!tab) return { role: "", problem: "no tab id", record };
+	return { role: "", problem: "not registered", record };
 }
 
 function roleRecordArgv(record, role) {
@@ -346,22 +350,6 @@ function roleRecordArgv(record, role) {
 	return [];
 }
 
-function stripSessionArgs(argv) {
-	const out = [];
-	const words = Array.isArray(argv) ? argv : [];
-	for (let index = 0; index < words.length; index += 1) {
-		const arg = String(words[index]);
-		if (arg === "--session" || arg === "--session-id" || arg === "--fork") {
-			index += 1;
-			continue;
-		}
-		if (/^--(session|session-id|fork)=/.test(arg)) continue;
-		if (arg === "-c" || arg === "--continue" || arg === "-r" || arg === "--resume") continue;
-		out.push(words[index]);
-	}
-	return out;
-}
-
 function piArgsOf(argv) {
 	const words = stripSessionArgs(argv);
 	if (words.length === 0) return [];
@@ -372,14 +360,38 @@ function piArgsOf(argv) {
 }
 
 /** A Boss/Overleg tab never restores as plain pi: the record's wrapper, or bin/pi-bare, wins. */
+/**
+ * Would the restored line let bin/pi-bare claim Overleg from the session file name? bin/pi-bare
+ * derives `overleg` from an argv naming `overleg.jsonl` when no explicit role is present. Without a
+ * registered role that inference must never decide the role, so such an entry is skipped.
+ */
+function wouldInferOverleg(entry) {
+	if (entry.role) return false;
+	const argv = Array.isArray(entry.argv) ? entry.argv : [];
+	if (programName(String(argv[0] ?? "")) !== "pi-bare") return false;
+	const words = [...stripSessionArgs(argv), entry.session_path].map((word) => String(word ?? ""));
+	return words.some((word) => word.endsWith("overleg.jsonl") || word.includes("overleg.jsonl="));
+}
+
+/**
+ * A Boss/Overleg tab never restores as plain pi: the record's wrapper, or bin/pi-bare, wins, and the
+ * registered role travels with the entry so the resume line can hand it over explicitly. Without an
+ * unambiguous registration the entry is returned as it was, minus any stale role.
+ */
 export function resolveRoleEntry(entry, records = readSpaceRecords()) {
-	const record = findSpaceRecord(entry, records);
-	const role = roleForEntry(entry, record);
-	if (!role) return entry;
+	const { role, problem, record } = roleForEntry(entry, records);
+	const resolved = { ...entry };
+	if (problem) resolved.role_problem = problem;
+	else delete resolved.role_problem;
+	if (!role) {
+		delete resolved.role;
+		return resolved;
+	}
+	resolved.role = role;
 	const fromRecord = roleRecordArgv(record, role);
 	const wrapped = fromRecord.length > 0 && ROLE_WRAPPERS.has(programName(fromRecord[0]));
 	const argv = fromRecord.length > 0 ? (wrapped ? stripSessionArgs(fromRecord) : [piBare, ...piArgsOf(fromRecord)]) : [piBare, ...piArgsOf(entry.argv)];
-	return { ...entry, argv, mode: "bare", wrapper: argv[0] };
+	return { ...resolved, argv, mode: "bare", wrapper: argv[0] };
 }
 
 /**
@@ -476,6 +488,13 @@ function main() {
 			continue;
 		}
 		const effective = resolveRoleEntry(entry, records);
+		if (effective.role_problem) log(`no role for ${where}: ${effective.role_problem}`);
+		if (!effective.role && wouldInferOverleg(effective)) {
+			// Without a registered role, a line that goes through bin/pi-bare must never let the
+			// session file name claim the protected Overleg role: the tab is left alone this boot.
+			log(`skip ${where}: no registered role${effective.role_problem ? ` (${effective.role_problem})` : ""} and the session file name would still claim overleg`);
+			continue;
+		}
 		if (!Array.isArray(effective.argv) || effective.argv.length === 0) {
 			log(`skip ${where}: entry has no launch argv (mode ${effective.mode ?? "unknown"})`);
 			continue;
@@ -542,7 +561,13 @@ function main() {
 			log(`skip ${where}: unknown app status (app ${apps.names.join(" vs ")})`);
 			continue;
 		}
-		const line = resumeLine({ ...effective, argv: resumeArgv(effective.argv) }, facts);
+		const line = resumeLine({ ...effective, argv: resumeArgv(effective.argv) }, facts, effective.role);
+		const missingRole = roleNotCarried(effective.role, shellFamily(facts.foreground?.argv));
+		if (missingRole) {
+			// cmd.exe cannot carry an explicit environment on one command: the line stays as it was
+			// and the missing role is said out loud instead of silently dropped.
+			log(`role ${effective.role} not passed for ${where}: ${missingRole}`);
+		}
 		if (dryRun) {
 			log(`would send ${where}: ${line}`);
 			continue;

@@ -183,6 +183,97 @@ export function shellFamily(argv) {
 	return "posix";
 }
 
+/** Every role bin/pi-bare accepts as an explicit PI_CONTEXT_ROLE/PI_SPACE_ROLE. Anything else is no role. */
+export const EXPLICIT_ROLES = new Set(["boss", "overleg", "worker"]);
+
+function explicitRole(role) {
+	return typeof role === "string" && EXPLICIT_ROLES.has(role) ? role : "";
+}
+
+/**
+ * The explicit role environment a restored POSIX tab carries. The role is handed over on the
+ * resume line, never inferred later from the tab name or the session file name: bin/pi-bare reads
+ * PI_CONTEXT_ROLE/PI_SPACE_ROLE first and validates them fail-closed, and bin/context-settings then
+ * gives that role its effective limit. POSIX runs the command through `/usr/bin/env`, which affects
+ * that one process and nothing in the recovered shell.
+ *
+ * PowerShell sets `$env:` on the shell's own process, so `psRoleCall` puts both values back
+ * afterwards; cmd.exe has no safe way to prefix one command, so it adds nothing — the existing line
+ * and the default role stay as they were (fail-closed, no role escalation) and the caller logs the
+ * missing role.
+ */
+export function roleEnvPrefix(role, family) {
+	const value = explicitRole(role);
+	if (!value) return "";
+	if (family === "posix") return `/usr/bin/env PI_CONTEXT_ROLE=${value} PI_SPACE_ROLE=${value} `;
+	return "";
+}
+
+/**
+ * PowerShell has no `exec` and no `env`: the two role variables are set on the shell itself, so the
+ * whole call runs in a scriptblock `& { }` with local variables of its own (never the user's `$r1`
+ * or `$r2`) and the environment is put back in `finally` — including the difference between absent
+ * and present, and on the failure path too. Both original states are inventoried before any change;
+ * the `$piResumeRoleChanged` flag is set only once the preparation is complete and just before the
+ * first `$env:` assignment, and `finally` restores only when that phase was reached. A preparation
+ * that throws before it leaves the environment untouched and starts nothing. The launcher's real
+ * `$LASTEXITCODE` (0 on success, 7 when the launched program fails) is carried out of the
+ * scriptblock; a scope-local assignment would be lost, so it is written to `$global:` after the
+ * restore. Without a valid role the command is untouched (no env at all).
+ */
+function psRoleCall(role, command) {
+	const value = explicitRole(role);
+	if (!value) return command;
+	const restoreOne = (variable, saved, flag) =>
+		`if ($${flag}) { $env:${variable}=$${saved} } else { Remove-Item Env:${variable} -ErrorAction SilentlyContinue }`;
+	return (
+		"& { " +
+		"$piResumeRoleCtxSet=$false; $piResumeRoleSpaceSet=$false; $piResumeRoleCtx=$null; $piResumeRoleSpace=$null; $piResumeRoleExit=$null; $piResumeRoleChanged=$false; " +
+		"try { " +
+		"if (Test-Path Env:PI_CONTEXT_ROLE) { $piResumeRoleCtx=$env:PI_CONTEXT_ROLE; $piResumeRoleCtxSet=$true }; " +
+		"if (Test-Path Env:PI_SPACE_ROLE) { $piResumeRoleSpace=$env:PI_SPACE_ROLE; $piResumeRoleSpaceSet=$true }; " +
+		"$piResumeRoleChanged=$true; " +
+		`$env:PI_CONTEXT_ROLE='${value}'; $env:PI_SPACE_ROLE='${value}'; ` +
+		`${command}; $piResumeRoleExit=$LASTEXITCODE ` +
+		"} finally { " +
+		`if ($piResumeRoleChanged) { ${restoreOne("PI_CONTEXT_ROLE", "piResumeRoleCtx", "piResumeRoleCtxSet")}; ${restoreOne("PI_SPACE_ROLE", "piResumeRoleSpace", "piResumeRoleSpaceSet")} }; ` +
+		"if ($null -ne $piResumeRoleExit) { $global:LASTEXITCODE=$piResumeRoleExit } " +
+		"} }"
+	);
+}
+
+/**
+ * Why a registered role did not fit on the line for this shell family, or "" when it did. cmd.exe
+ * has no safe per-command environment, so the role cannot travel; the caller says so out loud
+ * instead of dropping it silently.
+ */
+export function roleNotCarried(role, family) {
+	const value = explicitRole(role);
+	if (!value) return "";
+	if (family === "posix" || family === "powershell") return "";
+	return `${family} cannot carry an explicit environment`;
+}
+
+/**
+ * The session selection of an argv without any `--session`/`--session-id`/`--fork`/`-c`/
+ * `--continue`/`-r`/`--resume` words: the one session a resume line names is `entry.session_path`.
+ */
+export function stripSessionArgs(argv) {
+	const out = [];
+	const words = Array.isArray(argv) ? argv : [];
+	for (let index = 0; index < words.length; index += 1) {
+		const arg = String(words[index]);
+		if (arg === "--session" || arg === "--session-id" || arg === "--fork") {
+			index += 1;
+			continue;
+		}
+		if (/^--(session|session-id|fork)=/.test(arg)) continue;
+		if (arg === "-c" || arg === "--continue" || arg === "-r" || arg === "--resume") continue;
+		out.push(words[index]);
+	}
+	return out;
+}
+
 /**
  * launchLine(argv, facts) — the line that runs `argv` in the shell this terminal holds, in that
  * shell's own syntax.
@@ -198,21 +289,23 @@ export function shellFamily(argv) {
  * Two callers ask for this line and ask for it once each: `herdr-resume` types it into a recovered
  * tab, `bin/guard` fills an empty Boss tab with it. One sentence, so the two cannot drift.
  */
-export function launchLine(argv, facts) {
+export function launchLine(argv, facts, role = "") {
 	const family = shellFamily(facts?.foreground?.argv);
 	const words = Array.isArray(argv) ? argv.map(String) : [];
-	if (family === "posix") return `exec ${words.map(shellQuote).join(" ")}`;
+	if (family === "posix") return `exec ${roleEnvPrefix(role, "posix")}${words.map(shellQuote).join(" ")}`;
 	const program = /\.[cm]?js$/i.test(String(words[0])) ? [process.execPath, ...words] : words;
-	if (family === "powershell") return `& ${program.map(psWord).join(" ")}`;
+	if (family === "powershell") return psRoleCall(role, `& ${program.map(psWord).join(" ")}`);
 	return program.map(cmdWord).join(" ");
 }
 
 /**
- * resumeLine(entry, facts) — `launchLine` for a resume entry: the entry's argv plus exactly one
- * `--session`, in the recovered shell's syntax.
+ * resumeLine(entry, facts, role) — `launchLine` for a resume entry: the entry's argv, with its
+ * session selection normalised away, plus exactly one `--session`, in the recovered shell's syntax,
+ * with the entry's registered role when it has one.
  */
-export function resumeLine(entry, facts) {
-	return launchLine([...(Array.isArray(entry?.argv) ? entry.argv : []), "--session", entry?.session_path], facts);
+export function resumeLine(entry, facts, role = entry?.role) {
+	const words = stripSessionArgs(Array.isArray(entry?.argv) ? entry.argv : []);
+	return launchLine([...words, "--session", entry?.session_path], facts, role);
 }
 
 /**
