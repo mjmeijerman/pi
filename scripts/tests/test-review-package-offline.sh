@@ -97,6 +97,15 @@ total_bytes() {
 	find "$1" -type f -printf '%s\n' | awk '{s += $1} END {print s + 0}'
 }
 
+# snapshot <dir> — listing, sizes, mtimes and content checksums of every file under dir
+snapshot() {
+	(
+		cd "$1" || exit 1
+		find . -type f -printf '%p %s %T@\n' | LC_ALL=C sort
+		find . -type f -exec sha256sum {} + | LC_ALL=C sort
+	)
+}
+
 # write_report <file> [pad-bytes] — a valid report with a real Evidence block
 write_report() {
 	local f=$1 pad=${2:-0}
@@ -230,7 +239,7 @@ else
 fi
 
 start "check verifies a prepared package and mutates nothing"
-before=$(find "$PKG" -type f -printf '%p %s %T@\n' | LC_ALL=C sort)
+before=$(snapshot "$PKG")
 run "$NODE_BIN" "$TOOL" check --repo "$REPO" --base "$BASE" --target "$TARGET" --package "$PKG"
 if [ "$RC" -eq 0 ]; then ok "check exits 0 on a good package"; else bad "check exits 0 on a good package" "rc=$RC err=$ERR"; fi
 if grep -Eqi '(^|[^a-z])(pass|verdict|receipt)([^a-z]|$)' <<<"$OUT"; then
@@ -238,8 +247,8 @@ if grep -Eqi '(^|[^a-z])(pass|verdict|receipt)([^a-z]|$)' <<<"$OUT"; then
 else
 	ok "check prints a neutral line, not a verdict"
 fi
-after=$(find "$PKG" -type f -printf '%p %s %T@\n' | LC_ALL=C sort)
-if [ "$before" = "$after" ]; then ok "check leaves the package byte- and mtime-identical"; else bad "check leaves the package byte- and mtime-identical"; fi
+after=$(snapshot "$PKG")
+if [ "$before" = "$after" ]; then ok "check leaves the package listing, sizes, mtimes and checksums identical"; else bad "check leaves the package listing, sizes, mtimes and checksums identical"; fi
 if [ "$(cat "$PKG/base.txt")" = "$BASE" ] && [ "$(cat "$PKG/target.txt")" = "$TARGET" ]; then
 	ok "base.txt and target.txt are the full 40-hex SHAs"
 else
@@ -511,6 +520,14 @@ ev_refuse() { # ev_refuse <desc> <report-body-file>
 		--report "$body" --spec "$SPEC" --out "$out"
 	if [ -e "$out" ]; then bad "no package dir after: $desc"; fi
 }
+ev_refuse_not() { # ev_refuse_not <desc> <report-body-file>
+	local desc=$1 body=$2 out
+	EV_N=$((EV_N + 1))
+	out=$WORK/pkg-ev-$EV_N
+	run "$NODE_BIN" "$TOOL" prepare --repo "$REPO" --base "$BASE" --target "$TARGET" \
+		--report "$body" --spec "$SPEC" --out "$out"
+	if [ "$RC" -eq 0 ]; then ok "$desc"; else bad "$desc" "rc=$RC err=$ERR"; fi
+}
 printf '# Report\n\nno evidence here\n' >"$WORK/r-noheading.md"
 ev_refuse "missing '## Evidence' heading is refused" "$WORK/r-noheading.md"
 
@@ -618,7 +635,207 @@ expect_refuse "previous-review without open-findings in the package is refused" 
 	chk "$BASE" "$TARGET" "$WORK/pkg-rr-half"
 
 #
-# 8. Usage errors exit 2
+# 8. Regressions from correction round 1 (B1-B5, N3)
+#
+start "check reads required files from the package root, never a nested copy (B1)"
+cp -R "$PKG" "$WORK/pkg-nested-delta"
+mkdir -p "$WORK/pkg-nested-delta/z"
+cp "$PKG/delta.patch" "$WORK/pkg-nested-delta/z/delta.patch"
+printf 'x' >>"$WORK/pkg-nested-delta/delta.patch"
+expect_refuse "modified root delta.patch is refused even with a correct nested copy" "delta.patch" \
+	chk "$BASE" "$TARGET" "$WORK/pkg-nested-delta"
+
+cp -R "$PKG" "$WORK/pkg-nested-report"
+mkdir -p "$WORK/pkg-nested-report/z"
+cp "$PKG/report.md" "$WORK/pkg-nested-report/z/report.md"
+printf '# Report\n\nno evidence here\n' >"$WORK/pkg-nested-report/report.md"
+expect_refuse "invalid root report.md is refused even with a valid nested copy" "report.md" \
+	chk "$BASE" "$TARGET" "$WORK/pkg-nested-report"
+
+cp -R "$PKG" "$WORK/pkg-nested-only"
+mkdir -p "$WORK/pkg-nested-only/z"
+cp "$PKG/delta.patch" "$WORK/pkg-nested-only/z/delta.patch"
+expect_ok "an untouched nested copy is only an unknown extra file" chk "$BASE" "$TARGET" "$WORK/pkg-nested-only"
+
+start "fence closing must match the opening marker and length (B2)"
+printf '# Report\n\n## Evidence\n\nCommand: bin/x --y\n\n````\nok 1\n```\n' >"$WORK/r-4open3close.md"
+ev_refuse "4-backtick opening closed by 3 backticks is refused" "$WORK/r-4open3close.md"
+printf '# Report\n\n## Evidence\n\nCommand: bin/x --y\n\n````\nok 1\n````\n' >"$WORK/r-4open4close.md"
+ev_refuse_not "4-backtick opening closed by 4 backticks is accepted" "$WORK/r-4open4close.md"
+printf '# Report\n\n## Evidence\n\nCommand: bin/x --y\n\n```\nok 1\n````\n' >"$WORK/r-3open4close.md"
+ev_refuse_not "3-backtick opening closed by 4 backticks is accepted" "$WORK/r-3open4close.md"
+printf '# Report\n\n## Evidence\n\nCommand: bin/x --y\n\n```\nok 1\n~~~\n' >"$WORK/r-mixed-fence.md"
+ev_refuse "a different fence character does not close the block" "$WORK/r-mixed-fence.md"
+printf '# Report\n\n## Evidence\n\nCommand: bin/x --y\n\n~~~~\nok 1\n~~~\n' >"$WORK/r-4tilde3.md"
+ev_refuse "4-tilde opening closed by 3 tildes is refused" "$WORK/r-4tilde3.md"
+
+start "Evidence recognises headings and Command: only outside fences (B3)"
+printf '# Report\n\n## Evidence\n\n```\nCommand: bin/x --y\n```\n\nOutput:\n\n```\nok 1\n```\n' >"$WORK/r-cmdinfence.md"
+ev_refuse "a Command: line inside a code block is not evidence" "$WORK/r-cmdinfence.md"
+printf '# Report\n\n## Evidence\n\nCommand: bin/x --y\n\n```\n# summary\nok 1\n```\n\n## Still open\n\nnone\n' >"$WORK/r-hashout.md"
+ev_refuse_not "a # summary line inside output does not end the Evidence section" "$WORK/r-hashout.md"
+printf '# Report\n\n## Evidence\n\nCommand: bin/x --y\n\n```\n## not a heading\nok 1\n```\n' >"$WORK/r-hashhashout.md"
+ev_refuse_not "a ## line inside output does not end the Evidence section" "$WORK/r-hashhashout.md"
+
+start "ambient GIT_DIR cannot redirect --repo and replacement refs are ignored (B4)"
+mkdir -p "$WORK/not-a-repo"
+expect_refuse "--repo non-repository fails even with GIT_DIR pointing at a valid repo" "not a git repository" \
+	env GIT_DIR="$REPO/.git" GIT_WORK_TREE="$REPO" GIT_INDEX_FILE="$REPO/.git/index" \
+	"$NODE_BIN" "$TOOL" prepare --repo "$WORK/not-a-repo" --base "$BASE" --target "$TARGET" \
+	--report "$REPORT" --spec "$SPEC" --out "$WORK/pkg-gitdir"
+if [ ! -e "$WORK/pkg-gitdir" ]; then ok "no package after the redirected --repo refusal"; else bad "no package after the redirected --repo refusal"; fi
+no_leftovers "no temp package left after the redirected --repo refusal" "$WORK"
+
+REPL=$WORK/repl-repo
+git init -q -b main "$REPL" || exit 1
+printf 'one\n' >"$REPL/a.txt"
+git -C "$REPL" add -A && git -C "$REPL" commit -qm 'base' || exit 1
+REPL_BASE=$(git -C "$REPL" rev-parse HEAD)
+printf 'two\n' >"$REPL/a.txt"
+git -C "$REPL" add -A && git -C "$REPL" commit -qm 'real target message' || exit 1
+REPL_TARGET=$(git -C "$REPL" rev-parse HEAD)
+git -C "$REPL" checkout -q -b decoy "$REPL_BASE" || exit 1
+printf 'decoy\n' >"$REPL/a.txt"
+git -C "$REPL" add -A && git -C "$REPL" commit -qm 'decoy message' || exit 1
+REPL_DECOY=$(git -C "$REPL" rev-parse HEAD)
+git -C "$REPL" checkout -q main || exit 1
+git -C "$REPL" replace "$REPL_TARGET" "$REPL_DECOY" || exit 1
+if git -C "$REPL" log -1 --format=%B "$REPL_TARGET" | grep -qF 'decoy message'; then
+	ok "fixture: replacement ref swaps the target message without the guard"
+else
+	bad "fixture: replacement ref swaps the target message without the guard"
+fi
+run "$NODE_BIN" "$TOOL" prepare --repo "$REPL" --base "$REPL_BASE" --target "$REPL_TARGET" \
+	--report "$REPORT" --spec "$SPEC" --out "$WORK/pkg-repl"
+if [ "$RC" -eq 0 ]; then ok "prepare succeeds with a replacement ref present"; else bad "prepare succeeds with a replacement ref present" "rc=$RC err=$ERR"; fi
+git -C "$REPL" --no-replace-objects log -1 --format=%B "$REPL_TARGET" >"$WORK/exp-repl-head.txt"
+git -C "$REPL" --no-replace-objects diff --no-color --no-ext-diff --no-textconv --no-renames \
+	--full-index --binary --unified=3 "$REPL_BASE" "$REPL_TARGET" >"$WORK/exp-repl-delta.patch"
+if cmp -s "$WORK/pkg-repl/head.txt" "$WORK/exp-repl-head.txt"; then
+	ok "head.txt is the real target message, not the replacement's"
+else
+	bad "head.txt is the real target message, not the replacement's" "$(cat "$WORK/pkg-repl/head.txt" 2>/dev/null)"
+fi
+if cmp -s "$WORK/pkg-repl/delta.patch" "$WORK/exp-repl-delta.patch"; then
+	ok "delta.patch is the real diff, not the replacement's"
+else
+	bad "delta.patch is the real diff, not the replacement's"
+fi
+run "$NODE_BIN" "$TOOL" check --repo "$REPL" --base "$REPL_BASE" --target "$REPL_TARGET" --package "$WORK/pkg-repl"
+if [ "$RC" -eq 0 ]; then ok "check accepts the replacement-free package"; else bad "check accepts the replacement-free package" "rc=$RC err=$ERR"; fi
+
+start "a promisor remote cannot trigger a transport fetch (B5)"
+PSRC=$WORK/partial-src
+git init -q -b main "$PSRC" || exit 1
+printf 'one\n' >"$PSRC/a.txt"
+printf 'keep\n' >"$PSRC/b.txt"
+git -C "$PSRC" add -A && git -C "$PSRC" commit -qm 'partial base' || exit 1
+PARTIAL_BASE=$(git -C "$PSRC" rev-parse HEAD)
+printf 'two\n' >"$PSRC/a.txt"
+git -C "$PSRC" add -A && git -C "$PSRC" commit -qm 'partial target' || exit 1
+PARTIAL_TARGET=$(git -C "$PSRC" rev-parse HEAD)
+git -C "$PSRC" config uploadpack.allowFilter true
+MARK_UP=$WORK/uploadpack.log
+UP=$WORK/upload-pack-tripwire
+{
+	printf '#!/bin/sh\n'
+	printf 'printf "transport\\n" >> "%s"\n' "$MARK_UP"
+	printf 'exit 1\n'
+} >"$UP"
+chmod +x "$UP"
+PARTIAL=$WORK/partial
+git clone -q --filter=blob:none --no-local "file://$PSRC" "$PARTIAL" >/dev/null 2>&1
+if [ "$(git -C "$PARTIAL" config remote.origin.promisor 2>/dev/null)" = true ]; then
+	ok "fixture is a partial clone with a promisor remote"
+else
+	bad "fixture is a partial clone with a promisor remote"
+fi
+git -C "$PARTIAL" config remote.origin.uploadpack "$UP"
+rm -f "$MARK_UP"
+git -C "$PARTIAL" diff --no-color "$PARTIAL_BASE" "$PARTIAL_TARGET" >/dev/null 2>&1
+if [ -s "$MARK_UP" ]; then
+	ok "control: a plain git diff in the partial clone reaches its transport helper"
+else
+	bad "control: a plain git diff in the partial clone reaches its transport helper"
+fi
+rm -f "$MARK_UP"
+run "$NODE_BIN" "$TOOL" prepare --repo "$PARTIAL" --base "$PARTIAL_BASE" --target "$PARTIAL_TARGET" \
+	--report "$REPORT" --spec "$SPEC" --out "$WORK/pkg-partial"
+if [ "$RC" -eq 1 ] && grep -qF 'delta.patch' <<<"$ERR"; then
+	ok "the tool refuses a partial clone instead of fetching"
+else
+	bad "the tool refuses a partial clone instead of fetching" "rc=$RC err=$ERR"
+fi
+if [ ! -e "$MARK_UP" ]; then
+	ok "no transport helper was invoked by the tool"
+else
+	bad "no transport helper was invoked by the tool" "$(cat "$MARK_UP")"
+fi
+if [ ! -e "$WORK/pkg-partial" ]; then ok "no package after the partial-clone refusal"; else bad "no package after the partial-clone refusal"; fi
+no_leftovers "no temp package left after the partial-clone refusal" "$WORK"
+run env GIT_ALLOW_PROTOCOL=file GIT_NO_LAZY_FETCH=0 "$NODE_BIN" "$TOOL" prepare --repo "$PARTIAL" \
+	--base "$PARTIAL_BASE" --target "$PARTIAL_TARGET" --report "$REPORT" --spec "$SPEC" \
+	--out "$WORK/pkg-partial2"
+if [ "$RC" -eq 1 ] && [ ! -e "$MARK_UP" ]; then
+	ok "ambient GIT_ALLOW_PROTOCOL/GIT_NO_LAZY_FETCH cannot re-enable a fetch"
+else
+	bad "ambient GIT_ALLOW_PROTOCOL/GIT_NO_LAZY_FETCH cannot re-enable a fetch" "rc=$RC err=$ERR"
+fi
+if grep -qF "GIT_NO_LAZY_FETCH: '1'" "$TOOL" && grep -qF "GIT_ALLOW_PROTOCOL: ''" "$TOOL" \
+	&& grep -qF "GIT_NO_REPLACE_OBJECTS: '1'" "$TOOL"; then
+	ok "the tool source sets the shared offline git guards"
+else
+	bad "the tool source sets the shared offline git guards"
+fi
+
+start "changed-files keeps a leading BOM and refuses an invalid UTF-8 name (N3)"
+BOMREPO=$WORK/bom-repo
+git init -q -b main "$BOMREPO" || exit 1
+git -C "$BOMREPO" commit -q --allow-empty -m 'bom base' || exit 1
+BOM_BASE=$(git -C "$BOMREPO" rev-parse HEAD)
+printf 'x\n' >"$BOMREPO/"$'\xef\xbb\xbfonly.txt'
+git -C "$BOMREPO" add -A && git -C "$BOMREPO" commit -qm 'bom target' || exit 1
+BOM_TARGET=$(git -C "$BOMREPO" rev-parse HEAD)
+first3=$(git -C "$BOMREPO" diff --name-only -z "$BOM_BASE" "$BOM_TARGET" | head -c 3 | od -An -tx1 | tr -d ' \n')
+if [ "$first3" = 'efbbbf' ]; then
+	ok "fixture: git's NUL-separated output starts with the BOM bytes"
+else
+	bad "fixture: git's NUL-separated output starts with the BOM bytes" "got $first3"
+fi
+run "$NODE_BIN" "$TOOL" prepare --repo "$BOMREPO" --base "$BOM_BASE" --target "$BOM_TARGET" \
+	--report "$REPORT" --spec "$SPEC" --out "$WORK/pkg-bom"
+if [ "$RC" -eq 0 ]; then ok "prepare accepts a changed path that starts with a BOM"; else bad "prepare accepts a changed path that starts with a BOM" "rc=$RC err=$ERR"; fi
+if "$NODE_BIN" -e '
+const fs = require("node:fs");
+const got = fs.readFileSync(process.argv[1], "utf8");
+const want = JSON.stringify(["\ufeffonly.txt"]) + "\n";
+if (got !== want) {
+	console.error("got " + JSON.stringify(got));
+	process.exit(1);
+}
+' "$WORK/pkg-bom/changed-files.json" 2>"$WORK/.nodeerr"; then
+	ok "changed-files.json keeps the leading BOM as U+FEFF"
+else
+	bad "changed-files.json keeps the leading BOM as U+FEFF" "$(cat "$WORK/.nodeerr")"
+fi
+run "$NODE_BIN" "$TOOL" check --repo "$BOMREPO" --base "$BOM_BASE" --target "$BOM_TARGET" --package "$WORK/pkg-bom"
+if [ "$RC" -eq 0 ]; then ok "check accepts the BOM-start package"; else bad "check accepts the BOM-start package" "rc=$RC err=$ERR"; fi
+
+BADREPO=$WORK/badname-repo
+git init -q -b main "$BADREPO" || exit 1
+git -C "$BADREPO" commit -q --allow-empty -m 'badname base' || exit 1
+BAD_BASE=$(git -C "$BADREPO" rev-parse HEAD)
+printf 'x\n' >"$BADREPO/"$'bad\x80name.txt'
+git -C "$BADREPO" add -A && git -C "$BADREPO" commit -qm 'badname target' || exit 1
+BAD_TARGET=$(git -C "$BADREPO" rev-parse HEAD)
+expect_refuse "an invalid UTF-8 path is refused, not lossy-decoded" "not valid UTF-8" \
+	"$NODE_BIN" "$TOOL" prepare --repo "$BADREPO" --base "$BAD_BASE" --target "$BAD_TARGET" \
+	--report "$REPORT" --spec "$SPEC" --out "$WORK/pkg-badname"
+if [ ! -e "$WORK/pkg-badname" ]; then ok "no package after the invalid-UTF-8 refusal"; else bad "no package after the invalid-UTF-8 refusal"; fi
+no_leftovers "no temp package left after the invalid-UTF-8 refusal" "$WORK"
+
+#
+# 9. Usage errors exit 2
 #
 start "usage errors exit 2"
 expect_usage "missing subcommand exits 2" "$NODE_BIN" "$TOOL"
@@ -631,7 +848,7 @@ expect_refuse "not a git repository is refused" "not a git repository" \
 	"$NODE_BIN" "$TOOL" check --repo "$WORK" --base "$BASE" --target "$TARGET" --package "$PKG"
 
 #
-# 9. No model, network or external review tools
+# 10. No model, network or external review tools
 #
 start "validators call no model, network or review tool"
 TRIP=$WORK/tripwire

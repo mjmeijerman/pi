@@ -74,13 +74,74 @@ const USAGE = `usage: review-package prepare --repo DIR --base SHA --target SHA 
 
 // --- git, and only git ---------------------------------------------------------------------------
 
-function git(repo, args, what) {
+// One shared environment for every git call this tool makes. Repository-redirecting variables are
+// dropped so an ambient GIT_DIR/GIT_WORK_TREE cannot make a non-repository look like `--repo`'s
+// repository; the offline guards are set on every call: GIT_NO_LAZY_FETCH stops a partial clone
+// from reaching its promisor remote, an empty GIT_ALLOW_PROTOCOL allows no transport at all, and
+// GIT_NO_REPLACE_OBJECTS keeps replacement refs out of what the package records.
+const GIT_STRIP = [
+	'GIT_DIR',
+	'GIT_WORK_TREE',
+	'GIT_COMMON_DIR',
+	'GIT_INDEX_FILE',
+	'GIT_OBJECT_DIRECTORY',
+	'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+	'GIT_NAMESPACE',
+	'GIT_CEILING_DIRECTORIES',
+	'GIT_DISCOVERY_ACROSS_FILESYSTEM',
+	'GIT_CONFIG',
+	'GIT_CONFIG_COUNT',
+	'GIT_CONFIG_PARAMETERS',
+	'GIT_EXTERNAL_DIFF',
+	'GIT_DIFF_OPTS',
+	'GIT_SSH',
+	'GIT_SSH_COMMAND',
+	'GIT_ASKPASS',
+	'GIT_PAGER',
+	'GIT_REPLACE_REF_BASE',
+	'GIT_GRAFT_FILE',
+	'GIT_QUARANTINE_PATH',
+	'GIT_SHALLOW_FILE',
+	'GIT_PROTOCOL',
+	'GIT_PROXY_COMMAND',
+	'GIT_TERMINAL_PROMPT',
+	'GIT_NO_LAZY_FETCH',
+	'GIT_ALLOW_PROTOCOL',
+	'GIT_NO_REPLACE_OBJECTS',
+];
+const GIT_TIMEOUT_MS = 180000;
+
+function gitEnv() {
+	const env = { ...process.env };
+	for (const k of GIT_STRIP) delete env[k];
+	return {
+		...env,
+		LC_ALL: 'C',
+		GIT_PAGER: 'cat',
+		GIT_TERMINAL_PROMPT: '0',
+		GIT_NO_LAZY_FETCH: '1',
+		GIT_ALLOW_PROTOCOL: '',
+		GIT_NO_REPLACE_OBJECTS: '1',
+	};
+}
+
+function runGit(repo, args, what) {
 	const res = spawnSync('git', args, {
 		cwd: repo,
-		env: { ...process.env, GIT_PAGER: 'cat', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' },
+		env: gitEnv(),
 		maxBuffer: 256 * 1024 * 1024,
+		timeout: GIT_TIMEOUT_MS,
+		killSignal: 'SIGKILL',
 	});
-	if (res.error) refuse(`${what}: could not run git: ${res.error.message}`);
+	if (res.error) {
+		const why = res.error.code === 'ETIMEDOUT' ? `timed out after ${GIT_TIMEOUT_MS} ms` : `could not run: ${res.error.message}`;
+		refuse(`${what}: git ${args[0]} ${why}`);
+	}
+	return res;
+}
+
+function git(repo, args, what) {
+	const res = runGit(repo, args, what);
 	if (res.status !== 0) {
 		const err = res.stderr ? res.stderr.toString('utf8').trim() : '';
 		refuse(`${what}: git ${args[0]} failed${err ? `: ${err}` : ` with exit ${res.status}`}`);
@@ -99,18 +160,14 @@ function requireGitRepo(repo) {
 		refuse(`--repo ${repo} does not exist`);
 	}
 	if (!st.isDirectory()) refuse(`--repo ${repo} is not a directory`);
-	const res = spawnSync('git', ['rev-parse', '--git-dir'], { cwd: repo, env: { ...process.env, LC_ALL: 'C' } });
-	if (res.error || res.status !== 0) refuse(`--repo ${repo} is not a git repository`);
+	const res = runGit(repo, ['rev-parse', '--git-dir'], '--repo');
+	if (res.status !== 0) refuse(`--repo ${repo} is not a git repository`);
 }
 
 function resolveCommit(repo, input, label) {
 	if (typeof input !== 'string' || input === '') refuse(`${label} is empty`);
 	if (input.startsWith('-')) refuse(`${label} '${input}' is not a revision`);
-	const res = spawnSync('git', ['rev-parse', '--verify', '--end-of-options', `${input}^{commit}`], {
-		cwd: repo,
-		env: { ...process.env, LC_ALL: 'C' },
-	});
-	if (res.error) refuse(`${label}: could not run git: ${res.error.message}`);
+	const res = runGit(repo, ['rev-parse', '--verify', '--end-of-options', `${input}^{commit}`], label);
 	const out = res.stdout ? res.stdout.toString('utf8').trim() : '';
 	const err = res.stderr ? res.stderr.toString('utf8') : '';
 	if (res.status !== 0 || !/^[0-9a-f]{40}$/.test(out) || err.includes('ambiguous')) {
@@ -123,11 +180,7 @@ function commitPair(repo, baseInput, targetInput) {
 	const base = resolveCommit(repo, baseInput, '--base');
 	const target = resolveCommit(repo, targetInput, '--target');
 	if (base === target) refuse(`--base and --target are the same commit ${base}`);
-	const ancestor = spawnSync('git', ['merge-base', '--is-ancestor', base, target], {
-		cwd: repo,
-		env: { ...process.env, LC_ALL: 'C' },
-	});
-	if (ancestor.error) refuse(`ancestor check: could not run git: ${ancestor.error.message}`);
+	const ancestor = runGit(repo, ['merge-base', '--is-ancestor', base, target], 'ancestor check');
 	if (ancestor.status !== 0) refuse(`--base ${base} is not an ancestor of --target ${target}`);
 	return { base, target };
 }
@@ -183,6 +236,7 @@ function readRegularFile(file, label) {
 		refuse(`${label} ${file} does not exist`);
 	}
 	if (!st.isFile()) refuse(`${label} ${file} is not a regular file`);
+	if (st.size > TOTAL_LIMIT) refuse(`${label} ${file} is ${st.size} B, limit is ${TOTAL_LIMIT} B`);
 	let buf;
 	try {
 		buf = fs.readFileSync(file);
@@ -200,62 +254,72 @@ function validateEvidence(reportText) {
 	const ph = placeholderAt(reportText);
 	if (ph) refuse(`report.md contains the scaffold placeholder '${ph}'`);
 	const lines = reportText.split(/\r?\n/);
-	let start = -1;
-	for (let i = 0; i < lines.length; i++) {
-		if (/^##[ \t]+Evidence:?[ \t]*$/.test(lines[i])) {
-			start = i + 1;
-			break;
-		}
-	}
-	if (start === -1) refuse("report.md has no '## Evidence' heading");
-	let end = lines.length;
-	for (let i = start; i < lines.length; i++) {
-		if (/^#{1,2}[ \t]/.test(lines[i])) {
-			end = i;
-			break;
-		}
-	}
-	const section = lines.slice(start, end);
-	let commandIdx = -1;
-	for (let i = 0; i < section.length; i++) {
-		const m = /^[ \t]*Command:[ \t]*(.*)$/.exec(section[i]);
-		if (m) {
-			const value = m[1].trim();
-			if (value !== '') {
-				commandIdx = i;
-				break;
-			}
-		}
-	}
-	if (commandIdx === -1) refuse("report.md '## Evidence' has no non-empty 'Command:' line");
+	// One state-driven walk: headings, `Command:` and fence open/close are recognised only outside
+	// a fence, so a `Command:` inside a code block is not evidence and a `# summary` line inside
+	// real output cannot end the section early. Closing fences must use the opening character and
+	// at least the opening length, so a 4-backtick block is not closed by 3 backticks.
+	let section = 'before';
+	let foundEvidence = false;
+	let commandLine = -1;
+	let goodFence = false;
 	let inFence = false;
 	let fenceChar = '';
+	let fenceLen = 0;
+	let fenceSection = 'before';
 	let fenceStart = -1;
 	let block = [];
-	let goodFence = false;
-	for (let i = 0; i < section.length; i++) {
-		const line = section[i];
-		if (!inFence) {
-			const m = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
-			if (m) {
-				inFence = true;
-				fenceChar = m[1][0];
-				fenceStart = i;
+
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i];
+		if (inFence) {
+			const close = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(line);
+			if (close && close[1][0] === fenceChar && close[1].length >= fenceLen) {
+				if (
+					fenceSection === 'evidence' &&
+					commandLine !== -1 &&
+					fenceStart > commandLine &&
+					/\S/.test(block.join('\n'))
+				) {
+					goodFence = true;
+				}
+				inFence = false;
 				block = [];
+				continue;
 			}
+			if (fenceSection === 'evidence') block.push(line);
 			continue;
 		}
-		const close = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(line);
-		if (close && close[1][0] === fenceChar) {
-			const body = block.join('\n');
-			if (fenceStart > commandIdx && /\S/.test(body)) goodFence = true;
-			inFence = false;
+		const open = /^[ \t]*(`{3,}|~{3,})/.exec(line);
+		if (open) {
+			inFence = true;
+			fenceChar = open[1][0];
+			fenceLen = open[1].length;
+			fenceSection = section;
+			fenceStart = i;
 			block = [];
 			continue;
 		}
-		block.push(line);
+		const heading = /^(#{1,2})[ \t]+(.*)$/.exec(line);
+		if (heading) {
+			if (section === 'evidence') section = 'after';
+			if (heading[1].length === 2 && /^Evidence:?[ \t]*$/.test(heading[2])) {
+				if (!foundEvidence) {
+					foundEvidence = true;
+					commandLine = -1;
+					goodFence = false;
+				}
+				section = 'evidence';
+			}
+			continue;
+		}
+		if (section === 'evidence') {
+			const cmd = /^[ \t]*Command:[ \t]*(.*)$/.exec(line);
+			if (cmd && commandLine === -1 && cmd[1].trim() !== '') commandLine = i;
+		}
 	}
 	if (inFence) refuse("report.md '## Evidence' has an unclosed code fence");
+	if (!foundEvidence) refuse("report.md has no '## Evidence' heading");
+	if (commandLine === -1) refuse("report.md '## Evidence' has no non-empty 'Command:' line");
 	if (!goodFence) {
 		refuse("report.md '## Evidence' has no closed non-empty output block after a 'Command:' line");
 	}
@@ -272,17 +336,17 @@ function validateSpec(buf) {
 
 // --- package size --------------------------------------------------------------------------------
 
-function walkPackage(dir, label) {
+function walkPackage(root, dir, label) {
 	const files = [];
-	const entries = fs.readdirSync(dir, { withFileTypes: true });
-	for (const e of entries) {
+	for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
 		const full = path.join(dir, e.name);
+		const rel = path.relative(root, full);
 		if (e.isDirectory()) {
-			files.push(...walkPackage(full, label));
+			files.push(...walkPackage(root, full, label));
 		} else if (e.isFile()) {
-			files.push({ rel: path.relative(dir, full), full, size: fs.lstatSync(full).size });
+			files.push({ rel, full, size: fs.lstatSync(full).size });
 		} else {
-			refuse(`${label} contains a non-regular entry ${path.relative(dir, full)}`);
+			refuse(`${label} contains a non-regular entry ${rel}`);
 		}
 	}
 	return files;
@@ -403,13 +467,10 @@ function check(opts) {
 		refuse('package has previous-review.md and open-findings.md as a pair');
 	}
 
-	const files = walkPackage(pkg, 'package');
-	const byName = new Map(files.map((f) => [f.rel, f]));
-	const bytes = (name) => {
-		const entry = byName.get(name);
-		if (!entry) refuse(`package ${pkg} has no regular file ${name}`);
-		return readRegularFile(entry.full, `package ${name}`);
-	};
+	const files = walkPackage(pkg, pkg, 'package');
+	// Required and re-review files are read from the package root only: a nested copy under a
+	// subdirectory is an unknown extra file (counted in the total), never the file that is checked.
+	const bytes = (name) => readRegularFile(path.join(pkg, name), `package ${name}`);
 	for (const f of REQUIRED_FILES) bytes(f);
 	if (prevPresent) {
 		bytes('previous-review.md');
