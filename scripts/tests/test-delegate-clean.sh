@@ -159,7 +159,7 @@ live_rec() { # <space> <slug> <project> <terminal>
 		let j = {};
 		try { j = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
 		j[process.env.SLUG] = { slug: process.env.SLUG, kind: "tab", spaceName: process.env.SPACE_NAME,
-			cwd: process.env.PROJ, terminal: process.env.TERM, branch: "main", attempt: 1 };
+			tab: "tb-" + process.env.SLUG, cwd: process.env.PROJ, terminal: process.env.TERM, branch: "main", attempt: 1 };
 		fs.writeFileSync(file, JSON.stringify(j, null, 2) + "\n");' "$f"
 }
 

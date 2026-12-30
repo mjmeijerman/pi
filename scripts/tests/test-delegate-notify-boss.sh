@@ -130,8 +130,8 @@ rec() {
 		const fs=require("fs");
 		const [file]=process.argv.slice(1);
 		let j={};try{j=JSON.parse(fs.readFileSync(file,"utf8"))}catch{}
-		j[process.env.SLUG]={kind:"tab",terminal:process.env.TERM,report:process.env.REPORT,
-			branch:"feat/"+process.env.SLUG,project:process.env.WORK};
+		j[process.env.SLUG]={slug:process.env.SLUG,kind:"tab",tab:"tb-"+process.env.SLUG,terminal:process.env.TERM,report:process.env.REPORT,
+			cwd:process.env.WORK||"/tmp",branch:"feat/"+process.env.SLUG,project:process.env.WORK};
 		fs.writeFileSync(file,JSON.stringify(j,null,2)+"\n");' "$DELEGS"
 }
 

@@ -127,7 +127,7 @@ cat >"$SPACE_DIR/space.json" <<JSON
 JSON
 # No `report` field: the space's own reports/ folder is what the fallback has to find.
 cat >"$SPACE_DIR/delegations.json" <<JSON
-{"w1": {"cwd": "$PRJ", "branch": "w1", "spec": "$SPACE_DIR/specs/w1.md"}}
+{"w1": {"cwd": "$PRJ", "branch": "w1", "space": "sp-legacy", "terminal": "t-w1", "spec": "$SPACE_DIR/specs/w1.md"}}
 JSON
 REPORT="$SPACE_DIR/reports/w1.md"
 write_report() {
@@ -188,7 +188,7 @@ if [ "$RC" -eq 0 ]; then pass 'the project path alone resolves the same space'; 
 new_case 'a worktree outside the space resolves it by the worker it tracks'
 git -C "$PRJ" worktree add -q "$WORK/wt" main
 cat >"$SPACE_DIR/delegations.json" <<JSON
-{"w1": {"cwd": "$WORK/wt", "branch": "w1", "spec": "$SPACE_DIR/specs/w1.md"}}
+{"w1": {"cwd": "$WORK/wt", "branch": "w1", "space": "sp-legacy", "terminal": "t-w1", "spec": "$SPACE_DIR/specs/w1.md"}}
 JSON
 run "$PUBLISH" w1 --cwd "$WORK/wt" --body-out "$WORK/body-by-slug.md"
 if [ "$RC" -eq 0 ]; then pass 'the slug alone finds the report'; else fail 'the slug did not resolve the space' "$OUT"; fi
@@ -198,7 +198,7 @@ else
 	fail 'the body does not carry the space report' "$(cat "$WORK/body-by-slug.md" 2>/dev/null)"
 fi
 cat >"$SPACE_DIR/delegations.json" <<JSON
-{"w1": {"cwd": "$PRJ", "branch": "w1", "spec": "$SPACE_DIR/specs/w1.md"}}
+{"w1": {"cwd": "$PRJ", "branch": "w1", "space": "sp-legacy", "terminal": "t-w1", "spec": "$SPACE_DIR/specs/w1.md"}}
 JSON
 
 new_case '--space that names no space is refused, not guessed'
@@ -473,7 +473,7 @@ esac
 
 new_case 'finish once, then finish again: the second refuses and publishes nothing'
 cat >"$SPACE_DIR/delegations.json" <<JSON
-{"w1": {"cwd": "$PRJ", "branch": "w1", "space": "sp-old", "spec": "$SPACE_DIR/specs/w1.md"}}
+{"w1": {"cwd": "$PRJ", "branch": "w1", "space": "sp-old", "terminal": "t-w1", "spec": "$SPACE_DIR/specs/w1.md"}}
 JSON
 write_finished_report "$REPORT"
 rm -f "$PUBLISH_MARK" "$PUBLISH_COUNT" "$PI_SPACE_ROOT/state/decisions.jsonl"
@@ -516,8 +516,8 @@ printf '{"tabs":[],"spaces":[],"terminals":[]}\n'
 STUB
 chmod +x "$HERDR_STUB/herdr-app"
 cat >"$SPACE_DIR/delegations.json" <<JSON
-{"w1": {"cwd": "$PRJ", "branch": "w1", "spec": "$SPACE_DIR/specs/w1.md"},
- "s1": {"cwd": "$PRJ", "branch": "s1-absent", "kind": "tab", "tab": "tab-s1", "spec": "$SPACE_DIR/specs/s1.md"}}
+{"w1": {"cwd": "$PRJ", "branch": "w1", "space": "sp-legacy", "terminal": "t-w1", "spec": "$SPACE_DIR/specs/w1.md"},
+ "s1": {"slug": "s1", "cwd": "$PRJ", "branch": "s1-absent", "kind": "tab", "tab": "tab-s1", "terminal": "t-s1", "spec": "$SPACE_DIR/specs/s1.md"}}
 JSON
 run "$WIPE_DIR/bin/delegate" wipe s1 --skip 'no feature landed, so there is nothing to consolidate'
 if [ "$RC" -eq 0 ]; then pass 'the wipe accepts a worker the space tracks'; else fail 'the wipe said no such worker for a tracked worker' "$OUT"; fi

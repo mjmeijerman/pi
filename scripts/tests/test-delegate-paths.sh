@@ -52,7 +52,9 @@ export GH_PRS="$WORK/prs.json"
 export GH_DIFF_DIR="$WORK/diffs"
 export HC_TERMS="$WORK/terms/live"
 mkdir -p "$GH_DIFF_DIR"
-: >"$GH_PRS"
+# An explicit empty open-PR list: a gh stub that prints nothing is malformed inventory under the
+# fail-closed PR rule, and `[]` is the valid empty answer.
+printf '[]\n' >"$GH_PRS"
 : >"$GH_LOG"
 : >"$HC_TERMS"
 

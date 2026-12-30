@@ -164,7 +164,7 @@ test('a copied entry and a symlinked entry list the same record from the same st
 	// record has to be visible to it too — on the broken root it printed `no
 	// workers` over a space that had one.
 	const delegations = path.join(SPACES_IN(co), 'harness', 'delegations.json');
-	fs.writeFileSync(delegations, `${JSON.stringify({ w1: { state: 'reported', branch: 'b1' } }, null, 2)}\n`);
+	fs.writeFileSync(delegations, `${JSON.stringify({ w1: { slug: 'w1', cwd: co, branch: 'b1', space: 's-old', terminal: 't-old' } }, null, 2)}\n`);
 	const workers = run(path.join(copied, 'delegate'), ['list'], home);
 	assert.equal(workers.status, 0, workers.stderr);
 	assert.match(workers.stdout, /^w1\b/m, `the copied delegate read an empty state root:\n${workers.stdout}`);

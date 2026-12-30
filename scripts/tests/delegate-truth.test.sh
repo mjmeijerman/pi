@@ -93,6 +93,7 @@ cat >"$WORK/herdr-app" <<'STUB'
 case "$1 $2" in
 "do space.new") printf '{"space":"sp1","tab":"tb-boss","pane":"p-boss","terminal":"t-boss"}\n' ;;
 "do tab.new") printf '{"space":"sp1","tab":"tb1","pane":"p1","terminal":"t1yk"}\n' ;;
+"ls "*) printf '{"spaces":[]}\n' ;;
 *) printf '{}\n' ;;
 esac
 STUB
