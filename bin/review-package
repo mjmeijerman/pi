@@ -1,0 +1,513 @@
+#!/usr/bin/env node
+/**
+ * review-package — build and check an offline review package for a base..target commit pair.
+ *
+ * Radar basis: blip 29 (Harness quality evaluation). Problem: a compact re-review could reach a
+ * paid model call while too large, incomplete, unbound to a commit pair, or without evidence; and
+ * the previous P0 attempt shipped a 191423 B delta for a 60000 B budget because nothing measured
+ * it. This tool measures it offline and refuses, instead of truncating.
+ *
+ *   review-package prepare --repo DIR --base SHA --target SHA --report FILE --spec FILE
+ *                          [--previous-review FILE --open-findings FILE] --out DIR
+ *   review-package check   --repo DIR --base SHA --target SHA --package DIR
+ *
+ * `prepare` writes a package directory only when every rule passes: base and target resolve
+ * unambiguously to full commit SHAs, differ, and base is an ancestor of target; the complete
+ * canonical `git diff` of base..target is packed with no path filter and no truncation; the
+ * changed-files inventory is lossless (NUL-separated, UTF-8 fatal, BOM kept); the report carries a
+ * real `## Evidence` block; the spec is non-empty; on a re-review the previous review and the
+ * open findings are copied verbatim. delta.patch <= 60000 B and the whole package <= 120000 B;
+ * over the limit is refused with the actual bytes and the limit, and nothing is left behind
+ * (built in a temp dir next to --out, renamed only on success).
+ *
+ * `check` mutates nothing: it recomputes every canonical file from git and compares byte for
+ * byte, re-validates report/spec/re-review evidence and the size limits, and counts unknown
+ * files in the package toward the total.
+ *
+ * This is an offline package tool only: no model call, no network, no gh/hc/herdr, no verdict, no
+ * PASS receipt, no publication-gate integration. Exit 0 = neutral success line on stdout,
+ * 1 = refused (reason on stderr), 2 = usage error.
+ */
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const DELTA_LIMIT = 60000;
+const TOTAL_LIMIT = 120000;
+const REQUIRED_FILES = [
+	'delta.patch',
+	'changed-files.json',
+	'diffstat.txt',
+	'base.txt',
+	'target.txt',
+	'head.txt',
+	'report.md',
+	'spec.md',
+];
+const REREVIEW_FILES = ['previous-review.md', 'open-findings.md'];
+const DIFF_FLAGS = [
+	'--no-color',
+	'--no-ext-diff',
+	'--no-textconv',
+	'--no-renames',
+	'--full-index',
+	'--binary',
+	'--unified=3',
+];
+const PLACEHOLDERS = ['<fill in', '<paste the last', '<exact command', '<output'];
+
+class Refusal extends Error {}
+class Usage extends Error {}
+
+function refuse(message) {
+	throw new Refusal(message);
+}
+
+function usageFail(message) {
+	throw new Usage(message);
+}
+
+const USAGE = `usage: review-package prepare --repo DIR --base SHA --target SHA --report FILE --spec FILE [--previous-review FILE --open-findings FILE] --out DIR
+       review-package check --repo DIR --base SHA --target SHA --package DIR`;
+
+// --- git, and only git ---------------------------------------------------------------------------
+
+function git(repo, args, what) {
+	const res = spawnSync('git', args, {
+		cwd: repo,
+		env: { ...process.env, GIT_PAGER: 'cat', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' },
+		maxBuffer: 256 * 1024 * 1024,
+	});
+	if (res.error) refuse(`${what}: could not run git: ${res.error.message}`);
+	if (res.status !== 0) {
+		const err = res.stderr ? res.stderr.toString('utf8').trim() : '';
+		refuse(`${what}: git ${args[0]} failed${err ? `: ${err}` : ` with exit ${res.status}`}`);
+	}
+	if (res.stderr && res.stderr.toString('utf8').includes('ambiguous')) {
+		refuse(`${what}: ambiguous revision`);
+	}
+	return res.stdout;
+}
+
+function requireGitRepo(repo) {
+	let st;
+	try {
+		st = fs.statSync(repo);
+	} catch {
+		refuse(`--repo ${repo} does not exist`);
+	}
+	if (!st.isDirectory()) refuse(`--repo ${repo} is not a directory`);
+	const res = spawnSync('git', ['rev-parse', '--git-dir'], { cwd: repo, env: { ...process.env, LC_ALL: 'C' } });
+	if (res.error || res.status !== 0) refuse(`--repo ${repo} is not a git repository`);
+}
+
+function resolveCommit(repo, input, label) {
+	if (typeof input !== 'string' || input === '') refuse(`${label} is empty`);
+	if (input.startsWith('-')) refuse(`${label} '${input}' is not a revision`);
+	const res = spawnSync('git', ['rev-parse', '--verify', '--end-of-options', `${input}^{commit}`], {
+		cwd: repo,
+		env: { ...process.env, LC_ALL: 'C' },
+	});
+	if (res.error) refuse(`${label}: could not run git: ${res.error.message}`);
+	const out = res.stdout ? res.stdout.toString('utf8').trim() : '';
+	const err = res.stderr ? res.stderr.toString('utf8') : '';
+	if (res.status !== 0 || !/^[0-9a-f]{40}$/.test(out) || err.includes('ambiguous')) {
+		refuse(`${label} '${input}' does not resolve to exactly one commit`);
+	}
+	return out;
+}
+
+function commitPair(repo, baseInput, targetInput) {
+	const base = resolveCommit(repo, baseInput, '--base');
+	const target = resolveCommit(repo, targetInput, '--target');
+	if (base === target) refuse(`--base and --target are the same commit ${base}`);
+	const ancestor = spawnSync('git', ['merge-base', '--is-ancestor', base, target], {
+		cwd: repo,
+		env: { ...process.env, LC_ALL: 'C' },
+	});
+	if (ancestor.error) refuse(`ancestor check: could not run git: ${ancestor.error.message}`);
+	if (ancestor.status !== 0) refuse(`--base ${base} is not an ancestor of --target ${target}`);
+	return { base, target };
+}
+
+function canonicalFiles(repo, base, target) {
+	const raw = git(repo, ['diff', '--name-only', '-z', base, target], 'changed-files');
+	let names;
+	try {
+		names = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw);
+	} catch {
+		refuse('changed-files: git reported a path that is not valid UTF-8');
+	}
+	const parts = names.split('\0');
+	if (parts.length > 0 && parts[parts.length - 1] === '') parts.pop();
+	if (parts.length === 0) refuse(`changed-files: empty inventory for ${base}..${target}`);
+	for (const p of parts) if (p === '') refuse('changed-files: empty path in inventory');
+	return parts;
+}
+
+function canonicalPackage(repo, base, target, extras) {
+	const delta = git(repo, ['diff', ...DIFF_FLAGS, base, target], 'delta.patch');
+	const files = Buffer.from(JSON.stringify(canonicalFiles(repo, base, target)) + '\n', 'utf8');
+	const diffstat = git(repo, ['diff', '--stat', base, target], 'diffstat.txt');
+	const head = git(repo, ['log', '-1', '--format=%B', target], 'head.txt');
+	const out = {
+		'delta.patch': delta,
+		'changed-files.json': files,
+		'diffstat.txt': diffstat,
+		'base.txt': Buffer.from(`${base}\n`, 'utf8'),
+		'target.txt': Buffer.from(`${target}\n`, 'utf8'),
+		'head.txt': head,
+		...extras,
+	};
+	return out;
+}
+
+// --- evidence and file rules ---------------------------------------------------------------------
+
+function placeholderAt(text) {
+	const lower = text.toLowerCase();
+	for (const p of PLACEHOLDERS) {
+		const i = lower.indexOf(p);
+		if (i !== -1) return p;
+	}
+	return null;
+}
+
+function readRegularFile(file, label) {
+	let st;
+	try {
+		st = fs.lstatSync(file);
+	} catch {
+		refuse(`${label} ${file} does not exist`);
+	}
+	if (!st.isFile()) refuse(`${label} ${file} is not a regular file`);
+	let buf;
+	try {
+		buf = fs.readFileSync(file);
+	} catch (e) {
+		refuse(`${label} ${file} cannot be read: ${e.message}`);
+	}
+	return buf;
+}
+
+function hasNonWhitespace(buf) {
+	return /\S/.test(buf.toString('utf8'));
+}
+
+function validateEvidence(reportText) {
+	const ph = placeholderAt(reportText);
+	if (ph) refuse(`report.md contains the scaffold placeholder '${ph}'`);
+	const lines = reportText.split(/\r?\n/);
+	let start = -1;
+	for (let i = 0; i < lines.length; i++) {
+		if (/^##[ \t]+Evidence:?[ \t]*$/.test(lines[i])) {
+			start = i + 1;
+			break;
+		}
+	}
+	if (start === -1) refuse("report.md has no '## Evidence' heading");
+	let end = lines.length;
+	for (let i = start; i < lines.length; i++) {
+		if (/^#{1,2}[ \t]/.test(lines[i])) {
+			end = i;
+			break;
+		}
+	}
+	const section = lines.slice(start, end);
+	let commandIdx = -1;
+	for (let i = 0; i < section.length; i++) {
+		const m = /^[ \t]*Command:[ \t]*(.*)$/.exec(section[i]);
+		if (m) {
+			const value = m[1].trim();
+			if (value !== '') {
+				commandIdx = i;
+				break;
+			}
+		}
+	}
+	if (commandIdx === -1) refuse("report.md '## Evidence' has no non-empty 'Command:' line");
+	let inFence = false;
+	let fenceChar = '';
+	let fenceStart = -1;
+	let block = [];
+	let goodFence = false;
+	for (let i = 0; i < section.length; i++) {
+		const line = section[i];
+		if (!inFence) {
+			const m = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
+			if (m) {
+				inFence = true;
+				fenceChar = m[1][0];
+				fenceStart = i;
+				block = [];
+			}
+			continue;
+		}
+		const close = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(line);
+		if (close && close[1][0] === fenceChar) {
+			const body = block.join('\n');
+			if (fenceStart > commandIdx && /\S/.test(body)) goodFence = true;
+			inFence = false;
+			block = [];
+			continue;
+		}
+		block.push(line);
+	}
+	if (inFence) refuse("report.md '## Evidence' has an unclosed code fence");
+	if (!goodFence) {
+		refuse("report.md '## Evidence' has no closed non-empty output block after a 'Command:' line");
+	}
+}
+
+function validateReport(buf) {
+	if (!hasNonWhitespace(buf)) refuse('report.md is empty');
+	validateEvidence(buf.toString('utf8'));
+}
+
+function validateSpec(buf) {
+	if (!hasNonWhitespace(buf)) refuse('spec.md is empty');
+}
+
+// --- package size --------------------------------------------------------------------------------
+
+function walkPackage(dir, label) {
+	const files = [];
+	const entries = fs.readdirSync(dir, { withFileTypes: true });
+	for (const e of entries) {
+		const full = path.join(dir, e.name);
+		if (e.isDirectory()) {
+			files.push(...walkPackage(full, label));
+		} else if (e.isFile()) {
+			files.push({ rel: path.relative(dir, full), full, size: fs.lstatSync(full).size });
+		} else {
+			refuse(`${label} contains a non-regular entry ${path.relative(dir, full)}`);
+		}
+	}
+	return files;
+}
+
+function checkLimits(files, deltaSize) {
+	if (deltaSize > DELTA_LIMIT) {
+		refuse(`delta.patch is ${deltaSize} B, limit is ${DELTA_LIMIT} B`);
+	}
+	const total = files.reduce((n, f) => n + f.size, 0);
+	if (total > TOTAL_LIMIT) {
+		refuse(`package total is ${total} B, limit is ${TOTAL_LIMIT} B`);
+	}
+	return total;
+}
+
+// --- prepare -------------------------------------------------------------------------------------
+
+function prepare(opts) {
+	const repo = path.resolve(opts.repo);
+	requireGitRepo(repo);
+	const { base, target } = commitPair(repo, opts.base, opts.target);
+
+	const reportPath = path.resolve(opts.report);
+	const specPath = path.resolve(opts.spec);
+	const reportBuf = readRegularFile(reportPath, '--report');
+	validateReport(reportBuf);
+	const specBuf = readRegularFile(specPath, '--spec');
+	validateSpec(specBuf);
+
+	const hasPrev = opts.previousReview !== undefined;
+	const hasOpen = opts.openFindings !== undefined;
+	if (hasPrev !== hasOpen) {
+		refuse('--previous-review and --open-findings must be given together');
+	}
+	const extras = { 'report.md': reportBuf, 'spec.md': specBuf };
+	if (hasPrev) {
+		const prevBuf = readRegularFile(path.resolve(opts.previousReview), '--previous-review');
+		if (!hasNonWhitespace(prevBuf)) refuse('previous-review.md is empty');
+		const openBuf = readRegularFile(path.resolve(opts.openFindings), '--open-findings');
+		if (!hasNonWhitespace(openBuf)) refuse('open-findings.md is empty');
+		extras['previous-review.md'] = prevBuf;
+		extras['open-findings.md'] = openBuf;
+	}
+
+	const out = path.resolve(opts.out);
+	const parent = path.dirname(out);
+	let parentStat;
+	try {
+		parentStat = fs.statSync(parent);
+	} catch {
+		refuse(`--out parent ${parent} does not exist`);
+	}
+	if (!parentStat.isDirectory()) refuse(`--out parent ${parent} is not a directory`);
+	let existing = null;
+	try {
+		existing = fs.lstatSync(out);
+	} catch {
+		existing = null;
+	}
+	if (existing) {
+		if (!existing.isDirectory()) refuse(`--out ${out} exists and is not a directory`);
+		if (fs.readdirSync(out).length > 0) refuse(`--out ${out} exists and is not empty`);
+	}
+
+	const contents = canonicalPackage(repo, base, target, extras);
+	const deltaSize = contents['delta.patch'].length;
+	let total = 0;
+	for (const [name, buf] of Object.entries(contents)) total += buf.length;
+	checkLimits(
+		Object.entries(contents).map(([name, buf]) => ({ size: buf.length })),
+		deltaSize,
+	);
+
+	let tmp;
+	try {
+		tmp = fs.mkdtempSync(path.join(parent, '.review-package-'));
+	} catch (e) {
+		refuse(`--out temp dir: ${e.message}`);
+	}
+	try {
+		for (const [name, buf] of Object.entries(contents)) {
+			fs.writeFileSync(path.join(tmp, name), buf);
+		}
+		fs.renameSync(tmp, out);
+		tmp = null;
+	} catch (e) {
+		if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+		refuse(`writing package: ${e.message}`);
+	}
+	process.stdout.write(
+		`review-package: package written to ${out} (delta ${deltaSize} B, total ${total} B)\n`,
+	);
+}
+
+// --- check ---------------------------------------------------------------------------------------
+
+function check(opts) {
+	const repo = path.resolve(opts.repo);
+	requireGitRepo(repo);
+	const { base, target } = commitPair(repo, opts.base, opts.target);
+	const pkg = path.resolve(opts.package);
+	let st;
+	try {
+		st = fs.statSync(pkg);
+	} catch {
+		refuse(`--package ${pkg} does not exist`);
+	}
+	if (!st.isDirectory()) refuse(`--package ${pkg} is not a directory`);
+
+	const present = new Set(fs.readdirSync(pkg));
+	for (const f of REQUIRED_FILES) {
+		if (!present.has(f)) refuse(`package ${pkg} is missing required file ${f}`);
+	}
+	const prevPresent = present.has('previous-review.md');
+	const openPresent = present.has('open-findings.md');
+	if (prevPresent !== openPresent) {
+		refuse('package has previous-review.md and open-findings.md as a pair');
+	}
+
+	const files = walkPackage(pkg, 'package');
+	const byName = new Map(files.map((f) => [f.rel, f]));
+	const bytes = (name) => {
+		const entry = byName.get(name);
+		if (!entry) refuse(`package ${pkg} has no regular file ${name}`);
+		return readRegularFile(entry.full, `package ${name}`);
+	};
+	for (const f of REQUIRED_FILES) bytes(f);
+	if (prevPresent) {
+		bytes('previous-review.md');
+		bytes('open-findings.md');
+	}
+
+	const extras = {
+		'report.md': bytes('report.md'),
+		'spec.md': bytes('spec.md'),
+	};
+	if (prevPresent) {
+		extras['previous-review.md'] = bytes('previous-review.md');
+		extras['open-findings.md'] = bytes('open-findings.md');
+	}
+
+	validateReport(extras['report.md']);
+	validateSpec(extras['spec.md']);
+	if (prevPresent) {
+		if (!hasNonWhitespace(extras['previous-review.md'])) refuse('previous-review.md is empty');
+		if (!hasNonWhitespace(extras['open-findings.md'])) refuse('open-findings.md is empty');
+	}
+
+	checkLimits(files, bytes('delta.patch').length);
+
+	const expected = canonicalPackage(repo, base, target, extras);
+	for (const name of ['delta.patch', 'changed-files.json', 'diffstat.txt', 'base.txt', 'target.txt', 'head.txt']) {
+		const actual = bytes(name);
+		if (!actual.equals(expected[name])) {
+			refuse(`${name} in ${pkg} does not match git's canonical output for ${base}..${target}`);
+		}
+	}
+	const total = files.reduce((n, f) => n + f.size, 0);
+	process.stdout.write(
+		`review-package: check ok (${base}..${target}, delta ${expected['delta.patch'].length} B, total ${total} B)\n`,
+	);
+}
+
+// --- arguments -----------------------------------------------------------------------------------
+
+function parse(argv) {
+	if (argv.length === 0) usageFail('missing subcommand');
+	const sub = argv[0];
+	if (sub === '-h' || sub === '--help' || sub === 'help') {
+		process.stdout.write(USAGE + '\n');
+		process.exit(0);
+	}
+	if (sub !== 'prepare' && sub !== 'check') usageFail(`unknown subcommand '${sub}'`);
+	const wants = sub === 'prepare'
+		? ['repo', 'base', 'target', 'report', 'spec', 'out']
+		: ['repo', 'base', 'target', 'package'];
+	const optional = sub === 'prepare' ? ['previous-review', 'open-findings'] : [];
+	const opts = { _sub: sub };
+	for (let i = 1; i < argv.length; i++) {
+		const a = argv[i];
+		const m = /^--([a-z-]+)(?:=(.*))?$/.exec(a);
+		if (!m) usageFail(`unexpected argument '${a}'`);
+		const key = m[1];
+		const camel = key.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+		if (!wants.includes(key) && !optional.includes(key)) usageFail(`unknown option '--${key}' for ${sub}`);
+		let value = m[2];
+		if (value === undefined) {
+			if (i + 1 >= argv.length) usageFail(`--${key} needs a value`);
+			value = argv[++i];
+		}
+		if (value === '') usageFail(`--${key} needs a non-empty value`);
+		if (opts[camel] !== undefined) usageFail(`--${key} given twice`);
+		opts[camel] = value;
+	}
+	for (const key of wants) {
+		const camel = key.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+		if (opts[camel] === undefined) usageFail(`--${key} is required for ${sub}`);
+	}
+	return opts;
+}
+
+function main(argv) {
+	let opts;
+	try {
+		opts = parse(argv);
+	} catch (e) {
+		if (e instanceof Usage) {
+			process.stderr.write(`review-package: ${e.message}\n${USAGE}\n`);
+			return 2;
+		}
+		throw e;
+	}
+	try {
+		if (opts._sub === 'prepare') prepare(opts);
+		else check(opts);
+		return 0;
+	} catch (e) {
+		if (e instanceof Refusal) {
+			process.stderr.write(`review-package: refused: ${e.message}\n`);
+			return 1;
+		}
+		process.stderr.write(`review-package: error: ${e && e.message ? e.message : String(e)}\n`);
+		return 1;
+	}
+}
+
+process.exit(main(process.argv.slice(2)));
