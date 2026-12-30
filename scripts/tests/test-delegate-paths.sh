@@ -115,7 +115,13 @@ if [ "$1 $2" = "pr view" ]; then
 		let j = [];
 		try { j = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch {}
 		const p = (Array.isArray(j) ? j : []).find((x) => x && String(x.number) === process.env.NUMBER);
-		if (p) process.stdout.write(JSON.stringify({ number: p.number, headRefName: p.headRefName, url: p.url }));' \
+		let files = [];
+		try {
+			const raw = fs.readFileSync(process.env.GH_DIFF_DIR + "/" + process.env.NUMBER, "utf8");
+			const lines = raw.split("\n"); if (lines.length && lines[lines.length - 1] === "") lines.pop();
+			files = lines.map((path) => ({ path }));
+		} catch {}
+		if (p) process.stdout.write(JSON.stringify({ number: p.number, headRefName: p.headRefName, url: p.url, files }));' \
 		"${GH_PRS:-/dev/null}"
 	exit 0
 fi
@@ -197,7 +203,7 @@ case $OUT in
 *) fail 'it does not say the paths are held' "$OUT" ;;
 esac
 if [ "$(tabs)" -gt 0 ]; then fail 'a tab was opened for a refused spawn'; else pass 'no tab was opened'; fi
-if grep -q 'pr diff 7' "$GH_LOG"; then pass 'gh was asked what PR #7 changes'; else fail 'gh pr diff was never asked' "$(cat "$GH_LOG")"; fi
+if grep -q 'pr view 7' "$GH_LOG"; then pass 'gh was asked for the structured file list of PR #7'; else fail 'gh pr view --json files was never asked' "$(cat "$GH_LOG")"; fi
 
 new_case '--paths a directory that does not meet it'
 : >"$HERDR_LOG"
@@ -223,14 +229,16 @@ esac
 git -C "$PROJ" worktree remove --force .worktrees/pb 2>/dev/null
 
 new_case "the spec's Files: line is the default"
-printf '# Worker pd\n\nFiles: docs/\n\nWrite the docs.\n' >"$(sd paths)/specs/pd.md" 2>/dev/null ||
+# `notes/` and not `docs/`: pb was spawned above with `--paths docs/`, and a declared path
+# claim is now held by the running worker until it closes (P1-3 redesign B, N1/F3).
+printf '# Worker pd\n\nFiles: notes/\n\nWrite the notes.\n' >"$(sd paths)/specs/pd.md" 2>/dev/null ||
 	{
 		mkdir -p "$(sd paths)/specs"
-		printf '# Worker pd\n\nFiles: docs/\n\nWrite the docs.\n' >"$(sd paths)/specs/pd.md"
+		printf '# Worker pd\n\nFiles: notes/\n\nWrite the notes.\n' >"$(sd paths)/specs/pd.md"
 	}
-run "$DELEGATE" spawn pd --cwd "$PROJ" "write the docs"
+run "$DELEGATE" spawn pd --cwd "$PROJ" "write the notes"
 if [ "$RC" -eq 0 ]; then pass 'the spawn reads the paths from the spec'; else fail 'the Files: line was not read' "$OUT"; fi
-if grep -q 'Files: docs/' "$(sd paths)/specs/pd.spawn.md" 2>/dev/null; then
+if grep -q 'Files: notes/' "$(sd paths)/specs/pd.spawn.md" 2>/dev/null; then
 	pass 'the spec the worker gets says what it touches'
 else
 	fail 'the spawn spec does not say what the worker touches' "$(cat "$(sd paths)/specs/pd.spawn.md" 2>/dev/null)"

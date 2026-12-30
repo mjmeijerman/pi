@@ -423,16 +423,18 @@ worker_context_exports() {
 	printf '%s\n' "$out" | awk 'NF { printf "%s%s", (n++ ? " && " : ""), $0 }'
 }
 
-# non_git_changes <project> <since-file> — what changed in a folder that has no git to ask. The
-# spec's mtime is the moment the worker was started, so "newer than the spec" is the honest
-# boundary, and the junk folders are dropped because they are not the worker's change.
+# non_git_changes <project> <since-file> — what changed in a folder that has no git to ask,
+# complete and lossless: the spec's mtime is the moment the worker was started, so "newer than the
+# spec" is the honest boundary, and the junk folders are dropped because they are not the worker's
+# change. There is no row cap: a truncated inventory is refused by the derivation instead of
+# silently passing as complete. Missing or unreadable project/spec inputs are errors, never an
+# empty success.
 non_git_changes() {
-	local project=$1 since=$2
-	[ -f "$since" ] && [ -d "$project" ] || return 0
-	find "$project" -newer "$since" -type f \
-		-not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/.worktrees/*' \
-		-not -path '*/__pycache__/*' -not -path '*/.venv/*' 2>/dev/null |
-		sed -e "s|^$project/||" | sort | head -100
+	local project=${1:-} since=${2:-} json
+	if ! json=$(paths_node non-git "$project" "$since"); then return 1; fi
+	JSON_PATHS=$json node -e '
+		const a = JSON.parse(process.env.JSON_PATHS || "[]");
+		for (const p of a) process.stdout.write(p + "\n");'
 }
 
 # reservation_clear_on_exit — remove a spawn's starting reservation when the spawn exits before its
@@ -2385,19 +2387,356 @@ unread_reports_in() {
 		}' "$DELEGATIONS" "$READ_MARKS" "$1")
 }
 
-# worker_paths <cwd> <branch> -- the paths a worker's branch actually changes, one per line, and
-# nothing when that cannot be read (no branch recorded, no origin main, no merge base). A report
-# says what the worker believes it did; this says what the tree says, which is the side the next
-# worker would collide with. The diff is against the merge base with the origin main, so a
-# branch that has fallen behind does not read as touching every file main touched since.
+# paths_node <subcommand> ... — one lossless path helper for declarations, Git worktree/branch
+# diffs, PR file lists, non-Git change derivation and worker path claims. Paths cross every
+# boundary as compact JSON arrays/objects (newlines escaped, no shell delimiter), Git output is
+# read with NUL separation, and anything whose lossless representation cannot be proven (comma or
+# pipe in a path, invalid UTF-8, Git-quoted line output, an unreadable source) is refused with a
+# reason instead of truncated. Declaration normalization keeps a trailing `/` for display; file
+# names are never trimmed, so meaningful leading/trailing whitespace and embedded newlines survive.
+paths_node() {
+	node -e '
+		const fs = require("fs");
+		const path = require("path");
+		const { spawnSync } = require("child_process");
+		const fail = (m) => { process.stderr.write(String(m) + "\n"); process.exit(3); };
+		const out = (v) => process.stdout.write(JSON.stringify(v));
+		const decode = (buf, what) => {
+			if (typeof buf === "string") buf = Buffer.from(buf);
+			if (!Buffer.isBuffer(buf)) return String(buf ?? "");
+			try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buf); }
+			catch (e) { fail(what + " is not valid UTF-8, so its paths cannot be represented losslessly"); }
+		};
+		const canon = (raw, ctx, keepSlash) => {
+			const pre = ctx ? ctx + ": " : "";
+			if (typeof raw !== "string") fail(pre + "path is not a string");
+			if (raw.includes("\0")) fail(pre + "path contains NUL and cannot be represented losslessly");
+			if (raw.includes(",")) fail(pre + "path \"" + raw + "\" contains a comma and cannot be represented losslessly");
+			if (raw.includes("|")) fail(pre + "path \"" + raw + "\" contains a pipe and cannot be represented losslessly");
+			if (raw === "") fail(pre + "empty path");
+			if (raw.startsWith("/") || /^[A-Za-z]:/.test(raw)) fail(pre + "path \"" + raw + "\" is absolute");
+			const slash = keepSlash && raw.endsWith("/");
+			const segs = [];
+			for (const seg of raw.split("/")) {
+				if (seg === "" || seg === ".") continue;
+				if (seg === "..") {
+					if (!segs.length) fail(pre + "path \"" + raw + "\" escapes the repository");
+					segs.pop();
+					continue;
+				}
+				segs.push(seg);
+			}
+			if (!segs.length) fail(pre + "path \"" + raw + "\" is the repository root");
+			return segs.join("/") + (slash ? "/" : "");
+		};
+		const canonList = (raws, ctx, keepSlash) => {
+			const seen = [];
+			for (const raw of raws) {
+				const c = canon(raw, ctx, keepSlash);
+				if (!seen.includes(c)) seen.push(c);
+			}
+			return seen.sort();
+		};
+		const parseDeclared = (raw) => {
+			if (typeof raw !== "string") fail("paths claim is not a string");
+			if (raw === "") fail("empty path entry in declared paths");
+			const seen = [];
+			for (const part of raw.split(",")) {
+				if (part === "") fail("empty path entry in declared paths");
+				const c = canon(part, "declared paths", true);
+				if (!seen.includes(c)) seen.push(c);
+			}
+			return seen.sort();
+		};
+		const readJson = (file, what) => {
+			let raw;
+			try { raw = fs.readFileSync(file, "utf8"); }
+			catch (e) { fail(what + " could not be read (" + (e && e.message ? e.message : "unreadable") + ")"); }
+			try { return JSON.parse(raw); }
+			catch (e) { fail(what + " is not valid JSON, so its claims cannot be read"); }
+		};
+		const readRecord = (file, slug) => {
+			const j = readJson(file, "worker record " + file);
+			if (!j || typeof j !== "object" || Array.isArray(j)) fail("worker record " + file + " is not a JSON object");
+			const e = j[slug];
+			if (!e || typeof e !== "object" || Array.isArray(e)) return null;
+			return e;
+		};
+		const claimFields = (e) => JSON.stringify({
+			kind: e.kind === undefined ? null : e.kind,
+			state: e.state === undefined ? null : e.state,
+			startingToken: e.startingToken === undefined ? null : e.startingToken,
+			started: e.started === undefined ? null : e.started,
+			branch: e.branch === undefined ? null : e.branch,
+			paths: e.paths === undefined ? null : e.paths,
+			spec: e.spec === undefined ? null : e.spec,
+			cwd: e.cwd === undefined ? null : e.cwd
+		});
+		const gitCapture = (args, what) => {
+			const r = spawnSync("git", args, { encoding: "buffer", maxBuffer: 1024 * 1024 * 256 });
+			if (r.error) fail(what + " failed (" + r.error.message + ")");
+			if (r.status !== 0) {
+				const err = r.stderr ? decode(r.stderr, what).trim() : "";
+				fail(what + " could not be read" + (err ? " (" + err + ")" : ""));
+			}
+			return decode(r.stdout, what);
+		};
+		const gitMaybe = (args) => {
+			const r = spawnSync("git", args, { encoding: "buffer" });
+			if (r.error || r.status !== 0) return null;
+			return decode(r.stdout, "git output");
+		};
+		const worktreeRawPaths = (wt, ctx) => {
+			if (!wt || !fs.existsSync(wt) || !fs.statSync(wt).isDirectory()) return null;
+			const chk = spawnSync("git", ["-C", wt, "rev-parse", "--git-dir"], { encoding: "buffer" });
+			if (chk.error || chk.status !== 0) fail(ctx + ": worktree " + wt + " is not a readable git worktree");
+			const txt = gitCapture(["-C", wt, "status", "--porcelain=v1", "-z", "--untracked-files=all"], ctx + ": worktree status");
+			const chunks = txt.split("\0");
+			const paths = [];
+			for (let i = 0; i < chunks.length; i++) {
+				const rec = chunks[i];
+				if (rec === "") continue;
+				if (rec.length < 4) fail(ctx + ": worktree status entry is malformed");
+				const xy = rec.slice(0, 2);
+				paths.push(canon(rec.slice(3), ctx + " worktree path", false));
+				if (xy.includes("R") || xy.includes("C")) {
+					i++;
+					if (i >= chunks.length || chunks[i] === "") fail(ctx + ": worktree rename/copy entry is malformed");
+					paths.push(canon(chunks[i], ctx + " worktree path", false));
+				}
+			}
+			let base = null;
+			for (const cand of ["origin/HEAD", "origin/main", "origin/master"]) {
+				const b = gitMaybe(["-C", wt, "merge-base", "HEAD", cand]);
+				if (b) { const s = b.trim(); if (s) { base = s; break; } }
+			}
+			if (base) {
+				const dt = gitCapture(["-C", wt, "diff", "--name-only", "-z", base, "HEAD"], ctx + ": branch diff");
+				for (const p of dt.split("\0")) if (p !== "") paths.push(canon(p, ctx + " branch path", false));
+			}
+			return paths;
+		};
+		const resolveRef = (project, branch) => {
+			for (const ref of ["refs/heads/" + branch, "refs/remotes/origin/" + branch]) {
+				const r = spawnSync("git", ["-C", project, "rev-parse", "--verify", "--quiet", ref + "^{commit}"], { encoding: "buffer" });
+				if (!r.error && r.status === 0) return ref;
+			}
+			return null;
+		};
+		const findBase = (project, ref, ctx) => {
+			for (const cand of ["origin/HEAD", "origin/main", "origin/master", "main", "master"]) {
+				const r = spawnSync("git", ["-C", project, "rev-parse", "--verify", "--quiet", cand + "^{commit}"], { encoding: "buffer" });
+				if (r.error || r.status !== 0) continue;
+				const mb = spawnSync("git", ["-C", project, "merge-base", ref, cand], { encoding: "buffer" });
+				if (!mb.error && mb.status === 0) {
+					const s = decode(mb.stdout, ctx + " merge base").trim();
+					if (s) return s;
+				}
+			}
+			return null;
+		};
+		const branchRawPaths = (project, ref, base, ctx) => {
+			const diff = gitCapture(["-C", project, "diff", "--name-only", "-z", base, ref], ctx + ": branch diff");
+			const paths = [];
+			for (const p of diff.split("\0")) if (p !== "") paths.push(canon(p, ctx + ": branch path", false));
+			return paths;
+		};
+		const nonGitRawPaths = (project, spec, ctx) => {
+			let proj;
+			try {
+				const st = fs.statSync(project);
+				if (!st.isDirectory()) fail(ctx + ": project " + project + " is not a directory");
+				fs.accessSync(project, fs.constants.R_OK | fs.constants.X_OK);
+				proj = fs.realpathSync(project);
+			} catch (e) {
+				fail(ctx + ": project " + project + " is missing or unreadable (" + (e && e.message ? e.message : "unreadable") + ")");
+			}
+			if (typeof spec !== "string" || !spec) fail(ctx + ": its path claim cannot be read (no spec recorded to bound the change)");
+			let specPath, specStat;
+			try {
+				const st = fs.statSync(spec);
+				if (!st.isFile()) fail(ctx + ": spec " + spec + " is not a regular readable file");
+				fs.accessSync(spec, fs.constants.R_OK);
+				specPath = fs.realpathSync(spec);
+				const st2 = fs.statSync(specPath);
+				specStat = { mtimeMs: st2.mtimeMs, size: st2.size, ino: st2.ino };
+			} catch (e) {
+				if (e && e.code === "ENOENT") fail(ctx + ": its path claim cannot be read (spec " + spec + " is missing)");
+				fail(ctx + ": its path claim cannot be read (spec " + spec + " is unreadable)");
+			}
+			const args = [".", "-newer", specPath, "-type", "f",
+				"-not", "-path", "*/.git/*", "-not", "-path", "*/node_modules/*", "-not", "-path", "*/.worktrees/*",
+				"-not", "-path", "*/__pycache__/*", "-not", "-path", "*/.venv/*", "-print0"];
+			const r = spawnSync("find", args, { cwd: proj, encoding: "buffer", maxBuffer: 1024 * 1024 * 256 });
+			try {
+				const now = fs.statSync(specPath);
+				if (now.mtimeMs !== specStat.mtimeMs || now.size !== specStat.size || now.ino !== specStat.ino) {
+					fail(ctx + ": spec " + spec + " changed while the non-git change list was derived — fail closed: retry the spawn");
+				}
+			} catch (e) {
+				fail(ctx + ": spec " + spec + " disappeared or became unreadable while the non-git change list was derived — fail closed: retry the spawn");
+			}
+			if (r.error) fail(ctx + ": changed files could not be listed (" + r.error.message + ")");
+			if (r.status !== 0) {
+				const err = r.stderr ? decode(r.stderr, ctx + " find").trim() : "";
+				fail(ctx + ": its path claim cannot be read (changed files could not be listed" + (err ? ": " + err : "") + ")");
+			}
+			const txt = decode(r.stdout, ctx + " changed file list");
+			const paths = [];
+			for (const full of txt.split("\0")) {
+				if (full === "") continue;
+				if (!full.startsWith("./")) fail(ctx + ": changed path is outside the project: " + full);
+				const rel = full.slice(2);
+				if (!rel) fail(ctx + ": changed path is outside the project: " + full);
+				paths.push(canon(rel, ctx + " changed path", false));
+			}
+			return paths;
+		};
+		const sub = process.argv[1];
+		const a = process.argv.slice(2);
+		if (sub === "decl") {
+			out(parseDeclared(a[0] === undefined ? "" : a[0]));
+		} else if (sub === "git-diff") {
+			const txt = gitCapture(["-C", a[0], "diff", "--name-only", "-z", a[1], a[2]], "git diff");
+			const paths = [];
+			for (const p of txt.split("\0")) if (p !== "") paths.push(p);
+			out(canonList(paths, "git diff path", false));
+		} else if (sub === "git-worktree") {
+			const p = worktreeRawPaths(a[0], "worktree");
+			if (p === null) fail("worktree " + a[0] + " is missing or unreadable");
+			out(canonList(p, "worktree path", false));
+		} else if (sub === "non-git") {
+			out(canonList(nonGitRawPaths(a[0], a[1], "non-git change"), "non-git changed path", false));
+		} else if (sub === "pr-claim") {
+			const [num, branch, remote] = a;
+			const ctx = "PR #" + num;
+			let rawPaths = null;
+			const view = spawnSync("gh", ["pr", "view", num, "--repo", remote, "--json", "files"], { encoding: "buffer", maxBuffer: 1024 * 1024 * 64 });
+			if (!view.error && view.status === 0) {
+				const txt = decode(view.stdout, ctx + " structured file list");
+				let j = null;
+				try { j = JSON.parse(txt); } catch (e) { fail(ctx + ": its structured file list is malformed, so its changed paths cannot be read losslessly — fail closed"); }
+				if (!j || typeof j !== "object" || Array.isArray(j)) fail(ctx + ": its structured file list is malformed, so its changed paths cannot be read losslessly — fail closed");
+				// A gh answer that carries no `files` field at all is the old/partial shape rather than a
+				// structured file inventory; it falls through to the provably single-path line source.
+				if (Object.prototype.hasOwnProperty.call(j, "files")) {
+					if (!Array.isArray(j.files)) fail(ctx + ": its structured file list is malformed, so its changed paths cannot be read losslessly");
+					if (j.files.length >= 100) fail(ctx + ": its structured file list has " + j.files.length + " entries at the 100-file cap, so completeness cannot be proven — fail closed");
+					rawPaths = [];
+					for (const f of j.files) {
+						let p = null;
+						if (typeof f === "string") p = f;
+						else if (f && typeof f === "object" && !Array.isArray(f)) {
+							if (typeof f.path === "string") p = f.path;
+							else if (typeof f.filename === "string") p = f.filename;
+						}
+						if (p === null) fail(ctx + ": its structured file list is malformed, so its changed paths cannot be read losslessly");
+						rawPaths.push(p);
+					}
+				}
+			}
+			if (rawPaths === null) {
+				const diff = spawnSync("gh", ["pr", "diff", num, "--repo", remote, "--name-only"], { encoding: "buffer", maxBuffer: 1024 * 1024 * 64 });
+				if (diff.error || diff.status !== 0) fail(ctx + ": its changed paths could not be read (gh pr diff failed), so its path claims cannot be checked — check gh access for " + remote + ", then spawn again");
+				const txt = decode(diff.stdout, ctx + " changed paths");
+				// A line-based `gh pr diff --name-only` source cannot prove a multi-path list
+				// lossless (a filename with an embedded newline looks like two lines). Accept only
+				// exactly one non-empty, non-quoted path terminated by one newline, where there is no
+				// newline ambiguity; refuse every multi-line/control-character response and require
+				// the structured `gh pr view --json files` source instead of guessing.
+				if (txt === "") fail(ctx + ": its line-based changed-path output is empty, so its path claim cannot be proven complete — use structured gh pr view --json files");
+				if (!txt.endsWith("\n")) fail(ctx + ": its line-based changed-path output is not newline-terminated, so its path claim cannot be proven lossless or complete — use structured gh pr view --json files");
+				const body = txt.slice(0, -1);
+				if (body === "") fail(ctx + ": its line-based changed-path output contains only an empty line, so it cannot be proven lossless or complete — use structured gh pr view --json files");
+				if (body.includes("\n") || body.includes("\r") || /[\x00-\x1f\x7f]/.test(body)) fail(ctx + ": its line-based changed-path output has multiple lines or control characters, so it is ambiguous and cannot be proven lossless or complete — use structured gh pr view --json files");
+				if (body.startsWith("\"") || body.endsWith("\"")) fail(ctx + ": its changed path " + body + " is Git-quoted and cannot be represented losslessly");
+				rawPaths = [body];
+			}
+			out({ holder: "PR #" + num, paths: canonList(rawPaths, ctx + ": its changed path", false) });
+		} else if (sub === "worker-claim") {
+			const [recordFile, slug, project, gitFlag] = a;
+			const ctx = "worker " + slug;
+			let result = null;
+			const checkClaimConditions = (e) => {
+				const rawField = e.paths;
+				const declared = !(rawField === undefined || rawField === null || rawField === "");
+				if (declared && typeof rawField !== "string") fail(ctx + ": its paths claim is malformed");
+				if (!declared && e.state === "starting") fail(ctx + ": its path claim cannot be read (starting reservation has no declared paths)");
+				return { rawField, declared };
+			};
+			const deriveClaim = (e, rawField, declared) => {
+				let paths = declared ? parseDeclared(rawField) : [];
+				// A not-yet-started reservation has no worktree/derived changes yet; keep exactly
+				// the claim it reserved with. Every active non-Git worker is bounded by the
+				// change list even when it also declared paths (declared claims alone could miss a
+				// file changed outside the declaration).
+				if (e.state === "starting") return paths;
+				if (gitFlag === "true") {
+					const branch = typeof e.branch === "string" ? e.branch : "";
+					const usableBranch = branch && branch !== "HEAD" && branch !== "-";
+					let ref = null;
+					let base = null;
+					if (!declared) {
+						if (!usableBranch) fail(ctx + ": its path claim cannot be read (no usable branch and no declared paths)");
+						ref = resolveRef(project, branch);
+						if (!ref) fail(ctx + ": its path claim cannot be read (branch " + branch + " cannot be resolved and no declared paths)");
+						base = findBase(project, ref, ctx);
+						if (!base) fail(ctx + ": its path claim cannot be read (no merge base for branch " + branch + " and no declared paths)");
+					} else if (usableBranch) {
+						ref = resolveRef(project, branch);
+						if (ref) base = findBase(project, ref, ctx);
+					}
+					if (ref && base) paths.push(...branchRawPaths(project, ref, base, ctx));
+					const wtp = worktreeRawPaths(project + "/.worktrees/" + slug, ctx);
+					if (wtp) paths.push(...wtp);
+				} else {
+					paths.push(...nonGitRawPaths(project, typeof e.spec === "string" ? e.spec : "", ctx));
+				}
+				return paths;
+			};
+			for (let attempt = 0; attempt < 2 && result === null; attempt++) {
+				const e = readRecord(recordFile, slug);
+				if (!e) fail(ctx + ": its record disappeared while its path claim was derived — fail closed");
+				const snap = claimFields(e);
+				const cond = checkClaimConditions(e);
+				const paths = deriveClaim(e, cond.rawField, cond.declared);
+				const finalPaths = [...new Set(paths)].sort();
+				const e2 = readRecord(recordFile, slug);
+				if (!e2) fail(ctx + ": its record disappeared while its path claim was derived — fail closed");
+				checkClaimConditions(e2);
+				if (claimFields(e2) === snap) result = finalPaths;
+			}
+			if (result === null) fail(ctx + ": its record changed while its path claim was derived — fail closed: retry the spawn");
+			out({ holder: "worker " + slug, paths: result });
+		} else {
+			fail("unknown paths_node subcommand: " + sub);
+		}
+	' "$@"
+}
+
+# canonical_paths_csv <raw-paths> -- normalize a comma-separated declaration to one canonical
+# comma-separated string (trailing slash preserved for display, no trimming of real names).
+canonical_paths_csv() {
+	local raw=${1:-} json
+	[ -n "$raw" ] || return 0
+	if ! json=$(paths_node decl "$raw" 2>&1); then printf '%s' "$json"; return 1; fi
+	PATHS_JSON=$json node -e 'process.stdout.write(JSON.parse(process.env.PATHS_JSON).join(","))'
+}
+
+# worker_paths <cwd> <branch> -- the paths a worker's branch actually changes, as a JSON array,
+# and an empty array when that cannot be read (no branch recorded, no origin main, no merge base).
+# A report says what the worker believes it did; this says what the tree says, which is the side the
+# next worker would collide with. The diff is against the merge base with the origin main, so a
+# branch that has fallen behind does not read as touching every file main touched since, and it is
+# read with NUL separation so git-quoted or escaped names stay the actual file names.
 worker_paths() {
 	local cwd=$1 branch=$2 main base
-	[ -n "$branch" ] || return 0
-	main=$(fresh_trunk_branch "$cwd")
-	[ -n "$main" ] || return 0
-	base=$(git -C "$cwd" merge-base "refs/remotes/origin/$main" "$branch" 2>/dev/null) || return 0
-	[ -n "$base" ] || return 0
-	git -C "$cwd" diff --name-only "$base" "$branch" 2>/dev/null || true
+	[ -n "$branch" ] || { printf '[]'; return 0; }
+	main=$(fresh_trunk_branch "$cwd" 2>/dev/null) || main=""
+	[ -n "$main" ] || { printf '[]'; return 0; }
+	base=$(git -C "$cwd" merge-base "refs/remotes/origin/$main" "$branch" 2>/dev/null) || base=""
+	[ -n "$base" ] || { printf '[]'; return 0; }
+	paths_node git-diff "$cwd" "$base" "$branch"
 }
 
 # task_paths <task text> -- the paths a task text names, one per line, deduplicated and sorted.
@@ -2418,12 +2757,16 @@ task_paths() {
 # directory: bin/delegate and bin are the same area of work, and a worker that touched bin/delegate
 # is not someone a change to bin/delegate/... can be started beside.
 paths_overlap() {
-	WORKER_PATHS=${1:-} TASK_PATHS=${2:-} node -e '
-		const w = String(process.env.WORKER_PATHS || "").split("\n").filter(Boolean);
+	WORKER_PATHS=${1:-[]} TASK_PATHS=${2:-} node -e '
+		const fail = (m) => { process.stderr.write(m + "\n"); process.exit(3); };
+		let w;
+		try { w = JSON.parse(process.env.WORKER_PATHS || "[]"); }
+		catch (e) { fail("worker path list is malformed"); }
+		const clean = (s) => String(s).replace(/\/+$/, "");
 		const t = String(process.env.TASK_PATHS || "").split("\n").filter(Boolean);
 		const meets = (a, b) => a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
 		const out = [];
-		for (const tp of t) for (const wp of w) if (meets(tp, wp)) { out.push(tp + " -> " + wp); break; }
+		for (const tp of t) for (const wp of w) if (meets(clean(tp), clean(wp))) { out.push(tp + " -> " + wp); break; }
 		process.stdout.write(out.join("\n"));
 	'
 }
@@ -2439,30 +2782,27 @@ spec_files_line() {
 	sed -n -e 's/^[[:space:]*_-]*Files:[[:space:]]*//p' "$1" | head -1
 }
 
-# worktree_paths <worktree> — every path a running worker's worktree touches, one per line: what is
-# dirty in it and what its commits put on its branch. The dirty half is read from `git status`
-# because a worker that has not committed yet is still writing in those files; the committed half is
-# read from the merge base with origin, so a branch that has fallen behind does not read as touching
-# every file main touched since.
+# worktree_paths <worktree> — every path a running worker's worktree touches, as a JSON array:
+# what is dirty in it and what its commits put on its branch. The dirty half is read from
+# `git status` because a worker that has not committed yet is still writing in those files; the
+# committed half is read from the merge base with origin, so a branch that has fallen behind does
+# not read as touching every file main touched since. Both are read with NUL separation.
 worktree_paths() {
-	local wt=${1:-} base=""
-	[ -n "$wt" ] && [ -d "$wt" ] || return 0
-	git -C "$wt" status --porcelain 2>/dev/null | sed -e 's/^...//' -e 's/.* -> //' -e 's/^"//' -e 's/"$//'
-	base=$(git -C "$wt" merge-base HEAD origin/HEAD 2>/dev/null) ||
-		base=$(git -C "$wt" merge-base HEAD origin/main 2>/dev/null) ||
-		base=$(git -C "$wt" merge-base HEAD origin/master 2>/dev/null) || base=""
-	if [ -n "$base" ]; then git -C "$wt" diff --name-only "$base" HEAD 2>/dev/null; fi
-	return 0
+	local wt=${1:-}
+	[ -n "$wt" ] && [ -d "$wt" ] || { printf '[]'; return 0; }
+	paths_node git-worktree "$wt"
 }
 
 # space_held_paths <space> <project> <remote> [<updates-pr>] [<prs-inventory>] — every path
-# already claimed in this repo, one per line as "<holder>|<path>": the changed files of every open
-# pull request the space has, and the dirty plus committed-but-unmerged files of every running
-# worker's worktree. The caller passes the validated PR inventory it derived its PR count from, so
-# the path gate never asks a second time and never reads a failed answer as "no claim". A PR diff
-# that cannot be read refuses; the running workers are read locally from the record and worktrees.
+# already claimed in this repo, as a compact JSON array of {holder, path} entries: the changed
+# files of every open pull request the space has, and every running worker's declared path claim
+# plus the lossless dirty/branch derivation of its worktree, or for a legacy record without a
+# declaration the complete Git or non-Git derivation. The caller passes the validated PR inventory
+# it derived its PR count from, so the path gate never asks a second time and never reads a failed
+# answer as "no claim". A PR diff or worker claim that cannot be read losslessly refuses.
 space_held_paths() {
-	local space=${1:-} project=${2:-} remote=${3:-} updates=${4:-0} prs_inv=${5:-} num branch url slug word cwd wt path diff_out
+	local space=${1:-} project=${2:-} remote=${3:-} updates=${4:-0} prs_inv=${5:-} records git num branch url slug word cwd part out=""
+	git=$(space_field "$space" git)
 	if [ -n "$project" ] && [ -n "$remote" ] && command -v gh >/dev/null 2>&1; then
 		# `if` and not `[ ... ] && ...`: a false guard on the last line of a loop body is a failing
 		# command under `set -e`, and this function runs inside a command substitution, where that
@@ -2472,27 +2812,37 @@ space_held_paths() {
 		while read -r num branch url; do
 			[ -n "${num:-}" ] || continue
 			if [ "$num" = "$updates" ]; then continue; fi
-			if ! diff_out=$(gh pr diff "$num" --repo "$remote" --name-only 2>/dev/null); then
-				die "refusing to spawn in $project: the changed paths of open PR #$num ($branch) could not be read from $remote, so its path claims cannot be checked"
-			fi
-			while IFS= read -r path; do
-				if [ -n "$path" ]; then printf 'PR #%s|%s\n' "$num" "$path"; fi
-			done <<<"$diff_out"
+			if ! part=$(paths_node pr-claim "$num" "$branch" "$remote"); then return 1; fi
+			out="${out}${part}"$'\n'
 		done <<<"$prs_inv"
 	fi
-	[ "$(space_field "$space" git)" = true ] || return 0
-	[ -f "$(space_delegations "$space")" ] || return 0
-	while IFS= read -r slug; do
-		[ -n "$slug" ] || continue
-		word=$(worker_state "$slug")
-		[ "$word" = working ] || continue
-		cwd=$(delegation_field "$slug" cwd)
-		[ "$project" = "$(readlink -f -- "$cwd" 2>/dev/null)" ] || continue
-		wt=$project/.worktrees/$slug
-		while IFS= read -r path; do
-			if [ -n "$path" ]; then printf 'worker %s|%s\n' "$slug" "$path"; fi
-		done <<<"$(worktree_paths "$wt")"
-	done <<<"$(delegation_slugs "$(space_delegations "$space")")"
+	records=$(space_delegations "$space")
+	if [ -f "$records" ]; then
+		while IFS= read -r slug; do
+			[ -n "$slug" ] || continue
+			word=$(worker_state "$slug")
+			[ "$word" = working ] || continue
+			cwd=$(delegation_field "$slug" cwd)
+			[ "$project" = "$(readlink -f -- "$cwd" 2>/dev/null)" ] || continue
+			if ! part=$(paths_node worker-claim "$records" "$slug" "$project" "$git"); then return 1; fi
+			out="${out}${part}"$'\n'
+		done <<<"$(delegation_slugs "$records")"
+	fi
+	printf '%s' "$out" | node -e '
+		const fs = require("fs");
+		const fail = (m) => { process.stderr.write(m + "\n"); process.exit(3); };
+		const lines = fs.readFileSync(0, "utf8").split("\n").filter((l) => l !== "");
+		const entries = [];
+		for (const line of lines) {
+			let o;
+			try { o = JSON.parse(line); } catch (e) { fail("held path record is malformed"); }
+			if (!o || typeof o !== "object" || Array.isArray(o) || typeof o.holder !== "string" || !Array.isArray(o.paths)) fail("held path record is malformed");
+			for (const p of o.paths) {
+				if (typeof p !== "string") fail("held path record has a non-string path");
+				entries.push({ holder: o.holder, path: p });
+			}
+		}
+		process.stdout.write(JSON.stringify(entries));'
 }
 
 # space_paths_gate <space> <project> <remote> <paths> [<updates-pr>] — refuse a spawn whose declared
@@ -2500,18 +2850,21 @@ space_held_paths() {
 #
 # Three workers at once is only worth having when they cannot collide, and "cannot" is a check and
 # not a hope: what this spawn says it will touch is compared with what every open pull request of
-# the space changes and what every running worker's worktree holds. An overlap is refused naming
-# the path and who holds it, because "overlaps" without the path is a claim.
+# the space changes and what every running worker claims (declared, or derived losslessly from its
+# worktree/branch or non-Git change). An overlap is refused naming the path and who holds it,
+# because "overlaps" without the path is a claim.
 #
 # No paths at all is refused too: a spawn that will not say what it touches is not disjoint from
-# anything, and treating "unknown" as "safe" is how three workers end up on one file. A non-git
-# project has no pull requests and no worktrees, so nothing can be held there and this returns.
+# anything, and treating "unknown" as "safe" is how three workers end up on one file.
 space_paths_gate() {
-	local space=${1:-} project=${2:-} remote=${3:-} paths=${4:-} updates=${5:-0} hits inv_err prs_inv
-	if [ -z "$(printf '%s' "$paths" | tr -d '[:space:],')" ]; then
+	local space=${1:-} project=${2:-} remote=${3:-} paths=${4:-} updates=${5:-0} hits inv_err prs_inv decl_json held
+	if [ -z "${paths:-}" ]; then
 		die "spawn needs --paths: what this worker will touch, comma-separated and repo-relative (--paths bin/delegate,docs/)
 A spawn with no paths is not disjoint from anything, so it is not allowed beside the workers already running.
   $BIN/delegate spawn <slug> --cwd $project --paths bin/delegate,docs/ \"<task>\""
+	fi
+	if ! decl_json=$(paths_node decl "$paths" 2>&1); then
+		die "refusing to spawn in $project: $decl_json"
 	fi
 	# Fail closed before any path claims are derived: an untrustworthy worker record or an
 	# incomplete open-PR inventory could hide a holder of these paths.
@@ -2521,24 +2874,24 @@ A spawn with no paths is not disjoint from anything, so it is not allowed beside
 	if ! prs_inv=$(space_open_pr_inventory "$space" "$project" "$remote"); then
 		die "refusing to spawn in $project: the complete open-pull-request inventory on ${remote:-the space remote} could not be read, so PR path claims cannot be checked"
 	fi
-	local held
 	if ! held=$(space_held_paths "$space" "$project" "$remote" "$updates" "$prs_inv"); then
-		die "refusing to spawn in $project: PR path claims could not be read"
+		die "refusing to spawn in $project: the paths already held could not be read, so its path claims cannot be checked"
 	fi
-	hits=$(SPAWN_PATHS=$paths HELD="$held" node -e '
-		// A trailing slash is how `git status --porcelain` reports a whole untracked directory and how
-		// a person writes one; "src/" and "src" are the same claim, so both sides are trimmed once.
-		const clean = (s) => String(s || "").trim().replace(/\/+$/, "");
-		const paths = String(process.env.SPAWN_PATHS || "").split(/[\n,]/).map(clean).filter(Boolean);
-		const held = String(process.env.HELD || "").split("\n").filter(Boolean).map((l) => {
-			const i = l.indexOf("|");
-			return { holder: l.slice(0, i), path: clean(l.slice(i + 1)) };
-		});
+	hits=$(DECL_JSON=$decl_json HELD_JSON=$held node -e '
+		const fail = (m) => { process.stderr.write(m + "\n"); process.exit(3); };
+		let d, h;
+		try {
+			d = JSON.parse(process.env.DECL_JSON || "[]");
+			h = JSON.parse(process.env.HELD_JSON || "[]");
+		} catch (e) { fail("path claim snapshot is malformed"); }
+		const clean = (s) => String(s).replace(/\/+$/, "");
+		const paths = d.map((p) => ({ raw: p, c: clean(p) }));
+		const held = h.map((x) => ({ holder: String(x.holder), raw: String(x.path), c: clean(x.path) }));
 		const meets = (a, b) => a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
 		const out = [];
-		for (const p of paths) for (const h of held) if (meets(p, h.path)) { out.push(p + "  (held by " + h.holder + ", which touches " + h.path + ")"); break; }
+		for (const p of paths) for (const hh of held) if (meets(p.c, hh.c)) { out.push(p.raw + "  (held by " + hh.holder + ", which touches " + hh.raw + ")"); break; }
 		process.stdout.write(out.join("\n"));
-	')
+	') || die "refusing to spawn in $project: path claims could not be compared"
 	if [ -n "$hits" ]; then
 		die "refusing to spawn in $project: the paths this worker claims are already held — $hits
 Three workers in one space only work when their files are disjoint. Two ways out:
@@ -4135,17 +4488,29 @@ To open a new one instead:  $BIN/delegate spawn <slug> --cwd $up_project \"<task
 	space_gate "$SPACE" "$updates"
 	# What this worker will touch, and whether anything else already holds it. `--paths` wins; a spec
 	# the boss wrote with a `Files:` line is the default, so the two never drift; and neither is a
-	# refusal to say, which is refused before a tab exists. A non-git project has no pull requests and
-	# no worktrees to collide with, and the gate says so itself.
-	local cwd_real paths_src="--paths"
+	# refusal to say, which is refused before a tab exists. Declarations are normalized as user input
+	# (comma-separated, `./` collapsed, a trailing `/` kept) while actual file names are never trimmed
+	# or re-split, so leading/trailing whitespace, newlines and Unicode stay distinguishable.
+	local cwd_real paths_src="--paths" paths_raw=""
 	cwd_real=$(readlink -f -- "$cwd" 2>/dev/null || printf '%s' "$cwd")
 	if [ -z "$paths" ]; then
-		paths=$(spec_files_line "$SPECS/$slug.md")
-		[ -z "$paths" ] || paths_src="the Files: line of $SPECS/$slug.md"
+		paths_raw=$(spec_files_line "$SPECS/$slug.md")
+		[ -z "$paths_raw" ] || paths_src="the Files: line of $SPECS/$slug.md"
+	else
+		paths_raw=$paths
 	fi
-	# `grep -v` finds nothing to print when every path was blank, and a pipeline that ends that way
-	# fails under `pipefail`: an empty list is an answer, not an error, so it is read as one.
-	paths=$(printf '%s' "$paths" | tr ',' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -v '^$' | sort -u | paste -sd, -) || paths=""
+	if [ -n "$paths_raw" ]; then
+		# Command substitution strips every trailing newline of its output; append a sentinel
+		# byte inside the substitution and strip only that byte afterwards, so a declared path
+		# with one or more trailing newlines reaches the gate and the record unchanged.
+		if ! paths=$(canonical_paths_csv "$paths_raw" 2>&1; rc=$?; printf x; exit "${rc:-1}"); then
+			paths=${paths%x}
+			die "refusing to spawn in $cwd_real: $paths"
+		fi
+		paths=${paths%x}
+	else
+		paths=""
+	fi
 	space_paths_gate "$SPACE" "$cwd_real" "$(space_field "$SPACE" remote)" "$paths" "$updates"
 	case $thinking in
 	"" | off | minimal | low | medium | high | xhigh | max) ;;
@@ -4333,18 +4698,21 @@ Forcing a remote worker needs --override-jev --reason '<why this cannot run loca
 	#     worker's side comes from its branch diff, this task's side from its own text. Both lists
 	#     go into the refusal, because "overlaps" without the paths is a claim, not a finding.
 	#     No paths named means no overlap established — recorded and said out loud, never silent.
-	local unread uslug uage ureport ubranch wpaths hits tpaths tpaths_one blocking="" quiet=""
+	local unread uslug uage ureport ubranch wpaths wpaths_text hits tpaths tpaths_one blocking="" quiet=""
 	tpaths=$(task_paths "$task")
 	tpaths_one=$(printf '%s\n' "$tpaths" | paste -sd' ' -)
 	unread=$(unread_reports_in "$cwd")
 	while read -r uslug uage ureport ubranch; do
 		[ -n "${uslug:-}" ] || continue
-		wpaths=$(worker_paths "$cwd" "$ubranch")
+		if ! wpaths=$(worker_paths "$cwd" "$ubranch"); then
+			die "refusing to spawn in $cwd: the branch diff of reported worker $uslug could not be read losslessly"
+		fi
+		wpaths_text=$(JSON_PATHS=$wpaths node -e 'try { process.stdout.write(JSON.parse(process.env.JSON_PATHS || "[]").join(" ")); } catch (e) {}')
 		hits=$(paths_overlap "$wpaths" "$tpaths")
 		if [ -n "$hits" ]; then
-			blocking="${blocking:+$blocking; }$uslug (reported ${uage}s ago, $ureport) touches: $(printf '%s\n' "${wpaths:-unknown}" | paste -sd' ' -); this task names: $(printf '%s\n' "$hits" | paste -sd' ' -)"
+			blocking="${blocking:+$blocking; }$uslug (reported ${uage}s ago, $ureport) touches: ${wpaths_text:-unknown}; this task names: $(printf '%s\n' "$hits" | paste -sd' ' -)"
 		else
-			quiet="${quiet:+$quiet; }$uslug (reported ${uage}s ago) touches: $(printf '%s\n' "${wpaths:-nothing}" | paste -sd' ' -)"
+			quiet="${quiet:+$quiet; }$uslug (reported ${uage}s ago) touches: ${wpaths_text:-nothing}"
 		fi
 	done <<<"$unread"
 
@@ -4647,7 +5015,7 @@ Open it again, or make a new space and start there:
 	}
 	res_err=$(node -e "$(delegations_validator_js)
 		const fs=require('fs');
-		const [state,slug,token,spaceName,herdrSpace,cwd,spec,report,portSlot,port,portFirst,portLast,attempt]=process.argv.slice(1);
+		const [state,slug,token,spaceName,herdrSpace,cwd,spec,report,portSlot,port,portFirst,portLast,attempt,branch,paths]=process.argv.slice(1);
 		const bad=(m)=>{process.stderr.write(m);process.exit(4)};
 		let raw=null;
 		try{raw=fs.readFileSync(state,'utf8')}catch(e){if(e.code!=='ENOENT') bad('worker record '+state+' cannot be read ('+e.message+')')}
@@ -4660,10 +5028,10 @@ Open it again, or make a new space and start there:
 		}
 		if(j[slug]) bad('a worker named '+slug+' already exists in the record');
 		j[slug]={slug,kind:'tab',state:'starting',startingToken:token,started:new Date().toISOString(),
-			spaceName,space:herdrSpace,cwd,spec,report,
+			spaceName,space:herdrSpace,cwd,spec,report,branch:branch||null,paths:paths||null,
 			portSlot:Number(portSlot),port:Number(port),portFirst:Number(portFirst||port),portLast:Number(portLast),attempt:Number(attempt||1)};
 		process.stdout.write(JSON.stringify(j,null,2)+'\n');" "$DELEGATIONS_WRITE" "$spawn_slug" "$SPAWN_RESERVATION_TOKEN" "$SPACE" "$space_id" "$cwd" "$record_spec" "$report" \
-		"$port_slot" "$port_first" "$port_first" "$port_last" "$attempt" 2>&1) || res_rc=$?
+		"$port_slot" "$port_first" "$port_first" "$port_last" "$attempt" "$base_branch" "$paths" 2>&1) || res_rc=$?
 	if [ "$res_rc" -eq 0 ] && ! printf '%s\n' "$res_err" | records_write "$DELEGATIONS_WRITE"; then
 		res_err="worker record $DELEGATIONS_WRITE could not be written"
 		res_rc=1
@@ -4804,7 +5172,13 @@ Open it again, or make a new space and start there:
 	# hands the number on, and a number it has to parse out of a line is a number it will guess at.
 	# stderr, because stdout here is the JSON document a caller reads with `json_field`.
 	printf "%s: %s's ports are %s-%s\n" "$prog" "$spawn_slug" "$port_first" "$port_last" >&2
-	printf '{"slug":"%s","space":"%s","herdr_space":"%s","mode":"%s","thinking":"%s","thinking_effort":"%s","route":"%s","overridden":%s,"acceptance":%s,"patch":"%s","cwd":"%s","report":"%s","branch":"%s","paths":"%s","ports":"%s-%s"}\n' \
+	node -e '
+		const [slug, spaceName, herdrSpace, mode, thinking, effort, route, overridden, acceptance, patch, cwd, report, branch, paths, portFirst, portLast] = process.argv.slice(1);
+		process.stdout.write(JSON.stringify({
+			slug, space: spaceName, herdr_space: herdrSpace, mode, thinking, thinking_effort: effort, route,
+			overridden: overridden === "true", acceptance: acceptance === "true", patch, cwd, report, branch, paths,
+			ports: portFirst + "-" + portLast
+		}) + "\n");' \
 		"$spawn_slug" "$SPACE" "$space" "$mode" "$jev_level" "$jev_effort" "$jev_route" "$overridden" "$acceptance_bool" "$patch_spec" "$cwd" "$report" "$base_branch" "$paths" "$port_first" "$port_last"
 	fi
 }
@@ -7203,7 +7577,9 @@ cmd_finish() {
 		# No branch, no remote, no PR: what the boss records instead is the change itself, taken
 		# from the folder against the moment the worker was started.
 		local changed
-		changed=$(non_git_changes "$(space_field "$SPACE" project)" "$(delegation_field "$slug" spec)")
+		if ! changed=$(non_git_changes "$(space_field "$SPACE" project)" "$(delegation_field "$slug" spec)" 2>&1); then
+			die "finish: the changed files in $(space_field "$SPACE" project) could not be derived for $slug: $changed"
+		fi
 		record_decision publish "$slug" "none" "non-git space $SPACE: no branch and no PR. Changed since the spec was written: ${changed:-nothing found}" false "$slug"
 		say "finish: $slug — changed in $(space_field "$SPACE" project):"
 		if [ -n "$changed" ]; then printf '%s\n' "$changed"; else say "  (nothing newer than the spec)"; fi
