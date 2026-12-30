@@ -202,7 +202,7 @@ for rv in PI_CONTEXT_ROLE PI_SPACE_ROLE; do
 		expect_out 'ENV PI_WORKER=1'
 		expect_out 'ENV PI_CONTEXT_ROLE=worker'
 		expect_out 'ENV PI_SPACE_ROLE=worker'
-		expect_out 'ENV PI_CONTEXT_MAX_TOKENS=120000'
+		expect_out 'ENV PI_CONTEXT_MAX_TOKENS=180000'
 		expect_err 'treating this session as worker'
 	done
 	for good in boss overleg worker BOSS Overleg; do

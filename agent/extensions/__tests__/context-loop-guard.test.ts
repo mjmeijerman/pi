@@ -35,6 +35,7 @@ import contextLoopGuard, {
 	CONTINUE_CUSTOM_TYPE,
 	CUSTOM_TYPE,
 	DEFAULT_OVERLEG_MAX_CONTEXT,
+	DEFAULT_WORKER_MAX_CONTEXT,
 	ENV_FLAG,
 	MAX_CONTEXT_ENV,
 	MAX_CONTEXT_KEY,
@@ -53,6 +54,7 @@ import contextLoopGuard, {
 	getSessionState,
 	guardEnabled,
 	isOverlegRole,
+	isWorkerRole,
 	parseContextSettings,
 	policyFor,
 	policyForSession,
@@ -61,6 +63,7 @@ import contextLoopGuard, {
 	recordDecision,
 	sessionCwd,
 	sessionFileOf,
+	sessionRole,
 	stateDir,
 	storeStateBytes,
 	summaryHash,
@@ -841,6 +844,14 @@ describe("context-loop-guard: the live sixteen-thousand Overleg threshold", () =
 		assert.deepEqual(effectiveThreshold("boss", global, {}), { tokens: 90000, source: "global" });
 		assert.deepEqual(effectiveThreshold("overleg", {}, {}), { tokens: 16000, source: "default" });
 		assert.deepEqual(effectiveThreshold("boss", {}, {}), { tokens: 120000, source: "default" });
+		assert.deepEqual(effectiveThreshold("worker", {}, {}), { tokens: 180000, source: "default" });
+		// The shared max_context_tokens key is the explicit override for a worker too.
+		assert.deepEqual(effectiveThreshold("worker", global, space), { tokens: 55000, source: "space" });
+		assert.deepEqual(effectiveThreshold("worker", global, {}), { tokens: 90000, source: "global" });
+		assert.deepEqual(effectiveThreshold("worker", { [OVERLEG_MAX_CONTEXT_KEY]: 20000 }, {}), {
+			tokens: 180000,
+			source: "default",
+		});
 		// The Overleg key does not set the Boss threshold and the other way round.
 		assert.deepEqual(effectiveThreshold("boss", { [OVERLEG_MAX_CONTEXT_KEY]: 20000 }, {}), {
 			tokens: 120000,
@@ -867,6 +878,97 @@ describe("context-loop-guard: the live sixteen-thousand Overleg threshold", () =
 		assert.equal(isOverlegRole({}), false);
 		assert.equal(isOverlegRole({ [ROLE_ENV]: "" }, "/sessions/overleg.jsonl"), true);
 		assert.equal(isOverlegRole({ [ROLE_ENV]: "" }, "/sessions/other.jsonl"), false);
+	});
+
+	test("isWorkerRole/sessionRole: worker markers win over an inherited role, then Overleg, else Boss", () => {
+		assert.equal(DEFAULT_WORKER_MAX_CONTEXT, 180000);
+		assert.equal(isWorkerRole({ AGENT_SLUG: "w1" }), true);
+		assert.equal(isWorkerRole({ AGENT_SLUG: "  " }), false);
+		// A worker marker wins over an inherited Overleg/Boss role, as in context-limits' roleSignal.
+		assert.equal(isWorkerRole({ AGENT_SLUG: "w1", [ROLE_ENV]: " overleg " }), true);
+		assert.equal(isWorkerRole({ [ROLE_ENV]: " worker " }), true);
+		assert.equal(isWorkerRole({ [ROLE_ENV]: " WORKER " }), true);
+		assert.equal(isWorkerRole({ PI_SPACE_ROLE: "worker" }), true);
+		assert.equal(isWorkerRole({ PI_SPACE_ROLE: " WORKER " }), true);
+		assert.equal(isWorkerRole({ PI_SPACE_ROLE: " boss " }), false);
+		assert.equal(isWorkerRole({ PI_WORKER: "1" }), true);
+		assert.equal(isWorkerRole({ PI_WORKER_PORT: "3410" }), true);
+		assert.equal(isWorkerRole({ PI_WORKER_PORTS: "3419" }), true);
+		assert.equal(isWorkerRole({ [ROLE_ENV]: "boss", PI_WORKER: "1" }), false);
+		assert.equal(isWorkerRole({ PI_SPACE_ROLE: "boss" }), false);
+		assert.equal(isWorkerRole({}), false);
+		assert.equal(sessionRole({ AGENT_SLUG: "w1", [ROLE_ENV]: OVERLEG_ROLE }), "worker");
+		assert.equal(sessionRole({ [ROLE_ENV]: "worker" }, "/sessions/overleg.jsonl"), "worker");
+		assert.equal(sessionRole({ PI_WORKER: "1" }), "worker");
+		assert.equal(sessionRole({ [ROLE_ENV]: OVERLEG_ROLE }), "overleg");
+		assert.equal(sessionRole({}, "/sessions/overleg.jsonl"), "overleg");
+		assert.equal(sessionRole({ [ROLE_ENV]: BOSS_ROLE }, "/sessions/overleg.jsonl"), "boss");
+		assert.equal(sessionRole({}), "boss");
+	});
+
+	test("policyFor: a worker defaults to 180000, follows an explicit settings key and keeps a usable env", () => {
+		// No settings value: the worker default is 180000, not the Boss 120000.
+		assert.equal(policyFor({ env: {}, role: "worker" }).thresholdTokens, 180000);
+		// A stale/invalid env value leaves the worker 180000 default.
+		assert.equal(policyFor({ env: { [MAX_CONTEXT_ENV]: "abc" }, role: "worker" }).thresholdTokens, 180000);
+		// A usable env value is the value the launcher exported into the worker tab.
+		assert.equal(policyFor({ env: { [MAX_CONTEXT_ENV]: "180000" }, role: "worker" }).thresholdTokens, 180000);
+		assert.equal(policyFor({ env: { [MAX_CONTEXT_ENV]: "150000" }, role: "worker" }).thresholdTokens, 150000);
+		// The shared settings key is the explicit override and beats the env for a worker.
+		assert.equal(
+			policyFor({ env: { [MAX_CONTEXT_ENV]: "120000" }, role: "worker", global: { [MAX_CONTEXT_KEY]: 150000 } }).thresholdTokens,
+			150000,
+		);
+		assert.equal(
+			policyFor({
+				env: { [MAX_CONTEXT_ENV]: "120000" },
+				role: "worker",
+				global: { [MAX_CONTEXT_KEY]: 150000 },
+				space: { [MAX_CONTEXT_KEY]: 160000 },
+			}).thresholdTokens,
+			160000,
+		);
+		// The Overleg key never sets the worker threshold.
+		assert.equal(
+			policyFor({ env: {}, role: "worker", global: { [OVERLEG_MAX_CONTEXT_KEY]: 64000 } }).thresholdTokens,
+			180000,
+		);
+	});
+
+	test("policyForSession: a worker child resolves 180000 live and follows an explicit override", () => {
+		const ctxOf = (sessionFile: string, cwd: string): any => ({
+			cwd,
+			sessionManager: { getSessionFile: () => sessionFile, getCwd: () => cwd },
+		});
+		const harnessOnly = stateRoot({
+			"spaces/harness/context-settings.json": JSON.stringify({ retention: 0, overleg_max_context_tokens: 64000 }),
+			"spaces/harness/space.json": JSON.stringify({ name: "harness", project: "/tmp/harness" }),
+		});
+		const workerEnv = { PI_SPACE_ROOT: harnessOnly, AGENT_SLUG: "w1", PI_WORKER: "1" };
+		const worker = policyForSession(ctxOf("/tmp/s/worker.jsonl", "/tmp/harness"), workerEnv);
+		assert.equal(worker.thresholdTokens, 180000);
+		// The inherited Boss snapshot in the worker tab does not win over the worker default.
+		assert.equal(
+			policyForSession(ctxOf("/tmp/s/worker.jsonl", "/tmp/harness"), { ...workerEnv, [MAX_CONTEXT_ENV]: "120000" })
+				.thresholdTokens,
+			120000,
+		);
+		// An explicit settings override reaches the worker live.
+		const overridden = stateRoot({
+			"spaces/harness/context-settings.json": JSON.stringify({ max_context_tokens: 150000 }),
+			"spaces/harness/space.json": JSON.stringify({ name: "harness", project: "/tmp/harness" }),
+		});
+		const explicit = policyForSession(ctxOf("/tmp/s/worker.jsonl", "/tmp/harness"), {
+			PI_SPACE_ROOT: overridden,
+			AGENT_SLUG: "w1",
+		});
+		assert.equal(explicit.thresholdTokens, 150000);
+		// Boss in the same space keeps 120000 by default.
+		const boss = policyForSession(ctxOf("/tmp/s/boss.jsonl", "/tmp/harness"), {
+			PI_SPACE_ROOT: harnessOnly,
+			[ROLE_ENV]: BOSS_ROLE,
+		});
+		assert.equal(boss.thresholdTokens, 120000);
 	});
 
 	test("policyFor: a stale 40000 env cannot lift an Overleg session above the settings or the 16000 default", () => {

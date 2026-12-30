@@ -23,6 +23,7 @@ const {
 	ALERTS_ENV,
 	DEFAULT_COMPONENT_LIMIT,
 	DEFAULT_GROWTH_FACTOR,
+	DEFAULT_WORKER_COMPONENT_LIMIT,
 	DEFAULT_GROWTH_MIN_TOKENS,
 	ENABLE_ENV,
 	GROWTH_FACTOR_ENV,
@@ -159,6 +160,23 @@ describe("opt-in flag and config", () => {
 		assert.equal(LIMIT_ENV_PREFIX, "PI_CONTEXT_USAGE_METER_LIMIT_");
 		assert.equal(GROWTH_FACTOR_ENV, "PI_CONTEXT_USAGE_METER_GROWTH_FACTOR");
 		assert.equal(GROWTH_MIN_TOKENS_ENV, "PI_CONTEXT_USAGE_METER_GROWTH_MIN_TOKENS");
+	});
+
+	test("a worker without PI_CONTEXT_MAX_TOKENS falls back to its 180000 role default", () => {
+		assert.equal(DEFAULT_WORKER_COMPONENT_LIMIT, 180_000);
+		assert.equal(defaultComponentLimit({ PI_WORKER: "1" }), 180_000);
+		assert.equal(defaultComponentLimit({ AGENT_SLUG: "w1" }), 180_000);
+		assert.equal(defaultComponentLimit({ PI_WORKER_PORT: "3410" }), 180_000);
+		assert.equal(defaultComponentLimit({ PI_WORKER: "1", PI_CONTEXT_MAX_TOKENS: "150000" }), 150_000);
+		assert.equal(readConfig({ PI_WORKER: "1" }).limits.total, 180_000);
+		assert.equal(readConfig({ PI_WORKER: "1" }).limits.input, 180_000);
+		assert.equal(readConfig({}).limits.total, DEFAULT_COMPONENT_LIMIT);
+		// An unusable env value (zero, negative, fraction) is no value, never a limit.
+		assert.equal(defaultComponentLimit({ PI_CONTEXT_MAX_TOKENS: "0" }), DEFAULT_COMPONENT_LIMIT);
+		assert.equal(defaultComponentLimit({ PI_CONTEXT_MAX_TOKENS: "-5" }), DEFAULT_COMPONENT_LIMIT);
+		assert.equal(defaultComponentLimit({ PI_CONTEXT_MAX_TOKENS: "40000.5" }), DEFAULT_COMPONENT_LIMIT);
+		assert.equal(defaultComponentLimit({ PI_WORKER: "1", PI_CONTEXT_MAX_TOKENS: "0" }), 180_000);
+		assert.equal(defaultComponentLimit({ PI_WORKER: "1", PI_CONTEXT_MAX_TOKENS: "-5" }), 180_000);
 	});
 
 	test("PI_CONTEXT_MAX_TOKENS replaces the unset component-limit fallback only", () => {

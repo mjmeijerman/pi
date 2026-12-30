@@ -396,10 +396,17 @@ self_bin_stats() {
 # threshold for one worker, as a `&&`-joined run of `export K=V` statements from the one
 # central setting command, or empty when the settings opt out. A worker tab is started by herdr
 # with its own environment, so the exports go into the command line the tab runs.
+#
+# PI_CONTEXT_MAX_TOKENS is cleared for the computation on purpose: a worker tab inherits the
+# Boss launch snapshot (120000) through herdr, and that snapshot is not an explicit worker
+# override. Without clearing it bin/context-settings keeps the inherited value and emits no
+# export, so the worker child (meter and compaction trigger) kept the Boss's 120000 instead of
+# its effective 180000. An explicit override lives in the settings files (max_context_tokens)
+# and is still the value the central command resolves and exports here.
 worker_context_exports() {
 	local space=${1:-} role=${2:-worker} out
 	[ -x "$self_bin/context-settings" ] || return 0
-	out=$("$self_bin/context-settings" env --space "$space" --role "$role" 2>/dev/null) || out=""
+	out=$(unset PI_CONTEXT_MAX_TOKENS; "$self_bin/context-settings" env --space "$space" --role "$role" 2>/dev/null) || out=""
 	[ -n "$out" ] || return 0
 	printf '%s\n' "$out" | awk 'NF { printf "%s%s", (n++ ? " && " : ""), $0 }'
 }

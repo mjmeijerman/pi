@@ -123,6 +123,7 @@ for role in boss overleg worker; do
 	expect_out 'export PI_TOOL_CONTEXT_BUDGET=1'
 	case $role in
 	overleg) expect_out 'export PI_CONTEXT_MAX_TOKENS=16000' ;;
+	worker) expect_out 'export PI_CONTEXT_MAX_TOKENS=180000' ;;
 	*) expect_out 'export PI_CONTEXT_MAX_TOKENS=120000' ;;
 	esac
 done
@@ -168,7 +169,7 @@ expect_out 'ENV PI_CONTEXT_ROLE=worker'
 expect_out 'ENV PI_SPACE_ROLE=worker'
 expect_out 'ENV PI_CONTEXT_RETENTION=0'
 expect_out 'ENV PI_TOOL_CONTEXT_BUDGET=1'
-expect_out 'ENV PI_CONTEXT_MAX_TOKENS=120000'
+expect_out 'ENV PI_CONTEXT_MAX_TOKENS=180000'
 
 OUT=$(cd "$WORK/harness" && env AGENT_SLUG=wrk2 PI_WORKER_PORT=3410 PI_WORKER_PORTS=3419 "$SANDBOXED" --thinking low 2>"$WORK/err")
 RC=$?

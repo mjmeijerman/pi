@@ -50,11 +50,16 @@ export const GROWTH_FACTOR_ENV = "PI_CONTEXT_USAGE_METER_GROWTH_FACTOR";
 export const GROWTH_MIN_TOKENS_ENV = "PI_CONTEXT_USAGE_METER_GROWTH_MIN_TOKENS";
 
 /**
- * Default agreed component limit: the active 120k Boss/worker context budget
- * fixed in specs/areas/context-budget.md. Configurable per component; `off`
- * disables one component's limit.
+ * Default agreed component limit: the active 120k Boss context budget
+ * fixed in specs/areas/context-budget.md. A worker without the exported
+ * max-context value falls back to its own 180k role default (Mark's
+ * binding decision 2026-12-29: worker-only compaction threshold 180000).
+ * Configurable per component; `off` disables one component's limit.
  */
 export const DEFAULT_COMPONENT_LIMIT = 120_000;
+
+/** Worker role fallback when no usable max-context value is in the environment. */
+export const DEFAULT_WORKER_COMPONENT_LIMIT = 180_000;
 
 /** Max-context threshold from bin/context-settings; the unset component-limit fallback. */
 export const MAX_CONTEXT_ENV = "PI_CONTEXT_MAX_TOKENS";
@@ -62,7 +67,8 @@ export const MAX_CONTEXT_ENV = "PI_CONTEXT_MAX_TOKENS";
 export function defaultComponentLimit(env: NodeJS.ProcessEnv = process.env): number {
 	const raw = env[MAX_CONTEXT_ENV];
 	const n = raw === undefined || raw === "" ? NaN : Number(raw);
-	return Number.isInteger(n) && n > 0 ? n : DEFAULT_COMPONENT_LIMIT;
+	if (Number.isInteger(n) && n > 0) return n;
+	return resolveRole(env) === "worker" ? DEFAULT_WORKER_COMPONENT_LIMIT : DEFAULT_COMPONENT_LIMIT;
 }
 
 /**
