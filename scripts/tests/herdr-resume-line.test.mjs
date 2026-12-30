@@ -191,13 +191,23 @@ test("PowerShell carries the role in a scriptblock with local saved variables an
 	assert.ok(line.startsWith("& { "), line);
 	assert.ok(line.includes("try { "), "save and set happen inside try");
 	assert.ok(line.includes("$piResumeRoleCtxSet=$false"), "local flags start unset before try");
+	assert.ok(line.includes("$piResumeRoleChanged=$false"), "the change-phase flag starts false before try");
 	assert.ok(line.includes("if (Test-Path Env:PI_CONTEXT_ROLE) { $piResumeRoleCtx=$env:PI_CONTEXT_ROLE; $piResumeRoleCtxSet=$true }"), line);
 	assert.ok(line.includes("if (Test-Path Env:PI_SPACE_ROLE) { $piResumeRoleSpace=$env:PI_SPACE_ROLE; $piResumeRoleSpaceSet=$true }"), line);
-	assert.ok(line.includes("$env:PI_CONTEXT_ROLE='overleg'; $env:PI_SPACE_ROLE='overleg'; & "), line);
+	assert.ok(
+		line.indexOf("$piResumeRoleSpaceSet=$true") < line.indexOf("$piResumeRoleChanged=$true") &&
+			line.indexOf("$piResumeRoleChanged=$true") < line.indexOf("$env:PI_CONTEXT_ROLE="),
+		"both originals are inventoried before the change phase starts",
+	);
+	assert.ok(line.includes("$piResumeRoleChanged=$true; $env:PI_CONTEXT_ROLE='overleg'; $env:PI_SPACE_ROLE='overleg'; & "), line);
 	assert.ok(line.includes("$piResumeRoleExit=$LASTEXITCODE"), "the launched program's real exit code is kept");
 	assert.ok(line.includes("} finally { "), line);
-	assert.ok(line.includes("if ($piResumeRoleCtxSet) { $env:PI_CONTEXT_ROLE=$piResumeRoleCtx } else { Remove-Item Env:PI_CONTEXT_ROLE -ErrorAction SilentlyContinue }"), line);
-	assert.ok(line.includes("if ($piResumeRoleSpaceSet) { $env:PI_SPACE_ROLE=$piResumeRoleSpace } else { Remove-Item Env:PI_SPACE_ROLE -ErrorAction SilentlyContinue }"), line);
+	assert.ok(
+		line.includes(
+			"if ($piResumeRoleChanged) { if ($piResumeRoleCtxSet) { $env:PI_CONTEXT_ROLE=$piResumeRoleCtx } else { Remove-Item Env:PI_CONTEXT_ROLE -ErrorAction SilentlyContinue }; if ($piResumeRoleSpaceSet) { $env:PI_SPACE_ROLE=$piResumeRoleSpace } else { Remove-Item Env:PI_SPACE_ROLE -ErrorAction SilentlyContinue } }",
+		),
+		"finally restores only after the change phase was reached",
+	);
 	assert.ok(line.includes("if ($null -ne $piResumeRoleExit) { $global:LASTEXITCODE=$piResumeRoleExit }"), line);
 	assert.doesNotMatch(line, /\$r1|\$r2/, "the user's $r1/$r2 are never touched");
 	assert.doesNotMatch(line, /\bexec\b/);

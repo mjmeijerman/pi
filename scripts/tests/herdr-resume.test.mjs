@@ -708,6 +708,24 @@ test("a missing, duplicate, conflicting or whitespace registration gives no role
 	const noId = roleForEntry({ terminal: "t3cy", tab: "tb-overleg", space: "   ", labels: { "herdr.space": "  " } }, records);
 	assert.equal(noId.role, "");
 	assert.equal(noId.problem, "no space id");
+	const blankSpaceWithLabel = roleForEntry(
+		{ terminal: "tx", tab: "tb-overleg", space: "   ", labels: { "herdr.space": "sp1", "herdr.tab": "tb-overleg" } },
+		records,
+	);
+	assert.equal(blankSpaceWithLabel.role, "", "a leftover herdr.space label must not repair a whitespace space id");
+	assert.equal(blankSpaceWithLabel.problem, "no space id");
+	const blankTabWithLabel = roleForEntry(
+		{ terminal: "tx", tab: "   ", space: "sp1", labels: { "herdr.space": "sp1", "herdr.tab": "tb-overleg" } },
+		records,
+	);
+	assert.equal(blankTabWithLabel.role, "", "a leftover herdr.tab label must not repair a whitespace tab id");
+	assert.equal(blankTabWithLabel.problem, "no tab id");
+	const missingTabWithLabel = roleForEntry(
+		{ terminal: "tx", space: "sp1", labels: { "herdr.space": "sp1", "herdr.tab": "tb-overleg" } },
+		records,
+	);
+	assert.equal(missingTabWithLabel.role, "", "a leftover herdr.tab label must not supply a missing tab id");
+	assert.equal(missingTabWithLabel.problem, "no tab id");
 	const missing = roleForEntry({ terminal: "t3cy", space: "sp-missing" }, records);
 	assert.equal(missing.role, "");
 	assert.match(missing.problem, /no space record with id sp-missing/);
@@ -721,7 +739,7 @@ test("a missing, duplicate, conflicting or whitespace registration gives no role
 	assert.match(conflict.problem, /registered as both Boss and Overleg/);
 	const blankTerminal = roleForEntry({ terminal: "  ", tab: " ", space: "sp1" }, records);
 	assert.equal(blankTerminal.role, "");
-	assert.equal(blankTerminal.problem, "not registered");
+	assert.equal(blankTerminal.problem, "no tab id");
 });
 
 test("resolveRoleEntry hands the registered role along and leaves an unregistered entry as it was", () => {

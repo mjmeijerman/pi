@@ -213,8 +213,10 @@ export function roleEnvPrefix(role, family) {
  * PowerShell has no `exec` and no `env`: the two role variables are set on the shell itself, so the
  * whole call runs in a scriptblock `& { }` with local variables of its own (never the user's `$r1`
  * or `$r2`) and the environment is put back in `finally` — including the difference between absent
- * and present, and on the failure path too. Saving and setting both happen inside `try`, so a
- * preparation that throws starts nothing and still restores what was known. The launcher's real
+ * and present, and on the failure path too. Both original states are inventoried before any change;
+ * the `$piResumeRoleChanged` flag is set only once the preparation is complete and just before the
+ * first `$env:` assignment, and `finally` restores only when that phase was reached. A preparation
+ * that throws before it leaves the environment untouched and starts nothing. The launcher's real
  * `$LASTEXITCODE` (0 on success, 7 when the launched program fails) is carried out of the
  * scriptblock; a scope-local assignment would be lost, so it is written to `$global:` after the
  * restore. Without a valid role the command is untouched (no env at all).
@@ -222,19 +224,19 @@ export function roleEnvPrefix(role, family) {
 function psRoleCall(role, command) {
 	const value = explicitRole(role);
 	if (!value) return command;
-	const restore = (variable, saved, flag) =>
+	const restoreOne = (variable, saved, flag) =>
 		`if ($${flag}) { $env:${variable}=$${saved} } else { Remove-Item Env:${variable} -ErrorAction SilentlyContinue }`;
 	return (
 		"& { " +
-		"$piResumeRoleCtxSet=$false; $piResumeRoleSpaceSet=$false; $piResumeRoleCtx=$null; $piResumeRoleSpace=$null; $piResumeRoleExit=$null; " +
+		"$piResumeRoleCtxSet=$false; $piResumeRoleSpaceSet=$false; $piResumeRoleCtx=$null; $piResumeRoleSpace=$null; $piResumeRoleExit=$null; $piResumeRoleChanged=$false; " +
 		"try { " +
 		"if (Test-Path Env:PI_CONTEXT_ROLE) { $piResumeRoleCtx=$env:PI_CONTEXT_ROLE; $piResumeRoleCtxSet=$true }; " +
 		"if (Test-Path Env:PI_SPACE_ROLE) { $piResumeRoleSpace=$env:PI_SPACE_ROLE; $piResumeRoleSpaceSet=$true }; " +
+		"$piResumeRoleChanged=$true; " +
 		`$env:PI_CONTEXT_ROLE='${value}'; $env:PI_SPACE_ROLE='${value}'; ` +
 		`${command}; $piResumeRoleExit=$LASTEXITCODE ` +
 		"} finally { " +
-		`${restore("PI_CONTEXT_ROLE", "piResumeRoleCtx", "piResumeRoleCtxSet")}; ` +
-		`${restore("PI_SPACE_ROLE", "piResumeRoleSpace", "piResumeRoleSpaceSet")}; ` +
+		`if ($piResumeRoleChanged) { ${restoreOne("PI_CONTEXT_ROLE", "piResumeRoleCtx", "piResumeRoleCtxSet")}; ${restoreOne("PI_SPACE_ROLE", "piResumeRoleSpace", "piResumeRoleSpaceSet")} }; ` +
 		"if ($null -ne $piResumeRoleExit) { $global:LASTEXITCODE=$piResumeRoleExit } " +
 		"} }"
 	);

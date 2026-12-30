@@ -296,11 +296,11 @@ function identifier(value) {
 }
 
 function entrySpace(entry) {
-	const labels = entry && typeof entry.labels === "object" && entry.labels !== null ? entry.labels : {};
-	// An empty or whitespace-only field is no identity at all: the next candidate is tried, and a
-	// missing identity is exactly what it says — never a fallback to the labels for picking a role.
-	const space = identifier(entry?.space) || identifier(labels["herdr.space"]) || identifier(labels.space);
-	const tab = identifier(entry?.tab) || identifier(labels["herdr.tab"]) || identifier(labels.tab);
+	// The primary `space` and `tab` fields are the required identity. Labels are never an identity
+	// source: a missing or whitespace-only primary value must not be repaired by a leftover
+	// `herdr.space`/`herdr.tab` label, because that would make an incomplete registration look valid.
+	const space = identifier(entry?.space);
+	const tab = identifier(entry?.tab);
 	return { space, tab };
 }
 
@@ -308,11 +308,13 @@ function entrySpace(entry) {
  * The role of a resume entry, read from ONE space record's registration only — `overleg_tab` /
  * `overleg_terminals` for Overleg, `boss_claim.tab` / `uberboss_tab` / `terminals` for Werk-Boss.
  *
- * The entry's own space id selects the record; the `where` label, a tab name and a terminal id are
- * never used to pick a space or a record. An entry without a space id is a manual session and gets
- * no role. A space id with no record, with more than one record (the order in the folder must never
- * decide a role), or with a record registering it as both Boss and Overleg gives no role at all and
- * a message — never silently `overleg` or `worker`. Whitespace-only identifiers are not evidence.
+ * The entry's own primary `space` and `tab` fields select the record; the `where` label, other
+ * labels (`herdr.space`/`herdr.tab`), a tab name and a terminal id are never used to pick a space
+ * or a record, and a missing or whitespace-only primary id is not repaired by a label. An entry
+ * without a usable space id is a manual session and gets no role. A space id with no record, with
+ * more than one record (the order in the folder must never decide a role), or with a record
+ * registering it as both Boss and Overleg gives no role at all and a message — never silently
+ * `overleg` or `worker`. Whitespace-only identifiers are not evidence.
  */
 export function roleForEntry(entry, records) {
 	const { space, tab } = entrySpace(entry);
@@ -332,6 +334,7 @@ export function roleForEntry(entry, records) {
 	if (overleg && boss) return { role: "", problem: "registered as both Boss and Overleg", record: null };
 	if (overleg) return { role: "overleg", problem: "", record };
 	if (boss) return { role: "boss", problem: "", record };
+	if (!tab) return { role: "", problem: "no tab id", record };
 	return { role: "", problem: "not registered", record };
 }
 

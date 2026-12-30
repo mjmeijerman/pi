@@ -399,10 +399,11 @@ process.stdout.write(JSON.stringify({
   hasTry: role.includes("try { "),
   savesBeforeSet: role.indexOf("$piResumeRoleCtxSet=$false") < role.indexOf("try { "),
   savesBoth: role.includes("if (Test-Path Env:PI_CONTEXT_ROLE) { $piResumeRoleCtx=$env:PI_CONTEXT_ROLE; $piResumeRoleCtxSet=$true }") && role.includes("if (Test-Path Env:PI_SPACE_ROLE) { $piResumeRoleSpace=$env:PI_SPACE_ROLE; $piResumeRoleSpaceSet=$true }"),
+  changedAfterInventory: role.includes("$piResumeRoleChanged=$false") && role.indexOf("$piResumeRoleSpaceSet=$true") < role.indexOf("$piResumeRoleChanged=$true") && role.indexOf("$piResumeRoleChanged=$true") < role.indexOf("$env:PI_CONTEXT_ROLE="),
   setsInside: role.includes("$env:PI_CONTEXT_ROLE=\x27overleg\x27; $env:PI_SPACE_ROLE=\x27overleg\x27; & "),
   keepsExit: role.includes("$piResumeRoleExit=$LASTEXITCODE") && role.includes("if ($null -ne $piResumeRoleExit) { $global:LASTEXITCODE=$piResumeRoleExit }"),
   hasFinally: role.includes("} finally { "),
-  restoresBoth: role.includes("if ($piResumeRoleCtxSet) { $env:PI_CONTEXT_ROLE=$piResumeRoleCtx } else { Remove-Item Env:PI_CONTEXT_ROLE -ErrorAction SilentlyContinue }") && role.includes("if ($piResumeRoleSpaceSet) { $env:PI_SPACE_ROLE=$piResumeRoleSpace } else { Remove-Item Env:PI_SPACE_ROLE -ErrorAction SilentlyContinue }"),
+  restoresOnlyAfterChange: role.includes("} finally { if ($piResumeRoleChanged) { if ($piResumeRoleCtxSet) { $env:PI_CONTEXT_ROLE=$piResumeRoleCtx } else { Remove-Item Env:PI_CONTEXT_ROLE -ErrorAction SilentlyContinue }; if ($piResumeRoleSpaceSet) { $env:PI_SPACE_ROLE=$piResumeRoleSpace } else { Remove-Item Env:PI_SPACE_ROLE -ErrorAction SilentlyContinue } }; if ($null -ne $piResumeRoleExit)"),
   noUserVars: !/\$r1|\$r2/.test(role),
   noExec: !/\bexec\b/.test(role),
   oneSession: (role.match(/--session/g) || []).length === 1,
@@ -412,7 +413,7 @@ process.stdout.write(JSON.stringify({
   cmdNoEnv: cmdRole === cmdPlain && !/PI_CONTEXT_ROLE|PI_SPACE_ROLE/.test(cmdRole),
 }));
 ' "$TERMINAL")
-for check in startsBlock hasTry savesBeforeSet savesBoth setsInside keepsExit hasFinally restoresBoth noUserVars noExec oneSession nonePlain invalidPlain bossRole cmdNoEnv; do
+for check in startsBlock hasTry savesBeforeSet savesBoth changedAfterInventory setsInside keepsExit hasFinally restoresOnlyAfterChange noUserVars noExec oneSession nonePlain invalidPlain bossRole cmdNoEnv; do
 	if [ "$(field "$PURE" "$check")" = "true" ]; then
 		pass "structure: $check"
 	else
@@ -479,8 +480,9 @@ JS
 	# invalid role: no env at all
 	PS_BAD=$(ps_line "$WORK/stub/ps-ok.js" "admin")
 	if [ "$PS_BAD" = "$PS_PLAIN" ]; then pass "an invalid role produces a plain call with no env"; else fail "an invalid role must produce no env" "$PS_BAD"; fi
-	# failing preparation: save+set inside try; pi must not start, env is restored
-	{ printf '%s\n' "Remove-Item Env:PI_CONTEXT_ROLE -ErrorAction SilentlyContinue" "Remove-Item Env:PI_SPACE_ROLE -ErrorAction SilentlyContinue"
+	# failing preparation with pre-existing values: both originals are inventoried before any change,
+	# pi must not start, and existing env values must NOT be removed by finally
+	{ printf '%s\n' '$env:PI_CONTEXT_ROLE="keep"; $env:PI_SPACE_ROLE="keep2"'
 		printf '%s\n' '$r1="user1"; $r2="user2"'
 		printf '%s\n' "function Test-Path { param(\$p) if (\$p -eq 'Env:PI_SPACE_ROLE') { throw 'prep boom' } else { Microsoft.PowerShell.Management\\Test-Path \$p } }"
 		printf '%s\n' "\$ErrorActionPreference='Stop'" "\$caught=''" 'try {' "$PS_OK" '} catch { $caught="yes" }'
@@ -488,8 +490,8 @@ JS
 	} >"$WORK/ps-prep.ps1"
 	PREP_OUT=$(PS_STUB_LOG="$PS_LOG" "$PWSH" -NoProfile -NonInteractive -File "$WORK/ps-prep.ps1" 2>&1)
 	case $PREP_OUT in
-	*"[prep] [yes] [] [] [user1] [user2]"*) pass "a failing preparation restores the env and user vars" ;;
-	*) fail "a failing preparation must restore the env" "$PREP_OUT" ;;
+	*"[prep] [yes] [keep] [keep2] [user1] [user2]"*) pass "a failing preparation keeps pre-existing env values and user vars" ;;
+	*) fail "a failing preparation must leave pre-existing env values untouched" "$PREP_OUT" ;;
 	esac
 	# count starts: 4 from ps-run (ok, fail, ok-present, plain) + 0 from the failed preparation
 	STARTS=$(wc -l <"$PS_LOG" | tr -d ' ')
@@ -609,6 +611,30 @@ case $LOG in
 *"no space id"*"would still claim overleg"*) pass "the message names the missing id and the fallback" ;;
 *) fail "the whitespace id must be logged as a missing space id" "$LOG" ;;
 esac
+
+new_case "S5 whitespace-only space id with a valid leftover herdr.space label gives no role"
+LINE=$(resume_line "$(printf '{"version":1,"terminal":"t3cy","tab":"tb-overleg","space":"   ","mode":"plain","cwd":"%s","session_path":"%s","session_id":"s1","argv":["%s/stub/plain-cli.js"],"labels":{"herdr.space":"sp1","herdr.tab":"tb-overleg","where":"harness / Overleg"}}' "$WORK/harness" "$SESSION_TIME" "$WORK")")
+LOG=$(cat "$WORK/last-resume.log")
+case $LOG in
+*"no role for terminal t3cy (tb-overleg): no space id"*) pass "the whitespace space id is logged and the valid label is not used" ;;
+*) fail "a whitespace space id must be logged as no space id despite the label" "$LOG" ;;
+esac
+if [ -z "$(line_role_env "$LINE")" ]; then pass "the leftover herdr.space label gives no explicit role"; else fail "a whitespace space id must not get a role via the label" "$LINE"; fi
+OUT=$(run_line "$LINE" "$WORK/harness" PI_CONTEXT_LOOP_GUARD=1)
+expect "$OUT" role boss
+expect "$OUT" threshold 120000
+
+new_case "S5 whitespace-only tab id with a valid leftover herdr.tab label gives no role"
+LINE=$(resume_line "$(printf '{"version":1,"terminal":"t3tmp","tab":"   ","space":"sp1","mode":"plain","cwd":"%s","session_path":"%s","session_id":"s1","argv":["%s/stub/plain-cli.js"],"labels":{"herdr.space":"sp1","herdr.tab":"tb-overleg","where":"harness / Overleg"}}' "$WORK/harness" "$SESSION_TIME" "$WORK")")
+LOG=$(cat "$WORK/last-resume.log")
+case $LOG in
+*"no role for terminal t3tmp (   ): no tab id"*) pass "the whitespace tab id is logged clearly and the valid label is not used" ;;
+*) fail "a whitespace tab id must be logged as no tab id despite the label" "$LOG" ;;
+esac
+if [ -z "$(line_role_env "$LINE")" ]; then pass "the leftover herdr.tab label gives no explicit role"; else fail "a whitespace tab id must not get a role via the label" "$LINE"; fi
+OUT=$(run_line "$LINE" "$WORK/harness" PI_CONTEXT_LOOP_GUARD=1)
+expect "$OUT" role boss
+expect "$OUT" threshold 120000
 
 new_case "S5 positive control: a manual timestamp session without a space id still resumes as Boss (120000)"
 LINE=$(resume_line "$(printf '{"version":1,"terminal":"t3tmp","tab":"tb-manual","mode":"plain","cwd":"%s","session_path":"%s","session_id":"s1","argv":["%s/stub/plain-cli.js"],"labels":{}}' "$WORK/harness" "$SESSION_TIME" "$WORK")")
