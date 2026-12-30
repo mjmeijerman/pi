@@ -310,6 +310,35 @@ const unknownApp = {
 	...attachedShell,
 	status: { app: "mystery", state: "working" },
 };
+/** A live non-shell whose app status is unknown: must never count as restored. */
+const unknownResumedApp = {
+	...attachedShell,
+	argv: ["vim"],
+	foreground: { argv: ["vim"], name: "vim", pid: process.pid },
+	status: { app: "mystery", state: "working" },
+};
+/** A shell that is actually running a script, not sitting at an interactive prompt. */
+const scriptShell = {
+	...attachedShell,
+	argv: ["bash"],
+	foreground: { argv: ["bash", "/tmp/other-program.sh"], name: "bash", pid: process.pid },
+};
+/** Foreground looks like a plain shell, but hc's held argv still names a pi launcher. */
+const piInFactsArgv = {
+	...attachedShell,
+	argv: ["bash", "/home/mark/.pi/sandbox/pi-sandbox.sh", "--", "pi", "--session", sessionPath],
+	foreground: { argv: ["bash"], name: "bash", pid: process.pid },
+};
+/** Invalid and conflicting optional app fields. */
+const invalidApp = {
+	...attachedShell,
+	status: { app: {}, state: "working" },
+};
+const conflictingApp = {
+	...attachedShell,
+	status: { app: "bash", state: "working" },
+	app: "pi",
+};
 
 function writeFake(sequence, extra = {}) {
 	rmSync(fakeDir, { recursive: true, force: true });
@@ -443,12 +472,16 @@ test("a terminal whose foreground stays the launched shell counts as started whe
 
 test("a shell that never reports a program is still not a restore", () => {
 	// The other side of the same coin: the foreground stays a shell and nothing ever writes
-	// a status, so the line was typed and nothing can be said about whether it ran.
+	// a status, so the line was typed and nothing can be said about whether it ran. hc's held
+	// launch argv carries `-Command`, so it is not an ordinary interactive prompt and the retry
+	// is refused instead of typing into it again.
 	writeFake([windowsShell], { afterSend: windowsShell });
 
 	const out = runFake({ PI_HERDR_RESUME_START_MS: "800" });
 	assert.equal(out.status, 0, out.stderr);
-	assert.match(out.stdout, /nothing started after two attempts, entry left unmarked/);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, "a launch argv with -Command is not a safe shell retry");
+	assert.match(out.stdout, /no retry terminal t7: hc holds .* not an ordinary shell/);
+	assert.match(out.stdout, /nothing started after 1 attempt .* entry left unmarked/);
 	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
 });
 
@@ -562,6 +595,60 @@ test("an unknown app status causes no injection and no false restored", () => {
 	out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
 	assert.equal(out.status, 0, out.stderr);
 	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, "the retry must not type into an unknown app");
+	assert.match(out.stdout, /nothing started after 1 attempt \(no retry: unknown app status/);
+	assert.doesNotMatch(out.stdout, /two attempts/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
+});
+
+test("an unknown app after the first send never marks the entry restored", () => {
+	writeFake([attachedShell], { afterSend: unknownResumedApp });
+
+	const out = runFake({ PI_HERDR_RESUME_START_MS: "300" });
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, "the first line was sent, and the unknown app is not a start");
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined, "startedWitness must reject an unknown app");
+});
+
+test("a retry is refused when the shell is running a script", () => {
+	writeFake([attachedShell, attachedShell, scriptShell]);
+
+	const out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, "a shell with script args is not an available prompt");
+	assert.match(out.stdout, /no retry terminal t7: busy \(bash \/tmp\/other-program\.sh\)/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
+});
+
+test("a retry is refused when hc's held argv names pi", () => {
+	writeFake([attachedShell, attachedShell, piInFactsArgv]);
+
+	const out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, "a pi launcher in facts.argv blocks the retry");
+	assert.match(out.stdout, /no retry terminal t7: busy \(facts argv bash \/home\/mark\/\.pi\/sandbox\/pi-sandbox\.sh/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
+});
+
+test("invalid or conflicting app status blocks injection and restore", () => {
+	writeFake([invalidApp]);
+	let out = runFake();
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 0, "an object status.app is not a quiet shell");
+	assert.match(out.stdout, /unknown app status \(invalid app status\)/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
+
+	writeFake([conflictingApp]);
+	out = runFake();
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 0, "conflicting status.app and app block the first send");
+	assert.match(out.stdout, /unknown app status \(conflicting app status \(bash vs pi\)\)/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
+
+	writeFake([attachedShell, attachedShell, conflictingApp]);
+	out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, "the conflicting app also blocks the retry");
+	assert.match(out.stdout, /no retry terminal t7: conflicting app status \(bash vs pi\)/);
 	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
 });
 

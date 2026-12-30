@@ -27,6 +27,22 @@ export function isShellArgv(argv) {
 }
 
 /**
+ * A plain interactive shell at its prompt: the shell itself and at most harmless login/interactive
+ * flags. A shell running a script (`bash /tmp/script.sh`) or a command (`bash -c …`) is a busy
+ * program, not a prompt a resume line may be typed into.
+ */
+export function isPlainShellArgv(argv) {
+	if (!isShellArgv(argv)) return false;
+	for (let i = 1; i < argv.length; i += 1) {
+		const arg = String(argv[i]);
+		if (!arg.startsWith("-") || arg === "-") return false;
+		if (arg === "--command" || arg.startsWith("--command=")) return false;
+		if (!arg.startsWith("--") && arg.slice(1).includes("c")) return false;
+	}
+	return true;
+}
+
+/**
  * One word of an argv, as the kernel would name the program: no folder, no `.exe`.
  *
  * Both separators, always, and never `node:path`'s `basename`: that one answers in the *host's*
@@ -60,6 +76,25 @@ export function piWitness(facts) {
 	const app = programName(facts?.status?.app ?? facts?.app ?? "");
 	if (PI_LAUNCHERS.has(app)) return `app ${app}`;
 	return "";
+}
+
+/**
+ * Validate both app fields hc may answer (`status.app` and the older top-level `app`) separately.
+ * Returns the distinct names and, for an invalid or contradictory pair, the reason it cannot be
+ * trusted. A missing optional field is fine; `status.app: {}` or `status.app: "bash"` with
+ * `app: "pi"` is not.
+ */
+export function appStatus(facts) {
+	const names = [];
+	for (const raw of [facts?.status?.app, facts?.app]) {
+		if (raw === undefined || raw === null || raw === "") continue;
+		if (typeof raw !== "string") return { names: [], reason: "invalid app status" };
+		const name = programName(raw);
+		if (!name) return { names: [], reason: "invalid app status" };
+		if (!names.includes(name)) names.push(name);
+	}
+	if (names.length > 1) return { names: [], reason: `conflicting app status (${names.join(" vs ")})` };
+	return { names, reason: "" };
 }
 
 /** A plain shell at a prompt: recovery's outcome, and the only thing safe to type into. */
@@ -208,10 +243,14 @@ export const IS_WIN = process.platform === "win32";
  */
 export function startedWitness(facts, onWindows = IS_WIN) {
 	if (facts?.state !== "live") return false;
+	const apps = appStatus(facts);
+	if (apps.reason) return false;
+	// An app that is neither absent nor a pi launcher contradicts a restored pi.
+	const appOk = apps.names.length === 0 || apps.names.every((name) => PI_LAUNCHERS.has(name));
 	const foreground = facts?.foreground?.argv;
-	const started = Array.isArray(foreground) && foreground.length > 0 && !isShellArgv(foreground) && programAlive(facts);
+	const started = appOk && Array.isArray(foreground) && foreground.length > 0 && !isShellArgv(foreground) && programAlive(facts);
 	const witness = piWitness(facts);
-	if (onWindows) return started || witness !== "";
+	if (onWindows) return started || (appOk && witness !== "");
 	// Off Windows the app-only witness is not proof; a foreground argv that names pi is.
-	return started || (witness.startsWith("foreground ") && programAlive(facts));
+	return started || (appOk && witness.startsWith("foreground ") && programAlive(facts));
 }
