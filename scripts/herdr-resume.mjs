@@ -54,7 +54,7 @@ import { fileURLToPath } from "node:url";
 // The argv judgement and the line it implies are one reading, shared with `bin/guard`: a second
 // copy is how two programs start disagreeing about whether a terminal is a shell. See
 // `scripts/herdr-terminal.mjs`.
-import { isQuietShell, isShellArgv, piWitness, programName, resumeLine, runningProgram, shellFamily, startedWitness } from "./herdr-terminal.mjs";
+import { isQuietShell, isShellArgv, piWitness, programAlive, programName, resumeLine, runningProgram, shellFamily, startedWitness } from "./herdr-terminal.mjs";
 /**
  * The Boss's model, pinned to its provider before a restored session is started.
  *
@@ -219,6 +219,27 @@ function waitForStart(terminal, deadline) {
 		if (Date.now() >= deadline) return null;
 		sleep(500);
 	}
+}
+
+/**
+ * Is a retry safe? Only a freshly read, live, demonstrably available ordinary
+ * shell with no Pi signal may receive the line a second time. Returns the reason
+ * it is not safe, or "" when it is.
+ */
+function retryBlocker(facts) {
+	if (!facts) return "the terminal did not answer";
+	if (facts.state !== "live") return `the terminal is ${facts.state ?? "unknown"}`;
+	const busy = piWitness(facts);
+	if (busy) return `busy (${busy})`;
+	const foreground = facts.foreground;
+	if (!Array.isArray(foreground?.argv) || foreground.argv.length === 0) return "no foreground program";
+	if (!isShellArgv(foreground.argv)) return `busy (${foreground.argv.join(" ")})`;
+	if (!isShellArgv(facts.argv)) return `hc holds ${(facts.argv ?? []).join(" ") || "no argv"}, not a recovered shell`;
+	const app = facts?.status?.app ?? facts?.app;
+	if (typeof app === "string" && app && !isShellArgv([app])) return `app ${programName(app)}`;
+	if (typeof foreground.pid !== "number") return "the foreground has no pid";
+	if (!programAlive(facts)) return "the foreground pid is gone";
+	return "";
 }
 
 /** The kernel's boot id: a service rerun in the same boot must not type twice. */
@@ -504,6 +525,13 @@ function main() {
 			log(`skip ${where}: hc still holds the launch argv (${(facts.argv ?? []).join(" ")}), not a recovered shell`);
 			continue;
 		}
+		const statusApp = facts.status?.app ?? facts.app;
+		if (typeof statusApp === "string" && statusApp && !isShellArgv([statusApp])) {
+			// A shell foreground with an app that is neither a shell nor pi is contradictory:
+			// not a demonstrably ordinary shell, so nothing is typed into it.
+			log(`skip ${where}: unknown app status (app ${programName(statusApp)})`);
+			continue;
+		}
 		const line = resumeLine({ ...effective, argv: resumeArgv(effective.argv) }, facts);
 		if (dryRun) {
 			log(`would send ${where}: ${line}`);
@@ -511,6 +539,15 @@ function main() {
 		}
 		let started = false;
 		for (let attempt = 1; attempt <= 2 && !started; attempt += 1) {
+			if (attempt > 1) {
+				// Re-check before every retry: the terminal may have become a live pi,
+				// another app, a dead pid or gone altogether since the first send.
+				const blocker = retryBlocker(hcJson(["get", terminal, "--json"]));
+				if (blocker) {
+					log(`no retry ${where}: ${blocker}`);
+					break;
+				}
+			}
 			const send = hc(["send", terminal, line]);
 			if (!send.ok) {
 				log(`failed ${where}: hc send exited non-zero (${send.error.trim() || "no stderr"})`);

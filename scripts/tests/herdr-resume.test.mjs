@@ -103,7 +103,7 @@ function recoveredTerminal(overrides = {}) {
 		argv: ["/usr/bin/zsh"],
 		keep: true,
 		state: "live",
-		foreground: { argv: ["/usr/bin/zsh"], name: "zsh", pid: 4242 },
+		foreground: { argv: ["/usr/bin/zsh"], name: "zsh", pid: process.pid },
 		labels: { "herdr.space": "harness", "herdr.tab": "worker" },
 		...overrides,
 	};
@@ -505,23 +505,23 @@ test("hc's own status.app is a second witness: `pi` there is busy too", () => {
 	assert.match(out, /terminal is busy \(app pi\)/);
 });
 
-test("a paste that lands in a wrapped pi marks the entry for this boot, and is not retried", () => {
-	// The recovered shell swallows the line, and what comes back is a wrapped pi. The first run
-	// is today's two attempts; the second run must not type a third.
+test("a sandboxed Boss that reads as bash after exec is restored from one send", () => {
+	// The recovered shell ran the line and `exec` through the sandbox wrapper left `bash` as the
+	// foreground with the same pid, while the whole argv names pi. That is a restore, not a
+	// second paste into a live Boss.
 	writeState(recoveredTerminal(), { afterSend: wrappedPi() });
 	writeEntry();
 
 	const first = run([], { PI_HERDR_RESUME_START_MS: "200" });
-	assert.equal(sends().length, 2);
-	assert.match(first, /failed terminal t3 \(worker\): the line was typed into something that is not a shell/);
-	assert.match(first, /marked for this boot/);
+	assert.equal(sends().length, 1, "the line must be typed exactly once");
+	assert.match(first, /restored terminal t3 \(worker\)/);
 	const saved = JSON.parse(readFileSync(join(stateRoot, "t3.json"), "utf8"));
-	assert.equal(saved.restored_at, undefined, "nothing was restored");
-	assert.match(saved.attempted_boot_id, /./);
+	assert.equal(typeof saved.restored_at, "string", "the wrapped pi is a restore");
+	assert.equal(saved.attempted_at, undefined, "a restored terminal is not marked attempted");
 
 	const second = run([], { PI_HERDR_RESUME_START_MS: "200" });
-	assert.equal(sends().length, 2, "the same boot must not paste the line again");
-	assert.match(second, /typed into a program that was not a shell earlier in this boot/);
+	assert.equal(sends().length, 1, "the same boot must not paste the line again");
+	assert.match(second, /already restored in this boot/);
 });
 
 test("a legacy combined Boss entry is resumed with the pinned provider and medium thinking", () => {

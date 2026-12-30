@@ -193,17 +193,25 @@ export const IS_WIN = process.platform === "win32";
  * that witness a resumed Windows tab read as "nothing started", and the second
  * attempt was typed into the pi the first attempt had started.
  *
- * That second witness is Windows-only, and off Windows it can only hurt: there hc
- * answers the real foreground, so a tab that came back as a shell whose status
- * still claims `app: pi` has *not* started — counting it as started would leave
- * the exec line untyped and the tab a plain shell, the exact failure this service
- * exists to end. So the platform picks the branch, and off Windows the pi witness
- * is never consulted. `onWindows` is a parameter only so both answers can be
- * exercised on one machine (`scripts/tests/herdr-resume-witness.test.mjs`).
+ * That second witness stays Windows-only for an app-only answer: off Windows a
+ * bare shell whose status still claims `app: pi` has *not* started — counting it
+ * as started would leave the exec line untyped and the tab a plain shell, the
+ * exact failure this service exists to end.
+ *
+ * Off Windows, `exec` through a sandbox wrapper keeps `bash` as the foreground
+ * program and keeps the pid: `bash …/pi-sandbox.sh -- pi …` is a live Boss even
+ * though `argv[0]` is a shell. That shape is positively proven by the whole
+ * foreground argv (the existing `piWitness` foreground branch), not by `status.app`
+ * alone, so a bare shell with an unknown or pi app status is still not a start.
+ * `onWindows` is a parameter only so both answers can be exercised on one machine
+ * (`scripts/tests/herdr-resume-witness.test.mjs`).
  */
 export function startedWitness(facts, onWindows = IS_WIN) {
+	if (facts?.state !== "live") return false;
 	const foreground = facts?.foreground?.argv;
 	const started = Array.isArray(foreground) && foreground.length > 0 && !isShellArgv(foreground) && programAlive(facts);
-	if (onWindows) return started || piWitness(facts) !== "";
-	return facts?.state === "live" && started;
+	const witness = piWitness(facts);
+	if (onWindows) return started || witness !== "";
+	// Off Windows the app-only witness is not proof; a foreground argv that names pi is.
+	return started || (witness.startsWith("foreground ") && programAlive(facts));
 }
