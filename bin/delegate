@@ -455,6 +455,67 @@ reservation_clear_on_exit() {
 	return 0
 }
 
+# delegations_validator_js — the shared worker-record validator used by inventory checks, the
+# reservation writer and final registration. Prints a JS function validateDelegations(j, bad)
+# that checks every record's shape, identity, port claims and supported legacy form.
+delegations_validator_js() {
+	cat <<'JS'
+const __delegObj=(v)=>!!v&&typeof v==="object"&&!Array.isArray(v);
+const validateDelegations=(j, bad)=>{
+	if(j===null||typeof j!=="object"||Array.isArray(j)) bad("exists but is not a JSON object of worker records, so its worker inventory cannot be trusted");
+	for(const [key,e] of Object.entries(j)){
+		if(!__delegObj(e)) bad("record \""+key+"\" is not an object, so its claims cannot be trusted");
+		if(e.slug!==undefined&&e.slug!==null&&(typeof e.slug!=="string"||!e.slug.trim())) bad("record \""+key+"\" has a malformed slug claim");
+		if(e.slug!==undefined&&e.slug!==null&&e.slug!==key) bad("record \""+key+"\" has a slug claim \""+e.slug+"\" that does not match its key");
+		if(e.kind!==undefined&&e.kind!==null&&e.kind!=="tab"&&e.kind!=="space") bad("record \""+key+"\" has an unknown kind \""+String(e.kind)+"\"");
+		if(e.state!==undefined&&e.state!==null&&e.state!=="starting") bad("record \""+key+"\" has an unknown state \""+String(e.state)+"\"");
+		for(const f of ["space","spaceName","tab","pane","terminal","cwd","mode","thinking","thinkingEffort","spec","report","startingToken","started","taskDelivery","taskTerminal","taskDeliveredAt","acceptanceSpec"]){
+			if(e[f]!==undefined&&e[f]!==null&&typeof e[f]!=="string") bad("record \""+key+"\" has a malformed "+f+" claim");
+		}
+		for(const f of ["branch","overrideReason","updates"]){
+			if(e[f]!==undefined&&e[f]!==null&&typeof e[f]!=="string"&&typeof e[f]!=="number") bad("record \""+key+"\" has a malformed "+f+" claim");
+		}
+		if(e.paths!==undefined&&e.paths!==null&&typeof e.paths!=="string") bad("record \""+key+"\" has a malformed paths claim");
+		for(const f of ["attempt","portSlot"]){
+			if(e[f]===undefined||e[f]===null) continue;
+			if(typeof e[f]!=="number"||!Number.isInteger(e[f])||e[f]<0) bad("record \""+key+"\" has a malformed "+f+" claim");
+		}
+		for(const f of ["port","portFirst","portLast"]){
+			if(e[f]===undefined||e[f]===null) continue;
+			if(typeof e[f]!=="number"||!Number.isInteger(e[f])||e[f]<1||e[f]>65535) bad("record \""+key+"\" has a malformed "+f+" claim (ports are whole numbers 1..65535)");
+		}
+		for(const f of ["overridden","acceptance","taskDelivered"]){
+			if(e[f]!==undefined&&e[f]!==null&&typeof e[f]!=="boolean") bad("record \""+key+"\" has a malformed "+f+" claim");
+		}
+		const isTab=e.kind==="tab";
+		if(e.state==="starting"&&(typeof e.startingToken!=="string"||!e.startingToken.trim())) bad("record \""+key+"\" is a starting reservation with no token");
+		if(e.state==="starting"&&!isTab) bad("record \""+key+"\" is a starting reservation that is not tab-shaped");
+		const has=(f)=>e[f]!==undefined&&e[f]!==null;
+		const miss=(f)=>"record \""+key+"\" ("+(isTab?"tab":"space")+" record) has no usable "+f+" claim"+(f==="terminal"?" (the record names no terminal)":"");
+		const need=(f)=>{
+			if(typeof e[f]!=="string"||!e[f].trim()) bad(miss(f));
+		};
+		for(const f of ["space","spaceName","tab","terminal","cwd"]){
+			if(has(f)&&(typeof e[f]!=="string"||!e[f].trim())) bad(miss(f));
+		}
+		if(isTab){
+			need("slug"); need("cwd");
+			if(e.state==="starting"){ need("space"); need("spaceName"); }
+			else { need("tab"); need("terminal"); }
+		} else {
+			// The legacy one-space-per-worker shape has no slug field (the key names it) and no tab;
+			// its necessary identity is the space, the terminal and the project cwd.
+			need("cwd"); need("space"); need("terminal");
+		}
+		if(has("portFirst")!==has("portLast")) bad("record \""+key+"\" has an incomplete port interval claim: portFirst and portLast must both be present");
+		if(has("portFirst")&&has("portLast")&&e.portFirst>e.portLast) bad("record \""+key+"\" has portFirst greater than portLast");
+		if(has("port")&&has("portFirst")&&e.port<e.portFirst) bad("record \""+key+"\" has port below portFirst");
+		if(has("port")&&has("portLast")&&e.port>e.portLast) bad("record \""+key+"\" has port above portLast");
+	}
+};
+JS
+}
+
 # delegations_inventory_error <file> — prints why an existing worker record cannot be trusted and
 # returns 1; returns 0 when the file is absent (a space with no workers yet has no file) or carries
 # a complete, well-formed record. An existing empty, zero-byte or corrupt file is never "no
@@ -464,39 +525,18 @@ delegations_inventory_error() {
 	local file=${1:-}
 	[ -n "$file" ] || return 0
 	[ -e "$file" ] || return 0
-	node -e '
-		const fs=require("fs");
+	node -e "$(delegations_validator_js)
+		const fs=require('fs');
 		const file=process.argv[1];
 		const bad=(m)=>{process.stdout.write(m);process.exit(1)};
 		let raw;
-		try{raw=fs.readFileSync(file,"utf8")}catch(e){bad("cannot be read ("+e.message+")")}
-		if(raw.length===0) bad("exists but is zero bytes, so its worker inventory cannot be trusted");
-		if(raw.trim()==="") bad("exists but is empty whitespace ("+raw.length+" bytes), so its worker inventory cannot be trusted");
+		try{raw=fs.readFileSync(file,'utf8')}catch(e){bad('cannot be read ('+e.message+')')}
+		if(raw.length===0) bad('exists but is zero bytes, so its worker inventory cannot be trusted');
+		if(raw.trim()==='') bad('exists but is empty whitespace ('+raw.length+' bytes), so its worker inventory cannot be trusted');
 		let j;
-		try{j=JSON.parse(raw)}catch(e){bad("exists but is corrupt JSON ("+e.message+"), so its worker inventory cannot be trusted")}
-		if(j===null||typeof j!=="object"||Array.isArray(j)) bad("exists but is not a JSON object of worker records, so its worker inventory cannot be trusted");
-		for(const [key,e] of Object.entries(j)){
-			if(!e||typeof e!=="object"||Array.isArray(e)) bad("record \""+key+"\" is not an object, so its claims cannot be trusted");
-			if(e.slug!==undefined&&e.slug!==null&&(typeof e.slug!=="string"||!e.slug.trim())) bad("record \""+key+"\" has a malformed slug claim");
-			if(e.kind!==undefined&&e.kind!==null&&e.kind!=="tab"&&e.kind!=="space") bad("record \""+key+"\" has an unknown kind \""+String(e.kind)+"\"");
-			if(e.state!==undefined&&e.state!==null&&e.state!=="starting") bad("record \""+key+"\" has an unknown state \""+String(e.state)+"\"");
-			for(const f of ["space","spaceName","tab","pane","terminal","cwd","mode","thinking","thinkingEffort","spec","report","startingToken","started","taskDelivery","taskTerminal","taskDeliveredAt","acceptanceSpec"]){
-				if(e[f]!==undefined&&e[f]!==null&&typeof e[f]!=="string") bad("record \""+key+"\" has a malformed "+f+" claim");
-			}
-			for(const f of ["branch","overrideReason","updates"]){
-				if(e[f]!==undefined&&e[f]!==null&&typeof e[f]!=="string"&&typeof e[f]!=="number") bad("record \""+key+"\" has a malformed "+f+" claim");
-			}
-			if(e.paths!==undefined&&e.paths!==null&&typeof e.paths!=="string") bad("record \""+key+"\" has a malformed paths claim");
-			for(const f of ["attempt","portSlot","port","portFirst","portLast"]){
-				if(e[f]===undefined||e[f]===null) continue;
-				if(typeof e[f]!=="number"||!Number.isInteger(e[f])||e[f]<0) bad("record \""+key+"\" has a malformed "+f+" claim");
-			}
-			for(const f of ["overridden","acceptance","taskDelivered"]){
-				if(e[f]!==undefined&&e[f]!==null&&typeof e[f]!=="boolean") bad("record \""+key+"\" has a malformed "+f+" claim");
-			}
-			if(e.state==="starting"&&(typeof e.startingToken!=="string"||!e.startingToken.trim())) bad("record \""+key+"\" is a starting reservation with no token");
-		}
-		process.exit(0);' "$file"
+		try{j=JSON.parse(raw)}catch(e){bad('exists but is corrupt JSON ('+e.message+'), so its worker inventory cannot be trusted')}
+		validateDelegations(j,bad);
+		process.exit(0);" "$file"
 }
 
 # any_delegations_inventory_error — validate every existing space's worker record (and the legacy
@@ -531,11 +571,14 @@ any_delegations_inventory_error() {
 blocking_recovery_file() { printf '%s/blocking-recovery.json' "$(dirname "${1:?blocking_recovery_file needs a record path}")"; }
 
 # blocking_record_add <delegations-file> <slug> <token> <spaceName> <space> <tab> <terminal>
-# <cwd> <spec> <report> <reason> — add one self-contained entry to the blocking record under the
-# records lock of <delegations-file>. The worker record itself is never touched. Fails closed when
+# <cwd> <spec> <report> <reason> [<clear-reservation-token>] — add one self-contained entry to the
+# blocking record under the records lock of <delegations-file>; when the clear token is given, drop
+# only that token-bound starting reservation after the blocking record is durable and before the
+# lock is released, so a failed blocking write leaves the reservation in place. The worker record
+# itself is never overwritten and a replacement reservation is never touched. Fails closed when
 # the blocking file exists but is corrupt.
 blocking_record_add() {
-	local deleg=$1 file out rc=0
+	local deleg=$1 file out clear_out rc=0 clear_rc=0
 	file=$(blocking_recovery_file "$deleg")
 	records_lock "$deleg" || return 1
 	out=$(BLOCKING_FILE=$file node -e '
@@ -558,6 +601,21 @@ blocking_record_add() {
 		process.stdout.write(JSON.stringify(j,null,2)+"\n");' "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" "${10}" "${11}") || rc=$?
 	if [ "$rc" -eq 0 ]; then
 		printf '%s\n' "$out" | records_write "$file" || rc=$?
+	fi
+	if [ "$rc" -eq 0 ] && [ -n "${12:-}" ]; then
+		clear_out=$(DELEG_FILE=$deleg BLOCK_SLUG=$2 BLOCK_TOKEN=${12} node -e '
+			const fs=require("fs");const file=process.env.DELEG_FILE,slug=process.env.BLOCK_SLUG,token=process.env.BLOCK_TOKEN;
+			let raw;
+			try{raw=fs.readFileSync(file,"utf8")}catch{process.exit(0)}
+			let j;
+			try{j=JSON.parse(raw)}catch{process.exit(0)}
+			if(!j||typeof j!=="object"||Array.isArray(j))process.exit(0);
+			const e=j[slug];
+			if(e&&e.state==="starting"&&e.startingToken===token){delete j[slug];process.stdout.write(JSON.stringify(j,null,2)+"\n");}
+			process.exit(0);' 2>/dev/null) || clear_rc=$?
+		if [ "$clear_rc" -eq 0 ] && [ -n "$clear_out" ]; then
+			printf '%s\n' "$clear_out" | records_write "$deleg" || true
+		fi
 	fi
 	records_unlock "$deleg"
 	return "$rc"
@@ -661,16 +719,40 @@ herdr_tab_inventory_state() {
 			try{j=JSON.parse(raw)}catch{process.stdout.write("unknown herdr-app ls printed invalid JSON");return}
 			if(!j||typeof j!=="object"||Array.isArray(j)||!Array.isArray(j.spaces)){process.stdout.write("unknown herdr-app ls returned no spaces array");return}
 			const want=String(process.env.HERDR_TAB_ID||"");
+			const isObj=(v)=>!!v&&typeof v==="object"&&!Array.isArray(v);
+			const text=(v)=>typeof v==="string"&&v.trim()!=="";
+			const hasOwn=(o,f)=>Object.prototype.hasOwnProperty.call(o,f);
+			const unknown=(why)=>{process.stdout.write("unknown "+why);return};
+			const validTerminalRow=(x)=>{
+				if(typeof x==="string") return text(x);
+				if(!isObj(x)) return false;
+				let usable=false;
+				for(const f of ["terminal","id"]){
+					if(!hasOwn(x,f)) continue;
+					if(!text(x[f])) return false;
+					usable=true;
+				}
+				return usable;
+			};
 			const holds=(t)=>{
-				if(!t||typeof t!=="object")return false;
 				const ids=[t.id,t.tab].filter(v=>typeof v==="string");
 				if(ids.includes(want))return true;
 				const terms=Array.isArray(t.terminals)?t.terminals:[];
-				return terms.some(x=>String(x?.terminal??x?.id??x)===want);
+				return terms.some(x=>isObj(x)?(want===x.terminal||want===x.id):x===want);
 			};
 			for(const s of j.spaces){
-				if(!s||typeof s!=="object"||!Array.isArray(s.tabs)){process.stdout.write("unknown herdr-app ls returned a malformed space row");return}
-				for(const t of s.tabs){ if(holds(t)){process.stdout.write("listed "+String(s.id??""));return} }
+				if(!isObj(s)||!text(s.id)||!Array.isArray(s.tabs)){unknown("herdr-app ls returned a malformed space row");return}
+				for(const t of s.tabs){
+					if(!isObj(t)||!text(t.id)){unknown("herdr-app ls returned a malformed tab row");return}
+					if(hasOwn(t,"tab")&&!text(t.tab)){unknown("herdr-app ls returned a malformed tab row");return}
+					if(hasOwn(t,"terminals")){
+						if(!Array.isArray(t.terminals)){unknown("herdr-app ls returned a malformed tab row");return}
+						for(const x of t.terminals){
+							if(!validTerminalRow(x)){unknown("herdr-app ls returned a malformed tab terminal row");return}
+						}
+					}
+					if(holds(t)){process.stdout.write("listed "+s.id);return}
+				}
 			}
 			process.stdout.write("absent");
 		});' || printf 'unknown herdr-app ls could not be read'
@@ -840,18 +922,55 @@ space_open_pr_inventory() {
 			const limit=Number(process.env.PR_LIMIT||200);
 			if(j.length>=limit) bad("gh pr list returned "+j.length+" open pull requests at the "+limit+"-row cap, so completeness cannot be proven");
 			const now=Date.now(), month=30*24*3600*1000, owner=String(process.env.PR_OWNER||"");
+			const isObj=(v)=>!!v&&typeof v==="object"&&!Array.isArray(v);
+			const isGhTime=(s)=>{
+				if(typeof s!=="string") return false;
+				const m=/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|([+-])(\d{2}):(\d{2}))$/.exec(s);
+				if(!m) return false;
+				const Y=+m[1],M=+m[2],D=+m[3],hh=+m[4],mm=+m[5],ss=+m[6];
+				if(Y<1970||M<1||M>12||D<1||hh>23||mm>59||ss>59) return false;
+				if(m[7]&&(+m[8]>23||+m[9]>59)) return false;
+				const leap=(Y%4===0&&Y%100!==0)||Y%400===0;
+				const days=[31,leap?29:28,31,30,31,30,31,31,30,31,30,31][M-1];
+				return D<=days&&Number.isFinite(Date.parse(s));
+			};
 			const lines=[];
 			for(const p of j){
 				if(!p||typeof p!=="object"||Array.isArray(p)) bad("gh pr list returned a malformed row (not an object), so the open pull requests cannot be classified");
 				if(typeof p.number!=="number"||!Number.isInteger(p.number)||p.number<=0) bad("gh pr list returned a malformed row (PR number is not a positive integer), so the open pull requests cannot be classified");
 				const branch=typeof p.headRefName==="string"?p.headRefName.trim():"";
 				if(!branch) bad("gh pr list returned a malformed row (PR #"+p.number+" has no headRefName), so the open pull requests cannot be classified");
-				const url=typeof p.url==="string"?p.url:(p.url==null?"":String(p.url));
-				const headOwner=String((p.headRepositoryOwner||{}).login||"");
+				if(p.url!==undefined&&p.url!==null&&typeof p.url!=="string") bad("gh pr list returned a malformed row (PR #"+p.number+" has a malformed url)");
+				const url=typeof p.url==="string"?p.url:"";
+				if(p.isCrossRepository!==undefined&&p.isCrossRepository!==null&&typeof p.isCrossRepository!=="boolean") bad("gh pr list returned a malformed row (PR #"+p.number+" has a malformed isCrossRepository claim)");
+				const validLogin=(s,allowBot,allowApp)=>{
+					if(typeof s!=="string"||s.length===0||s.trim()!==s) return false;
+					let v=s;
+					if(allowApp&&v.startsWith("app/")) v=v.slice(4);
+					if(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(v)) return true;
+					return allowBot&&/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\[bot\]$/.test(v);
+				};
+				let headOwner="";
+				if(p.headRepositoryOwner!==undefined&&p.headRepositoryOwner!==null){
+					if(!isObj(p.headRepositoryOwner)) bad("gh pr list returned a malformed row (PR #"+p.number+" has a malformed headRepositoryOwner claim)");
+					if(p.headRepositoryOwner.login!==undefined&&p.headRepositoryOwner.login!==null){
+						if(!validLogin(p.headRepositoryOwner.login,false,false)) bad("gh pr list returned a malformed row (PR #"+p.number+" has a malformed headRepositoryOwner.login claim)");
+						headOwner=p.headRepositoryOwner.login;
+					}
+				}
+				if(p.isCrossRepository===false&&owner&&headOwner&&headOwner!==owner) bad("gh pr list returned a contradictory row (PR #"+p.number+" has isCrossRepository false but headRepositoryOwner.login \""+headOwner+"\" differs from "+owner+")");
 				const fork=(p.isCrossRepository===true||(owner&&headOwner&&headOwner!==owner))?"1":"0";
-				const who=String((p.author||{}).login||"").replace(/^app\//,"");
-				const bot=(/\[bot\]$/.test(who)||who==="dependabot"||who==="renovate")?"1":"0";
-				const t=Date.parse(typeof p.updatedAt==="string"?p.updatedAt:"");
+				let who="";
+				if(p.author!==undefined&&p.author!==null){
+					if(!isObj(p.author)) bad("gh pr list returned a malformed row (PR #"+p.number+" has a malformed author claim)");
+					if(p.author.login!==undefined&&p.author.login!==null){
+						if(!validLogin(p.author.login,true,true)) bad("gh pr list returned a malformed row (PR #"+p.number+" has a malformed author.login claim)");
+						who=p.author.login;
+					}
+				}
+				who=who.replace(/^app\//,"");
+				const bot=(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\[bot\]$/.test(who)||who==="dependabot"||who==="renovate")?"1":"0";
+				const t=isGhTime(p.updatedAt)?Date.parse(p.updatedAt):NaN;
 				const validTime=Number.isFinite(t);
 				const recent=validTime?(now-t<=month?"1":"0"):"0";
 				lines.push([p.number,branch,url,recent,fork,bot,validTime?"1":"0"].join("|"));
@@ -2300,29 +2419,30 @@ worktree_paths() {
 	return 0
 }
 
-# space_held_paths <space> <project> <remote> [<updates-pr>] — every path already claimed in this
-# repo, one per line as "<holder>|<path>": the changed files of every open pull request the space
-# has, and the dirty plus committed-but-unmerged files of every running worker's worktree.
-#
-# A pull request whose diff cannot be read (`gh` absent, no network, no remote) contributes nothing:
-# an unreadable answer is silence here, the same way `space_open_pr` treats it, and a repo this side
-# cannot ask about is not a repo with nothing in it. The running workers are read from the record and
-# from their worktrees, which is local and certain.
+# space_held_paths <space> <project> <remote> [<updates-pr>] [<prs-inventory>] — every path
+# already claimed in this repo, one per line as "<holder>|<path>": the changed files of every open
+# pull request the space has, and the dirty plus committed-but-unmerged files of every running
+# worker's worktree. The caller passes the validated PR inventory it derived its PR count from, so
+# the path gate never asks a second time and never reads a failed answer as "no claim". A PR diff
+# that cannot be read refuses; the running workers are read locally from the record and worktrees.
 space_held_paths() {
-	local space=${1:-} project=${2:-} remote=${3:-} updates=${4:-0} num branch url slug word cwd wt path
+	local space=${1:-} project=${2:-} remote=${3:-} updates=${4:-0} prs_inv=${5:-} num branch url slug word cwd wt path diff_out
 	if [ -n "$project" ] && [ -n "$remote" ] && command -v gh >/dev/null 2>&1; then
 		# `if` and not `[ ... ] && ...`: a false guard on the last line of a loop body is a failing
 		# command under `set -e`, and this function runs inside a command substitution, where that
 		# would quietly return no held paths at all — the one answer a gate must never give.
 		# Not `IFS= read`: an empty IFS turns off word splitting, and the whole line would arrive as
-		# one number. `space_open_pr` writes number, branch and url separated by single spaces.
+		# one number. The validated inventory writes number, branch and url separated by spaces.
 		while read -r num branch url; do
 			[ -n "${num:-}" ] || continue
 			if [ "$num" = "$updates" ]; then continue; fi
+			if ! diff_out=$(gh pr diff "$num" --repo "$remote" --name-only 2>/dev/null); then
+				die "refusing to spawn in $project: the changed paths of open PR #$num ($branch) could not be read from $remote, so its path claims cannot be checked"
+			fi
 			while IFS= read -r path; do
 				if [ -n "$path" ]; then printf 'PR #%s|%s\n' "$num" "$path"; fi
-			done <<<"$(gh pr diff "$num" --repo "$remote" --name-only 2>/dev/null || true)"
-		done <<<"$(space_open_pr "$space" "$project" "$remote")"
+			done <<<"$diff_out"
+		done <<<"$prs_inv"
 	fi
 	[ "$(space_field "$space" git)" = true ] || return 0
 	[ -f "$(space_delegations "$space")" ] || return 0
@@ -2365,7 +2485,11 @@ A spawn with no paths is not disjoint from anything, so it is not allowed beside
 	if ! prs_inv=$(space_open_pr_inventory "$space" "$project" "$remote"); then
 		die "refusing to spawn in $project: the complete open-pull-request inventory on ${remote:-the space remote} could not be read, so PR path claims cannot be checked"
 	fi
-	hits=$(SPAWN_PATHS=$paths HELD="$(space_held_paths "$space" "$project" "$remote" "$updates")" node -e '
+	local held
+	if ! held=$(space_held_paths "$space" "$project" "$remote" "$updates" "$prs_inv"); then
+		die "refusing to spawn in $project: PR path claims could not be read"
+	fi
+	hits=$(SPAWN_PATHS=$paths HELD="$held" node -e '
 		// A trailing slash is how `git status --porcelain` reports a whole untracked directory and how
 		// a person writes one; "src/" and "src" are the same claim, so both sides are trimmed once.
 		const clean = (s) => String(s || "").trim().replace(/\/+$/, "");
@@ -4472,35 +4596,48 @@ Open it again, or make a new space and start there:
 	task_text=$(worker_task_text "$spawn_slug" "$spec" "$report" "$port_first" "$port_last")
 	# The starting reservation, written under the records lock before the tab exists: it is the token
 	# the final registration checks, so a reservation that disappeared or was replaced can never be
-	# overwritten into a worker record. An existing record that cannot be trusted refuses here rather
-	# than being treated as absent; the exit trap clears only this token's reservation.
+	# overwritten into a worker record. The one read under the lock validates the exact document it
+	# mutates (shared validator), so an unreadable, malformed or untrustworthy inventory is never
+	# treated as absent; the exit trap clears only this token's reservation.
 	local res_err res_rc=0
-	if ! res_err=$(delegations_inventory_error "$DELEGATIONS_WRITE"); then
-		die "refusing to spawn $spawn_slug: worker record $DELEGATIONS_WRITE $res_err. The complete worker inventory cannot be trusted, so no tab was opened."
-	fi
 	SPAWN_RESERVATION_FILE=$DELEGATIONS_WRITE
 	SPAWN_RESERVATION_SLUG=$spawn_slug
 	SPAWN_RESERVATION_TOKEN="$(printf '%s-%s-%s' "$$" "$(date +%s)" "$RANDOM$RANDOM")"
-	res_err=$(records_mutate "$DELEGATIONS_WRITE" '
-		const fs=require("fs");const [state,slug,token,spaceName,herdrSpace,cwd,spec,report,portSlot,port,portFirst,portLast,attempt]=process.argv.slice(1);
+	records_lock "$DELEGATIONS_WRITE" || {
+		SPAWN_RESERVATION_FILE=""
+		SPAWN_RESERVATION_SLUG=""
+		SPAWN_RESERVATION_TOKEN=""
+		die "refusing to spawn $spawn_slug: worker record $DELEGATIONS_WRITE could not be locked, so no tab was opened"
+	}
+	res_err=$(node -e "$(delegations_validator_js)
+		const fs=require('fs');
+		const [state,slug,token,spaceName,herdrSpace,cwd,spec,report,portSlot,port,portFirst,portLast,attempt]=process.argv.slice(1);
 		const bad=(m)=>{process.stderr.write(m);process.exit(4)};
 		let raw=null;
-		try{raw=fs.readFileSync(state,"utf8")}catch{}
-		if(raw!==null&&raw.trim()==="") bad("worker record "+state+" exists but is empty\n");
+		try{raw=fs.readFileSync(state,'utf8')}catch(e){if(e.code!=='ENOENT') bad('worker record '+state+' cannot be read ('+e.message+')')}
 		let j={};
-		try{j=JSON.parse(raw||"{}")}catch(e){bad("worker record "+state+" is corrupt JSON\n")}
-		if(j===null||typeof j!=="object"||Array.isArray(j)) bad("worker record "+state+" is not a JSON object\n");
-		if(j[slug]) bad("a worker named '"+slug+"' already exists in the record\n");
-		j[slug]={slug,kind:"tab",state:"starting",startingToken:token,started:new Date().toISOString(),
+		if(raw!==null){
+			if(raw.length===0) bad('exists but is zero bytes, so its worker inventory cannot be trusted');
+			if(raw.trim()==='') bad('exists but is empty whitespace ('+raw.length+' bytes), so its worker inventory cannot be trusted');
+			try{j=JSON.parse(raw)}catch(e){bad('exists but is corrupt JSON ('+e.message+'), so its worker inventory cannot be trusted')}
+			validateDelegations(j,bad);
+		}
+		if(j[slug]) bad('a worker named '+slug+' already exists in the record');
+		j[slug]={slug,kind:'tab',state:'starting',startingToken:token,started:new Date().toISOString(),
 			spaceName,space:herdrSpace,cwd,spec,report,
 			portSlot:Number(portSlot),port:Number(port),portFirst:Number(portFirst||port),portLast:Number(portLast),attempt:Number(attempt||1)};
-		process.stdout.write(JSON.stringify(j,null,2)+"\n");' "$spawn_slug" "$SPAWN_RESERVATION_TOKEN" "$SPACE" "$space_id" "$cwd" "$record_spec" "$report" \
+		process.stdout.write(JSON.stringify(j,null,2)+'\n');" "$DELEGATIONS_WRITE" "$spawn_slug" "$SPAWN_RESERVATION_TOKEN" "$SPACE" "$space_id" "$cwd" "$record_spec" "$report" \
 		"$port_slot" "$port_first" "$port_first" "$port_last" "$attempt" 2>&1) || res_rc=$?
+	if [ "$res_rc" -eq 0 ] && ! printf '%s\n' "$res_err" | records_write "$DELEGATIONS_WRITE"; then
+		res_err="worker record $DELEGATIONS_WRITE could not be written"
+		res_rc=1
+	fi
+	records_unlock "$DELEGATIONS_WRITE"
 	if [ "$res_rc" -ne 0 ]; then
 		SPAWN_RESERVATION_FILE=""
 		SPAWN_RESERVATION_SLUG=""
 		SPAWN_RESERVATION_TOKEN=""
-		die "refusing to spawn $spawn_slug: its starting reservation could not be recorded in $DELEGATIONS_WRITE, so no tab was opened (${res_err:-record write failed})"
+		die "refusing to spawn $spawn_slug: worker record $DELEGATIONS_WRITE $res_err. The complete worker inventory cannot be trusted, so no tab was opened."
 	fi
 	out=$(herdr-app do tab.new --name "$spawn_slug" --space "$space_id" --folder "$cwd" \
 		--argv "$argv" --task "$task_text" --focus false 2>&1) \
@@ -4517,18 +4654,20 @@ Open it again, or make a new space and start there:
 	# written only when the entry still is this spawn's starting reservation with its token, so a
 	# reservation that disappeared or was replaced is never overwritten.
 	local res_token=$SPAWN_RESERVATION_TOKEN reg_rc=0 reg_err
-	reg_err=$(records_mutate "$DELEGATIONS_WRITE" '
-		const fs=require("fs");const [state,slug,space,tab,pane,terminal,cwd,mode,thinking,spec,report,jevEffort,overridden,reason,branch,acceptance,sourceSpec,spaceName,updates,portSlot,port,portLast,paths,attempt,portFirst,token]=process.argv.slice(1);
+	reg_err=$(records_mutate "$DELEGATIONS_WRITE" "$(delegations_validator_js)
+		const fs=require('fs');const [state,slug,space,tab,pane,terminal,cwd,mode,thinking,spec,report,jevEffort,overridden,reason,branch,acceptance,sourceSpec,spaceName,updates,portSlot,port,portLast,paths,attempt,portFirst,token]=process.argv.slice(1);
 		let j={};
-		try{j=JSON.parse(fs.readFileSync(state,"utf8"))}catch(e){console.error("worker record "+state+" could not be read ("+e.message+")");process.exit(4)}
+		try{j=JSON.parse(fs.readFileSync(state,'utf8'))}catch(e){console.error('worker record '+state+' could not be read ('+e.message+')');process.exit(4)}
+		const bad=(m)=>{console.error(m);process.exit(4)};
+		validateDelegations(j,bad);
 		const existing=j[slug];
-		if(!existing||existing.state!=="starting"||existing.startingToken!==token){
-			console.error("the starting reservation for "+slug+" was lost or replaced before the final worker record could be written");
+		if(!existing||existing.state!=='starting'||existing.startingToken!==token){
+			console.error('the starting reservation for '+slug+' was lost or replaced before the final worker record could be written');
 			process.exit(4);
 		}
-		j[slug]={slug,kind:"tab",space,spaceName,tab,pane,terminal,cwd,mode,thinking,thinkingEffort:jevEffort,spec,report,
-			overridden:overridden==="true",overrideReason:reason||null,branch:branch||null,acceptance:acceptance==="true",
-			updates:updates==="0"?null:Number(updates),paths:paths||null,attempt:Number(attempt||1),
+		j[slug]={slug,kind:'tab',space,spaceName,tab,pane,terminal,cwd,mode,thinking,thinkingEffort:jevEffort,spec,report,
+			overridden:overridden==='true',overrideReason:reason||null,branch:branch||null,acceptance:acceptance==='true',
+			updates:updates==='0'?null:Number(updates),paths:paths||null,attempt:Number(attempt||1),
 			// The block itself, not only the index: a restart, `list` and `notify-boss` read this back,
 			// so a host that changed underneath the worker cannot move the number under it. `port` is
 			// the field an older record and an older reader have; then both carry the same block.
@@ -4536,8 +4675,8 @@ Open it again, or make a new space and start there:
 			acceptanceSpec:sourceSpec||null,started:new Date().toISOString(),
 			// Durable task delivery: `pending` until pi has the task in hand, so a spawn that dies
 			// during the banner wait is recovered (or reported unsent), never read as working.
-			taskDelivery:"pending",taskDelivered:false,taskDeliveredAt:null};
-		process.stdout.write(JSON.stringify(j,null,2)+"\n");' \
+			taskDelivery:'pending',taskDelivered:false,taskDeliveredAt:null};
+		process.stdout.write(JSON.stringify(j,null,2)+'\n');" \
 		"$spawn_slug" "$space" "$tab" "$pane" "$terminal" "$cwd" "$mode" "$thinking" "$record_spec" "$report" \
 		"$jev_effort" "$overridden" "$reason" "${updates_branch:-$base_branch}" "$acceptance_bool" "$source_spec" "$SPACE" "$updates" \
 		"$port_slot" "$port_first" "$port_last" "$paths" "$attempt" "$port_first" "$SPAWN_RESERVATION_TOKEN" 2>&1) || reg_rc=$?
@@ -4547,34 +4686,66 @@ Open it again, or make a new space and start there:
 		SPAWN_RESERVATION_FILE=""
 		SPAWN_RESERVATION_SLUG=""
 		SPAWN_RESERVATION_TOKEN=""
-		local why close_rc=0 close_ok=0 block_file block_rc=0
+		local why close_rc=0 close_ok=0 block_file block_rc=0 res_state=unknown
 		why=$(printf '%s' "$reg_err" | tr '\n' ' ' | sed -e 's/[[:space:]]*$//')
 		[ -n "$why" ] || why="its record could not be written to $DELEGATIONS_WRITE"
 		if [ -n "${tab:-}" ]; then
 			tab_close "$tab" "$spawn_slug" "${terminal:-}" || close_rc=$?
 			[ "$close_rc" -eq 0 ] && close_ok=1
 		fi
-		# Remove our own starting reservation only while it still is ours (same token): a replacement
-		# reservation and a finished worker record stay exactly as they are.
-		records_mutate "$DELEGATIONS_WRITE" '
-			const fs=require("fs");const [state,slug,token]=process.argv.slice(1);
-			let j={};
-			try{j=JSON.parse(fs.readFileSync(state,"utf8"))}catch{process.exit(0)}
-			const e=j[slug];
-			if(e&&e.state==="starting"&&e.startingToken===token){delete j[slug];}
-			process.stdout.write(JSON.stringify(j,null,2)+"\n");' "$spawn_slug" "$res_token" >/dev/null 2>&1 || true
 		if [ "$close_ok" = 1 ]; then
+			# The tab is proven closed, so removing our token-bound reservation is safe; a replacement
+			# reservation and a finished worker record stay exactly as they are.
+			records_mutate "$DELEGATIONS_WRITE" '
+				const fs=require("fs");const [state,slug,token]=process.argv.slice(1);
+				let j={};
+				try{j=JSON.parse(fs.readFileSync(state,"utf8"))}catch{process.exit(0)}
+				const e=j[slug];
+				if(e&&e.state==="starting"&&e.startingToken===token){delete j[slug];}
+				process.stdout.write(JSON.stringify(j,null,2)+"\n");' "$spawn_slug" "$res_token" >/dev/null 2>&1 || true
 			die "$spawn_slug was started in tab ${tab:-?} (terminal ${terminal:-?}) but its record could not be written to $DELEGATIONS_WRITE ($why), so nothing tracks it. Its tab was proven closed; start the worker again:
   $BIN/delegate spawn $spawn_slug --cwd $cwd \"<task>\""
 		fi
+		# Uncertain cleanup: the durable block is written first under the records lock, then only our
+		# token-bound reservation is removed while the same lock is held; when the block cannot be
+		# written the reservation is kept, never removed.
 		block_file=$(blocking_recovery_file "$DELEGATIONS_WRITE")
 		blocking_record_add "$DELEGATIONS_WRITE" "$spawn_slug" "$res_token" "$SPACE" "${space:-$space_id}" \
-			"${tab:-}" "${terminal:-}" "$cwd" "$record_spec" "$report" "$why; tab close could not prove the tab is gone" || block_rc=$?
+			"${tab:-}" "${terminal:-}" "$cwd" "$record_spec" "$report" "$why; tab close could not prove the tab is gone" "$res_token" || block_rc=$?
 		if [ "$block_rc" -ne 0 ]; then
-			die "$spawn_slug could not record its worker ($why) and its tab ${tab:-?} (terminal ${terminal:-?}) could not be proven closed, so that tab may still be open. The durable blocking recovery record $block_file could not be written either — close the tab by hand and confirm it is gone:
+			res_state=$(DELEG_FILE="$DELEGATIONS_WRITE" BLOCK_SLUG="$spawn_slug" BLOCK_TOKEN="$res_token" node -e '
+				const fs=require("fs");
+				const file=process.env.DELEG_FILE,slug=process.env.BLOCK_SLUG,token=process.env.BLOCK_TOKEN;
+				let j;
+				try{j=JSON.parse(fs.readFileSync(file,"utf8"))}catch{process.stdout.write("unknown");process.exit(0)}
+				if(!j||typeof j!=="object"||Array.isArray(j)){process.stdout.write("unknown");process.exit(0)}
+				const e=j[slug];
+				if(e===undefined||e===null) process.stdout.write("missing");
+				else if(e&&typeof e==="object"&&e.state==="starting"&&e.startingToken===token) process.stdout.write("kept");
+				else process.stdout.write("replaced");
+				process.exit(0);' 2>/dev/null) || res_state=unknown
+			case "$res_state" in
+			kept)
+				die "$spawn_slug could not record its worker ($why) and its tab ${tab:-?} (terminal ${terminal:-?}) could not be proven closed, so that tab may still be open. The durable blocking recovery record $block_file could not be written either, and its own token-bound starting reservation was verified still present in $DELEGATIONS_WRITE (its starting reservation was kept). Close the tab by hand and confirm it is gone, then recover worker $spawn_slug in tab ${tab:-?} (terminal ${terminal:-?}):
   herdr-app do tab.close --id ${tab:-?}
   herdr-app ls
-  $BIN/delegate list"
+  $BIN/delegate list" ;;
+			replaced)
+				die "$spawn_slug could not record its worker ($why) and its tab ${tab:-?} (terminal ${terminal:-?}) could not be proven closed, so that tab may still be open. The durable blocking recovery record $block_file could not be written either. Its own token-bound starting reservation was replaced in $DELEGATIONS_WRITE; the replacement reservation was left untouched and no durable blocking record of its own could be confirmed. Close the tab by hand and confirm it is gone, then recover worker $spawn_slug in tab ${tab:-?} (terminal ${terminal:-?}):
+  herdr-app do tab.close --id ${tab:-?}
+  herdr-app ls
+  $BIN/delegate repair $spawn_slug" ;;
+			missing)
+				die "$spawn_slug could not record its worker ($why) and its tab ${tab:-?} (terminal ${terminal:-?}) could not be proven closed, so that tab may still be open. The durable blocking recovery record $block_file could not be written either. Its own token-bound starting reservation is no longer present in $DELEGATIONS_WRITE, so no durable blocking record of its own could be confirmed. Close the tab by hand and confirm it is gone, then recover worker $spawn_slug in tab ${tab:-?} (terminal ${terminal:-?}):
+  herdr-app do tab.close --id ${tab:-?}
+  herdr-app ls
+  $BIN/delegate repair $spawn_slug" ;;
+			*)
+				die "$spawn_slug could not record its worker ($why) and its tab ${tab:-?} (terminal ${terminal:-?}) could not be proven closed, so that tab may still be open. The durable blocking recovery record $block_file could not be written either. The state of its own token-bound starting reservation in $DELEGATIONS_WRITE could not be confirmed, so no durable blocking record of its own could be confirmed. Close the tab by hand and confirm it is gone, then recover worker $spawn_slug in tab ${tab:-?} (terminal ${terminal:-?}):
+  herdr-app do tab.close --id ${tab:-?}
+  herdr-app ls
+  $BIN/delegate repair $spawn_slug" ;;
+			esac
 		fi
 		die "$spawn_slug could not record its worker ($why) and its tab ${tab:-?} (terminal ${terminal:-?}) could not be proven closed, so that tab may still be open. A durable blocking recovery record is at $block_file. Close the tab by hand and confirm it is gone, then clear the block:
   herdr-app do tab.close --id ${tab:-?}
@@ -6143,22 +6314,17 @@ settle_space() {
 	return 0
 }
 
-# tab_close <id> <name> — close one herdr tab and prove it is gone.
-#
-# The same "answering 0 is not the thing being gone" as space_close, one level down: a tab that
-# herdr still lists after tab.close is a tab somebody has to close by hand, and the worker's
-# record stays so a retry reads it. The id is matched as a JSON token in `herdr-app ls`, never
-# parsed out of a shape this side does not own. Returns 1, naming the id and the name, only when
-# herdr still lists the tab. The space it was in is left as it was minus that tab: settle_space
-# closes an unnamed skeleton the app left behind, which is the shell tab a person never opened.
 # tab_close <id> <name> [<terminal>] — close one herdr tab and prove it is gone.
 #
-# Answering 0 is not the thing being gone: `herdr-app do tab.close` answering is a request, and the
-# proof is the next `herdr-app ls`. A failed or unusable inventory — no herdr-app, a failing `ls`,
-# an empty answer, invalid JSON or a shape this side cannot read — is unknown, never proof the tab
-# is gone, and is reported with the concrete tab and terminal identity so a durable recovery record
-# can name them. The space it was in is left as it was minus that tab: settle_space closes an
-# unnamed skeleton the app left behind, which is the shell tab a person never opened.
+# The same "answering 0 is not the thing being gone" as space_close, one level down: a non-zero
+# `herdr-app do tab.close` is uncertain even if a later inventory does not list the tab, and a tab
+# herdr still lists after a successful tab.close is a tab somebody has to close by hand. Only a
+# successful tab.close followed by a valid inventory that does not list the tab proves it gone;
+# a failed or unusable inventory — no herdr-app, a failing `ls`, an empty answer, invalid JSON or a
+# malformed tab row — is unknown, never absence. Every refusal names the concrete tab and terminal
+# identity so a durable recovery record can name them. The space it was in is left as it was minus
+# that tab: settle_space closes an unnamed skeleton the app left behind, which is the shell tab a
+# person never opened.
 tab_close() {
 	local id=$1 name=$2 terminal=${3:-} attempt state close_rc close_out space_id before=""
 	[ -n "$id" ] || return 0
@@ -6174,6 +6340,12 @@ tab_close() {
 	for attempt in 1 2; do
 		close_rc=0
 		close_out=$(herdr-app do tab.close --id "$id" 2>&1) || close_rc=$?
+		if [ "$close_rc" -ne 0 ]; then
+			printf '%s: warning: tab %s%s (terminal %s) could not be proven closed — tab.close exited %s%s, so the close is uncertain even if the inventory does not list the tab. The tab may still be open.\n' \
+				"$prog" "$id" "${name:+ ($name)}" "${terminal:-?}" "$close_rc" "${close_out:+ ($close_out)}" >&2
+			printf '  herdr-app ls\n  herdr-app do tab.close --id %s\n  %s repair %s\n' "$id" "$BIN/delegate" "<slug>" >&2
+			return 1
+		fi
 		state=$(herdr_tab_inventory_state "$id")
 		case $state in
 		absent)

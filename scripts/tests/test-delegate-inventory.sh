@@ -72,8 +72,13 @@ cat >"$WORK/stub/gh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$GH_LOG"
 if [ "$1 $2" = "pr diff" ]; then
+	if [ "${GH_DIFF_FAIL:-0}" = 1 ]; then printf 'gh: diff failed\n' >&2; exit 1; fi
 	[ -n "${GH_DIFF_DIR:-}" ] && [ -f "$GH_DIFF_DIR/$3" ] && cat "$GH_DIFF_DIR/$3"
 	exit 0
+fi
+if [ "$1 $2" = "pr list" ] && [ -n "${GH_LIST_FAIL_FROM:-}" ]; then
+	n=$(grep -c '^pr list' "$GH_LOG" 2>/dev/null || true)
+	if [ "$n" -ge "$GH_LIST_FAIL_FROM" ]; then printf 'gh: list call %s failed\n' "$n" >&2; exit 1; fi
 fi
 if [ "$1 $2" = "pr view" ]; then
 	exit 1
@@ -105,7 +110,21 @@ case "$1 $2" in
 		if(file) fs.writeFileSync(file,JSON.stringify(j)+"\n");'
 	printf '{"space":"sp-inv","tab":"tb-inv","pane":"p-inv","terminal":"t-inv"}\n' ;;
 "do tab.close")
-	if [ "${HERDR_TAB_CLOSE_FAIL:-0}" = 1 ]; then printf 'tab.close said no\n' >&2; exit 1; fi
+	if [ "${HERDR_TAB_CLOSE_FAIL:-0}" = 1 ]; then
+		if [ "${HERDR_TAB_CLOSE_FAIL_REMOVE:-0}" = 1 ]; then
+			ID=$(printf '%s\n' "$*" | sed -nE 's/.*--id ([^ ]+).*/\1/p')
+			STATE="${HERDR_STATE_FILE:-}" ID="$ID" node -e '
+				const fs=require("fs");
+				const file=process.env.STATE||"";
+				let j={spaces:[]};
+				try{j=JSON.parse(fs.readFileSync(file,"utf8"))}catch{}
+				for(const s of (Array.isArray(j.spaces)?j.spaces:[])){
+					if(s&&Array.isArray(s.tabs)) s.tabs=s.tabs.filter(t=>String(t&&(t.id??t.tab))!==process.env.ID);
+				}
+				if(file) fs.writeFileSync(file,JSON.stringify(j)+"\n");'
+		fi
+		printf 'tab.close said no\n' >&2; exit 1
+	fi
 	if [ "${HERDR_TAB_CLOSE_NOOP:-0}" != 1 ]; then
 		ID=$(printf '%s\n' "$*" | sed -nE 's/.*--id ([^ ]+).*/\1/p')
 		STATE="${HERDR_STATE_FILE:-}" ID="$ID" node -e '
@@ -185,6 +204,10 @@ add_tab() { # <id> <name>
 valid_rows() { # <count> [start]
 	node -e 'const n=Number(process.argv[1]),start=Number(process.argv[2]||1);const rows=[];for(let i=0;i<n;i++){const num=start+i;rows.push({number:num,headRefName:"feat/pr"+num,updatedAt:new Date().toISOString(),url:"https://example.invalid/pull/"+num,isCrossRepository:false});}process.stdout.write(JSON.stringify(rows))' "$1" "${2:-1}"
 }
+pr_json() { # <number> <branch> [extra-json]
+	node -e 'const [number,branch,extra]=process.argv.slice(1);const r={number:Number(number),headRefName:branch,updatedAt:new Date().toISOString(),url:"https://example.invalid/pull/"+number,isCrossRepository:false};if(extra) Object.assign(r,JSON.parse(extra));process.stdout.write(JSON.stringify([r]))' "$1" "$2" "${3:-}"
+}
+write_tabs_json() { printf '%s\n' "$1" >"$HERDR_STATE_FILE"; }
 space_new() { # <name> <project>
 	"$SPACE" new --name "$1" --project "$2" >/dev/null 2>&1 || {
 		printf 'FAIL fixture: space new %s failed\n' "$1" >&2
@@ -342,6 +365,82 @@ write_list '[{"number":3,"headRefName":"feat/fork","updatedAt":"bad","isCrossRep
 reset_tabs
 run "$DELEGATE" spawn fbok --space forkbot --cwd "$(projof forkbot)" --paths a.txt "do one thing and stop"
 if [ "$RC" -eq 0 ]; then pass 'the spawn goes ahead: neither row is this space pull request'; else fail 'a fork or bot row was counted or refused' "$OUT"; fi
+new_case 'a valid PR list followed by a failing gh list still refuses by the validated path claim'
+space_make b1space git
+"$SPACE" policy b1space --max-open-prs 200 >/dev/null 2>&1 || true
+write_list "$(pr_json 7 feat/conflict)"
+printf 'bin/delegate\n' >"$GH_DIFF_DIR/7"
+: >"$GH_LOG"
+GH_LIST_FAIL_FROM=3 run "$DELEGATE" spawn vargh --space b1space --cwd "$(projof b1space)" --paths bin/delegate "do one thing and stop"
+if [ "$RC" -ne 0 ] && has 'PR #7' && has 'bin/delegate'; then
+	pass 'the validated inventory refused by PR #7 path claim even though a second gh list would fail'
+else
+	fail 'a second failing gh list hid the PR path claim' "$OUT"
+fi
+if [ "$(gh_calls 'pr list' | tr -d ' ')" = 2 ]; then
+	pass 'gh pr list was not fetched a third time by the path check'
+else
+	fail 'gh pr list was fetched an unexpected number of times' "$(cat "$GH_LOG")"
+fi
+
+new_case 'a failing gh pr diff refuses instead of counting as an empty claim'
+printf 'bin/delegate\n' >"$GH_DIFF_DIR/7"
+write_list "$(pr_json 8 feat/diff)"
+before_tabs=$(tabs)
+GH_DIFF_FAIL=1 run "$DELEGATE" spawn diffpr --space b1space --cwd "$(projof b1space)" --paths a.txt "do one thing and stop"
+if [ "$RC" -ne 0 ] && has 'PR #8' && has 'could not be read' && has 'path claims cannot be checked'; then
+	pass 'the failing PR diff refuses and names PR #8 and the unchecked path claims'
+else
+	fail 'a failing gh pr diff was read as an empty path claim' "$OUT"
+fi
+if [ "$(tabs)" = "$before_tabs" ]; then pass 'no tab was opened on failing PR diff'; else fail 'a tab was opened despite failing PR diff'; fi
+write_list '[]'
+
+new_case 'invalid updatedAt values refuse instead of becoming stale rows'
+space_make b7space git
+for badtime in '0' '2026-02-31T10:00:00Z' 'January 1 2026' '2026-13-01T00:00:00Z'; do
+	write_list "$(printf '[{"number":9,"headRefName":"feat/badtime","updatedAt":"%s","url":"https://example.invalid/pull/9"}]' "$badtime")"
+	before_tabs=$(tabs)
+	run "$DELEGATE" spawn badtime --space b7space --cwd "$(projof b7space)" --paths a.txt "do one thing and stop"
+	if [ "$RC" -ne 0 ] && has 'PR #9' && has 'parseable updatedAt'; then
+		pass "invalid updatedAt '$badtime' refuses and names PR #9"
+	else
+		fail "invalid updatedAt '$badtime' was accepted (PR disappeared or refused wrongly)" "$OUT"
+	fi
+	if [ "$(tabs)" = "$before_tabs" ]; then pass "invalid updatedAt '$badtime': no tab opened"; else fail "invalid updatedAt '$badtime': a tab was opened"; fi
+done
+
+new_case 'malformed PR classification fields refuse instead of classifying as fork or bot'
+for extra in '{"headRepositoryOwner":{"login":{"bad":1}}}' '{"headRepositoryOwner":"bad"}' '{"author":{"login":7}}' '{"author":[]}' '{"isCrossRepository":"false"}'; do
+	write_list "$(pr_json 11 feat/badclass "$extra")"
+	run "$DELEGATE" spawn badclass --space b7space --cwd "$(projof b7space)" --paths a.txt "do one thing and stop"
+	if [ "$RC" -ne 0 ] && has 'PR #11' && has 'malformed'; then
+		pass "malformed classification $extra refuses and names PR #11"
+	else
+		fail "malformed classification $extra was silently classified" "$OUT"
+	fi
+done
+new_case 'invalid string logins and contradictory fork claims refuse instead of classifying'
+for extra in '{"headRepositoryOwner":{"login":"not a valid owner"}}' '{"author":{"login":"bad author[bot]"}}' '{"author":{"login":" app/dependabot[bot]"}}'; do
+	write_list "$(pr_json 12 feat/badstring "$extra")"
+	before_tabs=$(tabs)
+	run "$DELEGATE" spawn badstring --space b7space --cwd "$(projof b7space)" --paths a.txt "do one thing and stop"
+	if [ "$RC" -ne 0 ] && has 'PR #12' && has 'malformed'; then
+		pass "invalid string classification $extra refuses and names PR #12"
+	else
+		fail "invalid string classification $extra was used as fork/bot proof" "$OUT"
+	fi
+	if [ "$(tabs)" = "$before_tabs" ]; then pass "invalid string classification $extra: no tab opened"; else fail "invalid string classification $extra: a tab was opened"; fi
+done
+write_list "$(pr_json 12 feat/contradiction '{"isCrossRepository":false,"headRepositoryOwner":{"login":"other-owner"}}')"
+before_tabs=$(tabs)
+run "$DELEGATE" spawn badcontra --space b7space --cwd "$(projof b7space)" --paths a.txt "do one thing and stop"
+if [ "$RC" -ne 0 ] && has 'PR #12' && has 'contradictory'; then
+	pass 'contradictory isCrossRepository false and another headRepositoryOwner refuses'
+else
+	fail 'a contradictory fork claim was silently classified' "$OUT"
+fi
+if [ "$(tabs)" = "$before_tabs" ]; then pass 'contradictory fork claim: no tab opened'; else fail 'contradictory fork claim: a tab was opened'; fi
 write_list '[]'
 
 # =========================================================================== worker inventory fail-closed
@@ -349,9 +448,13 @@ write_list '[]'
 new_case 'an existing empty, zero-byte, corrupt or malformed worker record refuses for non-git and git'
 space_make recbad nogit
 space_make recbadgit git
-check_bad_record() { # <space> <content-label> <content> <expected phrase> <project>
-	local space=$1 label=$2 content=$3 phrase=$4 proj=$5 slug
+check_bad_record_on() { # <space> <label> <content> <expected phrase>
+	local space=$1 label=$2 content=$3 phrase=$4 slug proj before_tabs
 	slug="bad$RANDOM"
+	proj=$(projof "$space")
+	if [ "$space" = recbad ]; then printf '{}\n' >"$(sd recbadgit)/delegations.json"; else printf '{}\n' >"$(sd recbad)/delegations.json"; fi
+	content=${content//@PROJ@/$proj}
+	content=${content//@SPACE@/$space}
 	printf '%s' "$content" >"$(sd "$space")/delegations.json"
 	before_tabs=$(tabs)
 	run "$DELEGATE" spawn "$slug" --space "$space" --cwd "$proj" --paths a.txt "do one thing and stop"
@@ -362,19 +465,62 @@ check_bad_record() { # <space> <content-label> <content> <expected phrase> <proj
 	fi
 	if [ "$(tabs)" = "$before_tabs" ]; then pass "$label: no tab was opened"; else fail "$label: a tab was opened"; fi
 }
-check_bad_record recbad 'a zero-byte record' '' 'zero bytes' "$(projof recbad)"
-check_bad_record recbad 'a whitespace-only record' $'\n  \n' 'empty whitespace' "$(projof recbad)"
-check_bad_record recbad 'a corrupt record' '{"w1":' 'corrupt JSON' "$(projof recbad)"
-check_bad_record recbad 'a non-object record' '[]' 'not a JSON object' "$(projof recbad)"
-check_bad_record recbad 'a record entry that is not an object' '{"w1":"oops"}' 'is not an object' "$(projof recbad)"
-check_bad_record recbad 'a malformed paths claim' '{"w1":{"slug":"w1","paths":123}}' 'malformed paths claim' "$(projof recbad)"
-check_bad_record recbad 'a malformed portSlot claim' '{"w1":{"slug":"w1","portSlot":"3400"}}' 'malformed portSlot claim' "$(projof recbad)"
-check_bad_record recbad 'an unknown kind' '{"w1":{"slug":"w1","kind":"weird"}}' 'unknown kind' "$(projof recbad)"
-check_bad_record recbad 'a starting reservation without a token' '{"w1":{"slug":"w1","state":"starting"}}' 'starting reservation with no token' "$(projof recbad)"
-printf '{}\n' >"$(sd recbad)/delegations.json"
-check_bad_record recbadgit 'a corrupt record in a git project' '{"w1":' 'corrupt JSON' "$(projof recbadgit)"
+check_bad_record_both() { # <label> <content> <expected phrase>
+	local s
+	for s in recbad recbadgit; do check_bad_record_on "$s" "$1 (${s#recbad})" "$2" "$3"; done
+}
+check_bad_record_both 'a zero-byte record' '' 'zero bytes'
+check_bad_record_both 'a whitespace-only record' $'\n  \n' 'empty whitespace'
+check_bad_record_both 'a corrupt record' '{"w1":' 'corrupt JSON'
+check_bad_record_both 'a non-object record' '[]' 'not a JSON object'
+check_bad_record_both 'a record entry that is not an object' '{"w1":"oops"}' 'is not an object'
+check_bad_record_both 'a malformed paths claim' '{"w1":{"slug":"w1","paths":123}}' 'malformed paths claim'
+check_bad_record_both 'a malformed portSlot claim' '{"w1":{"slug":"w1","portSlot":"3400"}}' 'malformed portSlot claim'
+check_bad_record_both 'an unknown kind' '{"w1":{"slug":"w1","kind":"weird"}}' 'unknown kind'
+check_bad_record_both 'a starting reservation without a token' '{"w1":{"slug":"w1","state":"starting"}}' 'starting reservation with no token'
+check_bad_record_both 'an empty record object' '{"w1":{}}' 'no usable cwd claim'
+check_bad_record_both 'a record without slug' '{"w1":{"kind":"tab","tab":"tb1","terminal":"t1","cwd":"@PROJ@"}}' 'no usable slug claim'
+check_bad_record_both 'a slug that disagrees with its key' '{"w1":{"slug":"ander","kind":"tab","space":"sp-inv","spaceName":"recbad","tab":"tb1","terminal":"t1","cwd":"@PROJ@"}}' 'does not match its key'
+check_bad_record_both 'a tab record with an empty tab' '{"w1":{"slug":"w1","kind":"tab","space":"sp-inv","spaceName":"@SPACE@","tab":"","terminal":"t1","cwd":"@PROJ@"}}' 'no usable tab claim'
+check_bad_record_both 'a tab record with an empty terminal' '{"w1":{"slug":"w1","kind":"tab","space":"sp-inv","spaceName":"@SPACE@","tab":"tb1","terminal":"  ","cwd":"@PROJ@"}}' 'no usable terminal claim'
+check_bad_record_both 'a tab record with an empty spaceName' '{"w1":{"slug":"w1","kind":"tab","space":"sp-inv","spaceName":"","tab":"tb1","terminal":"t1","cwd":"@PROJ@"}}' 'no usable spaceName claim'
+check_bad_record_both 'a record with no cwd' '{"w1":{"slug":"w1","kind":"tab","space":"sp-inv","spaceName":"@SPACE@","tab":"tb1","terminal":"t1"}}' 'no usable cwd claim'
+check_bad_record_both 'a portFirst above portLast' '{"w1":{"slug":"w1","kind":"tab","space":"sp-inv","spaceName":"@SPACE@","tab":"tb1","terminal":"t1","cwd":"@PROJ@","portFirst":3450,"portLast":3440}}' 'portFirst greater than portLast'
+check_bad_record_both 'a port above portLast' '{"w1":{"slug":"w1","kind":"tab","space":"sp-inv","spaceName":"@SPACE@","tab":"tb1","terminal":"t1","cwd":"@PROJ@","port":3460,"portFirst":3440,"portLast":3450}}' 'port above portLast'
+check_bad_record_both 'a non-positive port' '{"w1":{"slug":"w1","kind":"tab","space":"sp-inv","spaceName":"@SPACE@","tab":"tb1","terminal":"t1","cwd":"@PROJ@","port":0}}' 'malformed port claim'
+check_bad_record_both 'a port above 65535' '{"w1":{"slug":"w1","kind":"tab","space":"sp-inv","spaceName":"@SPACE@","tab":"tb1","terminal":"t1","cwd":"@PROJ@","port":70000}}' 'malformed port claim'
+check_bad_record_both 'a portFirst above 65535' '{"w1":{"slug":"w1","kind":"tab","space":"sp-inv","spaceName":"@SPACE@","tab":"tb1","terminal":"t1","cwd":"@PROJ@","portFirst":70000,"portLast":70009}}' 'malformed portFirst claim'
+check_bad_record_both 'a portFirst without portLast' '{"w1":{"slug":"w1","kind":"tab","space":"sp-inv","spaceName":"@SPACE@","tab":"tb1","terminal":"t1","cwd":"@PROJ@","portFirst":3440}}' 'incomplete port interval claim'
+check_bad_record_both 'a portLast without portFirst' '{"w1":{"slug":"w1","kind":"tab","space":"sp-inv","spaceName":"@SPACE@","tab":"tb1","terminal":"t1","cwd":"@PROJ@","portLast":3449}}' 'incomplete port interval claim'
+check_bad_record_both 'an explicit space record with only cwd' '{"w1":{"kind":"space","cwd":"@PROJ@"}}' 'no usable space claim'
+check_bad_record_both 'a legacy space record without terminal' '{"w1":{"kind":"space","space":"sp-inv","cwd":"@PROJ@"}}' 'no usable terminal claim'
+check_bad_record_both 'an explicit space record with slug but only cwd' '{"w1":{"slug":"w1","kind":"space","cwd":"@PROJ@"}}' 'no usable space claim'
+check_bad_record_both 'a legacy no-kind record with slug but only cwd' '{"w1":{"slug":"w1","cwd":"@PROJ@"}}' 'no usable space claim'
+check_bad_record_both 'a starting reservation that is space-shaped' '{"w1":{"slug":"w1","kind":"space","state":"starting","startingToken":"tok","space":"sp-inv","cwd":"@PROJ@"}}' 'not tab-shaped'
 # Clean both fixtures again: a corrupt record anywhere refuses every later spawn (fail closed), so
 # the cases below need valid records.
+printf '{}\n' >"$(sd recbad)/delegations.json"
+printf '{}\n' >"$(sd recbadgit)/delegations.json"
+
+new_case 'supported legacy space-kind records are accepted in git and non-git spaces'
+for legacy_space in recbad recbadgit; do
+	proj=$(projof "$legacy_space")
+	if [ "$legacy_space" = recbad ]; then
+		cat >"$(sd "$legacy_space")/delegations.json" <<JSON
+{"wlegacy":{"slug":"wlegacy","space":"s-old","tab":"tbold","terminal":"t-old","cwd":"$proj","mode":"bare","thinking":"medium","spec":"$(sd "$legacy_space")/specs/wlegacy.md","report":"$(sd "$legacy_space")/reports/wlegacy.md"}}
+JSON
+	else
+		cat >"$(sd "$legacy_space")/delegations.json" <<JSON
+{"wlegacy":{"slug":"wlegacy","kind":"space","space":"s-old","tab":"tbold","terminal":"t-old","cwd":"$proj","mode":"bare","thinking":"medium","spec":"$(sd "$legacy_space")/specs/wlegacy.md","report":"$(sd "$legacy_space")/reports/wlegacy.md"}}
+JSON
+	fi
+	run "$DELEGATE" list --space "$legacy_space"
+	if [ "$RC" -eq 0 ] && ! has 'cannot be trusted'; then
+		pass "a legacy $( [ "$legacy_space" = recbad ] && printf 'no-kind' || printf 'kind-space' ) record is accepted"
+	else
+		fail "the legacy record was refused in $legacy_space" "$OUT"
+	fi
+done
 printf '{}\n' >"$(sd recbad)/delegations.json"
 printf '{}\n' >"$(sd recbadgit)/delegations.json"
 
@@ -427,6 +573,51 @@ printf '{}\n' >"$(sd reclist)/delegations.json"
 printf '{}\n' >"$(sd recabsent)/delegations.json"
 printf '{}\n' >"$(sd recother)/delegations.json"
 printf '[]\n' >"$GH_LIST_FILE"
+
+new_case 'the reservation writer accepts only ENOENT and validates the record inside its lock'
+space_make recrace nogit
+real_node=$(command -v node)
+node_wrap="$WORK/nodewrap"
+mkdir -p "$node_wrap"
+cat >"$node_wrap/node" <<WRAP
+#!/usr/bin/env bash
+if [ "\${2:-}" ] && case "\$2" in *"state:'starting',startingToken:token"*) true;; *) false;; esac; then
+	if [ "\${RACE_MODE:-}" = corrupt ]; then printf '{"w1":' >"\$3"
+	elif [ "\${RACE_MODE:-}" = dir ]; then rm -f "\$3"; mkdir -p "\$3"
+	elif [ "\${RACE_MODE:-}" = malformed ]; then printf '{"w1":{}}\n' >"\$3"
+	fi
+fi
+exec "$real_node" "\$@"
+WRAP
+chmod +x "$node_wrap/node"
+for race_mode in corrupt dir malformed; do
+	rm -rf "$(sd recrace)/delegations.json"
+	printf '{}\n' >"$(sd recrace)/delegations.json"
+	before_tabs=$(tabs)
+	run env PATH="$node_wrap:$PATH" RACE_MODE="$race_mode" "$DELEGATE" spawn "race-$race_mode" --space recrace --cwd "$(projof recrace)" --paths a.txt "do one thing and stop"
+	if [ "$race_mode" = corrupt ]; then
+		if [ "$RC" -ne 0 ] && has 'corrupt JSON' && has "$(sd recrace)/delegations.json" && [ "$(cat "$(sd recrace)/delegations.json")" = '{"w1":' ]; then
+			pass 'a record that becomes corrupt inside the lock refuses and is not overwritten'
+		else
+			fail 'a record that becomes corrupt inside the lock was treated as absent or overwritten' "$OUT"
+		fi
+	elif [ "$race_mode" = malformed ]; then
+		if [ "$RC" -ne 0 ] && has 'no usable cwd claim' && has "$(sd recrace)/delegations.json" && [ "$(cat "$(sd recrace)/delegations.json")" = '{"w1":{}}' ]; then
+			pass 'a syntactically valid malformed record inside the lock refuses and stays unchanged'
+		else
+			fail 'a syntactically valid malformed record inside the lock was overwritten or treated as absent' "$OUT" "$(cat "$(sd recrace)/delegations.json" 2>/dev/null)"
+		fi
+	else
+		if [ "$RC" -ne 0 ] && has 'cannot be read' && has "$(sd recrace)/delegations.json"; then
+			pass 'a non-ENOENT read error inside the lock refuses instead of counting the file absent'
+		else
+			fail 'a non-ENOENT read error inside the lock was treated as absent' "$OUT"
+		fi
+	fi
+	if [ "$(tabs)" = "$before_tabs" ]; then pass "race($race_mode): no tab was opened"; else fail "race($race_mode): a tab was opened"; fi
+	rm -rf "$(sd recrace)/delegations.json"
+done
+printf '{}\n' >"$(sd recrace)/delegations.json"
 
 # =========================================================================== safety refusals preserved
 
@@ -497,6 +688,41 @@ else
 	fail 'the failed tab.close refusal did not name tab.close, tab and terminal' "$OUT"
 fi
 
+new_case 'close refuses when tab.close exits non-zero even if the inventory would show no tab'
+reset_tabs
+add_tab tb-inv wclose
+HERDR_TAB_CLOSE_FAIL=1 HERDR_TAB_CLOSE_FAIL_REMOVE=1 HERDR_LS_MODE=ok run "$DELEGATE" close wclose
+if [ "$RC" -ne 0 ] && has 'tab.close exited 1' && has 'could not be proven closed' && has 'uncertain' && has 'tb-inv' && has 'terminal t-inv'; then
+	pass 'a failed tab.close stays uncertain even with a valid empty inventory'
+else
+	fail 'a failed tab.close was reported as a successful close' "$OUT"
+fi
+if grep -q '"wclose"' "$(sd closeinv)/delegations.json" 2>/dev/null; then pass 'the record is kept after a failed close plus empty inventory'; else fail 'the record was dropped after a failed close'; fi
+
+new_case 'close refuses malformed tab rows instead of reading them as absence'
+for tabs_json in \
+	'{"spaces":[{"id":"sp-inv","tabs":[null]}]}' \
+	'{"spaces":[{"id":"sp-inv","tabs":[{}]}]}' \
+	'{"spaces":[{"id":"sp-inv","tabs":[{"id":123}]}]}' \
+	'{"spaces":[{"id":"sp-inv","tabs":[{"id":"tb-other"},null]}]}' \
+	'{"spaces":[{"id":"sp-inv","tabs":[{"id":"tb-other","terminals":[null]}]}]}' \
+	'{"spaces":[{"id":"sp-inv","tabs":[{"id":"tb-other","terminals":null}]}]}' \
+	'{"spaces":[{"id":"sp-inv","tabs":[{"id":"tb-other","terminals":{}}]}]}' \
+	'{"spaces":[{"id":"sp-inv","tabs":[{"id":"tb-other","terminals":[{"id":"t-other","terminal":{"bad":true}}]}]}]}' \
+	'{"spaces":[{"id":"sp-inv","tabs":[{"id":"tb-other","terminals":[{"terminal":"t-other","id":{"bad":true}}]}]}]}' \
+	'{"spaces":[{"id":"sp-inv","tabs":[{"id":"tb-other","terminals":[{}]}]}]}' \
+	'{"spaces":[{"id":"sp-inv","tabs":[{"id":"tb-other","terminals":[""]}]}]}' \
+	'{"spaces":[{"tabs":[]}]}'; do
+	write_tabs_json "$tabs_json"
+	HERDR_TAB_CLOSE_NOOP=1 HERDR_LS_MODE=ok run "$DELEGATE" close wclose
+	if [ "$RC" -ne 0 ] && has 'could not be proven closed' && has 'malformed' && has 'tb-inv' && has 'terminal t-inv'; then
+		pass "malformed inventory $tabs_json refuses naming tab, terminal and malformed row"
+	else
+		fail "malformed inventory $tabs_json was read as absence" "$OUT"
+	fi
+	if grep -q '"wclose"' "$(sd closeinv)/delegations.json" 2>/dev/null; then pass 'malformed inventory: the record is kept'; else fail 'malformed inventory: the record was dropped'; fi
+done
+
 new_case 'close refuses a tab that herdr still lists after tab.close answered'
 reset_tabs
 add_tab tb-inv wclose
@@ -516,9 +742,10 @@ if ! grep -q '"wclose"' "$(sd closeinv)/delegations.json" 2>/dev/null; then pass
 
 # ---- a spawn whose final registration is uncertain: token replacement and record removal --
 
-blocked_spawn() { # <space> <slug> <mutation replace|remove> <lsmode> <closefail> <closenoop>
-	local space=$1 slug=$2 mutation=$3 lsmode=$4 closefail=$5 closenoop=${6:-0}
-	local sd rec fifo ready pid i=0 tok=""
+blocked_spawn() { # <space> <slug> <mutation replace|remove|malformed-sibling> <lsmode> <closefail> <closenoop> [<blockcorrupt>]
+	local space=$1 slug=$2 mutation=$3 lsmode=$4 closefail=$5 closenoop=${6:-0} blockcorrupt=${7:-0}
+	local sd rec fifo ready pid i=0 tok="" cf=$closefail cfr=0
+	if [ "$closefail" = remove ]; then cf=1; cfr=1; fi
 	sd=$(sd "$space")
 	rec="$sd/delegations.json"
 	fifo="$WORK/tab.fifo"
@@ -528,7 +755,7 @@ blocked_spawn() { # <space> <slug> <mutation replace|remove> <lsmode> <closefail
 	reset_tabs
 	(
 		HERDR_TAB_FIFO="$fifo" HERDR_TABNEW_READY="$ready" HERDR_STATE_FILE="$HERDR_STATE_FILE" \
-			HERDR_LS_MODE="$lsmode" HERDR_TAB_CLOSE_FAIL="$closefail" HERDR_TAB_CLOSE_NOOP="$closenoop" \
+			HERDR_LS_MODE="$lsmode" HERDR_TAB_CLOSE_FAIL="$cf" HERDR_TAB_CLOSE_FAIL_REMOVE="$cfr" HERDR_TAB_CLOSE_NOOP="$closenoop" \
 			"$DELEGATE" spawn "$slug" --space "$space" --cwd "$(projof "$space")" --paths a.txt "do one thing and stop" \
 			>"$WORK/b.out" 2>&1
 		printf '%s\n' "$?" >"$WORK/b.rc"
@@ -556,6 +783,12 @@ blocked_spawn() { # <space> <slug> <mutation replace|remove> <lsmode> <closefail
 			const j=JSON.parse(fs.readFileSync(f,"utf8"));
 			j[process.env.SLUG].startingToken="replacement-token";
 			fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n");'
+	elif [ "$mutation" = malformed-sibling ]; then
+		REC="$rec" SLUG="$slug" node -e '
+			const fs=require("fs"),f=process.env.REC;
+			const j=JSON.parse(fs.readFileSync(f,"utf8"));
+			j.badSibling={};
+			fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n");'
 	else
 		REC="$rec" SLUG="$slug" node -e '
 			const fs=require("fs"),f=process.env.REC;
@@ -563,6 +796,7 @@ blocked_spawn() { # <space> <slug> <mutation replace|remove> <lsmode> <closefail
 			delete j[process.env.SLUG];
 			fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n");'
 	fi
+	if [ "$blockcorrupt" = 1 ]; then printf 'not json\n' >"$sd/blocking-recovery.json"; fi
 	timeout 15 bash -c 'printf "go\n" >"$1"' _ "$fifo" 2>/dev/null || true
 	wait "$pid" 2>/dev/null || true
 	B_RC=$(cat "$WORK/b.rc" 2>/dev/null || echo 99)
@@ -632,6 +866,76 @@ uncertain_case unc-remove-lsfail remove empty 1 0 'removal + failing ls'
 new_case 'token replacement with a successful tab.close and an unusable inventory still blocks'
 uncertain_case unc-replace-closeok replace bad 0 0 'replacement + unusable ls after tab.close'
 
+new_case 'token replacement with a failing tab.close that leaves an empty inventory still blocks'
+uncertain_case unc-replace-failremove replace ok remove 0 'replacement + failing tab.close with empty inventory'
+
+new_case 'a failed durable blocking write keeps the valid own starting reservation'
+space_make unc-blockfail nogit
+blocked_spawn unc-blockfail wkeep malformed-sibling fail 1 0 1
+case $B_OUT in
+*'blocking recovery record'*'could not be written either'*'starting reservation was kept'*)
+	if [ "$B_RC" -ne 0 ]; then pass 'the failed blocking write refuses and says the verified starting reservation was kept'; else fail 'the failed blocking write did not fail the spawn' "$B_OUT"; fi ;;
+*)	fail 'the failed blocking write did not keep the valid starting reservation' "$B_OUT" ;;
+esac
+kept_state_tok=$(node -e 'const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{};const e=j[process.argv[2]]||{};process.stdout.write(String(e.state||"")+"|"+String(e.startingToken||""))' "$(sd unc-blockfail)/delegations.json" wkeep 2>/dev/null || true)
+kept_state=${kept_state_tok%%|*}
+kept_tok=${kept_state_tok#*|}
+if [ -n "$B_TOKEN" ] && [ "$kept_state" = starting ] && [ "$kept_tok" = "$B_TOKEN" ]; then
+	pass 'state===starting and the original startingToken are kept after the blocking write failed'
+else
+	fail 'the own starting reservation was removed before the durable block was written (state='"$kept_state"' kept='"$kept_tok"' token='"$B_TOKEN"')' "$(cat "$(sd unc-blockfail)/delegations.json" 2>/dev/null)"
+fi
+if [ "$(cat "$(sd unc-blockfail)/blocking-recovery.json" 2>/dev/null)" = 'not json' ]; then
+	pass 'the corrupt blocking record was not overwritten'
+else
+	fail 'the corrupt blocking record was overwritten'
+fi
+# Clean the deliberately malformed sibling fixture so later complete-inventory checks stay valid.
+printf '{}\n' >"$(sd unc-blockfail)/delegations.json"
+rm -f "$(sd unc-blockfail)/blocking-recovery.json"
+
+new_case 'a failed durable blocking write after removal or replacement does not claim the own reservation was kept'
+b10_case() { # <space> <slug> <mutation>
+	local space=$1 slug=$2 mutation=$3 label="$3 + failed blocking write" rec kept_state kept_tok
+	space_make "$space" nogit
+	blocked_spawn "$space" "$slug" "$mutation" fail 1 0 1
+	if [ "$B_RC" -ne 0 ]; then pass "$label: the spawn fails"; else fail "$label: the spawn succeeded" "$B_OUT"; fi
+	case $B_OUT in
+	*"no durable blocking record of its own could be confirmed"*) pass "$label: says no own durable blocking record was confirmed" ;;
+	*) fail "$label: did not report the unconfirmed own durable block" "$B_OUT" ;;
+	esac
+	case $B_OUT in
+	*"starting reservation was kept"*|*"starting reservation was verified still present"*)
+		fail "$label: falsely claimed the own reservation was kept" "$B_OUT" ;;
+	*) pass "$label: does not claim the own reservation was kept" ;;
+	esac
+	case $B_OUT in
+	*"$slug"*"tb-inv"*"terminal t-inv"*"delegate repair $slug"*) pass "$label: names slug, tab, terminal and repair recovery identity" ;;
+	*) fail "$label: missing concrete recovery identity" "$B_OUT" ;;
+	esac
+	rec="$(sd "$space")/delegations.json"
+	if [ "$mutation" = replace ]; then
+		kept_state_tok=$(node -e 'const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{};const e=j[process.argv[2]]||{};process.stdout.write(String(e.state||"")+"|"+String(e.startingToken||""))' "$rec" "$slug" 2>/dev/null || true)
+		kept_state=${kept_state_tok%%|*}
+		kept_tok=${kept_state_tok#*|}
+		if [ "$kept_state" = starting ] && [ "$kept_tok" = replacement-token ]; then pass "$label: the replacement reservation is preserved"; else fail "$label: the replacement reservation was changed" "$(cat "$rec" 2>/dev/null)"; fi
+	else
+		if [ "$(node -e 'const fs=require("fs");let j={};try{j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))}catch{};process.stdout.write(String(!!j[process.argv[2]]))' "$rec" "$slug" 2>/dev/null || true)" = false ]; then
+			pass "$label: the removed reservation stayed removed"
+		else
+			fail "$label: a reservation was recreated over the removed one" "$(cat "$rec" 2>/dev/null)"
+		fi
+	fi
+	if [ "$(cat "$(sd "$space")/blocking-recovery.json" 2>/dev/null)" = 'not json' ]; then
+		pass "$label: the corrupt blocking record was not overwritten"
+	else
+		fail "$label: the corrupt blocking record was overwritten"
+	fi
+	rm -f "$(sd "$space")/blocking-recovery.json"
+}
+b10_case unc-block-remove wgone remove
+b10_case unc-block-replace wrepl replace
+
 new_case 'a proven tab cleanup leaves no blocking record and keeps the replacement reservation'
 space_make unc-clean-replace nogit
 blocked_spawn unc-clean-replace wcleanr replace ok 0 0
@@ -687,6 +991,30 @@ if [ -z "$(blocking_entry unc-repair wblock)" ]; then pass 'the blocking entry i
 reset_tabs
 run "$DELEGATE" spawn wblock --space unc-repair --cwd "$(projof unc-repair)" --paths a.txt "do one thing and stop"
 if [ "$RC" -eq 0 ]; then pass 'the slug spawns again after the block is cleared'; else fail 'the cleared block still refused the spawn' "$OUT"; fi
+
+new_case 'repair refuses malformed tab rows and keeps the durable block'
+space_make malformedrepair nogit
+mproj=$(projof malformedrepair)
+cat >"$(sd malformedrepair)/blocking-recovery.json" <<JSON
+{"wrepairmal#tok":{"slug":"wrepairmal","token":"tok","state":"blocked-uncertain-close","spaceName":"malformedrepair","space":"sp-inv","tab":"tb-inv","terminal":"t-inv","cwd":"$mproj","spec":"$(sd malformedrepair)/specs/wrepairmal.md","report":"$(sd malformedrepair)/reports/wrepairmal.md","reason":"fixture","recovery":[]}}
+JSON
+for tabs_json in \
+	'{"spaces":[{"id":"sp-inv","tabs":[null]}]}' \
+	'{"spaces":[{"id":"sp-inv","tabs":[{}]}]}' \
+	'{"spaces":[{"id":"sp-inv","tabs":[{"id":"tb-other","terminals":[{}]}]}]}' \
+	'{"spaces":[{"id":"sp-inv","tabs":[{"id":"tb-other","terminals":null}]}]}' \
+	'{"spaces":[{"id":"sp-inv","tabs":[{"id":"tb-other","terminals":[{"id":"t-other","terminal":{"bad":true}}]}]}]}' \
+	'{"spaces":[{"id":"sp-inv","tabs":[{"id":"tb-other","terminals":[{"terminal":"t-other","id":{"bad":true}}]}]}]}' \
+	'{"spaces":[{"id":"sp-inv","tabs":[{"id":"tb-other","terminals":[""]}]}]}'; do
+	write_tabs_json "$tabs_json"
+	HERDR_LS_MODE=ok run "$DELEGATE" repair wrepairmal
+	if [ "$RC" -ne 0 ] && has 'could not be proven closed' && has 'malformed' && has 'tb-inv' && has 'terminal t-inv'; then
+		pass "repair refuses malformed inventory $tabs_json naming tab, terminal and malformed row"
+	else
+		fail "repair accepted malformed inventory $tabs_json as proof of absence" "$OUT"
+	fi
+	if [ -n "$(blocking_entry malformedrepair wrepairmal)" ]; then pass 'repair keeps the blocking entry on malformed inventory'; else fail 'repair cleared the blocking entry on malformed inventory'; fi
+done
 
 new_case 'a corrupt blocking recovery record refuses fail-closed'
 space_make invblockbad nogit

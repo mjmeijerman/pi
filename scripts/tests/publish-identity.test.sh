@@ -132,7 +132,7 @@ git -C "$PRJ" checkout -q main
 SPACE_DIR="$PI_SPACE_ROOT/state/spaces/sp"
 REPORT="$SPACE_DIR/reports/w1.md"
 cat >"$SPACE_DIR/delegations.json" <<JSON
-{"w1": {"cwd": "$PRJ", "branch": "w1", "spec": "$SPACE_DIR/specs/w1.md"}}
+{"w1": {"cwd": "$PRJ", "branch": "w1", "space": "sp-legacy", "terminal": "t-w1", "spec": "$SPACE_DIR/specs/w1.md"}}
 JSON
 cat >"$REPORT" <<'REPORT'
 Mission: a worker's branch is published by the person who asked for it, in one run
