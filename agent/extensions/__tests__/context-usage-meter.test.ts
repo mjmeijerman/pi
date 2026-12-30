@@ -167,6 +167,13 @@ describe("opt-in flag and config", () => {
 		assert.equal(defaultComponentLimit({ PI_WORKER: "1" }), 180_000);
 		assert.equal(defaultComponentLimit({ AGENT_SLUG: "w1" }), 180_000);
 		assert.equal(defaultComponentLimit({ PI_WORKER_PORT: "3410" }), 180_000);
+		// Worker markers beat an inherited Boss/Overleg role even without AGENT_SLUG.
+		assert.equal(defaultComponentLimit({ PI_CONTEXT_ROLE: "boss", PI_SPACE_ROLE: "boss", PI_WORKER: "1" }), 180_000);
+		assert.equal(
+			defaultComponentLimit({ PI_CONTEXT_ROLE: "overleg", PI_SPACE_ROLE: "overleg", PI_WORKER_PORT: "3410" }),
+			180_000,
+		);
+		assert.equal(defaultComponentLimit({ PI_CONTEXT_ROLE: "overleg", PI_WORKER_PORTS: "3419" }), 180_000);
 		assert.equal(defaultComponentLimit({ PI_WORKER: "1", PI_CONTEXT_MAX_TOKENS: "150000" }), 150_000);
 		assert.equal(readConfig({ PI_WORKER: "1" }).limits.total, 180_000);
 		assert.equal(readConfig({ PI_WORKER: "1" }).limits.input, 180_000);

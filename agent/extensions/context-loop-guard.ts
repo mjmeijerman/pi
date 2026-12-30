@@ -242,17 +242,19 @@ export function isOverlegRole(env: NodeJS.ProcessEnv = process.env, sessionFile?
 
 /**
  * Is this the worker role? A worker marker wins over an inherited role (the same rule
- * context-limits' roleSignal uses): AGENT_SLUG, or a worker port/PI_WORKER marker from
- * bin/delegate and bin/pi-sandboxed, or PI_CONTEXT_ROLE / PI_SPACE_ROLE naming worker.
+ * context-limits' roleSignal uses): AGENT_SLUG, or the PI_WORKER/PI_WORKER_PORT(S) markers
+ * bin/delegate and bin/pi-sandboxed export into a worker tab, even when that tab inherited a
+ * Boss or Overleg PI_CONTEXT_ROLE/PI_SPACE_ROLE from its launcher. Only without such a
+ * marker do PI_CONTEXT_ROLE / PI_SPACE_ROLE naming worker count as worker.
  */
 export function isWorkerRole(env: NodeJS.ProcessEnv = process.env): boolean {
 	const slug = typeof env.AGENT_SLUG === "string" ? env.AGENT_SLUG.trim() : "";
 	if (slug) return true;
+	if (env.PI_WORKER || env.PI_WORKER_PORT || env.PI_WORKER_PORTS) return true;
 	const named = typeof env[ROLE_ENV] === "string" ? env[ROLE_ENV].trim().toLowerCase() : "";
 	if (named) return named === WORKER_ROLE;
-	const spaceRole = typeof env.PI_SPACE_ROLE === "string" ? env.PI_SPACE_ROLE.trim().toLowerCase() : "";
-	if (spaceRole) return spaceRole === WORKER_ROLE;
-	return Boolean(env.PI_WORKER || env.PI_WORKER_PORT || env.PI_WORKER_PORTS);
+	const spaceRole = typeof env.PI_SPACE_ROLE === "string" ? env.PI_SPACE_ROLE.trim().toLowerCase() : undefined;
+	return spaceRole === WORKER_ROLE;
 }
 
 /** The session's role for the max-context threshold: worker wins, then Overleg, then Boss. */
@@ -297,8 +299,9 @@ export interface ThresholdSource {
  * an environment snapshot, because `PI_CONTEXT_MAX_TOKENS` is what bin/pi-bare exported at launch
  * and a long-lived process (an Overleg tab started before a default or setting changed) still
  * carries the old number. When no settings file names the key, Overleg gets its own default
- * (16000); Boss and worker sessions fall back to a usable `PI_CONTEXT_MAX_TOKENS` and then to
- * 120000, which keeps one-off `PI_CONTEXT_MAX_TOKENS=… bin/pi-bare` runs working.
+ * (16000); a Boss session falls back to a usable `PI_CONTEXT_MAX_TOKENS` and then to 120000, and a
+ * worker session falls back to a usable `PI_CONTEXT_MAX_TOKENS` and then to 180000 — which keeps
+ * one-off `PI_CONTEXT_MAX_TOKENS=… bin/pi-bare` runs working for both roles.
  */
 export function policyFor(source: ThresholdSource = {}): Policy {
 	const base = source.base ?? POLICY;

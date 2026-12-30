@@ -894,12 +894,22 @@ describe("context-loop-guard: the live sixteen-thousand Overleg threshold", () =
 		assert.equal(isWorkerRole({ PI_WORKER: "1" }), true);
 		assert.equal(isWorkerRole({ PI_WORKER_PORT: "3410" }), true);
 		assert.equal(isWorkerRole({ PI_WORKER_PORTS: "3419" }), true);
-		assert.equal(isWorkerRole({ [ROLE_ENV]: "boss", PI_WORKER: "1" }), false);
+		// A worker marker beats an inherited Boss/Overleg role even without AGENT_SLUG.
+		assert.equal(isWorkerRole({ [ROLE_ENV]: "boss", PI_WORKER: "1" }), true);
+		assert.equal(isWorkerRole({ [ROLE_ENV]: OVERLEG_ROLE, PI_WORKER: "1" }), true);
+		assert.equal(isWorkerRole({ [ROLE_ENV]: OVERLEG_ROLE, PI_WORKER_PORT: "3410" }), true);
+		assert.equal(isWorkerRole({ PI_SPACE_ROLE: OVERLEG_ROLE, PI_WORKER_PORTS: "3419" }), true);
+		assert.equal(isWorkerRole({ PI_SPACE_ROLE: BOSS_ROLE, PI_WORKER: "1" }), true);
+		// With no worker marker the inherited role is all there is; empty markers are not markers.
+		assert.equal(isWorkerRole({ [ROLE_ENV]: OVERLEG_ROLE, PI_WORKER: "" }), false);
 		assert.equal(isWorkerRole({ PI_SPACE_ROLE: "boss" }), false);
 		assert.equal(isWorkerRole({}), false);
 		assert.equal(sessionRole({ AGENT_SLUG: "w1", [ROLE_ENV]: OVERLEG_ROLE }), "worker");
 		assert.equal(sessionRole({ [ROLE_ENV]: "worker" }, "/sessions/overleg.jsonl"), "worker");
 		assert.equal(sessionRole({ PI_WORKER: "1" }), "worker");
+		assert.equal(sessionRole({ [ROLE_ENV]: BOSS_ROLE, PI_WORKER: "1" }), "worker");
+		assert.equal(sessionRole({ [ROLE_ENV]: OVERLEG_ROLE, PI_WORKER_PORT: "3410" }), "worker");
+		assert.equal(sessionRole({ PI_SPACE_ROLE: OVERLEG_ROLE, PI_WORKER_PORTS: "3419" }), "worker");
 		assert.equal(sessionRole({ [ROLE_ENV]: OVERLEG_ROLE }), "overleg");
 		assert.equal(sessionRole({}, "/sessions/overleg.jsonl"), "overleg");
 		assert.equal(sessionRole({ [ROLE_ENV]: BOSS_ROLE }, "/sessions/overleg.jsonl"), "boss");
@@ -947,11 +957,28 @@ describe("context-loop-guard: the live sixteen-thousand Overleg threshold", () =
 		const workerEnv = { PI_SPACE_ROOT: harnessOnly, AGENT_SLUG: "w1", PI_WORKER: "1" };
 		const worker = policyForSession(ctxOf("/tmp/s/worker.jsonl", "/tmp/harness"), workerEnv);
 		assert.equal(worker.thresholdTokens, 180000);
-		// The inherited Boss snapshot in the worker tab does not win over the worker default.
+		// The worker tab gets 180000 because bin/delegate's export replaced the inherited Boss
+		// snapshot; a usable PI_CONTEXT_MAX_TOKENS in the child's env still wins over the role
+		// default (120000 here), which is why the old tab without that export stayed at 120000.
 		assert.equal(
 			policyForSession(ctxOf("/tmp/s/worker.jsonl", "/tmp/harness"), { ...workerEnv, [MAX_CONTEXT_ENV]: "120000" })
 				.thresholdTokens,
 			120000,
+		);
+		// Without AGENT_SLUG, worker markers still beat an inherited Boss/Overleg role, with the
+		// worker default 180000 (never the Boss 120000 or harness Overleg 64000).
+		const inheritedBoss = { PI_SPACE_ROOT: harnessOnly, [ROLE_ENV]: BOSS_ROLE, PI_SPACE_ROLE: BOSS_ROLE, PI_WORKER: "1" };
+		assert.equal(policyForSession(ctxOf("/tmp/s/worker.jsonl", "/tmp/harness"), inheritedBoss).thresholdTokens, 180000);
+		const inheritedOverleg = {
+			PI_SPACE_ROOT: harnessOnly,
+			[ROLE_ENV]: OVERLEG_ROLE,
+			PI_SPACE_ROLE: OVERLEG_ROLE,
+			PI_WORKER_PORT: "3410",
+			PI_WORKER_PORTS: "3419",
+		};
+		assert.equal(
+			policyForSession(ctxOf("/tmp/s/worker.jsonl", "/tmp/harness"), inheritedOverleg).thresholdTokens,
+			180000,
 		);
 		// An explicit settings override reaches the worker live.
 		const overridden = stateRoot({

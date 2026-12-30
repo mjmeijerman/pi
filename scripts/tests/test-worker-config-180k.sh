@@ -4,22 +4,28 @@
 #
 # Bindend besluit van Mark (2026-12-29): the automatic compaction threshold for workers only is
 # 180000 tokens; Werk-Boss stays 120000 and Overleg in harness stays 64000. This suite proves the
-# worker value through the real start and resume exports (bin/delegate's worker_context_exports ->
-# bin/context-settings), applied in a clean child that inherits a Boss launch snapshot
-# (PI_CONTEXT_MAX_TOKENS=120000), up to the real meter configuration (context-usage-meter's
-# readConfig), the real trigger threshold (context-loop-guard's policyForSession) and the actual
-# turn_end + agent_settled compaction request at that boundary. It also pins that an explicit
-# max_context_tokens override still wins for workers and Boss, that Overleg in harness keeps
-# 64000, that another space keeps the 16000 Overleg default, and that a worker without the
-# max-context env resolves the 180000 role default.
+# worker value through the real start and resume paths: it runs bin/delegate spawn and
+# restart_worker offline with a stub herdr-app that captures the actual `tab.new --argv` command
+# line, applies that command's export segment in a clean child that inherits a Boss launch
+# snapshot (PI_CONTEXT_MAX_TOKENS=120000), and checks the real meter configuration
+# (context-usage-meter's readConfig), the real trigger threshold (context-loop-guard's
+# policyForSession) and the actual turn_end + agent_settled compaction request at that boundary.
+# A missing export in only the start or only the restart path fails this suite. It also pins
+# that worker markers beat an inherited Boss or Overleg role without AGENT_SLUG up to those same
+# effective values, that an explicit max_context_tokens override still wins for workers and Boss,
+# that Overleg in harness keeps 64000, that another space keeps the 16000 Overleg default, that
+# a worker without the max-context env resolves the 180000 role default, and that
+# bin/delegate's worker_context_exports clears an inherited snapshot only for role=worker.
 #
 # Synthetic state under one mktemp -d: no live settings file, session or state is touched, no
-# model call, no network. Hermetic: every inherited PI_* flag and AGENT_SLUG is cleared first.
+# model call, no network. Hermetic: every inherited PI_* flag, AGENT_SLUG and PI_SPACE_ROLE is
+# cleared first.
 set -uo pipefail
-unset PI_CONTEXT_MAX_TOKENS PI_CONTEXT_ROLE PI_SPACE_SLUG PI_CONTEXT_LOOP_GUARD PI_CONTEXT_USAGE_METER \
-	PI_CONTEXT_RETENTION PI_CONTEXT_READ_WINDOW PI_CONTEXT_MEMORY_WINDOW PI_CONTEXT_RETRIEVAL \
-	PI_CONTEXT_SKILL_ROUTING PI_TOOL_CONTEXT_BUDGET PI_CONTEXT_SAVINGS PI_WORKER \
-	PI_WORKER_PORT PI_WORKER_PORTS AGENT_SLUG PI_SPACE_ROOT
+unset PI_CONTEXT_MAX_TOKENS PI_CONTEXT_ROLE PI_SPACE_ROLE PI_SPACE_SLUG PI_CONTEXT_LOOP_GUARD \
+	PI_CONTEXT_USAGE_METER PI_CONTEXT_RETENTION PI_CONTEXT_READ_WINDOW PI_CONTEXT_MEMORY_WINDOW \
+	PI_CONTEXT_RETRIEVAL PI_CONTEXT_SKILL_ROUTING PI_TOOL_CONTEXT_BUDGET PI_CONTEXT_SAVINGS \
+	PI_WORKER PI_WORKER_PORT PI_WORKER_PORTS AGENT_SLUG PI_SPACE_ROOT PI_BOSS_ROOT \
+	PI_LEGACY_BOSS_ROOT
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DELEGATE="$ROOT/bin/delegate"
@@ -41,12 +47,61 @@ WORK="$(mktemp -d)"
 trap 'rm -rf -- "$WORK"' EXIT
 export PI_SPACE_ROOT="$WORK/root"
 STATE="$PI_SPACE_ROOT/state"
-mkdir -p "$STATE/spaces/harness" "$STATE/spaces/demo" "$WORK/harness" "$WORK/proj" "$WORK/home"
+mkdir -p "$STATE/spaces/harness" "$STATE/spaces/demo" "$WORK/harness" "$WORK/proj" "$WORK/home" \
+	"$WORK/stub" "$PI_SPACE_ROOT/bin" "$WORK/legacy/state"
 # The live shape of the harness space: retention opt-out and the Overleg threshold only; no
 # max_context_tokens anywhere in the synthetic global/space files (as in live state/).
-printf '{"name":"harness","project":"%s"}\n' "$WORK/harness" >"$STATE/spaces/harness/space.json"
+printf '{"name":"harness","id":"sp1","project":"%s"}\n' "$WORK/harness" >"$STATE/spaces/harness/space.json"
 printf '{"retention":0,"overleg_max_context_tokens":64000}\n' >"$STATE/spaces/harness/context-settings.json"
-printf '{"name":"demo","project":"%s"}\n' "$WORK/proj" >"$STATE/spaces/demo/space.json"
+printf '{"name":"demo","id":"sp2","project":"%s"}\n' "$WORK/proj" >"$STATE/spaces/demo/space.json"
+
+# Offline stubs for the tab launcher and its shell helpers: bin/delegate spawn and restart_worker
+# call these for real, and herdr-app records the exact --argv JSON of every tab.new it is asked
+# to open, so the test can apply the real command's export segment in the clean child.
+export HERDR_LOG="$WORK/herdr.log"
+export HERDR_ARGV_LOG="$WORK/herdr.argv.log"
+: >"$HERDR_LOG"
+: >"$HERDR_ARGV_LOG"
+cat >"$WORK/stub/herdr-app" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$HERDR_LOG"
+for ((i = 1; i <= $#; i++)); do
+	if [ "${!i}" = --argv ]; then
+		j=$((i + 1))
+		printf '%s\n' "${!j}" >>"$HERDR_ARGV_LOG"
+	fi
+done
+case "$1 $2" in
+"do tab.new") printf '{"space":"sp1","tab":"tb2","pane":"p2","terminal":"t2"}\n' ;;
+"do space.new") printf '{"space":"sp1","tab":"tb1","pane":"p1","terminal":"t1"}\n' ;;
+"do tab.close") printf '{}\n' ;;
+"ls "*) printf '{"spaces":[{"id":"sp1","name":"harness"}]}\n' ;;
+*) printf '{}\n' ;;
+esac
+STUB
+cat >"$WORK/stub/hc" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+ls) printf '{"terminals":[{"address":"t2","state":"live"}]}\n' ;;
+read) printf 'escape interrupt\n' ;;
+get) printf '{"state":"live","status":"working","turn":1,"foreground":{"argv":["pi"]}}\n' ;;
+keys | send) exit 0 ;;
+*) printf '{}\n' ;;
+esac
+STUB
+cat >"$WORK/stub/gh" <<'STUB'
+#!/usr/bin/env bash
+printf '[]\n'
+STUB
+cat >"$PI_SPACE_ROOT/bin/jev" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+plan) printf '{"mode":"bare","route":"remote","thinking":"medium","reason":"stub jev","answered":{"mode":"bare","route":"remote","thinking":"medium"}}\n' ;;
+*) printf '{}\n' ;;
+esac
+STUB
+printf '#!/usr/bin/env bash\nexit 0\n' >"$PI_SPACE_ROOT/bin/pi-bare"
+chmod +x "$WORK/stub/"* "$PI_SPACE_ROOT/bin/"*
 
 PASS_N=0
 FAIL_N=0
@@ -68,7 +123,7 @@ fail() {
 # from the herdr environment; it is not a worker override.
 boss_env=(
 	"HOME=$WORK/home"
-	"PATH=$PATH"
+	"PATH=$WORK/stub:$PI_SPACE_ROOT/bin:$PATH"
 	"PI_SPACE_ROOT=$PI_SPACE_ROOT"
 	PI_TOOL_CONTEXT_BUDGET=1
 	PI_CONTEXT_USAGE_METER=1
@@ -79,6 +134,18 @@ boss_env=(
 	PI_CONTEXT_SKILL_ROUTING=1
 	PI_CONTEXT_RETENTION=0
 	PI_CONTEXT_MAX_TOKENS=120000
+)
+# The extra environment a Boss shell needs to run the offline delegate start and restart paths.
+delegate_env=(
+	"${boss_env[@]}"
+	"PI_BOSS_ROOT=$PI_SPACE_ROOT"
+	"PI_LEGACY_BOSS_ROOT=$WORK/legacy"
+	"DELEGATE_POLL_SECONDS=0"
+	"PI_TASK_VERIFY_TRIES=2"
+	"PI_TASK_VERIFY_PAUSE=0"
+	"PI_WAIT_TICK=0"
+	"HERDR_LOG=$HERDR_LOG"
+	"HERDR_ARGV_LOG=$HERDR_ARGV_LOG"
 )
 
 # The probe runs inside the child and reports the real effective values, not the export text:
@@ -150,7 +217,7 @@ process.stdout.write(
 JS
 
 # child.sh <exports-file|-> <cwd> <session-file> — the clean child: inherits whatever the caller
-# passed, applies the worker tab's export segment (if any), then runs the probe.
+# passed, applies the export segment from the real tab command (if any), then runs the probe.
 cat >"$WORK/child.sh" <<'SH'
 #!/usr/bin/env bash
 set -uo pipefail
@@ -161,11 +228,13 @@ exec node "$PROBE" "$GUARD" "$METER" "$2" "$3"
 SH
 chmod +x "$WORK/child.sh"
 
-# worker_exports <space> <role> — the real bin/delegate helper, called from the Boss environment
-# exactly as spawn and restart call it, and printed as the export segment the tab command runs.
+# worker_exports <space> <role> [VAR=VALUE ...] — the real bin/delegate helper, called from the
+# Boss environment exactly as spawn and restart call it, and printed as the export segment the
+# tab command runs. Extra VAR=VALUE pairs override the Boss snapshot for that one call.
 worker_exports() {
 	local space=$1 role=$2
-	env -i "${boss_env[@]}" bash -c 'source "$1" && worker_context_exports "$2" "$3"' _ \
+	shift 2
+	env -i "${boss_env[@]}" "$@" bash -c 'source "$1" && worker_context_exports "$2" "$3"' _ \
 		"$DELEGATE" "$space" "$role" 2>"$WORK/err" || return 1
 }
 
@@ -179,6 +248,26 @@ settings_env() {
 		base+=("$item")
 	done
 	env -i "${base[@]}" PI_SPACE_ROOT="$PI_SPACE_ROOT" "$SETTINGS" env --space "$space" --role "$role" 2>"$WORK/err"
+}
+
+# argv_exports <herdr-argv-json> <tab|ctx> — the shell export chain from the real `tab.new --argv`
+# command line (the part between `cd … &&` and `&& exec`). `tab` is the whole chain including the
+# worker markers; `ctx` is only the unset/context-settings statements, so a conflict case can
+# supply an inherited role and worker markers without AGENT_SLUG.
+argv_exports() {
+	ARGV="$1" PART="$2" node -e '
+		const argv = JSON.parse(process.env.ARGV);
+		const line = argv.find((s) => typeof s === "string" && s.includes(" && exec "));
+		if (!line) process.exit(1);
+		const start = line.indexOf(" && ") + 4;
+		const end = line.indexOf(" && exec ");
+		if (start < 4 || end <= start) process.exit(1);
+		const parts = line.slice(start, end).split(" && ");
+		const keep = process.env.PART === "tab"
+			? parts
+			: parts.filter((p) => /^(unset|export PI_CONTEXT_|: )/.test(p));
+		process.stdout.write(keep.join(" && ") + "\n");
+	'
 }
 
 # run_child <exports-file|-> <cwd> <session-file> <threshold> <meter> <with-boss-max:1|0> [VAR=VALUE ...]
@@ -224,33 +313,92 @@ run_child() {
 }
 
 # ---------------------------------------------------------------- start path --
-new_case 'start: a worker child from a Boss env gets trigger and meter 180000'
-seg=$(worker_exports harness worker)
-if [ -n "$seg" ]; then pass 'worker_context_exports produced an export segment'; else fail 'worker_context_exports produced nothing'; fi
-case $seg in
-*'export PI_CONTEXT_MAX_TOKENS=180000'*) pass 'the worker export segment names 180000' ;;
-*) fail 'the worker export segment does not override the inherited Boss 120000 with 180000' "$seg" ;;
+new_case 'start: the real spawn tab command gives a worker child trigger and meter 180000'
+spawn_rc=0
+spawn_out=$(env -i "${delegate_env[@]}" "$DELEGATE" spawn wstart --space harness --cwd "$WORK/harness" \
+	--paths a.txt "write one line in b.txt" 2>"$WORK/err") || spawn_rc=$?
+if [ "$spawn_rc" = 0 ] && grep -q '"slug":"wstart"' <<<"$spawn_out"; then
+	pass 'delegate spawn completed offline and returned the worker record'
+else
+	fail "delegate spawn failed (exit $spawn_rc)" "$spawn_out" "stderr: $(cat "$WORK/err")"
+fi
+start_argv=$(sed -n '1p' "$HERDR_ARGV_LOG")
+start_tab="$WORK/start.tab.sh"
+if [ -n "$start_argv" ] && argv_exports "$start_argv" tab >"$start_tab" 2>"$WORK/err" && [ -s "$start_tab" ]; then
+	pass 'the spawn tab.new argv carried an export segment before exec'
+else
+	fail 'the spawn tab.new argv had no usable export segment' "$start_argv" "stderr: $(cat "$WORK/err")"
+	: >"$start_tab"
+fi
+case $(cat "$start_tab") in
+*'export PI_CONTEXT_MAX_TOKENS=180000'*) pass 'the spawn tab command exports the worker max-context 180000' ;;
+*) fail 'the spawn tab command does not export 180000' "$(cat "$start_tab")" ;;
 esac
-printf '%s\n' "$seg" >"$WORK/worker.exports.sh"
-run_child "$WORK/worker.exports.sh" "$WORK/harness" "$WORK/worker.jsonl" 180000 180000 1 \
-	AGENT_SLUG=w1 PI_WORKER=1 PI_WORKER_PORT=3410 PI_WORKER_PORTS=3419
+run_child "$start_tab" "$WORK/harness" "$WORK/worker.jsonl" 180000 180000 1
 
 # --------------------------------------------------------------- resume path --
-new_case 'resume: the restart path carries the same effective worker exports'
-spawn_body=$(awk '/^cmd_spawn\(\) \{/,/^\}/' "$DELEGATE")
-restart_body=$(awk '/^restart_worker\(\) \{/,/^\}/' "$DELEGATE")
-case $spawn_body in
-*'ctx_exports=$(worker_context_exports "$SPACE" worker)'*) pass 'spawn builds the worker ctx exports from worker_context_exports' ;;
-*) fail 'spawn does not use worker_context_exports "$SPACE" worker' ;;
+new_case 'resume: the real restart_worker tab command gives a worker child trigger and meter 180000'
+resume_rc=0
+resume_out=$(env -i "${delegate_env[@]}" bash -c 'slug=$2; . "$1"; use_space harness; restart_worker "$slug" 1' \
+	"$ROOT/bin/context-settings" "$DELEGATE" wstart 2>"$WORK/err") || resume_rc=$?
+if [ "$resume_rc" = 0 ]; then
+	pass 'restart_worker completed offline for the recorded worker'
+else
+	fail "restart_worker failed (exit $resume_rc)" "$resume_out" "stderr: $(cat "$WORK/err")"
+fi
+if [ "$(wc -l <"$HERDR_ARGV_LOG" | tr -d ' ')" -ge 2 ]; then
+	pass 'restart_worker opened a second tab through the stubbed tab launcher'
+else
+	fail 'restart_worker did not reach tab.new with an argv' "$(cat "$HERDR_LOG")"
+fi
+resume_argv=$(sed -n '2p' "$HERDR_ARGV_LOG")
+resume_tab="$WORK/resume.tab.sh"
+if [ -n "$resume_argv" ] && argv_exports "$resume_argv" tab >"$resume_tab" 2>"$WORK/err" && [ -s "$resume_tab" ]; then
+	pass 'the restart tab.new argv carried an export segment before exec'
+else
+	fail 'the restart tab.new argv had no usable export segment' "$resume_argv" "stderr: $(cat "$WORK/err")"
+	: >"$resume_tab"
+fi
+case $(cat "$resume_tab") in
+*'export PI_CONTEXT_MAX_TOKENS=180000'*) pass 'the restart tab command exports the worker max-context 180000' ;;
+*) fail 'the restart tab command does not export 180000' "$(cat "$resume_tab")" ;;
 esac
-case $restart_body in
-*'ctx_exports=$(worker_context_exports "$SPACE" worker)'*) pass 'restart builds the worker ctx exports from worker_context_exports' ;;
-*) fail 'restart does not use worker_context_exports "$SPACE" worker' ;;
+run_child "$resume_tab" "$WORK/harness" "$WORK/worker.jsonl" 180000 180000 1
+
+# ------------------------------------------- conflicting inherited roles (no AGENT_SLUG) --
+new_case 'worker markers beat an inherited Boss or Overleg role without AGENT_SLUG, in meter and trigger'
+# No PI_CONTEXT_MAX_TOKENS in the child at all: the 180000 must come from the worker role default
+# in both the guard and the meter, never 120000 (Boss) or 64000 (harness Overleg from the file).
+run_child - "$WORK/harness" "$WORK/worker.jsonl" 180000 180000 0 \
+	PI_CONTEXT_ROLE=boss PI_SPACE_ROLE=boss PI_WORKER=1
+run_child - "$WORK/harness" "$WORK/worker.jsonl" 180000 180000 0 \
+	PI_CONTEXT_ROLE=boss PI_SPACE_ROLE=boss PI_WORKER_PORT=3410 PI_WORKER_PORTS=3419
+run_child - "$WORK/harness" "$WORK/worker.jsonl" 180000 180000 0 \
+	PI_CONTEXT_ROLE=overleg PI_SPACE_ROLE=overleg PI_WORKER=1
+run_child - "$WORK/harness" "$WORK/worker.jsonl" 180000 180000 0 \
+	PI_CONTEXT_ROLE=overleg PI_SPACE_ROLE=overleg PI_WORKER_PORT=3410 PI_WORKER_PORTS=3419
+# And with the real spawn tab's context export applied on top of an inherited Overleg role: the
+# guard must use the worker role (export 180000), not the Overleg settings (harness 64000).
+ctx_exports="$WORK/spawn.ctx.sh"
+if [ -n "$start_argv" ] && argv_exports "$start_argv" ctx >"$ctx_exports" 2>"$WORK/err" && [ -s "$ctx_exports" ]; then
+	run_child "$ctx_exports" "$WORK/harness" "$WORK/worker.jsonl" 180000 180000 1 \
+		PI_CONTEXT_ROLE=overleg PI_SPACE_ROLE=overleg PI_WORKER_PORT=3410 PI_WORKER_PORTS=3419
+else
+	fail 'could not extract the context export from the spawn tab argv' "$start_argv" "stderr: $(cat "$WORK/err")"
+fi
+
+# ------------------------------------------------------ role-limited env reset (N1) --
+new_case 'worker_context_exports clears an inherited snapshot only for role=worker'
+boss_oneoff=$(worker_exports harness boss PI_CONTEXT_MAX_TOKENS=150000)
+case $boss_oneoff in
+*'PI_CONTEXT_MAX_TOKENS'*) fail 'boss export ignored the inherited one-off max-context env' "$boss_oneoff" ;;
+*) pass 'boss export keeps the inherited one-off max-context env (no reset for non-worker roles)' ;;
 esac
-seg_resume=$(worker_exports harness worker)
-printf '%s\n' "$seg_resume" >"$WORK/resume.exports.sh"
-run_child "$WORK/resume.exports.sh" "$WORK/harness" "$WORK/worker.jsonl" 180000 180000 1 \
-	AGENT_SLUG=w1 PI_WORKER=1 PI_WORKER_PORT=3420 PI_WORKER_PORTS=3429
+worker_oneoff=$(worker_exports harness worker PI_CONTEXT_MAX_TOKENS=150000)
+case $worker_oneoff in
+*'export PI_CONTEXT_MAX_TOKENS=180000'*) pass 'worker export still clears the spawning shell snapshot and exports 180000' ;;
+*) fail 'worker export did not clear the one-off snapshot' "$worker_oneoff" ;;
+esac
 
 # ------------------------------------------------------------ Boss unchanged --
 new_case 'Boss stays at 120000 through the same central exports'
