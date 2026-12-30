@@ -96,6 +96,7 @@ export const STATUS_KEY = "context-loop-guard";
 export const ROLE_ENV = "PI_CONTEXT_ROLE";
 export const OVERLEG_ROLE = "overleg";
 export const BOSS_ROLE = "boss";
+export const WORKER_ROLE = "worker";
 /** The Overleg role's saved session file (the name bin/space-lib.sh records as `overleg_session`). */
 export const OVERLEG_SESSION = "overleg.jsonl";
 export const MAX_CONTEXT_KEY = "max_context_tokens";
@@ -117,6 +118,14 @@ export const POLICY = Object.freeze({
 /** The Overleg role's default max-context threshold, the same default bin/context-settings prints. */
 export const DEFAULT_OVERLEG_MAX_CONTEXT = 16000;
 
+/**
+ * The worker role's default max-context threshold (Mark's binding decision 2026-12-29: the
+ * preliminary automatic compaction threshold for workers only is 180000, not 120000). An explicit
+ * max_context_tokens in a settings file still overrides it for Boss and workers alike; the Boss
+ * default stays 120000.
+ */
+export const DEFAULT_WORKER_MAX_CONTEXT = 180000;
+
 /** The policy with the max-context threshold from the environment, when it is a usable integer. */
 export function policyFromEnv(env: NodeJS.ProcessEnv = process.env, base: Policy = POLICY): Policy {
 	const raw = env[MAX_CONTEXT_ENV];
@@ -134,7 +143,7 @@ export interface Policy {
 	maxStateBytes: number;
 }
 
-export type ContextRole = "overleg" | "boss";
+export type ContextRole = "overleg" | "boss" | "worker";
 
 /** The two keys bin/context-settings writes; anything else in the file is ignored here. */
 export interface ContextSettings {
@@ -187,8 +196,10 @@ export function readContextSettings(file: string): ContextSettings {
 
 /**
  * The effective threshold: the per-space override wins, then the global file, then the role
- * default (16000 for Overleg, 120000 for Boss and workers). Read live on every hook, so a
- * settings change or a new default reaches a long-lived process without a restart.
+ * default (16000 for Overleg, 120000 for Boss, 180000 for a worker). The shared
+ * max_context_tokens key is the explicit override for Boss and workers alike; only the default
+ * differs by role. Read live on every hook, so a settings change or a new default reaches a
+ * long-lived process without a restart.
  */
 export function effectiveThreshold(role: ContextRole, global: ContextSettings, space: ContextSettings = {}): Threshold {
 	const key = role === "overleg" ? OVERLEG_MAX_CONTEXT_KEY : MAX_CONTEXT_KEY;
@@ -197,7 +208,12 @@ export function effectiveThreshold(role: ContextRole, global: ContextSettings, s
 	const fromGlobal = global[key];
 	if (typeof fromGlobal === "number") return { tokens: fromGlobal, source: "global" };
 	return {
-		tokens: role === "overleg" ? DEFAULT_OVERLEG_MAX_CONTEXT : POLICY.thresholdTokens,
+		tokens:
+			role === "overleg"
+				? DEFAULT_OVERLEG_MAX_CONTEXT
+				: role === "worker"
+					? DEFAULT_WORKER_MAX_CONTEXT
+					: POLICY.thresholdTokens,
 		source: "default",
 	};
 }
@@ -222,6 +238,30 @@ export function isOverlegRole(env: NodeJS.ProcessEnv = process.env, sessionFile?
 	const named = typeof env[ROLE_ENV] === "string" ? env[ROLE_ENV].trim().toLowerCase() : "";
 	if (named) return named === OVERLEG_ROLE;
 	return typeof sessionFile === "string" && basename(sessionFile) === OVERLEG_SESSION;
+}
+
+/**
+ * Is this the worker role? A worker marker wins over an inherited role (the same rule
+ * context-limits' roleSignal uses): AGENT_SLUG, or the PI_WORKER/PI_WORKER_PORT(S) markers
+ * bin/delegate and bin/pi-sandboxed export into a worker tab, even when that tab inherited a
+ * Boss or Overleg PI_CONTEXT_ROLE/PI_SPACE_ROLE from its launcher. Only without such a
+ * marker do PI_CONTEXT_ROLE / PI_SPACE_ROLE naming worker count as worker.
+ */
+export function isWorkerRole(env: NodeJS.ProcessEnv = process.env): boolean {
+	const slug = typeof env.AGENT_SLUG === "string" ? env.AGENT_SLUG.trim() : "";
+	if (slug) return true;
+	if (env.PI_WORKER || env.PI_WORKER_PORT || env.PI_WORKER_PORTS) return true;
+	const named = typeof env[ROLE_ENV] === "string" ? env[ROLE_ENV].trim().toLowerCase() : "";
+	if (named) return named === WORKER_ROLE;
+	const spaceRole = typeof env.PI_SPACE_ROLE === "string" ? env.PI_SPACE_ROLE.trim().toLowerCase() : undefined;
+	return spaceRole === WORKER_ROLE;
+}
+
+/** The session's role for the max-context threshold: worker wins, then Overleg, then Boss. */
+export function sessionRole(env: NodeJS.ProcessEnv = process.env, sessionFile?: string): ContextRole {
+	if (isWorkerRole(env)) return WORKER_ROLE;
+	if (isOverlegRole(env, sessionFile)) return OVERLEG_ROLE;
+	return BOSS_ROLE;
 }
 
 /** The session's own folder: ctx.cwd, then the session manager's, then this process's. */
@@ -259,22 +299,29 @@ export interface ThresholdSource {
  * an environment snapshot, because `PI_CONTEXT_MAX_TOKENS` is what bin/pi-bare exported at launch
  * and a long-lived process (an Overleg tab started before a default or setting changed) still
  * carries the old number. When no settings file names the key, Overleg gets its own default
- * (16000); Boss and worker sessions fall back to a usable `PI_CONTEXT_MAX_TOKENS` and then to
- * 120000, which keeps one-off `PI_CONTEXT_MAX_TOKENS=… bin/pi-bare` runs working.
+ * (16000); a Boss session falls back to a usable `PI_CONTEXT_MAX_TOKENS` and then to 120000, and a
+ * worker session falls back to a usable `PI_CONTEXT_MAX_TOKENS` and then to 180000 — which keeps
+ * one-off `PI_CONTEXT_MAX_TOKENS=… bin/pi-bare` runs working for both roles.
  */
 export function policyFor(source: ThresholdSource = {}): Policy {
 	const base = source.base ?? POLICY;
-	const role: ContextRole = source.role === "overleg" ? "overleg" : "boss";
+	const role: ContextRole =
+		source.role === OVERLEG_ROLE ? OVERLEG_ROLE : source.role === WORKER_ROLE ? WORKER_ROLE : BOSS_ROLE;
 	const threshold = effectiveThreshold(role, source.global ?? {}, source.space ?? {});
 	if (threshold.source !== "default") return { ...base, thresholdTokens: threshold.tokens };
 	if (role === "overleg") return { ...base, thresholdTokens: DEFAULT_OVERLEG_MAX_CONTEXT };
+	if (role === "worker") {
+		// A usable PI_CONTEXT_MAX_TOKENS is the value bin/delegate exported into the worker tab
+		// (or an explicit one-off override); without it the worker role default is 180000.
+		return policyFromEnv(source.env ?? {}, { ...base, thresholdTokens: DEFAULT_WORKER_MAX_CONTEXT });
+	}
 	return policyFromEnv(source.env ?? {}, base);
 }
 
 /** The live policy for one hook: role and space from the session, settings read from disk. */
 export function policyForSession(ctx: any, env: NodeJS.ProcessEnv = process.env, base: Policy = POLICY): Policy {
 	const state = stateDir(env);
-	const role: ContextRole = isOverlegRole(env, sessionFileOf(ctx)) ? OVERLEG_ROLE : BOSS_ROLE;
+	const role: ContextRole = sessionRole(env, sessionFileOf(ctx));
 	const space = sessionSpace(env, sessionCwd(ctx), state);
 	return policyFor({
 		env,

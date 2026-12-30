@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # Tests for bin/context-settings and the one central default it feeds into bin/pi-bare (and
 # bin/delegate): all seven context savings on by default, PI_CONTEXT_SAVINGS=0 as the explicit
-# opt-out, Overleg at 16k max context while Werk-Boss/workers stay at 120k, and global and
+# opt-out, Overleg at 16k max context while Werk-Boss stays at 120k and a worker defaults to
+# 180k, and global and
 # per-space overrides without a code change. Synthetic records only, under one mktemp -d.
 set -uo pipefail
 # Hermetic: the suite runs the real launchers under a shell that may already carry the defaults
 # (a worker session has them), so every context variable is cleared before any case starts.
 unset PI_TOOL_CONTEXT_BUDGET PI_CONTEXT_USAGE_METER PI_CONTEXT_READ_WINDOW PI_CONTEXT_MEMORY_WINDOW \
 	PI_CONTEXT_RETRIEVAL PI_CONTEXT_LOOP_GUARD PI_CONTEXT_SKILL_ROUTING PI_CONTEXT_MAX_TOKENS \
-	PI_CONTEXT_SAVINGS PI_CONTEXT_ROLE
+	PI_CONTEXT_SAVINGS PI_CONTEXT_ROLE PI_CONTEXT_RETENTION AGENT_SLUG PI_WORKER \
+	PI_WORKER_PORT PI_WORKER_PORTS
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SETTINGS="$ROOT/bin/context-settings"
@@ -101,7 +103,7 @@ run_bare() {
 }
 
 # ------------------------------------------------------------------ defaults --
-new_case 'defaults: all seven savings on, boss/worker 120k, Overleg 16k'
+new_case 'defaults: all seven savings on, boss 120k, worker 180k, Overleg 16k'
 run show
 expect_rc 0
 expect_out 'savings=1 (default)'
@@ -118,7 +120,7 @@ for v in PI_TOOL_CONTEXT_BUDGET PI_CONTEXT_USAGE_METER PI_CONTEXT_READ_WINDOW PI
 done
 expect_env 'export PI_CONTEXT_MAX_TOKENS=120000'
 run env --space demo --role worker
-expect_env 'export PI_CONTEXT_MAX_TOKENS=120000'
+expect_env 'export PI_CONTEXT_MAX_TOKENS=180000'
 run env --space demo --role overleg
 expect_env 'export PI_CONTEXT_MAX_TOKENS=16000'
 run show --json
