@@ -27,17 +27,42 @@ export function isShellArgv(argv) {
 }
 
 /**
+ * Options that leave a shell at an interactive/login prompt: per shell family, an explicit
+ * allowlist of short flags (single letters that may be combined) and safe long options. Unknown
+ * options, `--`, positional/script arguments and command options are all refused. PowerShell
+ * options are case-insensitive; POSIX shell options are not.
+ */
+const SHELL_OPTION_ALLOWLIST = new Map([
+	["sh", { short: "il", long: new Set(["--login"]) }],
+	["bash", { short: "il", long: new Set(["--login", "--interactive"]) }],
+	["zsh", { short: "il", long: new Set(["--login", "--interactive"]) }],
+	["dash", { short: "il", long: new Set(["--login"]) }],
+	["ksh", { short: "il", long: new Set(["--login", "--interactive"]) }],
+	["fish", { short: "il", long: new Set(["--login", "--interactive"]) }],
+	["nu", { short: "il", long: new Set(["--login", "--interactive"]) }],
+	["elvish", { short: "i", long: new Set(["--interactive"]) }],
+	["xonsh", { short: "il", long: new Set(["--login", "--interactive"]) }],
+	["pwsh", { short: "", long: new Set(["-noexit", "-nologo", "-noprofile", "-login"]), foldCase: true }],
+	["powershell", { short: "", long: new Set(["-noexit", "-nologo", "-noprofile", "-login"]), foldCase: true }],
+]);
+
+/**
  * A plain interactive shell at its prompt: the shell itself and at most harmless login/interactive
- * flags. A shell running a script (`bash /tmp/script.sh`) or a command (`bash -c …`) is a busy
- * program, not a prompt a resume line may be typed into.
+ * flags from its own allowlist. A shell running a script (`bash /tmp/script.sh`, `bash -- -job.sh`)
+ * or a command (`bash -c …`, `pwsh -Command …`) is a busy program, not a prompt a resume line may
+ * be typed into.
  */
 export function isPlainShellArgv(argv) {
 	if (!isShellArgv(argv)) return false;
+	const spec = SHELL_OPTION_ALLOWLIST.get(programName(argv[0]));
+	if (!spec) return false;
 	for (let i = 1; i < argv.length; i += 1) {
-		const arg = String(argv[i]);
-		if (!arg.startsWith("-") || arg === "-") return false;
-		if (arg === "--command" || arg.startsWith("--command=")) return false;
-		if (!arg.startsWith("--") && arg.slice(1).includes("c")) return false;
+		const raw = argv[i];
+		if (typeof raw !== "string" || raw.length === 0 || raw === "-" || raw === "--") return false;
+		const arg = spec.foldCase ? raw.toLowerCase() : raw;
+		if (spec.long.has(arg)) continue;
+		if (spec.short && /^-[a-z]+$/.test(arg) && [...arg.slice(1)].every((ch) => spec.short.includes(ch))) continue;
+		return false;
 	}
 	return true;
 }
@@ -81,14 +106,21 @@ export function piWitness(facts) {
 /**
  * Validate both app fields hc may answer (`status.app` and the older top-level `app`) separately.
  * Returns the distinct names and, for an invalid or contradictory pair, the reason it cannot be
- * trusted. A missing optional field is fine; `status.app: {}` or `status.app: "bash"` with
- * `app: "pi"` is not.
+ * trusted. An absent optional field is fine; a present `null`, `""`, whitespace, object, empty
+ * name, or `status.app: "bash"` with `app: "pi"` is not.
  */
 export function appStatus(facts) {
 	const names = [];
-	for (const raw of [facts?.status?.app, facts?.app]) {
-		if (raw === undefined || raw === null || raw === "") continue;
-		if (typeof raw !== "string") return { names: [], reason: "invalid app status" };
+	const values = [];
+	const status = facts && typeof facts === "object" && !Array.isArray(facts) ? facts.status : undefined;
+	if (status && typeof status === "object" && !Array.isArray(status) && Object.prototype.hasOwnProperty.call(status, "app")) {
+		values.push(status.app);
+	}
+	if (facts && typeof facts === "object" && !Array.isArray(facts) && Object.prototype.hasOwnProperty.call(facts, "app")) {
+		values.push(facts.app);
+	}
+	for (const raw of values) {
+		if (typeof raw !== "string" || raw.trim() === "") return { names: [], reason: "invalid app status" };
 		const name = programName(raw);
 		if (!name) return { names: [], reason: "invalid app status" };
 		if (!names.includes(name)) names.push(name);

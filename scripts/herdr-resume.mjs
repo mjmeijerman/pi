@@ -560,12 +560,12 @@ function main() {
 				}
 				log(`retry ${where}: the line was typed but nothing started`);
 			}
+			attempts += 1;
 			const send = hc(["send", terminal, line]);
 			if (!send.ok) {
 				log(`failed ${where}: hc send exited non-zero (${send.error.trim() || "no stderr"})`);
 				break;
 			}
-			attempts += 1;
 			started = waitForStart(terminal, Date.now() + startMs) !== null;
 		}
 		if (!started) {
