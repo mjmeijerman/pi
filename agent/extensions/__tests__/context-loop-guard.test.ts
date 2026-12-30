@@ -957,9 +957,9 @@ describe("context-loop-guard: the live sixteen-thousand Overleg threshold", () =
 		const workerEnv = { PI_SPACE_ROOT: harnessOnly, AGENT_SLUG: "w1", PI_WORKER: "1" };
 		const worker = policyForSession(ctxOf("/tmp/s/worker.jsonl", "/tmp/harness"), workerEnv);
 		assert.equal(worker.thresholdTokens, 180000);
-		// The worker tab gets 180000 because bin/delegate's export replaced the inherited Boss
-		// snapshot; a usable PI_CONTEXT_MAX_TOKENS in the child's env still wins over the role
-		// default (120000 here), which is why the old tab without that export stayed at 120000.
+		// The worker role default is 180000; a usable PI_CONTEXT_MAX_TOKENS already in the child's
+		// env wins over that default, so an env snapshot of 120000 yields 120000 here. The real
+		// worker tab gets 180000 because bin/delegate's export replaces the inherited Boss snapshot.
 		assert.equal(
 			policyForSession(ctxOf("/tmp/s/worker.jsonl", "/tmp/harness"), { ...workerEnv, [MAX_CONTEXT_ENV]: "120000" })
 				.thresholdTokens,
