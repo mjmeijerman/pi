@@ -124,6 +124,26 @@ function readJsonl(file) {
 }
 
 /**
+ * readAllDecisions — the legacy state/decisions.jsonl plus every per-space
+ * state/spaces/<slug>/state/decisions.jsonl. A missing file is empty; unreadable lines are summed,
+ * and exact duplicate rows (a replay or the same row in legacy and per-space) are removed once,
+ * with the dropped count kept so the deduplication is visible instead of silent.
+ */
+function readAllDecisions() {
+	const files = [DECISIONS];
+	for (const name of spaceNames()) files.push(path.join(SPACES, name, "state", "decisions.jsonl"));
+	const rows = [];
+	let unreadable = 0;
+	for (const file of files) {
+		const part = readJsonl(file);
+		rows.push(...part.rows);
+		unreadable += part.unreadable;
+	}
+	const deduped = dedupeRows(rows);
+	return { rows: deduped.rows, unreadable, duplicates: deduped.duplicates };
+}
+
+/**
  * spaceNames — every space folder under state/spaces, sorted. A space keeps its own record.
  */
 function spaceNames() {
@@ -802,8 +822,7 @@ async function collectTaskCosts(rates) {
 	const reports = reportFiles();
 	const usageAll = readJsonl(USAGE);
 	const usageDedup = dedupeRows(usageAll.rows);
-	const decisionAll = readJsonl(DECISIONS);
-	const decisionDedup = dedupeRows(decisionAll.rows);
+	const decisionDedup = readAllDecisions();
 	const jevBySlug = new Map();
 	for (const row of usageDedup.rows) {
 		const kind = row.kind ? String(row.kind) : row.command === "run" ? "local-run" : "jev";
@@ -954,7 +973,7 @@ async function collectTaskCosts(rates) {
 async function collect(sinceMs, windowLabel) {
 	const now = Date.now();
 	const cutoff = now - sinceMs;
-	const decisions = readJsonl(DECISIONS);
+	const decisions = readAllDecisions();
 	const usage = readJsonl(USAGE);
 
 	const inWindow = (row) => {
@@ -984,10 +1003,34 @@ async function collect(sinceMs, windowLabel) {
 	const legacy = overridden.filter((r) => r.jev === undefined && r.command !== "in-flight");
 	const legacySuspect = legacy.filter((r) => r.command === "route" && r.decision === "remote");
 
+	// Three units, kept apart: Jev calls (usage.jsonl rows), decision rows (all commands, from the
+	// combined decision sources above) and spawn attempts (one per `mode` decision row, including a
+	// refused attempt that never got a slug). The override summary is scored against spawn attempts,
+	// never against every decision row: notify-boss, wipe, publish and the rest are not override
+	// candidates. Old rows carried a spawn-wide flag on every line of one attempt, so an attempt
+	// counts once when one or more of its mode/route/thinking rows is overridden. An override row
+	// that cannot be tied to a spawn attempt is named separately, never dropped from view.
+	const modeRows = dRows.filter((r) => r.command === "mode");
+	const spawnAttempts = modeRows.length;
+	const spawnAttemptsWithSlug = modeRows.filter((r) => typeof r.slug === "string" && r.slug).length;
+	const attemptSlugs = new Set(modeRows.map((r) => r.slug).filter((s) => typeof s === "string" && s));
+	const overrideFieldRows = overridden.filter((r) => r.command === "mode" || r.command === "route" || r.command === "thinking");
+	const overriddenAttemptSlugs = new Set();
+	let unlinkedOverrideRows = 0;
+	for (const row of overrideFieldRows) {
+		const slug = typeof row.slug === "string" ? row.slug : "";
+		if (slug && attemptSlugs.has(slug)) overriddenAttemptSlugs.add(slug);
+		else unlinkedOverrideRows += 1;
+	}
+	const overriddenAttempts = overriddenAttemptSlugs.size;
+
 	// Usage rows: the local model calls themselves. Old files may predate `kind`, so a row
 	// without one is treated as a decision-engine call (jev) rather than dropped.
 	const kindOf = (r) => (r.kind ? String(r.kind) : r.command === "run" ? "local-run" : "jev");
 	const jevCalls = uRows.filter((r) => kindOf(r) === "jev");
+	const isSpawnContext = (r) => typeof r.context === "string" && r.context.startsWith("spawn:");
+	const jevSpawnCalls = jevCalls.filter(isSpawnContext);
+	const jevLooseCalls = jevCalls.filter((r) => !isSpawnContext(r));
 	const runs = uRows.filter((r) => kindOf(r) === "local-run");
 	const okRuns = runs.filter((r) => r.ok === true);
 	const runLatencies = okRuns.map((r) => Number(r.latency_ms)).filter((v) => Number.isFinite(v));
@@ -1020,15 +1063,20 @@ async function collect(sinceMs, windowLabel) {
 		decisions: {
 			total: dRows.length,
 			unreadable: decisions.unreadable,
+			duplicates: decisions.duplicates,
 			by_command: byCommand,
 			route: routeSplit,
 			mode: modeSplit,
 			thinking: thinkingSplit,
+			spawn_attempts: spawnAttempts,
+			spawn_attempts_with_slug: spawnAttemptsWithSlug,
 			override: {
-				count: overridden.length,
-				rate: percent(overridden.length, dRows.length),
+				count: overriddenAttempts,
+				attempts: spawnAttempts,
+				rate: percent(overriddenAttempts, spawnAttempts),
 				legacy_rows: legacy.length,
 				legacy_route_remote: legacySuspect.length,
+				unlinked_rows: unlinkedOverrideRows,
 			},
 			// Counted so a row that carries no usable timestamp is visible instead of silently
 			// dropped by the window: the files are append-only, and holes are worth knowing.
@@ -1036,6 +1084,8 @@ async function collect(sinceMs, windowLabel) {
 		},
 		local_model: {
 			jev_calls: jevCalls.length,
+			jev_loose_calls: jevLooseCalls.length,
+			jev_spawn_calls: jevSpawnCalls.length,
 			jev_failed: jevCalls.filter((r) => r.ok !== true).length,
 			jev_median_latency_ms: median(jevLatencies),
 			error_classes: tally(jevCalls.filter((r) => r.ok !== true), (r) => r.error || "unknown"),
@@ -1226,20 +1276,25 @@ function render(stats) {
 	}
 
 	out.push("");
-	out.push(`jev decisions: ${d.total} rows${d.unreadable ? ` (+${d.unreadable} unreadable)` : ""}`);
+	out.push(
+		`jev decisions: ${d.total} rows${d.unreadable ? ` (+${d.unreadable} unreadable)` : ""}` +
+			(d.duplicates ? `, ${d.duplicates} duplicate${d.duplicates === 1 ? "" : "s"} removed` : ""),
+	);
 	const commands = Object.entries(d.by_command).sort((a, b) => b[1] - a[1]);
 	for (const [cmd, n] of commands) out.push(`  ${cmd.padEnd(10)} ${n}`);
 	out.push(`route:     ${pct(d.route)}`);
 	out.push(`mode:      ${pct(d.mode)}`);
 	out.push(`thinking:  ${pct(d.thinking)}`);
+	out.push(`spawn attempts: ${d.spawn_attempts} (${d.spawn_attempts_with_slug} with a slug)`);
 	out.push(
-		`overrides: ${d.override.count} of ${d.total} (${d.override.rate}%)` +
+		`overridden spawn attempts: ${d.override.count} of ${d.spawn_attempts} spawn attempts (${d.override.rate}%)` +
 			(d.override.legacy_rows ? ` — ${d.override.legacy_rows} legacy rows, spawn-wide flag` : "") +
-			(d.override.legacy_route_remote ? `, ${d.override.legacy_route_remote} of them route→remote` : ""),
+			(d.override.legacy_route_remote ? `, ${d.override.legacy_route_remote} of them route→remote` : "") +
+			(d.override.unlinked_rows ? `, ${d.override.unlinked_rows} override row${d.override.unlinked_rows === 1 ? "" : "s"} not linked to a spawn attempt` : ""),
 	);
 	out.push("");
 	out.push(
-		`local model calls: ${stats.local_model.jev_calls} (jev, ${stats.local_model.jev_failed} failed, median ${ms(stats.local_model.jev_median_latency_ms)})`,
+		`local model calls: ${stats.local_model.jev_calls} (jev, ${stats.local_model.jev_loose_calls} loose call${stats.local_model.jev_loose_calls === 1 ? "" : "s"}, ${stats.local_model.jev_spawn_calls} spawn-plan call${stats.local_model.jev_spawn_calls === 1 ? "" : "s"}, ${stats.local_model.jev_failed} failed, median ${ms(stats.local_model.jev_median_latency_ms)})`,
 	);
 	out.push(
 		`local-run:         ${stats.local_run.invocations} invocations, ${stats.local_run.ok} ok, ${stats.local_run.failed} failed — total ${ms(stats.local_run.total_latency_ms)}, median ${ms(stats.local_run.median_latency_ms)}`,
