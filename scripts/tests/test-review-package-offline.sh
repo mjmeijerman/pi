@@ -677,6 +677,27 @@ ev_refuse_not "a # summary line inside output does not end the Evidence section"
 printf '# Report\n\n## Evidence\n\nCommand: bin/x --y\n\n```\n## not a heading\nok 1\n```\n' >"$WORK/r-hashhashout.md"
 ev_refuse_not "a ## line inside output does not end the Evidence section" "$WORK/r-hashhashout.md"
 
+start "Evidence pairs Command: and output inside one section only (R1)"
+printf '# Report\n\n## Evidence\n\nCommand: test\n\n## Notes\n\n## Evidence\n\n```\nok\n```\n' >"$WORK/r-split-sections.md"
+ev_refuse "Command in the first Evidence section and output in the second is refused" "$WORK/r-split-sections.md"
+printf '# Report\n\n## Evidence\n\nCommand: test\n\n## Evidence\n\nCommand: bin/x --y\n\n```\nok\n```\n' >"$WORK/r-valid-second.md"
+ev_refuse_not "a later Evidence section that is complete on its own is accepted" "$WORK/r-valid-second.md"
+printf '# Report\n\n## Evidence\n\nCommand: bin/x --y\n\n```\nok\n```\n\n## Evidence\n\nincomplete\n' >"$WORK/r-valid-first.md"
+ev_refuse_not "a complete first section stays valid when a later section is incomplete" "$WORK/r-valid-first.md"
+printf '# Report\n\n## Evidence\n\nCommand: test\n\n## Evidence\n\n```\nok\n```\n\n## Evidence\n\nCommand: bin/x --y\n\n```\nok\n```\n' >"$WORK/r-third-complete.md"
+ev_refuse_not "section one Command only, section two output only, third section complete is accepted" "$WORK/r-third-complete.md"
+
+start "an unclosed fence outside Evidence is named as such (R2)"
+printf '# Report\n\n```\nunclosed before the heading\n\n## Evidence\n\nCommand: bin/x --y\n\n```\nok\n```\n' >"$WORK/r-outside-unclosed.md"
+ev_refuse "an unclosed fence outside Evidence is refused and named" "$WORK/r-outside-unclosed.md"
+run "$NODE_BIN" "$TOOL" prepare --repo "$REPO" --base "$BASE" --target "$TARGET" \
+	--report "$WORK/r-outside-unclosed.md" --spec "$SPEC" --out "$WORK/pkg-ev-r2"
+if [ "$RC" -eq 1 ] && grep -qF 'outside the Evidence section' <<<"$ERR"; then
+	ok "the refusal names the fence as outside Evidence"
+else
+	bad "the refusal names the fence as outside Evidence" "rc=$RC err=$ERR"
+fi
+
 start "ambient GIT_DIR cannot redirect --repo and replacement refs are ignored (B4)"
 mkdir -p "$WORK/not-a-repo"
 expect_refuse "--repo non-repository fails even with GIT_DIR pointing at a valid repo" "not a git repository" \

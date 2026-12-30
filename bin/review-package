@@ -260,6 +260,7 @@ function validateEvidence(reportText) {
 	// at least the opening length, so a 4-backtick block is not closed by 3 backticks.
 	let section = 'before';
 	let foundEvidence = false;
+	let sawCommand = false;
 	let commandLine = -1;
 	let goodFence = false;
 	let inFence = false;
@@ -301,25 +302,33 @@ function validateEvidence(reportText) {
 		}
 		const heading = /^(#{1,2})[ \t]+(.*)$/.exec(line);
 		if (heading) {
+			// A heading always starts a new section: the Command: index is section-local, so a
+			// Command: from one Evidence section can never pair with a fence in another.
+			commandLine = -1;
 			if (section === 'evidence') section = 'after';
 			if (heading[1].length === 2 && /^Evidence:?[ \t]*$/.test(heading[2])) {
-				if (!foundEvidence) {
-					foundEvidence = true;
-					commandLine = -1;
-					goodFence = false;
-				}
+				foundEvidence = true;
 				section = 'evidence';
 			}
 			continue;
 		}
 		if (section === 'evidence') {
 			const cmd = /^[ \t]*Command:[ \t]*(.*)$/.exec(line);
-			if (cmd && commandLine === -1 && cmd[1].trim() !== '') commandLine = i;
+			if (cmd && commandLine === -1 && cmd[1].trim() !== '') {
+				commandLine = i;
+				sawCommand = true;
+			}
 		}
 	}
-	if (inFence) refuse("report.md '## Evidence' has an unclosed code fence");
+	if (inFence) {
+		refuse(
+			fenceSection === 'evidence'
+				? "report.md '## Evidence' has an unclosed code fence"
+				: 'report.md has an unclosed code fence outside the Evidence section',
+		);
+	}
 	if (!foundEvidence) refuse("report.md has no '## Evidence' heading");
-	if (commandLine === -1) refuse("report.md '## Evidence' has no non-empty 'Command:' line");
+	if (!sawCommand) refuse("report.md '## Evidence' has no non-empty 'Command:' line");
 	if (!goodFence) {
 		refuse("report.md '## Evidence' has no closed non-empty output block after a 'Command:' line");
 	}
