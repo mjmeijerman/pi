@@ -782,6 +782,55 @@ test("a failed hc send counts as an attempt", () => {
 	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
 });
 
+test("an object app with toString:null never crashes or restores on either location", () => {
+	const cases = [
+		["status.app", { ...attachedShell, status: { app: { toString: null }, state: "working" } }],
+		["top-level app", { ...attachedShell, status: {}, app: { toString: null } }],
+	];
+	for (const [label, facts] of cases) {
+		writeFake([facts]);
+		const out = runFake();
+		assert.equal(out.status, 0, `${label} pre-send crashed: ${out.stderr}`);
+		assert.doesNotMatch(out.stderr, /TypeError/, label);
+		assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 0, `${label} must not inject`);
+		assert.match(out.stdout, /unknown app status \(invalid app status\)/, label);
+		assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined, `${label} must not restore`);
+	}
+});
+
+test("an object app with toString:null during start detection never crashes or restores", () => {
+	const nonShell = { ...attachedShell, argv: ["vim"], foreground: { argv: ["vim"], name: "vim", pid: process.pid } };
+	const cases = [
+		["status.app", { ...nonShell, status: { app: { toString: null }, state: "working" } }],
+		["top-level app", { ...nonShell, status: {}, app: { toString: null } }],
+	];
+	for (const [label, facts] of cases) {
+		writeFake([attachedShell], { afterSend: facts });
+		const out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+		assert.equal(out.status, 0, `${label} start-detection crashed: ${out.stderr}`);
+		assert.doesNotMatch(out.stderr, /TypeError/, label);
+		assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, `${label} sends once`);
+		assert.match(out.stdout, /no retry terminal t7: invalid app status/, label);
+		assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined, `${label} must not restore`);
+	}
+});
+
+test("an object app with toString:null after a blocked retry never crashes or sends again", () => {
+	const cases = [
+		["status.app", { ...attachedShell, status: { app: { toString: null }, state: "working" } }],
+		["top-level app", { ...attachedShell, status: {}, app: { toString: null } }],
+	];
+	for (const [label, facts] of cases) {
+		writeFake([attachedShell, attachedShell, facts]);
+		const out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+		assert.equal(out.status, 0, `${label} blocked-retry crashed: ${out.stderr}`);
+		assert.doesNotMatch(out.stderr, /TypeError/, label);
+		assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, `${label} sends once`);
+		assert.match(out.stdout, /no retry terminal t7: invalid app status/, label);
+		assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined, `${label} must not restore`);
+	}
+});
+
 test("a legitimate ordinary shell retry still works within its bound", () => {
 	writeFake([attachedShell], { afterSend: [attachedShell, startedPi] });
 

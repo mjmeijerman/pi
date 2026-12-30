@@ -76,8 +76,9 @@ export function isPlainShellArgv(argv) {
  * (PR #262, job `scripts tests`). The path's own spelling decides, not the host's.
  */
 export function programName(word) {
-	const text = String(word ?? "");
-	const name = text.slice(Math.max(text.lastIndexOf("/"), text.lastIndexOf("\\")) + 1);
+	// Never coerce arbitrary JSON values: an object with `toString: null` throws in String().
+	if (typeof word !== "string") return "";
+	const name = word.slice(Math.max(word.lastIndexOf("/"), word.lastIndexOf("\\")) + 1);
 	return name.toLowerCase().replace(/\.exe$/, "");
 }
 
@@ -97,9 +98,11 @@ export function isPiArgv(argv) {
  */
 export function piWitness(facts) {
 	const foreground = facts?.foreground?.argv;
-	if (isPiArgv(foreground)) return `foreground ${foreground.join(" ")}`;
-	const app = programName(facts?.status?.app ?? facts?.app ?? "");
-	if (PI_LAUNCHERS.has(app)) return `app ${app}`;
+	if (isPiArgv(foreground)) return `foreground ${foreground.filter((word) => typeof word === "string").join(" ")}`;
+	const apps = appStatus(facts);
+	if (apps.reason) return apps.reason;
+	const app = apps.names.find((name) => PI_LAUNCHERS.has(name)) ?? "";
+	if (app) return `app ${app}`;
 	return "";
 }
 
@@ -131,6 +134,7 @@ export function appStatus(facts) {
 
 /** A plain shell at a prompt: recovery's outcome, and the only thing safe to type into. */
 export function isQuietShell(facts) {
+	if (appStatus(facts).reason) return false;
 	return isShellArgv(facts?.foreground?.argv) && piWitness(facts) === "";
 }
 

@@ -202,6 +202,8 @@ function waitForTerminal(terminal, deadline) {
 		if (next) {
 			facts = next;
 			if (facts.state !== "live") return facts;
+			// Validate app fields before any conversion or shell judgement; main logs the skip.
+			if (appStatus(facts).reason) return facts;
 			// A wrapped pi (`bash …/pi-sandbox.sh -- pi …`) reads as a shell by `argv[0]` and is
 			// a live Boss: returning here is what let a resume line be typed into one.
 			if (isQuietShell(facts)) return facts;
@@ -570,6 +572,13 @@ function main() {
 		}
 		if (!started) {
 			const after = hcJson(["get", terminal, "--json"]);
+			const afterApps = after ? appStatus(after) : null;
+			if (afterApps?.reason) {
+				// Validate app fields before isQuietShell/piWitness so an invalid JSON value
+				// is neither a quiet shell nor a crash after a blocked retry.
+				log(`failed ${where}: unknown app status (${afterApps.reason}), entry left unmarked`);
+				continue;
+			}
 			if (after && !isQuietShell(after)) {
 				// The line went into something that was not a shell — a live program that
 				// ignores pasted text. Marked for this boot, never retried on every pass.
