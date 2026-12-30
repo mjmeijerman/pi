@@ -516,6 +516,38 @@ const validateDelegations=(j, bad)=>{
 JS
 }
 
+# delegations_final_registration_js — the shared worker-record validator followed by the static
+# final-registration script, printed as one node program. The static part is a quoted heredoc so
+# backticks in its JavaScript comments can never be read as Bash command substitution; only the
+# shared validator is spliced in at run time.
+delegations_final_registration_js() {
+	delegations_validator_js
+	cat <<'JS'
+		const fs=require('fs');const [state,slug,space,tab,pane,terminal,cwd,mode,thinking,spec,report,jevEffort,overridden,reason,branch,acceptance,sourceSpec,spaceName,updates,portSlot,port,portLast,paths,attempt,portFirst,token]=process.argv.slice(1);
+		let j={};
+		try{j=JSON.parse(fs.readFileSync(state,'utf8'))}catch(e){console.error('worker record '+state+' could not be read ('+e.message+')');process.exit(4)}
+		const bad=(m)=>{console.error(m);process.exit(4)};
+		validateDelegations(j,bad);
+		const existing=j[slug];
+		if(!existing||existing.state!=='starting'||existing.startingToken!==token){
+			console.error('the starting reservation for '+slug+' was lost or replaced before the final worker record could be written');
+			process.exit(4);
+		}
+		j[slug]={slug,kind:'tab',space,spaceName,tab,pane,terminal,cwd,mode,thinking,thinkingEffort:jevEffort,spec,report,
+			overridden:overridden==='true',overrideReason:reason||null,branch:branch||null,acceptance:acceptance==='true',
+			updates:updates==='0'?null:Number(updates),paths:paths||null,attempt:Number(attempt||1),
+			// The block itself, not only the index: a restart, `list` and `notify-boss` read this back,
+			// so a host that changed underneath the worker cannot move the number under it. `port` is
+			// the field an older record and an older reader have; then both carry the same block.
+			portSlot:Number(portSlot),port:Number(port),portFirst:Number(portFirst||port),portLast:Number(portLast),
+			acceptanceSpec:sourceSpec||null,started:new Date().toISOString(),
+			// Durable task delivery: `pending` until pi has the task in hand, so a spawn that dies
+			// during the banner wait is recovered (or reported unsent), never read as working.
+			taskDelivery:'pending',taskDelivered:false,taskDeliveredAt:null};
+		process.stdout.write(JSON.stringify(j,null,2)+'\n');
+JS
+}
+
 # delegations_inventory_error <file> — prints why an existing worker record cannot be trusted and
 # returns 1; returns 0 when the file is absent (a space with no workers yet has no file) or carries
 # a complete, well-formed record. An existing empty, zero-byte or corrupt file is never "no
@@ -943,12 +975,16 @@ space_open_pr_inventory() {
 				if(p.url!==undefined&&p.url!==null&&typeof p.url!=="string") bad("gh pr list returned a malformed row (PR #"+p.number+" has a malformed url)");
 				const url=typeof p.url==="string"?p.url:"";
 				if(p.isCrossRepository!==undefined&&p.isCrossRepository!==null&&typeof p.isCrossRepository!=="boolean") bad("gh pr list returned a malformed row (PR #"+p.number+" has a malformed isCrossRepository claim)");
+				// GitHub logins: alphanumeric or single hyphens, never leading/trailing, never
+				// consecutive, at most 39 characters. Bot logins end in [bot] over a valid base;
+				// app actors may carry the app/ prefix. Anything else refuses as malformed.
+				const loginRe=/^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
 				const validLogin=(s,allowBot,allowApp)=>{
 					if(typeof s!=="string"||s.length===0||s.trim()!==s) return false;
 					let v=s;
 					if(allowApp&&v.startsWith("app/")) v=v.slice(4);
-					if(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(v)) return true;
-					return allowBot&&/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\[bot\]$/.test(v);
+					if(loginRe.test(v)) return true;
+					return allowBot&&v.endsWith("[bot]")&&loginRe.test(v.slice(0,-5));
 				};
 				let headOwner="";
 				if(p.headRepositoryOwner!==undefined&&p.headRepositoryOwner!==null){
@@ -969,7 +1005,7 @@ space_open_pr_inventory() {
 					}
 				}
 				who=who.replace(/^app\//,"");
-				const bot=(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\[bot\]$/.test(who)||who==="dependabot"||who==="renovate")?"1":"0";
+				const bot=((who.endsWith("[bot]")&&loginRe.test(who.slice(0,-5)))||who==="dependabot"||who==="renovate")?"1":"0";
 				const t=isGhTime(p.updatedAt)?Date.parse(p.updatedAt):NaN;
 				const validTime=Number.isFinite(t);
 				const recent=validTime?(now-t<=month?"1":"0"):"0";
@@ -4654,29 +4690,7 @@ Open it again, or make a new space and start there:
 	# written only when the entry still is this spawn's starting reservation with its token, so a
 	# reservation that disappeared or was replaced is never overwritten.
 	local res_token=$SPAWN_RESERVATION_TOKEN reg_rc=0 reg_err
-	reg_err=$(records_mutate "$DELEGATIONS_WRITE" "$(delegations_validator_js)
-		const fs=require('fs');const [state,slug,space,tab,pane,terminal,cwd,mode,thinking,spec,report,jevEffort,overridden,reason,branch,acceptance,sourceSpec,spaceName,updates,portSlot,port,portLast,paths,attempt,portFirst,token]=process.argv.slice(1);
-		let j={};
-		try{j=JSON.parse(fs.readFileSync(state,'utf8'))}catch(e){console.error('worker record '+state+' could not be read ('+e.message+')');process.exit(4)}
-		const bad=(m)=>{console.error(m);process.exit(4)};
-		validateDelegations(j,bad);
-		const existing=j[slug];
-		if(!existing||existing.state!=='starting'||existing.startingToken!==token){
-			console.error('the starting reservation for '+slug+' was lost or replaced before the final worker record could be written');
-			process.exit(4);
-		}
-		j[slug]={slug,kind:'tab',space,spaceName,tab,pane,terminal,cwd,mode,thinking,thinkingEffort:jevEffort,spec,report,
-			overridden:overridden==='true',overrideReason:reason||null,branch:branch||null,acceptance:acceptance==='true',
-			updates:updates==='0'?null:Number(updates),paths:paths||null,attempt:Number(attempt||1),
-			// The block itself, not only the index: a restart, `list` and `notify-boss` read this back,
-			// so a host that changed underneath the worker cannot move the number under it. `port` is
-			// the field an older record and an older reader have; then both carry the same block.
-			portSlot:Number(portSlot),port:Number(port),portFirst:Number(portFirst||port),portLast:Number(portLast),
-			acceptanceSpec:sourceSpec||null,started:new Date().toISOString(),
-			// Durable task delivery: `pending` until pi has the task in hand, so a spawn that dies
-			// during the banner wait is recovered (or reported unsent), never read as working.
-			taskDelivery:'pending',taskDelivered:false,taskDeliveredAt:null};
-		process.stdout.write(JSON.stringify(j,null,2)+'\n');" \
+	reg_err=$(records_mutate "$DELEGATIONS_WRITE" "$(delegations_final_registration_js)" \
 		"$spawn_slug" "$space" "$tab" "$pane" "$terminal" "$cwd" "$mode" "$thinking" "$record_spec" "$report" \
 		"$jev_effort" "$overridden" "$reason" "${updates_branch:-$base_branch}" "$acceptance_bool" "$source_spec" "$SPACE" "$updates" \
 		"$port_slot" "$port_first" "$port_last" "$paths" "$attempt" "$port_first" "$SPAWN_RESERVATION_TOKEN" 2>&1) || reg_rc=$?

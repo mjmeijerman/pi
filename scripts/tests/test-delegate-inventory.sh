@@ -443,6 +443,40 @@ fi
 if [ "$(tabs)" = "$before_tabs" ]; then pass 'contradictory fork claim: no tab opened'; else fail 'contradictory fork claim: a tab was opened'; fi
 write_list '[]'
 
+new_case 'invalid GitHub logins with bad hyphen structure refuse instead of classifying as fork or bot'
+i=0
+for extra in '{"isCrossRepository":true,"headRepositoryOwner":{"login":"other-"}}' '{"isCrossRepository":true,"headRepositoryOwner":{"login":"other--owner"}}' '{"isCrossRepository":true,"headRepositoryOwner":{"login":"-other"}}' '{"isCrossRepository":true,"headRepositoryOwner":{"login":"other_owner"}}' '{"author":{"login":"other-[bot]"}}' '{"author":{"login":"other--owner[bot]"}}' '{"author":{"login":"app/other--app"}}'; do
+	i=$((i + 1))
+	write_list "$(pr_json 13 feat/badlogin "$extra")"
+	before_tabs=$(tabs)
+	run "$DELEGATE" spawn "badlogin$i" --space b7space --cwd "$(projof b7space)" --paths a.txt "do one thing and stop"
+	if [ "$RC" -ne 0 ] && has 'PR #13' && has 'malformed'; then
+		pass "invalid login $extra refuses and names PR #13"
+	else
+		fail "invalid login $extra was accepted as fork/bot proof" "$OUT"
+	fi
+	if [ "$(tabs)" = "$before_tabs" ]; then pass "invalid login $extra: no tab opened"; else fail "invalid login $extra: a tab was opened"; fi
+done
+write_list '[]'
+
+new_case 'valid GitHub logins still classify forks, bots and relevant pull requests'
+space_make loginbot git
+"$SPACE" policy loginbot --max-open-prs 1 >/dev/null 2>&1 || true
+write_list "$(printf '[{"number":31,"headRefName":"feat/fork","updatedAt":"%s","isCrossRepository":true,"headRepositoryOwner":{"login":"other-owner"}},{"number":32,"headRefName":"feat/bot","updatedAt":"%s","author":{"login":"github-actions[bot]"}},{"number":33,"headRefName":"feat/app","updatedAt":"%s","author":{"login":"app/dependabot"}}]' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")"
+reset_tabs
+run "$DELEGATE" spawn loginbotok --space loginbot --cwd "$(projof loginbot)" --paths a.txt "do one thing and stop"
+if [ "$RC" -eq 0 ]; then pass 'valid hyphenated owner and bot authors are still classified and dropped'; else fail 'valid fork or bot logins were refused or counted' "$OUT"; fi
+space_make loginpr git
+"$SPACE" policy loginpr --max-open-prs 1 >/dev/null 2>&1 || true
+write_list "$(printf '[{"number":34,"headRefName":"feat/relevant","updatedAt":"%s","isCrossRepository":false,"headRepositoryOwner":{"login":"me"},"author":{"login":"other-owner"}}]' "$(date -u +%Y-%m-%dT%H:%M:%SZ)")"
+run "$DELEGATE" spawn loginprok --space loginpr --cwd "$(projof loginpr)" --paths a.txt "do one thing and stop"
+if [ "$RC" -ne 0 ] && has 'open pull requests (#34)'; then
+	pass 'a relevant PR with valid hyphenated login is still counted against the limit'
+else
+	fail 'a relevant PR with a valid hyphenated login disappeared' "$OUT"
+fi
+write_list '[]'
+
 # =========================================================================== worker inventory fail-closed
 
 new_case 'an existing empty, zero-byte, corrupt or malformed worker record refuses for non-git and git'
@@ -1028,6 +1062,34 @@ else
 	fail 'a corrupt blocking record was ignored' "$OUT"
 fi
 if [ "$(tabs)" = "$before_tabs" ]; then pass 'no tab was opened'; else fail 'a tab was opened over a corrupt blocking record'; fi
+
+new_case 'final registration never executes backticked JavaScript comment words as shell commands'
+space_make jscomment nogit
+marker_dir="$WORK/jscomment-stubs"
+executed="$WORK/jscomment-executed"
+mkdir -p "$marker_dir"
+: >"$executed"
+for cmd in list notify-boss port pending; do
+	cat >"$marker_dir/$cmd" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "$cmd" >>"$executed"
+exit 0
+STUB
+	chmod +x "$marker_dir/$cmd"
+done
+reset_tabs
+run env PATH="$marker_dir:$PATH" "$DELEGATE" spawn jscomment --space jscomment --cwd "$(projof jscomment)" --paths a.txt "do one thing and stop"
+if [ "$RC" -eq 0 ]; then pass 'the spawn with stub comment commands succeeds'; else fail 'the spawn failed under stub comment commands' "$OUT"; fi
+if [ ! -s "$executed" ]; then
+	pass 'no backticked JavaScript comment word was executed as a command'
+else
+	fail 'JavaScript comment words were executed as shell commands' "$(cat "$executed")"
+fi
+if node -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));if(!j.jscomment||j.jscomment.slug!=="jscomment")process.exit(1)' "$(sd jscomment)/delegations.json" 2>/dev/null; then
+	pass 'the final worker record was still written'
+else
+	fail 'the final worker record was not written' "$OUT"
+fi
 
 printf '\n%d passed, %d failed\n' "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]
