@@ -45,6 +45,7 @@ import contextLoopGuard, {
 	POLICY,
 	ROLE_ENV,
 	STATUS_KEY,
+	allToolResultsPresent,
 	committedCompactions,
 	createSessionStore,
 	decideCompactionGuard,
@@ -103,6 +104,7 @@ function mount(
 		sessionFile?: string;
 		cwd?: string;
 		policy?: Policy;
+		globalSettings?: Record<string, unknown>;
 	} = {},
 ): Harness {
 	const appended: any[] = [];
@@ -157,9 +159,14 @@ function mount(
 	session.ctx = ctx;
 	session.notices = made.notices;
 	session.statuses = made.statuses;
+	const stateRoot = emptyStateRoot();
+	if (options.globalSettings) {
+		mkdirSync(join(stateRoot, "state"), { recursive: true });
+		writeFileSync(join(stateRoot, "state", "context-settings.json"), JSON.stringify(options.globalSettings));
+	}
 	contextLoopGuard(fake.pi, {
 		...options,
-		env: { PI_SPACE_ROOT: emptyStateRoot(), ...(options.env ?? { [ENV_FLAG]: "1" }) },
+		env: { PI_SPACE_ROOT: stateRoot, ...(options.env ?? { [ENV_FLAG]: "1" }) },
 		now: () => session.tick,
 	});
 	return session;
@@ -1577,5 +1584,1240 @@ describe("context-loop-guard: compaction at the safe moment", () => {
 		await settle(none);
 		assert.equal(noneCalls.length, 1);
 		assert.equal(none.sent.length, 0);
+	});
+});
+
+describe("context-loop-guard: active worker boundary compaction", () => {
+	const workerEnv = { [ENV_FLAG]: "1", AGENT_SLUG: "boundary-worker" };
+	const workerMount = (options: any = {}) => mount({ contextWindow: 1_000_000, ...options });
+
+	/** A worker session with one summarized span (22k tool result) and its current kept turn. */
+	async function projectionOf(h: Harness) {
+		const helper = await import("../lib/compaction-boundary.ts");
+		return helper.boundaryProjection(h.ctx);
+	}
+
+	function seedWorkerBranch(h: Harness) {
+		h.branch.push(
+			{
+				type: "message",
+				id: "u1",
+				message: { role: "user", content: [{ type: "text", text: "TASK: finish the job" }] },
+			},
+			{
+				type: "message",
+				id: "a0",
+				message: {
+					role: "assistant",
+					content: [
+						{ type: "text", text: "reading" },
+						{ type: "toolCall", id: "t0", name: "read", arguments: { path: "old.txt" } },
+					],
+				},
+			},
+			{
+				type: "message",
+				id: "r0",
+				message: {
+					role: "toolResult",
+					toolCallId: "t0",
+					content: [{ type: "text", text: "x".repeat(90000) }],
+				},
+			},
+			{
+				type: "message",
+				id: "a1",
+				message: {
+					role: "assistant",
+					content: [{ type: "toolCall", id: "t1", name: "read", arguments: { path: "new.txt" } }],
+				},
+			},
+			{
+				type: "message",
+				id: "r1",
+				message: { role: "toolResult", toolCallId: "t1", content: [{ type: "text", text: "recent result" }] },
+			},
+		);
+	}
+
+	function boundaryTurnEvent(overrides: Record<string, any> = {}) {
+		return {
+			entries: [],
+			continue: false,
+			outcome: "completed",
+			messageEntryId: "a1",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "t1", name: "read", arguments: { path: "new.txt" } }],
+			},
+			toolResults: [{ role: "toolResult", toolCallId: "t1", content: [{ type: "text", text: "recent result" }] }],
+			...overrides,
+		};
+	}
+
+	function stubSummary(
+		h: Harness,
+		response: any = {
+			stopReason: "stop",
+			content: [{ type: "text", text: "S1: task and recent result kept" }],
+		},
+	): any[] {
+		const calls: any[] = [];
+		h.ctx.modelRegistry = {
+			streamSimple(model: any, request: any, options: any) {
+				calls.push({ model, request, options });
+				if (response instanceof Error) throw response;
+				return {
+					result: async () => {
+						if (response && typeof response.then === "function") return response;
+						return response;
+					},
+				};
+			},
+		};
+		return calls;
+	}
+
+	async function boundary(h: Harness, event: Record<string, any> = {}) {
+		const results = await h.fake.emit("turn_end", boundaryTurnEvent(event), h.ctx);
+		return results[0];
+	}
+
+	test("worker default 180000: 179999 does not trigger, exactly 180000 returns one draft", async () => {
+		const low = workerMount({ env: workerEnv });
+		seedWorkerBranch(low);
+		const lowCalls = stubSummary(low);
+		low.setTokens(179999);
+		const none = await boundary(low);
+		assert.equal(none, undefined, "179999 is below the worker threshold");
+		assert.equal(lowCalls.length, 0, "no summary call below the threshold");
+
+		const exact = workerMount({ env: workerEnv });
+		seedWorkerBranch(exact);
+		const calls = stubSummary(exact);
+		exact.setTokens(180000);
+		const result = await boundary(exact);
+		assert.deepEqual(result, {
+			entries: [
+				{
+					type: "compaction",
+					summary: "S1: task and recent result kept",
+					firstKeptEntryId: "a1",
+				},
+			],
+		});
+		assert.equal(calls.length, 1);
+		assert.equal(calls[0].options.signal, exact.ctx.signal, "ctx.signal is passed to the summary call");
+		// The summary request carries the older span, not the kept recent tool result.
+		const text = calls[0].request.messages[0].content[0].text;
+		assert.match(text, /old\.txt/);
+		assert.doesNotMatch(text, /recent result/);
+	});
+
+	test("an explicit override (env or settings) replaces the worker default", async () => {
+		const envOverride = workerMount({ env: { ...workerEnv, PI_CONTEXT_MAX_TOKENS: "50000" } });
+		seedWorkerBranch(envOverride);
+		const calls = stubSummary(envOverride);
+		envOverride.setTokens(50000);
+		assert.ok(await boundary(envOverride), "50000 triggers when the env override names it");
+		assert.equal(calls.length, 1);
+
+		const below = workerMount({ env: { ...workerEnv, PI_CONTEXT_MAX_TOKENS: "50000" } });
+		seedWorkerBranch(below);
+		stubSummary(below);
+		below.setTokens(49999);
+		assert.equal(await boundary(below), undefined);
+	});
+
+	test("only the worker role takes the boundary path; Boss and Overleg keep their own threshold and settle path", async () => {
+		const bossEnv = { [ENV_FLAG]: "1", PI_CONTEXT_MAX_TOKENS: "40000" };
+		const boss = workerMount({ env: bossEnv });
+		seedWorkerBranch(boss);
+		const bossCalls = stubSummary(boss);
+		const fixedCalls = stubCompact(boss);
+		boss.setTokens(43895);
+		assert.equal(await boundary(boss), undefined, "Boss never returns a boundary draft");
+		assert.equal(bossCalls.length, 0, "Boss makes no boundary summary call");
+		await settle(boss);
+		assert.equal(fixedCalls.length, 1, "Boss keeps the existing settle-time ctx.compact path");
+
+		const overleg = workerMount({ env: { [ENV_FLAG]: "1", PI_CONTEXT_ROLE: "overleg" } });
+		seedWorkerBranch(overleg);
+		const overlegCalls = stubSummary(overleg);
+		const overlegCompact = stubCompact(overleg);
+		overleg.setTokens(17000);
+		assert.equal(await boundary(overleg), undefined, "Overleg never returns a boundary draft");
+		assert.equal(overlegCalls.length, 0);
+		overleg.setTokens(16000);
+		assert.equal(await boundary(overleg), undefined);
+		await settle(overleg);
+		assert.equal(overlegCompact.length, 1, "Overleg keeps its existing 16000 default threshold and settle path");
+
+		// The 64000 acceptance value is the explicit Overleg override (overleg_max_context_tokens),
+		// resolved through the existing settings contract without changing the default.
+		assert.equal(DEFAULT_OVERLEG_MAX_CONTEXT, 16000, "the existing Overleg default is unchanged");
+		const overlegPolicy = policyFor({
+			env: {},
+			role: OVERLEG_ROLE,
+			global: { [OVERLEG_MAX_CONTEXT_KEY]: 64000 },
+		});
+		assert.equal(overlegPolicy.thresholdTokens, 64000);
+		const overleg64 = workerMount({
+			env: { [ENV_FLAG]: "1", PI_CONTEXT_ROLE: "overleg" },
+			globalSettings: { [OVERLEG_MAX_CONTEXT_KEY]: 64000 },
+		});
+		seedWorkerBranch(overleg64);
+		const overleg64Calls = stubSummary(overleg64);
+		overleg64.setTokens(64000);
+		assert.equal(await boundary(overleg64), undefined, "Overleg still never takes the worker boundary path");
+		assert.equal(overleg64Calls.length, 0);
+	});
+
+	test("a completed turn after all tool results only: aborted, error, open tool call and an OM draft never trigger", async () => {
+		for (const outcome of ["aborted", "error"]) {
+			const h = workerMount({ env: workerEnv });
+			seedWorkerBranch(h);
+			const calls = stubSummary(h);
+			h.setTokens(185000);
+			assert.equal(await boundary(h, { outcome }), undefined, `${outcome} never triggers`);
+			assert.equal(calls.length, 0);
+		}
+		const open = workerMount({ env: workerEnv });
+		seedWorkerBranch(open);
+		const openCalls = stubSummary(open);
+		const openCompact = stubCompact(open);
+		open.setTokens(185000);
+		const event = boundaryTurnEvent({ toolResults: [] });
+		assert.equal(await open.fake.emit("turn_end", event, open.ctx).then((r) => r[0]), undefined);
+		assert.equal(openCalls.length, 0, "a tool call without its result is an open tool call");
+		await beforeSettle(open, { context: { canContinue: true } });
+		await settle(open);
+		assert.equal(openCompact.length, 0, "the open tool call refusal does not arm the idle fallback");
+
+		const om = workerMount({ env: workerEnv });
+		seedWorkerBranch(om);
+		const omCalls = stubSummary(om);
+		om.setTokens(185000);
+		const result = await om.fake.emit(
+			"turn_end",
+			boundaryTurnEvent({ entries: omTurnEnd([], "OM summary") }),
+			om.ctx,
+		);
+		assert.equal(result[0], undefined, "an already-proposed compaction draft is left alone");
+		assert.equal(omCalls.length, 0, "no second boundary summary call");
+	});
+
+	test("failed, aborted or invalid summaries commit no draft, leave the branch untouched and start no continuation", async () => {
+		const cases: { name: string; response: any }[] = [
+			{ name: "error stop", response: { stopReason: "error", content: [] } },
+			{ name: "aborted stop", response: { stopReason: "aborted", content: [] } },
+			{ name: "length stop", response: { stopReason: "length", content: [{ type: "text", text: "half" }] } },
+			{ name: "tool call response", response: { stopReason: "stop", content: [{ type: "toolCall" }] } },
+			{ name: "empty text", response: { stopReason: "stop", content: [{ type: "text", text: "  " }] } },
+			{ name: "missing text", response: { stopReason: "stop", content: [{ type: "text" }] } },
+			{ name: "null text", response: { stopReason: "stop", content: [{ type: "text", text: null }] } },
+			{ name: "numeric text", response: { stopReason: "stop", content: [{ type: "text", text: 7 }] } },
+			{ name: "object text", response: { stopReason: "stop", content: [{ type: "text", text: { a: 1 } }] } },
+			{ name: "thrown error", response: new Error("provider down") },
+		];
+		for (const { name, response } of cases) {
+			const h = workerMount({ env: workerEnv });
+			seedWorkerBranch(h);
+			const before = JSON.stringify(h.branch);
+			stubSummary(h, response);
+			const calls = stubCompact(h);
+			h.setTokens(185000);
+			assert.equal(await boundary(h), undefined, `${name}: no draft`);
+			assert.equal(JSON.stringify(h.branch), before, `${name}: the branch is untouched`);
+			assert.equal(h.sent.length, 0, `${name}: no continuation or triggerTurn message`);
+			// The full open-work lifecycle after a failed boundary attempt: the idle settle path
+			// neither requests a second compaction nor sends a continuation.
+			await beforeSettle(h, { context: { canContinue: true } });
+			await settle(h);
+			assert.equal(calls.length, 0, `${name}: no idle compaction fallback after a failed boundary attempt`);
+			assert.equal(h.sent.length, 0, `${name}: the settle path starts no continuation either`);
+			assert.equal(JSON.stringify(h.branch), before, `${name}: still untouched after settle`);
+		}
+
+		// No model or registry: no draft, reported, nothing committed.
+		const noModel = workerMount({ env: workerEnv });
+		seedWorkerBranch(noModel);
+		noModel.setTokens(185000);
+		assert.equal(await boundary(noModel), undefined);
+		assert.match(noModel.notices.at(-1)?.message ?? "", /boundary compaction skipped \(no-model\)/);
+
+		// ctx.signal aborted after the await: no draft, quiet.
+		const aborted = workerMount({ env: workerEnv });
+		seedWorkerBranch(aborted);
+		const controller = new AbortController();
+		aborted.ctx.signal = controller.signal;
+		stubSummary(aborted, {
+			stopReason: "stop",
+			content: [{ type: "text", text: "late summary" }],
+			then: undefined,
+		});
+		const originalStream = aborted.ctx.modelRegistry.streamSimple;
+		aborted.ctx.modelRegistry.streamSimple = (model: any, request: any, options: any) => {
+			controller.abort();
+			return originalStream(model, request, options);
+		};
+		aborted.setTokens(185000);
+		const noticesBefore = aborted.notices.length;
+		assert.equal(await boundary(aborted), undefined);
+		assert.equal(aborted.notices.length, noticesBefore, "an abort is not reported as an error");
+	});
+
+	test("any branch change during the await (compaction, append, context_edit, branch switch) commits no draft", async () => {
+		const mutations: { name: string; mutate: (h: Harness) => void }[] = [
+			{ name: "compaction", mutate: (h) => h.commit("other compaction", 185000) },
+			{
+				name: "message append",
+				mutate: (h) =>
+					h.branch.push({
+						type: "message",
+						id: "appended",
+						message: { role: "assistant", content: [{ type: "text", text: "new work" }] },
+					}),
+			},
+			{
+				name: "context_edit",
+				mutate: (h) =>
+					h.branch.push({
+						type: "context_edit",
+						id: "edit-1",
+						targetId: "r0",
+						replacement: null,
+					}),
+			},
+			{
+				name: "same-count branch switch",
+				mutate: (h) => {
+					h.commit("existing", 100000, 0);
+					const before = h.branch.length;
+					h.branch.splice(0, h.branch.length, ...h.branch.slice(0, before - 1), {
+						type: "message",
+						id: "other-branch-leaf",
+						message: { role: "assistant", content: [{ type: "text", text: "other branch" }] },
+					});
+				},
+			},
+			{
+				name: "same-length leaf swap",
+				mutate: (h) => {
+					h.branch[h.branch.length - 1] = {
+						type: "message",
+						id: "swapped-leaf",
+						message: { role: "toolResult", toolCallId: "t1", content: [{ type: "text", text: "recent result" }] },
+					};
+				},
+			},
+			{
+				name: "session switch",
+				mutate: (h) => {
+					h.ctx.sessionManager.getSessionId = () => "other-session";
+				},
+			},
+		];
+		for (const { name, mutate } of mutations) {
+			const h = workerMount({ env: workerEnv });
+			seedWorkerBranch(h);
+			const calls = stubSummary(h);
+			const originalResult = h.ctx.modelRegistry.streamSimple;
+			let streamCalls = 0;
+			h.ctx.modelRegistry.streamSimple = (model: any, request: any, options: any) => {
+				streamCalls++;
+				mutate(h);
+				return originalResult(model, request, options);
+			};
+			const compactCalls = stubCompact(h);
+			h.setTokens(185000);
+			assert.equal(await boundary(h), undefined, `${name}: stale summary is not returned as a draft`);
+			assert.equal(streamCalls, 1, `${name}: one summary attempt`);
+			assert.equal(calls.length, 1);
+			await beforeSettle(h, { context: { canContinue: true } });
+			await settle(h);
+			assert.equal(compactCalls.length, 0, `${name}: no idle compaction fallback`);
+		}
+	});
+
+	test("changed summary input with the same cut and branch ids commits no draft", async () => {
+		const h = workerMount({ env: workerEnv });
+		seedWorkerBranch(h);
+		const beforeEntries = await projectionOf(h);
+		let projectionForCall = beforeEntries;
+		h.ctx.sessionManager.buildSessionProjection = () => ({ entries: projectionForCall });
+		const calls = stubSummary(h);
+		const original = h.ctx.modelRegistry.streamSimple;
+		h.ctx.modelRegistry.streamSimple = (model: any, request: any, options: any) => {
+			projectionForCall = beforeEntries.map((e: any) =>
+				e.sourceEntry?.id === "u1"
+					? { ...e, messages: [{ role: "user", content: [{ type: "text", text: "CHANGED TASK TEXT" }] }] }
+					: e,
+			);
+			return original(model, request, options);
+		};
+		const compactCalls = stubCompact(h);
+		h.setTokens(185000);
+		assert.equal(await boundary(h), undefined, "changed summary content at the same cut is refused");
+		assert.equal(calls.length, 1, "one summary attempt");
+		await beforeSettle(h, { context: { canContinue: true } });
+		await settle(h);
+		assert.equal(compactCalls.length, 0, "no idle fallback after refused changed content");
+	});
+
+	test("earlier context_edit proposals are planned from the canonical preview, or refused without idle fallback", async () => {
+		const h = workerMount({ env: workerEnv });
+		seedWorkerBranch(h);
+		const calls = stubSummary(h);
+		h.setTokens(185000);
+		const preview = await projectionOf(h);
+		const editedPreview = preview.map((e: any) =>
+			e.sourceEntry?.id === "u1" ? { ...e, messages: [] } : e,
+		);
+		const proposal = { type: "context_edit", targetId: "u1", replacement: null };
+		const event = boundaryTurnEvent({
+			entries: [proposal],
+			context: {
+				contextEntries: editedPreview,
+				contextMessages: [],
+				llmMessages: [],
+				pendingMessages: [],
+				canContinue: false,
+			},
+		});
+		const [draft] = await h.fake.emit("turn_end", event, h.ctx);
+		assert.ok(draft, "a proposal with a canonical preview returns the proposal plus the boundary draft");
+		assert.deepEqual(draft.entries[0], proposal, "the earlier proposal is kept in order");
+		assert.equal(draft.entries[1].type, "compaction");
+		assert.equal(draft.entries[1].firstKeptEntryId, "a1");
+		const summaryPrompt = calls[0].request.messages[0].content[0].text;
+		assert.doesNotMatch(summaryPrompt, /TASK: finish the job/, "the text removed by the proposed edit is not summarized");
+
+		// Without a canonical preview a context-changing proposal is refused safely (no fallback).
+		const refused = workerMount({ env: workerEnv });
+		seedWorkerBranch(refused);
+		const refusedCalls = stubSummary(refused);
+		const refusedCompact = stubCompact(refused);
+		refused.setTokens(185000);
+		const refusedEvent = boundaryTurnEvent({
+			entries: [proposal],
+			context: {
+				contextEntries: undefined as any,
+				contextMessages: [],
+				llmMessages: [],
+				pendingMessages: [],
+				canContinue: false,
+			},
+		});
+		assert.equal((await refused.fake.emit("turn_end", refusedEvent, refused.ctx))[0], undefined);
+		assert.equal(refusedCalls.length, 0, "no summary call without a preview");
+		await beforeSettle(refused, { context: { canContinue: true } });
+		await settle(refused);
+		assert.equal(refusedCompact.length, 0, "a refused conflicting proposal does not arm the idle fallback");
+		assert.equal(refused.sent.length, 0, "a refused conflicting proposal sends no continuation");
+
+		// No context object at all: still refused safely without throwing.
+		const noContext = workerMount({ env: workerEnv });
+		seedWorkerBranch(noContext);
+		const noContextCalls = stubSummary(noContext);
+		const noContextCompact = stubCompact(noContext);
+		noContext.setTokens(185000);
+		assert.equal(
+			(await noContext.fake.emit("turn_end", boundaryTurnEvent({ entries: [proposal] }), noContext.ctx))[0],
+			undefined,
+		);
+		assert.equal(noContextCalls.length, 0);
+		await settle(noContext);
+		assert.equal(noContextCompact.length, 0);
+
+		// A custom_message proposal also plans from the preview, not the unmodified branch.
+		const customMessage = workerMount({ env: workerEnv });
+		seedWorkerBranch(customMessage);
+		const customCalls = stubSummary(customMessage);
+		customMessage.setTokens(185000);
+		const customPreview = await projectionOf(customMessage);
+		const customEdited = customPreview.map((e: any) =>
+			e.sourceEntry?.id === "u1" ? { ...e, messages: [] } : e,
+		);
+		const customProposal = { type: "custom_message", customType: "note", content: "hello", display: false };
+		const customEvent = boundaryTurnEvent({
+			entries: [customProposal],
+			context: {
+				contextEntries: customEdited,
+				contextMessages: [],
+				llmMessages: [],
+				pendingMessages: [],
+				canContinue: false,
+			},
+		});
+		const [customDraft] = await customMessage.fake.emit("turn_end", customEvent, customMessage.ctx);
+		assert.ok(customDraft);
+		assert.deepEqual(customDraft.entries[0], customProposal);
+		assert.doesNotMatch(customCalls[0].request.messages[0].content[0].text, /TASK: finish the job/);
+
+		// Preview disappearing during the await is refused too.
+		const vanished = workerMount({ env: workerEnv });
+		seedWorkerBranch(vanished);
+		const vanishedCalls = stubSummary(vanished);
+		vanished.setTokens(185000);
+		const vanishedPreview = await projectionOf(vanished);
+		const vanishedEvent = boundaryTurnEvent({
+			entries: [proposal],
+			context: {
+				contextEntries: vanishedPreview.map((e: any) => (e.sourceEntry?.id === "u1" ? { ...e, messages: [] } : e)),
+				contextMessages: [],
+				llmMessages: [],
+				pendingMessages: [],
+				canContinue: false,
+			},
+		});
+		const vanishedOriginal = vanished.ctx.modelRegistry.streamSimple;
+		vanished.ctx.modelRegistry.streamSimple = (model: any, request: any, options: any) => {
+			vanishedEvent.context.contextEntries = undefined as any;
+			return vanishedOriginal(model, request, options);
+		};
+		assert.equal((await vanished.fake.emit("turn_end", vanishedEvent, vanished.ctx))[0], undefined);
+		assert.equal(vanishedCalls.length, 1);
+	});
+
+	test("planless turn after a boundary commit clears the same-run idle fallback while a pre-boundary planless turn still falls back once", async () => {
+		const tiny = workerMount({ env: workerEnv });
+		tiny.branch.push({ type: "message", id: "tiny-u", message: { role: "user", content: "tiny" } });
+		const tinySummary = stubSummary(tiny);
+		const tinyCompact = stubCompact(tiny);
+		tiny.setTokens(185000);
+		assert.equal(await boundary(tiny, { messageEntryId: "tiny-turn" }), undefined);
+		assert.equal(tinySummary.length, 0);
+		await beforeSettle(tiny, { context: { canContinue: true } });
+		await settle(tiny);
+		assert.equal(tinyCompact.length, 1, "pre-boundary planless turn keeps exactly one idle compaction");
+		assert.equal(tiny.sent.length, 1, "pre-boundary planless turn keeps exactly one continuation");
+		assert.equal(tiny.sent[0].message.customType, "context-loop-guard-continue");
+
+		const h = workerMount({ env: workerEnv });
+		seedWorkerBranch(h);
+		const calls = stubSummary(h);
+		h.setTokens(185000);
+		const first = await boundary(h, { messageEntryId: "a1" });
+		assert.equal(first?.entries?.length, 1, "first turn commits a boundary draft");
+		h.branch.push({ type: "custom", id: "g-boundary", customType: CUSTOM_TYPE, data: h.appended.at(-1)?.data });
+		h.branch.push({
+			type: "compaction",
+			id: "c-boundary",
+			summary: first.entries[0].summary,
+			firstKeptEntryId: first.entries[0].firstKeptEntryId,
+			tokensBefore: 185000,
+			timestamp: new Date(h.tick).toISOString(),
+		});
+		h.branch.push({ type: "message", id: "a2", message: { role: "assistant", content: [{ type: "text", text: "next answer" }] } });
+		const compactCalls = stubCompact(h);
+		h.setTokens(185000);
+		assert.equal(
+			await boundary(h, {
+				messageEntryId: "a2",
+				message: { role: "assistant", content: [{ type: "text", text: "next answer" }] },
+				toolResults: [],
+				toolResultEntryIds: [],
+			}),
+			undefined,
+			"planless turn after the boundary commit returns no new draft",
+		);
+		assert.equal(calls.length, 1, "no second summary call on the planless turn after the boundary commit");
+		// Drop the compaction entry after the refusal to expose whether pendingCompact stayed clear:
+		// with the same compaction count as when armed, a stale true would let settle compact.
+		const committedIndex = h.branch.findIndex((e: any) => e.id === "c-boundary");
+		h.branch.splice(committedIndex, 1);
+		await beforeSettle(h, { context: { canContinue: true } });
+		await settle(h);
+		assert.equal(compactCalls.length, 0, "same-run idle fallback is disarmed after the boundary commit");
+		assert.equal(h.sent.length, 0, "no continuation in the same run after the boundary commit");
+	});
+
+	test("persisted boundary rows disarm the idle fallback strictly, stopping at an older compaction and matching every row field", async () => {
+		const boundaryRow = (data: any = {}) => ({
+			type: "custom",
+			id: "g-boundary",
+			customType: CUSTOM_TYPE,
+			data: {
+				origin: "turn_end-boundary",
+				decision: "allow",
+				firstKeptEntryId: "a1",
+				...data,
+			},
+		});
+		const compaction = (id = "c-boundary", firstKeptEntryId = "a1", summary = "S1") => ({
+			type: "compaction",
+			id,
+			summary,
+			firstKeptEntryId,
+			tokensBefore: 185000,
+			timestamp: new Date(0).toISOString(),
+		});
+		const after = { type: "message", id: "a2", message: { role: "assistant", content: [{ type: "text", text: "after" }] } };
+		const runPlanless = async (label: string, branch: any[], expectFallback: boolean) => {
+			const h = workerMount({ env: workerEnv });
+			h.branch.push(...branch);
+			const calls = stubSummary(h);
+			const compactCalls = stubCompact(h);
+			h.setTokens(185000);
+			assert.equal(
+				await boundary(h, {
+					messageEntryId: "a2",
+					message: after.message,
+					toolResults: [],
+					toolResultEntryIds: [],
+				}),
+				undefined,
+				`${label}: planless turn returns no draft`,
+			);
+			assert.equal(calls.length, 0, `${label}: no summary call`);
+			await beforeSettle(h, { context: { canContinue: true } });
+			await settle(h);
+			assert.equal(compactCalls.length, expectFallback ? 1 : 0, `${label}: idle fallback ${expectFallback ? "armed" : "disarmed"}`);
+			assert.equal(h.sent.length, expectFallback ? 1 : 0, `${label}: continuation ${expectFallback ? "sent" : "not sent"}`);
+		};
+		// Good row at index 0 (tests loop including i=0), with an undefined entry before the
+		// compaction so optional chaining is required while scanning for the latest compaction.
+		await runPlanless("persisted boundary allow", [boundaryRow(), undefined as any, compaction(), after], false);
+		// Bad rows never count as boundary allow rows.
+		await runPlanless("wrong customType", [{ ...boundaryRow(), customType: "other" }, compaction(), after], true);
+		await runPlanless("wrong origin", [boundaryRow({ origin: "turn_end" }), compaction(), after], true);
+		await runPlanless("deferred decision", [boundaryRow({ decision: "defer" }), compaction(), after], true);
+		await runPlanless("wrong firstKeptEntryId", [boundaryRow({ firstKeptEntryId: "other" }), compaction(), after], true);
+		await runPlanless("missing data", [{ type: "custom", id: "g-boundary", customType: CUSTOM_TYPE, data: undefined }, compaction(), after], true);
+		await runPlanless("non-custom row", [{ ...boundaryRow(), type: "message" }, compaction(), after], true);
+		// A boundary row before an OLDER compaction does not mark a later non-boundary compaction.
+		await runPlanless("older boundary row", [boundaryRow(), compaction("c-old", "a1", "old"), compaction("c-new", "a1", "new"), after], true);
+		// No compaction at all cannot be a boundary compaction (even when a later non-compaction
+		// entry happens to carry a matching firstKeptEntryId field).
+		await runPlanless("no compaction", [boundaryRow(), { ...after, firstKeptEntryId: "a1" }], true);
+	});
+
+	test("one in-flight boundary compaction per session, and a committed boundary draft stops the idle path", async () => {
+		const h = workerMount({ env: workerEnv });
+		seedWorkerBranch(h);
+		let release: (() => void) | undefined;
+		const calls: any[] = [];
+		h.ctx.modelRegistry = {
+			streamSimple(model: any) {
+				calls.push(model);
+				return {
+					result: () =>
+						new Promise((resolve) => {
+							release = () => resolve({ stopReason: "stop", content: [{ type: "text", text: "S1" }] });
+						}),
+				};
+			},
+		};
+		h.setTokens(185000);
+		const first = h.fake.emit("turn_end", boundaryTurnEvent(), h.ctx);
+		const second = h.fake.emit("turn_end", boundaryTurnEvent(), h.ctx);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(calls.length, 1, "the concurrent duplicate trigger starts no second summary");
+		assert.equal((await second)[0], undefined);
+		release?.();
+		const result = await first;
+		assert.deepEqual(result[0], {
+			entries: [{ type: "compaction", summary: "S1", firstKeptEntryId: "a1" }],
+		});
+		// Pi commits the draft after the handler returns; the settle path must not compact again.
+		h.commit("S1", 185000, h.tick);
+		const compactCalls = stubCompact(h);
+		await settle(h);
+		assert.equal(compactCalls.length, 0, "no second compaction from the idle path after a committed boundary draft");
+		assert.equal(calls.length, 1, "no second summary call");
+		// A branch that already ends in a compaction entry never triggers a duplicate boundary draft.
+		const ended = workerMount({ env: workerEnv });
+		seedWorkerBranch(ended);
+		ended.commit("previous", 185000, 0);
+		const endedCalls = stubSummary(ended);
+		ended.setTokens(185000);
+		assert.equal(await boundary(ended), undefined);
+		assert.equal(endedCalls.length, 0);
+
+		// A restarted guard (fresh in-memory state) sees the committed compaction in the branch.
+		const restarted = workerMount({ env: workerEnv });
+		seedWorkerBranch(restarted);
+		restarted.commit("S1", 185000, 0);
+		const restartCalls = stubSummary(restarted);
+		restarted.setTokens(185000);
+		assert.equal(await boundary(restarted), undefined);
+		assert.equal(restartCalls.length, 0);
+	});
+
+	test("worker boundary requires strict outcome completed; a missing outcome keeps only the existing settle compatibility", async () => {
+		const h = workerMount({ env: workerEnv });
+		seedWorkerBranch(h);
+		const calls = stubSummary(h);
+		const compactCalls = stubCompact(h);
+		h.setTokens(185000);
+		const eventWithoutOutcome = boundaryTurnEvent();
+		delete (eventWithoutOutcome as any).outcome;
+		assert.equal((await h.fake.emit("turn_end", eventWithoutOutcome, h.ctx))[0], undefined, "no boundary draft without outcome");
+		assert.equal(calls.length, 0, "no boundary summary attempt without outcome");
+		await settle(h);
+		assert.equal(compactCalls.length, 1, "existing settle compatibility for a legacy event is unchanged");
+	});
+
+	test("sequential duplicate before commit and duplicate after commit/restart start no second summary or compaction", async () => {
+		const h = workerMount({ env: workerEnv });
+		seedWorkerBranch(h);
+		const calls = stubSummary(h);
+		h.setTokens(185000);
+		const first = (await h.fake.emit("turn_end", boundaryTurnEvent(), h.ctx))[0];
+		assert.equal(first?.entries?.length, 1, "first trigger returns one draft");
+		const second = (await h.fake.emit("turn_end", boundaryTurnEvent(), h.ctx))[0];
+		assert.equal(second, undefined, "sequential duplicate before commit returns no draft");
+		assert.equal(calls.length, 1, "sequential duplicate before commit starts no second summary");
+		const compactCalls = stubCompact(h);
+		// Pi commits the draft after the handler returns (the guard already recorded the turn).
+		h.branch.push({
+			type: "custom",
+			id: "g-boundary",
+			customType: CUSTOM_TYPE,
+			data: h.appended.at(-1)?.data,
+		});
+		h.branch.push({
+			type: "compaction",
+			id: "c-boundary",
+			summary: first.entries[0].summary,
+			firstKeptEntryId: first.entries[0].firstKeptEntryId,
+			tokensBefore: 185000,
+			timestamp: new Date(h.tick).toISOString(),
+		});
+		await beforeSettle(h, { context: { canContinue: true } });
+		await settle(h);
+		assert.equal(compactCalls.length, 0, "no idle compaction after the duplicate commit");
+		assert.equal(h.sent.length, 0, "no continuation after the duplicate commit");
+		// Restart: fresh in-memory state over the same persisted branch.
+		const restarted = workerMount({ env: workerEnv });
+		for (const row of h.branch) restarted.branch.push(row);
+		const restartCalls = stubSummary(restarted);
+		const restartCompact = stubCompact(restarted);
+		restarted.setTokens(185000);
+		assert.equal(await boundary(restarted, { messageEntryId: "a1" }), undefined, "restart duplicate returns no draft");
+		assert.equal(restartCalls.length, 0);
+		await beforeSettle(restarted, { context: { canContinue: true } });
+		await settle(restarted);
+		assert.equal(restartCompact.length, 0);
+		assert.equal(restarted.sent.length, 0);
+	});
+
+	test("near-miss persisted rows, missing turn ids, in-flight turns, moved cuts and non-string branch entries are handled", async () => {
+		// Near-miss custom rows in the branch never dedup the real turn.
+		const nearMiss = workerMount({ env: workerEnv });
+		seedWorkerBranch(nearMiss);
+		nearMiss.branch.push(
+			{ type: "custom", id: "g1", customType: "other", data: { origin: "turn_end-boundary", turnEntryId: "a1" } },
+			{ type: "custom", id: "g2", customType: CUSTOM_TYPE, data: { origin: "other", turnEntryId: "a1" } },
+			{ type: "custom", id: "g3", customType: CUSTOM_TYPE, data: { origin: "turn_end-boundary", turnEntryId: "other" } },
+			{ type: "custom", id: "g4", customType: CUSTOM_TYPE },
+			{ type: "custom", id: "g5", customType: CUSTOM_TYPE, data: { origin: "turn_end-boundary" } },
+			{ type: "custom", id: "g6", customType: CUSTOM_TYPE, data: { origin: "turn_end-boundary", turnEntryId: null } },
+			undefined as any,
+		);
+		const nearMissCalls = stubSummary(nearMiss);
+		nearMiss.setTokens(185000);
+		assert.ok(await boundary(nearMiss, { messageEntryId: "a1" }), "near-miss rows do not count as a processed turn");
+		assert.equal(nearMissCalls.length, 1);
+		// A missing turn id never matches the g6 null row.
+		const nearMissNoId = workerMount({ env: workerEnv });
+		seedWorkerBranch(nearMissNoId);
+		nearMissNoId.branch.push(
+			{ type: "custom", id: "g6", customType: CUSTOM_TYPE, data: { origin: "turn_end-boundary", turnEntryId: null } },
+		);
+		const noIdCalls = stubSummary(nearMissNoId);
+		nearMissNoId.setTokens(185000);
+		assert.ok(await boundary(nearMissNoId, { messageEntryId: undefined }), "missing turn id does not match a null persisted row");
+		assert.equal(noIdCalls.length, 1);
+
+		// Missing or empty messageEntryId: no dedup identity, each completed turn may attempt once.
+		for (const id of ["", undefined]) {
+			const h = workerMount({ env: workerEnv });
+			seedWorkerBranch(h);
+			const calls = stubSummary(h);
+			h.setTokens(185000);
+			const event = boundaryTurnEvent(id === undefined ? { messageEntryId: undefined } : { messageEntryId: id });
+			assert.ok(await h.fake.emit("turn_end", event, h.ctx).then((r) => r[0]), `id=${String(id)} first attempt returns a draft`);
+			assert.ok(await h.fake.emit("turn_end", event, h.ctx).then((r) => r[0]), `id=${String(id)} second attempt is not deduplicated`);
+			assert.equal(calls.length, 2);
+		}
+
+		// A concurrent turn event with a different assistant entry is blocked by the in-flight flag.
+		const inFlight = workerMount({ env: workerEnv });
+		seedWorkerBranch(inFlight);
+		let release: (() => void) | undefined;
+		const inFlightCalls: any[] = [];
+		inFlight.ctx.modelRegistry = {
+			streamSimple(model: any) {
+				inFlightCalls.push(model);
+				return {
+					result: () =>
+						new Promise((resolve) => {
+							release = () => resolve({ stopReason: "stop", content: [{ type: "text", text: "S1" }] });
+						}),
+				};
+			},
+		};
+		const inFlightCompact = stubCompact(inFlight);
+		inFlight.setTokens(185000);
+		const first = inFlight.fake.emit("turn_end", boundaryTurnEvent({ messageEntryId: "a1" }), inFlight.ctx);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const other = await inFlight.fake.emit("turn_end", boundaryTurnEvent({ messageEntryId: "a-other" }), inFlight.ctx);
+		assert.equal(other[0], undefined, "a second turn while one summary is in flight gets no draft");
+		assert.equal(inFlightCalls.length, 1, "a second turn while one summary is in flight starts no summary");
+		await beforeSettle(inFlight, { context: { canContinue: true } });
+		await settle(inFlight);
+		assert.equal(inFlightCompact.length, 0, "the in-flight refusal does not arm the idle fallback");
+		release?.();
+		assert.ok((await first)[0], "the first turn still returns its draft");
+		assert.equal(inFlightCalls.length, 1);
+
+		// Branch identity stays comparable across entries without an id/type, and a changed branch
+		// with a moved cut is refused.
+		const moved = workerMount({ env: workerEnv });
+		seedWorkerBranch(moved);
+		const movedCalls = stubSummary(moved);
+		const original = moved.ctx.modelRegistry.streamSimple;
+		const beforeEntries = await projectionOf(moved);
+		let projectionForCall = beforeEntries;
+		moved.ctx.sessionManager.buildSessionProjection = () => ({ entries: projectionForCall });
+		moved.ctx.modelRegistry.streamSimple = (model: any, request: any, options: any) => {
+			// Same branch ids/types, different projected cut: shrink the big tool result so the
+			// plan is still valid but firstKeptEntryId moves from a1 to u1.
+			projectionForCall = beforeEntries.map((e: any) => {
+				if (e.sourceEntry?.id === "r0") {
+					return { ...e, messages: [{ role: "toolResult", toolCallId: "t0", content: [{ type: "text", text: "small" }] }] };
+				}
+				if (e.sourceEntry?.id === "a0") {
+					return { ...e, messages: [{ role: "assistant", content: [{ type: "text", text: "x".repeat(90000) }] }] };
+				}
+				return e;
+			});
+			return original(model, request, options);
+		};
+		moved.setTokens(185000);
+		assert.equal(await boundary(moved), undefined, "a moved cut after the await commits no draft");
+		assert.equal(movedCalls.length, 1);
+
+		const oddBranch = workerMount({ env: workerEnv });
+		seedWorkerBranch(oddBranch);
+		const oddProjection = await projectionOf(oddBranch);
+		oddBranch.ctx.sessionManager.buildSessionProjection = () => ({ entries: oddProjection });
+		const oddCalls = stubSummary(oddBranch);
+		const oddOriginal = oddBranch.ctx.modelRegistry.streamSimple;
+		oddBranch.ctx.modelRegistry.streamSimple = (model: any, request: any, options: any) => {
+			oddBranch.branch.push(undefined as any);
+			return oddOriginal(model, request, options);
+		};
+		oddBranch.setTokens(185000);
+		assert.equal(await boundary(oddBranch), undefined, "a branch with a malformed entry changed during await is refused");
+		assert.equal(oddCalls.length, 1);
+
+		// Fresh session state starts with no remembered boundary turns.
+		const freshStore = createSessionStore();
+		const freshState = getSessionState(freshStore, "fresh-session");
+		assert.deepEqual(freshState.boundaryTurns, []);
+	});
+
+	test("boundary dedup caps at 16, clears idle arming on every refusal, and accepts an undefined event", async () => {
+		// Seventeen distinct turns are remembered; the oldest falls off the 16-entry cap.
+		const capped = workerMount({ env: workerEnv });
+		seedWorkerBranch(capped);
+		const cappedCalls = stubSummary(capped);
+		capped.setTokens(185000);
+		for (let i = 0; i < 17; i++) {
+			assert.ok(
+				await capped.fake.emit("turn_end", boundaryTurnEvent({ messageEntryId: `turn-${i}` }), capped.ctx).then((r) => r[0]),
+				`turn ${i} returns a draft`,
+			);
+		}
+		assert.equal(cappedCalls.length, 17);
+		assert.equal(
+			await capped.fake.emit("turn_end", boundaryTurnEvent({ messageEntryId: "turn-1" }), capped.ctx).then((r) => r[0]),
+			undefined,
+			"turn-1 is still remembered after 17 pushes",
+		);
+		assert.equal(cappedCalls.length, 17);
+		assert.ok(
+			await capped.fake.emit("turn_end", boundaryTurnEvent({ messageEntryId: "turn-0" }), capped.ctx).then((r) => r[0]),
+			"turn-0 fell off the 16-entry cap and may be attempted again",
+		);
+		assert.equal(cappedCalls.length, 18);
+
+		// An undefined turn_end event falls back without throwing, keeping settle compatibility.
+		const undef = workerMount({ env: workerEnv });
+		seedWorkerBranch(undef);
+		const undefSummary = stubSummary(undef);
+		const undefCompact = stubCompact(undef);
+		undef.setTokens(185000);
+		assert.equal(await undef.fake.emit("turn_end", undefined as any, undef.ctx).then((r) => r[0]), undefined);
+		assert.equal(undefSummary.length, 0);
+		await settle(undef);
+		assert.equal(undefCompact.length, 1, "legacy settle compatibility remains for an event without outcome");
+
+		// Pre-armed idle request (matching compactionsAtArm) is cleared by a branch that ends in a
+		// compaction entry: no idle compaction fires afterwards.
+		const prearmed = workerMount({ env: workerEnv });
+		prearmed.branch.push(
+			{ type: "compaction", id: "c0", summary: "prior", firstKeptEntryId: "e9", tokensBefore: 1000 },
+			{ type: "message", id: "uT", message: { role: "user", content: "tiny" } },
+		);
+		const prearmedSummary = stubSummary(prearmed);
+		const prearmedCompact = stubCompact(prearmed);
+		prearmed.setTokens(185000);
+		assert.equal(await boundary(prearmed, { messageEntryId: "planless" }), undefined);
+		assert.equal(prearmedSummary.length, 0, "plan-less turn falls through to the existing arm");
+		prearmed.branch.splice(1, 1); // now [compaction]: committed count matches compactionsAtArm
+		assert.equal(await boundary(prearmed, { messageEntryId: "after-branch-end" }), undefined);
+		await settle(prearmed);
+		assert.equal(prearmedCompact.length, 0, "branch ending in compaction clears the armed idle request");
+
+		// In-flight refusal of a second event clears pendingCompact; when the first attempt fails,
+		// the settle path still does not compact.
+		const inFlightFail = workerMount({ env: workerEnv });
+		seedWorkerBranch(inFlightFail);
+		let release: (() => void) | undefined;
+		const inFlightFailCalls: any[] = [];
+		inFlightFail.ctx.modelRegistry = {
+			streamSimple(model: any) {
+				inFlightFailCalls.push(model);
+				return {
+					result: () =>
+						new Promise((resolve) => {
+							release = () => resolve({ stopReason: "error", content: [] });
+						}),
+				};
+			},
+		};
+		const inFlightFailCompact = stubCompact(inFlightFail);
+		inFlightFail.setTokens(185000);
+		const pending = inFlightFail.fake.emit("turn_end", boundaryTurnEvent({ messageEntryId: "first-fail" }), inFlightFail.ctx);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		assert.equal(
+			await inFlightFail.fake.emit("turn_end", boundaryTurnEvent({ messageEntryId: "second-while-busy" }), inFlightFail.ctx).then((r) => r[0]),
+			undefined,
+		);
+		release?.();
+		await pending;
+		await beforeSettle(inFlightFail, { context: { canContinue: true } });
+		await settle(inFlightFail);
+		assert.equal(inFlightFailCompact.length, 0, "the in-flight refusal leaves no armed idle fallback after a failed attempt");
+		assert.equal(inFlightFailCalls.length, 1);
+	});
+
+	test("a missing turn id never consumes the 16-entry dedup cap", async () => {
+		const h = workerMount({ env: workerEnv });
+		seedWorkerBranch(h);
+		const calls = stubSummary(h);
+		h.setTokens(185000);
+		for (let i = 0; i < 16; i++) {
+			assert.ok(await h.fake.emit("turn_end", boundaryTurnEvent({ messageEntryId: `cap-${i}` }), h.ctx).then((r) => r[0]));
+		}
+		assert.equal(calls.length, 16);
+		// A missing-id event has no dedup identity and must not push the oldest real turn out.
+		assert.ok(await h.fake.emit("turn_end", boundaryTurnEvent({ messageEntryId: undefined }), h.ctx).then((r) => r[0]));
+		assert.equal(calls.length, 17);
+		assert.equal(
+			await h.fake.emit("turn_end", boundaryTurnEvent({ messageEntryId: "cap-0" }), h.ctx).then((r) => r[0]),
+			undefined,
+			"cap-0 is still remembered after a missing-id turn",
+		);
+		assert.equal(calls.length, 17);
+	});
+
+	test("a summary request larger than the model context window is refused without draft, compaction or continuation", async () => {
+		const smallWindow = workerMount({ env: workerEnv, contextWindow: 400 });
+		seedWorkerBranch(smallWindow);
+		const calls = stubSummary(smallWindow);
+		const compactCalls = stubCompact(smallWindow);
+		smallWindow.setTokens(185000);
+		assert.equal(await boundary(smallWindow), undefined, "oversized summary request commits no draft");
+		assert.equal(calls.length, 0, "the model is not called for a request that cannot fit");
+		assert.match(smallWindow.notices.at(-1)?.message ?? "", /boundary compaction skipped \(too-large\)/);
+		await beforeSettle(smallWindow, { context: { canContinue: true } });
+		await settle(smallWindow);
+		assert.equal(compactCalls.length, 0, "no idle compaction fallback after a refused oversized request");
+		assert.equal(smallWindow.sent.length, 0, "no continuation after a refused oversized request");
+
+		// A model without a usable contextWindow is refused the same way.
+		const noWindow = workerMount({ env: workerEnv, contextWindow: null });
+		seedWorkerBranch(noWindow);
+		const noWindowCalls = stubSummary(noWindow);
+		noWindow.setTokens(185000);
+		assert.equal(await boundary(noWindow), undefined);
+		assert.equal(noWindowCalls.length, 0);
+	});
+
+	test("allToolResultsPresent requires a result for every tool call of the turn", () => {
+		// No content or no tool calls: nothing open.
+		assert.equal(allToolResultsPresent(undefined), true);
+		assert.equal(allToolResultsPresent({}), true);
+		assert.equal(allToolResultsPresent({ message: { content: "text" } }), true);
+		assert.equal(allToolResultsPresent({ message: { content: [{ type: "text", text: "hi" }] } }), true);
+		// A tool call is open until its id shows up in toolResults.
+		const call = { role: "assistant", content: [{ type: "toolCall", id: "t1" }] };
+		assert.equal(allToolResultsPresent({ message: call }), false, "no toolResults at all");
+		assert.equal(allToolResultsPresent({ message: call, toolResults: [{ toolCallId: "other" }] }), false);
+		assert.equal(allToolResultsPresent({ message: call, toolResults: [{}] }), false);
+		// A call without an id and without toolResults is still an open call; empty and missing ids
+		// never match.
+		assert.equal(allToolResultsPresent({ message: { content: [{ type: "toolCall" }] } }), false);
+		assert.equal(allToolResultsPresent({ message: { content: [{ type: "toolCall", id: "" }] }, toolResults: [{ toolCallId: "" }] }), false);
+		assert.equal(allToolResultsPresent({ message: { content: [null, { type: "toolCall", id: "t1" }] }, toolResults: [{ toolCallId: "t1" }] }), true, "non-tool blocks are ignored");
+		assert.equal(allToolResultsPresent({ message: call, toolResults: [{ toolCallId: "t1" }] }), true);
+		assert.equal(allToolResultsPresent({ message: call, toolResults: [{ toolCallId: "t1" }, { toolCallId: "t1" }] }), false, "extra/duplicate result");
+		assert.equal(allToolResultsPresent({ message: { content: [{ type: "text", text: "hi" }] }, toolResults: [{ toolCallId: "t1" }] }), false, "result without a call");
+		assert.equal(allToolResultsPresent({ message: { content: [{ type: "text", text: "hi" }] }, toolResults: [] }), true);
+		assert.equal(
+			allToolResultsPresent({ message: { content: [{ type: "toolCall", id: "t1" }, { type: "toolCall", id: "t1" }] }, toolResults: [{ toolCallId: "t1" }, { toolCallId: "t1" }] }),
+			false,
+			"duplicate call ids are refused",
+		);
+		assert.equal(
+			allToolResultsPresent({ message: { content: [{ type: "toolCall", id: "" }, { type: "toolCall", id: "a" }] }, toolResults: [{ toolCallId: "" }, { toolCallId: "a" }] }),
+			false,
+			"mixed valid and empty call ids are refused",
+		);
+		// Two calls: every one needs its own unique, string-typed result.
+		const twoCalls = { role: "assistant", content: [{ type: "toolCall", id: "a" }, { type: "toolCall", id: "b" }] };
+		assert.equal(allToolResultsPresent({ message: twoCalls, toolResults: [{ toolCallId: "a" }] }), false);
+		assert.equal(
+			allToolResultsPresent({ message: twoCalls, toolResults: [{ toolCallId: "a" }, { toolCallId: "a" }] }),
+			false,
+			"one result cannot cover both calls",
+		);
+		assert.equal(
+			allToolResultsPresent({ message: twoCalls, toolResults: [{ toolCallId: "a" }, { toolCallId: "b" }] }),
+			true,
+		);
+		assert.equal(
+			allToolResultsPresent({ message: twoCalls, toolResults: [{ toolCallId: "b" }, { toolCallId: "a" }] }),
+			true,
+			"order does not matter",
+		);
+		assert.equal(
+			allToolResultsPresent({ message: twoCalls, toolResults: [{ toolCallId: "a" }, { toolCallId: "c" }] }),
+			false,
+			"unmatched result ids are refused",
+		);
+		assert.equal(
+			allToolResultsPresent({ message: twoCalls, toolResults: [{ toolCallId: "a" }, { toolCallId: "" }] }),
+			false,
+			"an empty result id is refused",
+		);
+		assert.equal(
+			allToolResultsPresent({ message: twoCalls, toolResults: [{ toolCallId: "a" }, { toolCallId: 42 }] }),
+			false,
+			"a numeric result id is refused",
+		);
+		assert.equal(
+			allToolResultsPresent({ message: twoCalls, toolResults: [{ toolCallId: "a" }, null] }),
+			false,
+			"a null result is refused",
+		);
+		assert.equal(
+			allToolResultsPresent({ message: { content: [{ type: "toolCall", id: "a" }] }, toolResults: [{ toolCallId: "a" }, { toolCallId: "b" }] }),
+			false,
+			"an extra distinct result is refused",
+		);
+		assert.equal(
+			allToolResultsPresent({ message: { content: [{ type: "toolCall" }, { type: "toolCall", id: "a" }] }, toolResults: [{ toolCallId: "x" }, { toolCallId: "a" }] }),
+			false,
+			"a missing call id is refused even with a matching result count",
+		);
+		assert.equal(
+			allToolResultsPresent({ message: { content: [{ type: "toolCall", id: 42 }] }, toolResults: [{ toolCallId: "x" }] }),
+			false,
+			"a numeric call id is refused",
+		);
+		assert.equal(
+			allToolResultsPresent({ message: { content: [{ type: "toolCall", id: "a" }, { type: "toolCall", id: "a" }] }, toolResults: [{ toolCallId: "a" }, { toolCallId: "b" }] }),
+			false,
+			"duplicate call ids are refused even with distinct results",
+		);
+	});
+
+	test("tokens null, missing entries, null proposals and a plan-less turn stay quiet", async () => {
+		// Unknown token pressure: no boundary attempt and no summary call.
+		const unknown = workerMount({ env: workerEnv });
+		seedWorkerBranch(unknown);
+		const unknownCalls = stubSummary(unknown);
+		unknown.setTokens(null);
+		assert.equal(await boundary(unknown), undefined);
+		assert.equal(unknownCalls.length, 0);
+
+		// No `entries` property at all: proposals default to an empty list.
+		const noEntries = workerMount({ env: workerEnv });
+		seedWorkerBranch(noEntries);
+		stubSummary(noEntries);
+		noEntries.setTokens(185000);
+		const eventWithoutEntries = boundaryTurnEvent();
+		delete (eventWithoutEntries as any).entries;
+		const result = (await noEntries.fake.emit("turn_end", eventWithoutEntries, noEntries.ctx))[0];
+		assert.deepEqual(result, {
+			entries: [{ type: "compaction", summary: "S1: task and recent result kept", firstKeptEntryId: "a1" }],
+		});
+
+		// A null proposal in event.entries is kept and not mistaken for a compaction draft.
+		const nullProposal = workerMount({ env: workerEnv });
+		seedWorkerBranch(nullProposal);
+		stubSummary(nullProposal);
+		nullProposal.setTokens(185000);
+		const withNull = (await nullProposal.fake.emit("turn_end", boundaryTurnEvent({ entries: [null] }), nullProposal.ctx))[0];
+		assert.equal(withNull.entries.length, 2);
+		assert.equal(withNull.entries[0], null);
+		assert.equal(withNull.entries[1].type, "compaction");
+
+		// A branch whose projection has no plan (short session): nothing attempted, no summary call.
+		const noPlan = workerMount({ env: workerEnv });
+		noPlan.branch.push({
+			type: "message",
+			id: "u1",
+			message: { role: "user", content: [{ type: "text", text: "tiny" }] },
+		});
+		const noPlanCalls = stubSummary(noPlan);
+		noPlan.setTokens(185000);
+		assert.equal(await boundary(noPlan), undefined);
+		assert.equal(noPlanCalls.length, 0);
+	});
+
+	test("a branch already ending in a compaction entry never plans a second draft for the same span", async () => {
+		const h = workerMount({ env: workerEnv });
+		seedWorkerBranch(h);
+		// A real kept tail behind a trailing compaction entry (the projection has a usable cut).
+		h.branch.push({ type: "compaction", id: "c1", summary: "prev", firstKeptEntryId: "u1", tokensBefore: 1 });
+		const calls = stubSummary(h);
+		h.setTokens(185000);
+		assert.equal(await boundary(h), undefined);
+		assert.equal(calls.length, 0, "no summary call on a branch that just compacted");
+	});
+
+	test("a failed summary reports the reason and suppresses idle fallback; the allow and defer rows are recorded", async () => {
+		const failed = workerMount({ env: workerEnv });
+		seedWorkerBranch(failed);
+		stubSummary(failed, new Error("provider down"));
+		const failedCompact = stubCompact(failed);
+		failed.setTokens(185000);
+		assert.equal(await boundary(failed), undefined);
+		assert.deepEqual(failed.notices.at(-1), {
+			message:
+				"context-loop-guard: boundary compaction skipped (error: provider down) — the next completed turn over the threshold retries",
+			level: "warning",
+		});
+		await beforeSettle(failed, { context: { canContinue: true } });
+		await settle(failed);
+		assert.equal(failedCompact.length, 0, "open work does not trigger a second compaction after a failed boundary summary");
+		assert.equal(failed.sent.length, 0, "open work does not trigger a continuation after a failed boundary summary");
+
+		const allowed = workerMount({ env: workerEnv });
+		seedWorkerBranch(allowed);
+		stubSummary(allowed);
+		allowed.setTokens(185000);
+		const result = await boundary(allowed);
+		assert.equal(result.entries.length, 1);
+		const allowRow = allowed.appended.at(-1)?.data;
+		assert.equal(allowRow.origin, "turn_end-boundary");
+		assert.equal(allowRow.decision, "allow");
+		assert.equal(allowRow.firstKeptEntryId, "a1");
+		assert.equal("same" in allowRow, false);
+		assert.equal("cooldownUntilMs" in allowRow, false);
+		await allowed.fake.commands.get(COMMAND_NAME).handler("status", allowed.ctx);
+		assert.match(allowed.notices.at(-1)?.message ?? "", /allowed 1, deferred 0/);
+
+		// Allow row persists the processed turn identity for restart deduplication.
+		assert.equal(allowRow.turnEntryId, "a1");
+		const customRow = { type: "custom", id: "g1", customType: CUSTOM_TYPE, data: allowRow };
+
+		// Duplicate/restart after commit: the branch contains the persisted boundary decision for
+		// this turn; a fresh guard (no in-memory state) must neither re-summarize nor arm the idle
+		// settle path.
+		const restarted = workerMount({ env: workerEnv });
+		seedWorkerBranch(restarted);
+		restarted.branch.push(customRow, {
+			type: "message",
+			id: "later",
+			message: { role: "assistant", content: [{ type: "text", text: "already handled" }] },
+		});
+		const restartCalls = stubSummary(restarted);
+		const restartCompact = stubCompact(restarted);
+		restarted.setTokens(185000);
+		assert.equal(await boundary(restarted), undefined, "a restarted guard skips the already-processed turn");
+		assert.equal(restartCalls.length, 0, "no second summary call after restart");
+		await beforeSettle(restarted, { context: { canContinue: true } });
+		await settle(restarted);
+		assert.equal(restartCompact.length, 0, "the idle settle path stays disarmed for the processed turn");
+		assert.equal(restarted.sent.length, 0, "no continuation after restart duplicate");
+
+		// A branch that already ends in a compaction entry likewise never arms the idle path.
+		const ended = workerMount({ env: workerEnv });
+		seedWorkerBranch(ended);
+		ended.commit("S1", 185000, 0);
+		const endedCalls = stubSummary(ended);
+		const endedCompact = stubCompact(ended);
+		ended.setTokens(185000);
+		assert.equal(await boundary(ended), undefined, "a branch ending in a compaction plans nothing");
+		await settle(ended);
+		assert.equal(endedCalls.length, 0);
+		assert.equal(endedCompact.length, 0, "a committed boundary compaction stops the idle path");
+
+		// Plan-less turn (no cut point: tiny session) keeps the existing settle fallback.
+		const tiny = workerMount({ env: workerEnv });
+		tiny.branch.push({ type: "message", id: "tiny-u", message: { role: "user", content: "tiny" } });
+		const tinySummary = stubSummary(tiny);
+		const tinyCompact = stubCompact(tiny);
+		tiny.setTokens(185000);
+		assert.equal(await boundary(tiny), undefined);
+		assert.equal(tinySummary.length, 0);
+		await settle(tiny);
+		assert.equal(tinyCompact.length, 1, "no boundary plan available keeps the existing idle fallback");
+	});
+
+	test("a deferred identical summary announce names the summary hash and records the defer row", async () => {
+		const h = workerMount({ env: workerEnv, now: 1000 });
+		seedWorkerBranch(h);
+		h.commit("S1: task and recent result kept", 185000, 1000);
+		// New work after the committed compaction, with a 22k tool result before the current turn.
+		h.branch.push(
+			{ type: "message", id: "u2", message: { role: "user", content: [{ type: "text", text: "next task" }] } },
+			{ type: "message", id: "a2", message: { role: "assistant", content: [{ type: "text", text: "reading" }] } },
+			{
+				type: "message",
+				id: "r2",
+				message: { role: "toolResult", toolCallId: "t2", content: [{ type: "text", text: "y".repeat(90000) }] },
+			},
+			{
+				type: "message",
+				id: "a3",
+				message: { role: "assistant", content: [{ type: "toolCall", id: "t3", name: "read", arguments: { path: "next.txt" } }] },
+			},
+			{ type: "message", id: "r3", message: { role: "toolResult", toolCallId: "t3", content: [{ type: "text", text: "ok" }] } },
+		);
+		const calls = stubSummary(h, {
+			stopReason: "stop",
+			content: [{ type: "text", text: "S1: task and recent result kept" }],
+		});
+		h.setTokens(185000);
+		const event = boundaryTurnEvent({
+			messageEntryId: "a3",
+			message: { role: "assistant", content: [{ type: "toolCall", id: "t3", name: "read", arguments: { path: "next.txt" } }] },
+			toolResults: [{ role: "toolResult", toolCallId: "t3", content: [{ type: "text", text: "ok" }] }],
+		});
+		const result = (await h.fake.emit("turn_end", event, h.ctx))[0];
+		assert.equal(calls.length, 1, "the summary was generated once");
+		assert.equal(result, undefined, "a futile identical boundary summary is not returned as a draft");
+		assert.match(h.notices.at(-1)?.message ?? "", /deferred automatic compaction/i);
+		assert.ok(
+			(h.notices.at(-1)?.message ?? "").includes(summaryHash("S1: task and recent result kept")),
+			"the notice names the repeated summary hash",
+		);
+		const row = h.appended.at(-1)?.data;
+		assert.equal(row.origin, "turn_end-boundary");
+		assert.equal(row.decision, "defer");
+		assert.equal(row.same, 1);
+		assert.equal(row.cooldownUntilMs, 61000);
+		assert.equal("firstKeptEntryId" in row, false);
+		await h.fake.commands.get(COMMAND_NAME).handler("status", h.ctx);
+		assert.match(h.notices.at(-1)?.message ?? "", /allowed 0, deferred 1/);
 	});
 });
