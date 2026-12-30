@@ -40,16 +40,16 @@ jobs:
           node-version: ${{ matrix.node }}
 
       # The stubs delegate to the real pi-ai / pi-tui so cost and width math is
-      # pi's own. Optional: when the registry is unavailable the fidelity tests
-      # skip instead of failing the build.
-      - name: install pi packages (optional)
-        continue-on-error: true
-        # Deliberately outside a lockfile: the two packages are already pinned to
-        # exact versions here, --no-save/--no-package-lock keep the agent
-        # lockfile from being rewritten by a fidelity-only test dependency, and
-        # the step is continue-on-error because the registry can be absent.
+      # pi's own, and the boundary proof loads the real installed Pi runtime
+      # (@earendil-works/pi-coding-agent 1.10.0, with pi-ai 1.10.0) that the local
+      # pnpm store provides. It cannot skip without it, so the install is not
+      # optional and installs exactly the 1.10.0 runtime the proof pins.
+      - name: install pinned pi packages
+        # Deliberately outside a lockfile: these packages are already pinned to
+        # exact versions here, and --no-save/--no-package-lock keep the agent
+        # lockfile from being rewritten by a test-only dependency.
         # zizmor: ignore[adhoc-packages]
-        run: npm install --no-save --no-package-lock @earendil-works/pi-ai@1.5.2 @earendil-works/pi-tui@1.5.2
+        run: npm install --no-save --no-package-lock @earendil-works/pi-coding-agent@1.10.0 @earendil-works/pi-ai@1.10.0 @earendil-works/pi-tui@1.10.0
 
       - name: test
         env:
@@ -82,6 +82,12 @@ jobs:
       - name: install
         run: npm ci
 
+      # The test run needs the same real installed Pi runtime 1.10.0 as the
+      # extension tests, or its initial test run fails on the boundary proof.
+      - name: install pinned pi packages
+        # zizmor: ignore[adhoc-packages]
+        run: npm install --no-save --no-package-lock @earendil-works/pi-coding-agent@1.10.0 @earendil-works/pi-ai@1.10.0 @earendil-works/pi-tui@1.10.0
+
       # Incremental state makes the weekly run cheap: mutants whose source and
       # covering tests are unchanged keep their previous verdict.
       - name: restore incremental state
@@ -93,6 +99,8 @@ jobs:
             stryker-incremental-
 
       - name: stryker run
+        env:
+          PI_REAL_PACKAGES_DIR: ${{ github.workspace }}/agent/node_modules/@earendil-works
         run: npx stryker run
 
       - name: keep the report
@@ -205,6 +213,14 @@ jobs:
         if: steps.changed.outputs.skip != 'true'
         run: npm ci
 
+      # stryker's command runner executes the extension tests, and the boundary
+      # proof in them needs the real installed Pi runtime 1.10.0: same install
+      # and lookup as the extension-tests job, or the initial test run fails.
+      - name: install pinned pi packages
+        if: steps.changed.outputs.skip != 'true'
+        # zizmor: ignore[adhoc-packages]
+        run: npm install --no-save --no-package-lock @earendil-works/pi-coding-agent@1.10.0 @earendil-works/pi-ai@1.10.0 @earendil-works/pi-tui@1.10.0
+
       # The wall time is the mutants, not the checkout: 710 of them cost 25m18s,
       # and a re-push on the same base asks about the same mutants again. Stryker
       # keeps their verdicts in an incremental report, and until now this job
@@ -291,6 +307,7 @@ jobs:
           # Passed through env, never expanded into the script: paths and ranges
           # derived from untrusted file names stay quoted values (blip 38).
           MUTATE_FILES: ${{ steps.budget.outputs.files }}
+          PI_REAL_PACKAGES_DIR: ${{ github.workspace }}/agent/node_modules/@earendil-works
         run: |
           set -euo pipefail
           # One --mutate value, comma separated. stryker 10.1.1's CLI splits it on
