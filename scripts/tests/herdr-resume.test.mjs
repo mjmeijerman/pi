@@ -13,6 +13,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 
+import { resolveRoleEntry, roleForEntry } from "../herdr-resume.mjs";
+
 const here = import.meta.dirname;
 const script = join(here, "..", "herdr-resume.mjs");
 const root = mkdtempSync(join(tmpdir(), "herdr-resume-"));
@@ -589,7 +591,11 @@ for (const [role, where, tab] of [
 			const out = run([], { PI_HERDR_RESUME_SPACES: spacesDir });
 			assert.equal(sends().length, 1, out);
 			const text = sends()[0][2];
-			assert.ok(text.startsWith(`exec ${recordWrapper} `), text);
+			const roleName = role.toLowerCase();
+			assert.ok(
+				text.startsWith(`exec /usr/bin/env PI_CONTEXT_ROLE=${roleName} PI_SPACE_ROLE=${roleName} ${recordWrapper} `),
+				`the registered role travels explicitly on the line: ${text}`,
+			);
 			assert.ok(text.includes(`--session ${sessionPath}`), text);
 			assert.equal((text.match(/--session/g) || []).length, 1, "exactly one session path");
 			assert.ok(!text.includes("/stale/plain-cli.js") && !text.includes("/stale/"), text);
@@ -601,23 +607,30 @@ for (const [role, where, tab] of [
 		});
 }
 
-test("a plain Boss label with no space record restores through bin/pi-bare", () => {
+test("a plain Boss label with no space record gives no role and restores its own argv", () => {
+	const plain = join(root, "label-plain-cli.js");
+	writeFileSync(plain, "#!/bin/sh\n");
+	chmodSync(plain, 0o755);
 	writeState(recoveredTerminal(), { afterSend: runningPi() });
 	writeEntry({
-		argv: ["/stale/plain-cli.js"],
+		argv: [plain],
 		mode: "plain",
 		labels: { where: "harness / Boss" },
 	});
 
-	run([], { PI_HERDR_RESUME_SPACES: spacesDir });
-	assert.equal(sends().length, 1);
+	const out = run([], { PI_HERDR_RESUME_SPACES: spacesDir });
+	assert.equal(sends().length, 1, out);
 	const text = sends()[0][2];
-	const expectedWrapper = join(here, "..", "..", "bin", "pi-bare");
-	assert.ok(text.startsWith(`exec ${expectedWrapper} `), text);
+	// A `where` label is not a role source: without a space record the entry keeps its own argv
+	// and gets no explicit role, so bin/pi-bare is never selected from the label alone.
+	assert.ok(text.startsWith(`exec ${plain} `), text);
 	assert.ok(text.includes(`--session ${sessionPath}`), text);
+	assert.ok(!text.includes("PI_CONTEXT_ROLE"), text);
+	assert.ok(!text.includes("pi-bare"), text);
+	assert.match(out, /no role for terminal t3 \(worker\): no space id/);
 	const saved = JSON.parse(readFileSync(join(stateRoot, "t3.json"), "utf8"));
-	assert.equal(saved.mode, "bare");
-	assert.equal(saved.argv[0], expectedWrapper);
+	assert.equal(saved.mode, "plain");
+	assert.deepEqual(saved.argv, [plain]);
 });
 
 test("a manual non-space plain session stays plain", () => {
@@ -656,4 +669,76 @@ test("a sandboxed worker entry keeps its sandbox wrapper and mode", () => {
 	const saved = JSON.parse(readFileSync(join(stateRoot, "t3.json"), "utf8"));
 	assert.equal(saved.mode, "sandbox");
 	assert.deepEqual(saved.argv, [wrapper, "--thinking", "high"]);
+});
+
+// ------------------------------------------------------- role registration from the record only --
+
+const roleRecords = () => [
+	{
+		id: "sp1",
+		name: "harness",
+		boss: "Boss",
+		overleg: "Overleg",
+		boss_argv: [wrapper, "--thinking", "high"],
+		overleg_argv: [wrapper, "--thinking", "low"],
+		terminals: ["t3my"],
+		overleg_terminals: ["t3cy"],
+		overleg_tab: "tb-overleg",
+		boss_claim: { tab: "tb-boss" },
+		uberboss_tab: "tb-uber",
+	},
+];
+
+test("the registered role comes from one exact space record, never from a label or tab name", () => {
+	const records = roleRecords();
+	assert.deepEqual(roleForEntry({ terminal: "t3cy", tab: "x", space: "sp1", labels: { where: "harness / Boss" } }, records).role, "overleg");
+	assert.deepEqual(roleForEntry({ terminal: "t3my", tab: "x", space: "sp1" }, records).role, "boss");
+	assert.deepEqual(roleForEntry({ terminal: "tx", tab: "tb-boss", space: "sp1" }, records).role, "boss");
+	assert.deepEqual(roleForEntry({ terminal: "tx", tab: "tb-uber", space: "sp1" }, records).role, "boss");
+	assert.deepEqual(roleForEntry({ terminal: "tx", tab: "tb-overleg", space: "sp1" }, records).role, "overleg");
+	const labelOnly = roleForEntry({ terminal: "tx", tab: "tb-label", space: "sp1", labels: { where: "harness / Overleg" } }, records);
+	assert.equal(labelOnly.role, "", "a where label is not a role source");
+	assert.equal(labelOnly.problem, "not registered");
+	const mixed = roleForEntry({ terminal: "tx", tab: "tb-overleg", space: "sp1", labels: { where: "harness / Boss" } }, records);
+	assert.equal(mixed.role, "overleg", "the record registration wins, the label never does");
+});
+
+test("a missing, duplicate, conflicting or whitespace registration gives no role and a reason", () => {
+	const records = roleRecords();
+	const noId = roleForEntry({ terminal: "t3cy", tab: "tb-overleg", space: "   ", labels: { "herdr.space": "  " } }, records);
+	assert.equal(noId.role, "");
+	assert.equal(noId.problem, "no space id");
+	const missing = roleForEntry({ terminal: "t3cy", space: "sp-missing" }, records);
+	assert.equal(missing.role, "");
+	assert.match(missing.problem, /no space record with id sp-missing/);
+	const duplicate = roleForEntry({ terminal: "t3cy", space: "sp1" }, [...records, { ...records[0] }]);
+	assert.equal(duplicate.role, "");
+	assert.match(duplicate.problem, /more than one space record with id sp1/);
+	const conflict = roleForEntry({ terminal: "t3c", tab: "tb-c", space: "sp9" }, [
+		{ id: "sp9", terminals: ["t3c"], overleg_terminals: ["t3c"], overleg_tab: "tb-c", boss_claim: { tab: "tb-c" } },
+	]);
+	assert.equal(conflict.role, "");
+	assert.match(conflict.problem, /registered as both Boss and Overleg/);
+	const blankTerminal = roleForEntry({ terminal: "  ", tab: " ", space: "sp1" }, records);
+	assert.equal(blankTerminal.role, "");
+	assert.equal(blankTerminal.problem, "not registered");
+});
+
+test("resolveRoleEntry hands the registered role along and leaves an unregistered entry as it was", () => {
+	const records = roleRecords();
+	const registered = resolveRoleEntry({ terminal: "t3cy", tab: "tb-overleg", space: "sp1", argv: ["/stale/cli.js"], mode: "plain" }, records);
+	assert.equal(registered.role, "overleg");
+	assert.equal(registered.mode, "bare");
+	assert.equal(registered.argv[0], wrapper);
+	assert.deepEqual(registered.argv, [wrapper, "--thinking", "low"]);
+	assert.equal(registered.role_problem, undefined);
+	const unregistered = resolveRoleEntry({ terminal: "tx", tab: "tb-x", space: "sp1", argv: [wrapper], mode: "plain", role: "overleg" }, records);
+	assert.equal(unregistered.role, undefined, "a stale role is removed when the record does not register it");
+	assert.equal(unregistered.role_problem, "not registered");
+	assert.deepEqual(unregistered.argv, [wrapper]);
+	assert.equal(unregistered.mode, "plain");
+	const noId = resolveRoleEntry({ terminal: "tx", argv: [wrapper], labels: { where: "harness / Overleg" } }, records);
+	assert.equal(noId.role, undefined);
+	assert.equal(noId.role_problem, "no space id");
+	assert.deepEqual(noId.argv, [wrapper]);
 });
