@@ -7,12 +7,12 @@
 
 - End every turn with `Do: <exact command, key, or word>` or `Do: nothing`.
 - File each sentence: what happened, what broke, or a choice only they can make.
-- A turn not explaining/pasting evidence is ≤ 60 words; explaining and evidence are unlimited.
+- A turn not explaining/pasting evidence is ≤ 60 words; explaining and evidence unlimited.
 - A report is a mergeable PR: `pr-ready` 0, MERGEABLE, findings answered; less names the check.
 
 ## Workflow: three layers, three human gates
 
-- Layers: human sets intent, bounds, acceptance; Overleg tab (Astra) writes specs, hands them to Werk-Boss via `delegate tell`, never spawns, delegates, publishes, edits; Werk-Boss (DeepSeek Flash) spawns, watches notifications, runs gates and publishes; workers on DeepSeek, own worktree; reviewer always Astra; gates are truth.
+- Layers: human sets intent, bounds, acceptance; Overleg tab (Astra) writes specs, hands specs to Werk-Boss via `delegate tell`, never spawns, delegates, publishes, edits; Werk-Boss (DeepSeek Flash) spawns, watches notifications, runs gates and publishes; workers on DeepSeek, own worktree; reviewer always Astra; gates are truth.
 - Steps, gates, handoff, cross-space: `agent/space-rules.md`.
 
 ## Sandbox
@@ -25,7 +25,7 @@
 - Body gates: `make pr-check BODY=<file>` — same `pr-tier` verdict; tier in body (blips 17, 42): High = `agent/extensions/`, `agent/AGENTS.md`, `.github/`, `git-hooks/`, `sandbox/`, auth, secrets, money, deletion → read line by line; Medium = code, tests, migrations → diff read, tests green; Low = docs, comments, formatting → CI green, skim. Literal `Mission:` line (20+ chars); harness path = High.
 - `gh pr checks` prose proves nothing; local CI gates hand-over: `bin/preflight --ci`; `delegate finish` refuses without it. A worker starting or reporting is not news.
 - Vague request, >1 file or design choice → `/grill` first; no code before answers (blip 13).
-- Work agreements (`agent/space-rules.md`): smaller, independently publishable changes; max two correction rounds per change (previous rounds count, worker switch does not reset), then stop and reconsider the design; no scope expansion in corrections; out-of-diff problems on the agenda separately unless they affect safety or correct operation; all gates kept, every finding answered, no bypass or narrowing; no merge-authority exceptions.
+- Work agreements (`space-rules.md`): smaller, independently publishable changes; max two correction rounds per change (previous rounds count, worker switch does not reset), then stop and reconsider the design; no scope expansion in corrections; out-of-diff problems on the agenda separately unless they affect safety or correct operation of this change; all gates kept, every finding answered, no bypass or narrowing; no merge-authority exceptions.
 
 ## Harness sources
 
