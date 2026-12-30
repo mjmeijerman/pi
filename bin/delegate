@@ -2404,7 +2404,7 @@ paths_node() {
 		const decode = (buf, what) => {
 			if (typeof buf === "string") buf = Buffer.from(buf);
 			if (!Buffer.isBuffer(buf)) return String(buf ?? "");
-			try { return new TextDecoder("utf-8", { fatal: true }).decode(buf); }
+			try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buf); }
 			catch (e) { fail(what + " is not valid UTF-8, so its paths cannot be represented losslessly"); }
 		};
 		const canon = (raw, ctx, keepSlash) => {
@@ -2463,6 +2463,10 @@ paths_node() {
 			return e;
 		};
 		const claimFields = (e) => JSON.stringify({
+			kind: e.kind === undefined ? null : e.kind,
+			state: e.state === undefined ? null : e.state,
+			startingToken: e.startingToken === undefined ? null : e.startingToken,
+			started: e.started === undefined ? null : e.started,
 			branch: e.branch === undefined ? null : e.branch,
 			paths: e.paths === undefined ? null : e.paths,
 			spec: e.spec === undefined ? null : e.spec,
@@ -2560,16 +2564,10 @@ paths_node() {
 				if (e && e.code === "ENOENT") fail(ctx + ": its path claim cannot be read (spec " + spec + " is missing)");
 				fail(ctx + ": its path claim cannot be read (spec " + spec + " is unreadable)");
 			}
-			const args = [proj, "-newer", specPath, "-type", "f",
+			const args = [".", "-newer", specPath, "-type", "f",
 				"-not", "-path", "*/.git/*", "-not", "-path", "*/node_modules/*", "-not", "-path", "*/.worktrees/*",
 				"-not", "-path", "*/__pycache__/*", "-not", "-path", "*/.venv/*", "-print0"];
-			const r = spawnSync("find", args, { encoding: "buffer", maxBuffer: 1024 * 1024 * 256 });
-			if (r.error) fail(ctx + ": changed files could not be listed (" + r.error.message + ")");
-			if (r.status !== 0) {
-				const err = r.stderr ? decode(r.stderr, ctx + " find").trim() : "";
-				fail(ctx + ": its path claim cannot be read (changed files could not be listed" + (err ? ": " + err : "") + ")");
-			}
-			const txt = decode(r.stdout, ctx + " changed file list");
+			const r = spawnSync("find", args, { cwd: proj, encoding: "buffer", maxBuffer: 1024 * 1024 * 256 });
 			try {
 				const now = fs.statSync(specPath);
 				if (now.mtimeMs !== specStat.mtimeMs || now.size !== specStat.size || now.ino !== specStat.ino) {
@@ -2578,12 +2576,19 @@ paths_node() {
 			} catch (e) {
 				fail(ctx + ": spec " + spec + " disappeared or became unreadable while the non-git change list was derived — fail closed: retry the spawn");
 			}
-			const prefix = proj + "/";
+			if (r.error) fail(ctx + ": changed files could not be listed (" + r.error.message + ")");
+			if (r.status !== 0) {
+				const err = r.stderr ? decode(r.stderr, ctx + " find").trim() : "";
+				fail(ctx + ": its path claim cannot be read (changed files could not be listed" + (err ? ": " + err : "") + ")");
+			}
+			const txt = decode(r.stdout, ctx + " changed file list");
 			const paths = [];
 			for (const full of txt.split("\0")) {
 				if (full === "") continue;
-				if (!full.startsWith(prefix)) fail(ctx + ": changed path is outside the project: " + full);
-				paths.push(canon(full.slice(prefix.length), ctx + " changed path", false));
+				if (!full.startsWith("./")) fail(ctx + ": changed path is outside the project: " + full);
+				const rel = full.slice(2);
+				if (!rel) fail(ctx + ": changed path is outside the project: " + full);
+				paths.push(canon(rel, ctx + " changed path", false));
 			}
 			return paths;
 		};
@@ -2610,8 +2615,11 @@ paths_node() {
 			if (!view.error && view.status === 0) {
 				const txt = decode(view.stdout, ctx + " structured file list");
 				let j = null;
-				try { j = JSON.parse(txt); } catch (e) { j = null; }
-				if (j && typeof j === "object" && !Array.isArray(j) && Object.prototype.hasOwnProperty.call(j, "files")) {
+				try { j = JSON.parse(txt); } catch (e) { fail(ctx + ": its structured file list is malformed, so its changed paths cannot be read losslessly — fail closed"); }
+				if (!j || typeof j !== "object" || Array.isArray(j)) fail(ctx + ": its structured file list is malformed, so its changed paths cannot be read losslessly — fail closed");
+				// A gh answer that carries no `files` field at all is the old/partial shape rather than a
+				// structured file inventory; it falls through to the provably single-path line source.
+				if (Object.prototype.hasOwnProperty.call(j, "files")) {
 					if (!Array.isArray(j.files)) fail(ctx + ": its structured file list is malformed, so its changed paths cannot be read losslessly");
 					if (j.files.length >= 100) fail(ctx + ": its structured file list has " + j.files.length + " entries at the 100-file cap, so completeness cannot be proven — fail closed");
 					rawPaths = [];
@@ -2631,14 +2639,20 @@ paths_node() {
 				const diff = spawnSync("gh", ["pr", "diff", num, "--repo", remote, "--name-only"], { encoding: "buffer", maxBuffer: 1024 * 1024 * 64 });
 				if (diff.error || diff.status !== 0) fail(ctx + ": its changed paths could not be read (gh pr diff failed), so its path claims cannot be checked — check gh access for " + remote + ", then spawn again");
 				const txt = decode(diff.stdout, ctx + " changed paths");
-				const lines = txt.split("\n");
-				if (lines.length && lines[lines.length - 1] === "") lines.pop();
-				rawPaths = [];
-				for (const line of lines) {
-					if (line === "") fail(ctx + ": its changed paths contain an empty line, so they cannot be represented losslessly");
-					if (/[\x00-\x1f\x7f]/.test(line)) fail(ctx + ": its changed path contains a control character and cannot be represented losslessly");
-					if (line.startsWith("\"") || line.endsWith("\"")) fail(ctx + ": its changed path " + line + " is Git-quoted and cannot be represented losslessly");
-					rawPaths.push(line);
+				// A line-based `gh pr diff --name-only` source cannot prove a multi-path list
+				// lossless (a filename with an embedded newline looks like two lines). Accept only
+				// exactly one non-empty, non-quoted path terminated by one newline, where there is no
+				// newline ambiguity; refuse every multi-line/control-character response and require
+				// the structured `gh pr view --json files` source instead of guessing.
+				if (txt === "") {
+					rawPaths = [];
+				} else {
+					if (!txt.endsWith("\n")) fail(ctx + ": its line-based changed-path output is not newline-terminated, so its path claim cannot be proven lossless or complete — use structured gh pr view --json files");
+					const body = txt.slice(0, -1);
+					if (body === "") fail(ctx + ": its line-based changed-path output contains only an empty line, so it cannot be proven lossless or complete — use structured gh pr view --json files");
+					if (body.includes("\n") || body.includes("\r") || /[\x00-\x1f\x7f]/.test(body)) fail(ctx + ": its line-based changed-path output has multiple lines or control characters, so it is ambiguous and cannot be proven lossless or complete — use structured gh pr view --json files");
+					if (body.startsWith("\"") || body.endsWith("\"")) fail(ctx + ": its changed path " + body + " is Git-quoted and cannot be represented losslessly");
+					rawPaths = [body];
 				}
 			}
 			out({ holder: "PR #" + num, paths: canonList(rawPaths, ctx + ": its changed path", false) });
@@ -2646,15 +2660,20 @@ paths_node() {
 			const [recordFile, slug, project, gitFlag] = a;
 			const ctx = "worker " + slug;
 			let result = null;
-			for (let attempt = 0; attempt < 2 && result === null; attempt++) {
-				const e = readRecord(recordFile, slug);
-				if (!e) fail(ctx + ": its record disappeared while its path claim was derived — fail closed");
-				const snap = claimFields(e);
+			const checkClaimConditions = (e) => {
 				const rawField = e.paths;
 				const declared = !(rawField === undefined || rawField === null || rawField === "");
 				if (declared && typeof rawField !== "string") fail(ctx + ": its paths claim is malformed");
-				let paths = declared ? parseDeclared(rawField) : [];
 				if (!declared && e.state === "starting") fail(ctx + ": its path claim cannot be read (starting reservation has no declared paths)");
+				return { rawField, declared };
+			};
+			const deriveClaim = (e, rawField, declared) => {
+				let paths = declared ? parseDeclared(rawField) : [];
+				// A not-yet-started reservation has no worktree/derived changes yet; keep exactly
+				// the claim it reserved with. Every active non-Git worker is bounded by the
+				// change list even when it also declared paths (declared claims alone could miss a
+				// file changed outside the declaration).
+				if (e.state === "starting") return paths;
 				if (gitFlag === "true") {
 					const branch = typeof e.branch === "string" ? e.branch : "";
 					const usableBranch = branch && branch !== "HEAD" && branch !== "-";
@@ -2673,12 +2692,21 @@ paths_node() {
 					if (ref && base) paths.push(...branchRawPaths(project, ref, base, ctx));
 					const wtp = worktreeRawPaths(project + "/.worktrees/" + slug, ctx);
 					if (wtp) paths.push(...wtp);
-				} else if (!declared) {
-					paths = nonGitRawPaths(project, typeof e.spec === "string" ? e.spec : "", ctx);
+				} else {
+					paths.push(...nonGitRawPaths(project, typeof e.spec === "string" ? e.spec : "", ctx));
 				}
+				return paths;
+			};
+			for (let attempt = 0; attempt < 2 && result === null; attempt++) {
+				const e = readRecord(recordFile, slug);
+				if (!e) fail(ctx + ": its record disappeared while its path claim was derived — fail closed");
+				const snap = claimFields(e);
+				const cond = checkClaimConditions(e);
+				const paths = deriveClaim(e, cond.rawField, cond.declared);
 				const finalPaths = [...new Set(paths)].sort();
 				const e2 = readRecord(recordFile, slug);
 				if (!e2) fail(ctx + ": its record disappeared while its path claim was derived — fail closed");
+				checkClaimConditions(e2);
 				if (claimFields(e2) === snap) result = finalPaths;
 			}
 			if (result === null) fail(ctx + ": its record changed while its path claim was derived — fail closed: retry the spawn");
@@ -4475,9 +4503,14 @@ To open a new one instead:  $BIN/delegate spawn <slug> --cwd $up_project \"<task
 		paths_raw=$paths
 	fi
 	if [ -n "$paths_raw" ]; then
-		if ! paths=$(canonical_paths_csv "$paths_raw" 2>&1); then
+		# Command substitution strips every trailing newline of its output; append a sentinel
+		# byte inside the substitution and strip only that byte afterwards, so a declared path
+		# with one or more trailing newlines reaches the gate and the record unchanged.
+		if ! paths=$(canonical_paths_csv "$paths_raw" 2>&1; rc=$?; printf x; exit "${rc:-1}"); then
+			paths=${paths%x}
 			die "refusing to spawn in $cwd_real: $paths"
 		fi
+		paths=${paths%x}
 	else
 		paths=""
 	fi

@@ -115,7 +115,13 @@ if [ "$1 $2" = "pr view" ]; then
 		let j = [];
 		try { j = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch {}
 		const p = (Array.isArray(j) ? j : []).find((x) => x && String(x.number) === process.env.NUMBER);
-		if (p) process.stdout.write(JSON.stringify({ number: p.number, headRefName: p.headRefName, url: p.url }));' \
+		let files = [];
+		try {
+			const raw = fs.readFileSync(process.env.GH_DIFF_DIR + "/" + process.env.NUMBER, "utf8");
+			const lines = raw.split("\n"); if (lines.length && lines[lines.length - 1] === "") lines.pop();
+			files = lines.map((path) => ({ path }));
+		} catch {}
+		if (p) process.stdout.write(JSON.stringify({ number: p.number, headRefName: p.headRefName, url: p.url, files }));' \
 		"${GH_PRS:-/dev/null}"
 	exit 0
 fi
@@ -197,7 +203,7 @@ case $OUT in
 *) fail 'it does not say the paths are held' "$OUT" ;;
 esac
 if [ "$(tabs)" -gt 0 ]; then fail 'a tab was opened for a refused spawn'; else pass 'no tab was opened'; fi
-if grep -q 'pr diff 7' "$GH_LOG"; then pass 'gh was asked what PR #7 changes'; else fail 'gh pr diff was never asked' "$(cat "$GH_LOG")"; fi
+if grep -q 'pr view 7' "$GH_LOG"; then pass 'gh was asked for the structured file list of PR #7'; else fail 'gh pr view --json files was never asked' "$(cat "$GH_LOG")"; fi
 
 new_case '--paths a directory that does not meet it'
 : >"$HERDR_LOG"
