@@ -5,17 +5,18 @@
 # Bindend besluit van Mark (2026-12-29): the automatic compaction threshold for workers only is
 # 180000 tokens; Werk-Boss stays 120000 and Overleg in harness stays 64000. This suite proves the
 # worker value through the real start and resume paths: it runs bin/delegate spawn and
-# restart_worker offline with a stub herdr-app that records ONLY `do tab.new --argv` calls into a
-# per-phase log, captures the actual `tab.new --argv` command line for that phase (spawn's log is
-# separate from restart_worker's fresh log, and each phase requires exactly one captured command
-# whose tab name matches that phase), then runs the captured command line itself, offline, with a
-# probe as the final launcher (the stubbed pi-bare executes the probe in the final process
-# environment) over a Boss launch snapshot (PI_CONTEXT_MAX_TOKENS=120000). The probe checks the
-# real meter configuration (context-usage-meter's readConfig), the real trigger threshold
-# (context-loop-guard's policyForSession) and the actual turn_end + agent_settled compaction
-# request at that boundary. A missing export in only the start or only the restart path fails
-# this suite, and so does a late `exec env PI_CONTEXT_MAX_TOKENS=120000` override after the
-# export. It also pins that worker markers beat an inherited Boss or Overleg role without
+# restart_worker offline with a stub herdr-app that records EVERY `do tab.new` call as one joint
+# per-call record (tab name and all --argv values of that same invocation) into a per-phase log.
+# Spawn and restart_worker write to separate fresh logs; each phase requires exactly one
+# `tab.new` call carrying both the expected tab name and exactly one usable --argv command, then
+# runs that captured command line itself, offline, with a probe as the final launcher (the stub
+# pi-bare executes the probe in the final process environment) over a Boss launch snapshot
+# (PI_CONTEXT_MAX_TOKENS=120000). The probe exit status is checked separately from its output.
+# The probe checks the real meter configuration (context-usage-meter's readConfig), the real
+# trigger threshold (context-loop-guard's policyForSession) and the actual turn_end +
+# agent_settled compaction request at that boundary. A missing export in only the start or only
+# the restart path fails this suite, and so does a late `exec env PI_CONTEXT_MAX_TOKENS=120000`
+# override after the export. It also pins that worker markers beat an inherited Boss or Overleg role without
 # AGENT_SLUG up to those same effective values, that an explicit max_context_tokens override
 # still wins for workers and Boss, that Overleg in harness keeps 64000, that another space keeps
 # the 16000 Overleg default, that a worker without the max-context env resolves the 180000 role
@@ -61,20 +62,26 @@ printf '{"retention":0,"overleg_max_context_tokens":64000}\n' >"$STATE/spaces/ha
 printf '{"name":"demo","id":"sp2","project":"%s"}\n' "$WORK/proj" >"$STATE/spaces/demo/space.json"
 
 # Offline stubs for the tab launcher and its shell helpers: bin/delegate spawn and restart_worker
-# call these for real, and herdr-app records the exact --argv JSON of every tab.new it is asked
-# to open. HERDR_ARGV_LOG names the per-phase capture file: the stub records ONLY
-# `do tab.new --argv` calls, one argv JSON per line, plus the full tab.new args in
-# `${HERDR_ARGV_LOG}.meta` so the test can require the tab name of that phase.
+# call these for real, and herdr-app records EVERY `do tab.new` invocation as one JSON line with
+# that call's --name values and --argv values together, so name and argv can only be validated
+# from the same call. HERDR_TAB_LOG names the per-phase capture file.
 cat >"$WORK/stub/herdr-app" <<'STUB'
 #!/usr/bin/env bash
 if [ "$1 $2" = "do tab.new" ]; then
-	printf '%s\n' "$*" >>"${HERDR_ARGV_LOG}.meta"
-	for ((i = 1; i <= $#; i++)); do
-		if [ "${!i}" = --argv ]; then
-			j=$((i + 1))
-			printf '%s\n' "${!j}" >>"$HERDR_ARGV_LOG"
-		fi
-	done
+	if [ -n "${HERDR_TAB_LOG:-}" ]; then
+		node -e '
+			const a = process.argv.slice(1);
+			const names = [], argvs = [];
+			for (let i = 0; i < a.length; i++) {
+				if (a[i] === "--name") names.push(i + 1 < a.length ? a[i + 1] : null);
+				if (a[i] === "--argv") {
+					const raw = i + 1 < a.length ? a[i + 1] : null;
+					try { argvs.push(JSON.parse(raw)); } catch { argvs.push({ invalid: raw }); }
+				}
+			}
+			process.stdout.write(JSON.stringify({ call: "tab.new", names, argvs }) + "\n");
+		' "$@" >>"$HERDR_TAB_LOG"
+	fi
 fi
 case "$1 $2" in
 "do tab.new") printf '{"space":"sp1","tab":"tb2","pane":"p2","terminal":"t2"}\n' ;;
@@ -111,7 +118,12 @@ STUB
 cat >"$PI_SPACE_ROOT/bin/pi-bare" <<'STUB'
 #!/usr/bin/env bash
 if [ "${WORKER_CONFIG_PROBE:-}" = 1 ]; then
-	exec node "$PROBE" "$GUARD" "$METER" "$PWD" "$PROBE_SESSION"
+	node "$PROBE" "$GUARD" "$METER" "$PWD" "$PROBE_SESSION"
+	probe_rc=$?
+	if [ "${WORKER_CONFIG_PROBE_FAIL:-0}" = 1 ]; then
+		exit 7
+	fi
+	exit "$probe_rc"
 fi
 exit 0
 STUB
@@ -262,15 +274,31 @@ settings_env() {
 	env -i "${base[@]}" PI_SPACE_ROOT="$PI_SPACE_ROOT" "$SETTINGS" env --space "$space" --role "$role" 2>"$WORK/err"
 }
 
-# argv_command <captured-argv-json> — the full shell command string from the captured
-# `tab.new --argv` JSON array (the element that does the work: contains ` && exec `).
-argv_command() {
-	ARGV="$1" node -e '
-		const argv = JSON.parse(process.env.ARGV);
-		const line = argv.find((s) => typeof s === "string" && s.includes(" && exec "));
-		if (!line) process.exit(1);
-		process.stdout.write(line + "\n");
-	'
+# phase_call_argv <log> <expected-tab-name> — validate that the phase log holds exactly one
+# joint `tab.new` record and that THIS SAME record carries the expected --name exactly once and
+# exactly one usable --argv JSON array with a full command (` && exec `), then print that
+# command. Separate calls contributing name and argv, a missing argv, a wrong name, a duplicate
+# name/argv or extra tab.new calls all fail without printing a command.
+phase_call_argv() {
+	LOG="$1" WANT="$2" node -e '
+		const fs = require("fs");
+		const lines = fs.readFileSync(process.env.LOG, "utf8").split("\n").filter(Boolean);
+		if (lines.length !== 1) { console.error(`expected exactly one tab.new call, saw ${lines.length}`); process.exit(1); }
+		let rec;
+		try { rec = JSON.parse(lines[0]); } catch { console.error("captured tab.new record is not JSON"); process.exit(1); }
+		if (rec.call !== "tab.new") { console.error("captured record is not a tab.new call"); process.exit(1); }
+		if (!Array.isArray(rec.names) || rec.names.length !== 1 || rec.names[0] !== process.env.WANT) {
+			console.error(`tab.new names ${JSON.stringify(rec.names)} != [${JSON.stringify(process.env.WANT)}]`); process.exit(1);
+		}
+		if (!Array.isArray(rec.argvs) || rec.argvs.length !== 1) {
+			console.error(`tab.new argv count ${Array.isArray(rec.argvs) ? rec.argvs.length : "missing"} != 1`); process.exit(1);
+		}
+		const argv = rec.argvs[0];
+		if (!Array.isArray(argv) || !argv.every((s) => typeof s === "string") || !argv.some((s) => s.includes(" && exec "))) {
+			console.error("tab.new --argv is not a usable argv array with a full exec command"); process.exit(1);
+		}
+		process.stdout.write(argv.find((s) => s.includes(" && exec ")) + "\n");
+	' 2>"$WORK/err"
 }
 
 # command_ctx_exports <command-string> — only the unset/context-settings statements of the
@@ -320,21 +348,39 @@ tab_probe() {
 		bash "$cmd_file" 2>"$WORK/err"
 }
 
-# run_tab_command <cmd-file> <session-file> <threshold> <meter> <with-boss-max:1|0> [VAR=VALUE ...]
-run_tab_command() {
+# tab_command_check <cmd-file> <session-file> <threshold> <meter> <with-boss-max:1|0> [VAR=VALUE ...]
+# Runs the captured tab command via tab_probe, checks its exit status separately from its
+# output, and validates the probe values; prints "ok" on success or a diagnostic and returns 1.
+tab_command_check() {
 	local cmd_file=$1 session=$2 threshold=$3 meter=$4 with_max=$5
 	shift 5
-	local out got
-	out=$(tab_probe "$cmd_file" "$session" "$with_max" "$@")
+	local rc=0 out got
+	out=$(tab_probe "$cmd_file" "$session" "$with_max" "$@") || rc=$?
+	if [ "$rc" != 0 ]; then
+		printf '%s' "the tab command exited $rc (probe output: $out; stderr: $(cat "$WORK/err"))"
+		return 1
+	fi
 	if [ -z "$out" ]; then
-		fail "the tab command child produced no probe output" "stderr: $(cat "$WORK/err")"
-		return
+		printf '%s' "the tab command child produced no probe output (stderr: $(cat "$WORK/err"))"
+		return 1
 	fi
 	got=$(probe_values "$out" "$threshold" "$meter")
 	if [ "$got" = "ok" ]; then
-		pass "tab command env: threshold $threshold, meter input+total $meter, 0 just below and 1 at the threshold"
+		printf '%s' 'ok'
+		return 0
+	fi
+	printf '%s' "tab command child values: $got (probe: $out; stderr: $(cat "$WORK/err"))"
+	return 1
+}
+
+# run_tab_command <cmd-file> <session-file> <threshold> <meter> <with-boss-max:1|0> [VAR=VALUE ...]
+run_tab_command() {
+	local detail rc=0
+	detail=$(tab_command_check "$@") || rc=$?
+	if [ "$rc" = 0 ]; then
+		pass "tab command env: threshold $3, meter input+total $4, 0 just below and 1 at the threshold"
 	else
-		fail "tab command child values: $got" "probe: $out" "stderr: $(cat "$WORK/err")"
+		fail "$detail"
 	fi
 }
 
@@ -371,27 +417,22 @@ run_child() {
 
 # ---------------------------------------------------------------- start path --
 new_case 'start: the real spawn tab command gives a worker child trigger and meter 180000'
-start_arglog="$WORK/spawn.argv.log"
-rm -f "$start_arglog" "$start_arglog.meta"
+start_log="$WORK/spawn.tabs.log"
+rm -f "$start_log"
 spawn_rc=0
-spawn_out=$(env -i "${delegate_env[@]}" HERDR_ARGV_LOG="$start_arglog" "$DELEGATE" spawn wstart --space harness --cwd "$WORK/harness" \
+spawn_out=$(env -i "${delegate_env[@]}" HERDR_TAB_LOG="$start_log" "$DELEGATE" spawn wstart --space harness --cwd "$WORK/harness" \
 	--paths a.txt "write one line in b.txt" 2>"$WORK/err") || spawn_rc=$?
 if [ "$spawn_rc" = 0 ] && grep -q '"slug":"wstart"' <<<"$spawn_out"; then
 	pass 'delegate spawn completed offline and returned the worker record'
 else
 	fail "delegate spawn failed (exit $spawn_rc)" "$spawn_out" "stderr: $(cat "$WORK/err")"
 fi
-if [ "$(wc -l <"$start_arglog" 2>/dev/null | tr -d ' ')" = 1 ] && grep -q '^do tab.new --name wstart ' "$start_arglog.meta" 2>/dev/null; then
-	pass 'the spawn phase captured exactly one tab.new --argv, named wstart'
-else
-	fail 'the spawn phase did not yield one unambiguous tab.new --argv for wstart' "$(cat "$start_arglog.meta" 2>/dev/null)"
-fi
-start_argv=$(sed -n '1p' "$start_arglog" 2>/dev/null || true)
 start_cmd_file="$WORK/start.cmd.sh"
-if [ -n "$start_argv" ] && argv_command "$start_argv" >"$start_cmd_file" 2>"$WORK/err" && [ -s "$start_cmd_file" ]; then
-	pass 'the spawn tab.new argv carried a full command line ending in exec'
+: >"$start_cmd_file"
+if phase_call_argv "$start_log" wstart >"$start_cmd_file" && [ -s "$start_cmd_file" ]; then
+	pass 'the spawn phase captured one joint tab.new call with name wstart and one usable --argv from that same call'
 else
-	fail 'the spawn tab.new argv had no full command line' "$start_argv" "stderr: $(cat "$WORK/err")"
+	fail 'the spawn phase did not yield one joint tab.new(name wstart, argv) call' "$(cat "$start_log" 2>/dev/null)" "stderr: $(cat "$WORK/err")"
 	: >"$start_cmd_file"
 fi
 case $(cat "$start_cmd_file") in
@@ -402,29 +443,24 @@ run_tab_command "$start_cmd_file" "$WORK/worker.jsonl" 180000 180000 1
 
 # --------------------------------------------------------------- resume path --
 new_case 'resume: the real restart_worker tab command gives a worker child trigger and meter 180000'
-# A fresh per-phase capture: only restart_worker writes here, and only a do tab.new --argv is
-# recorded, so a spawn capture can never stand in for the resume command.
-resume_arglog="$WORK/resume.argv.log"
-rm -f "$resume_arglog" "$resume_arglog.meta"
+# A fresh per-phase capture: only restart_worker writes here, and every tab.new call is recorded
+# jointly, so neither a spawn capture nor a name+argv split across calls can stand in as resume.
+resume_log="$WORK/resume.tabs.log"
+rm -f "$resume_log"
 resume_rc=0
-resume_out=$(env -i "${delegate_env[@]}" HERDR_ARGV_LOG="$resume_arglog" bash -c 'slug=$2; . "$1"; use_space harness; restart_worker "$slug" 1' \
+resume_out=$(env -i "${delegate_env[@]}" HERDR_TAB_LOG="$resume_log" bash -c 'slug=$2; . "$1"; use_space harness; restart_worker "$slug" 1' \
 	"$ROOT/bin/context-settings" "$DELEGATE" wstart 2>"$WORK/err") || resume_rc=$?
 if [ "$resume_rc" = 0 ]; then
 	pass 'restart_worker completed offline for the recorded worker'
 else
 	fail "restart_worker failed (exit $resume_rc)" "$resume_out" "stderr: $(cat "$WORK/err")"
 fi
-if [ "$(wc -l <"$resume_arglog" 2>/dev/null | tr -d ' ')" = 1 ] && grep -q '^do tab.new --name wstart-r1 ' "$resume_arglog.meta" 2>/dev/null; then
-	pass 'the resume phase captured exactly one tab.new --argv from restart_worker, named wstart-r1'
-else
-	fail 'the resume phase did not yield one unambiguous restart_worker tab.new --argv' "$(cat "$resume_arglog.meta" 2>/dev/null)"
-fi
-resume_argv=$(sed -n '1p' "$resume_arglog" 2>/dev/null || true)
 resume_cmd_file="$WORK/resume.cmd.sh"
-if [ -n "$resume_argv" ] && argv_command "$resume_argv" >"$resume_cmd_file" 2>"$WORK/err" && [ -s "$resume_cmd_file" ]; then
-	pass 'the restart tab.new argv carried a full command line ending in exec'
+: >"$resume_cmd_file"
+if phase_call_argv "$resume_log" wstart-r1 >"$resume_cmd_file" && [ -s "$resume_cmd_file" ]; then
+	pass 'the resume phase captured one joint tab.new call from restart_worker with name wstart-r1 and one usable --argv from that same call'
 else
-	fail 'the restart tab.new argv had no full command line' "$resume_argv" "stderr: $(cat "$WORK/err")"
+	fail 'the resume phase did not yield one joint restart_worker tab.new(name wstart-r1, argv) call' "$(cat "$resume_log" 2>/dev/null)" "stderr: $(cat "$WORK/err")"
 	: >"$resume_cmd_file"
 fi
 case $(cat "$resume_cmd_file") in
@@ -433,13 +469,51 @@ case $(cat "$resume_cmd_file") in
 esac
 run_tab_command "$resume_cmd_file" "$WORK/worker.jsonl" 180000 180000 1
 
+# ------------------------------------------------- B2a counterexample tests --
+new_case 'B2a: tab name and argv from different tab.new calls, or missing argv, never pass'
+c1_log="$WORK/counterexample-separated.tabs.log"
+: >"$c1_log"
+HERDR_TAB_LOG="$c1_log" "$WORK/stub/herdr-app" do tab.new --name wstart-r1 --space sp1 >/dev/null
+HERDR_TAB_LOG="$c1_log" "$WORK/stub/herdr-app" do tab.new --name ander --space sp1 \
+	--argv '["/usr/bin/bash","-lc","cd /tmp && export PI_CONTEXT_MAX_TOKENS=180000 && exec pi-bare"]' >/dev/null
+c1_rc=0
+c1_out=$(phase_call_argv "$c1_log" wstart-r1) || c1_rc=$?
+if [ "$c1_rc" != 0 ] && [ -z "$c1_out" ]; then
+	pass "separate tab.new calls (name wstart-r1 without argv, ander with argv) are rejected: $(cat "$WORK/err")"
+else
+	fail 'separate tab.new calls for name and argv were accepted' "exit=$c1_rc out=$c1_out log=$(cat "$c1_log")"
+fi
+c2_log="$WORK/counterexample-missing-argv.tabs.log"
+: >"$c2_log"
+HERDR_TAB_LOG="$c2_log" "$WORK/stub/herdr-app" do tab.new --name wstart-r1 --space sp1 >/dev/null
+c2_rc=0
+c2_out=$(phase_call_argv "$c2_log" wstart-r1) || c2_rc=$?
+if [ "$c2_rc" != 0 ] && [ -z "$c2_out" ]; then
+	pass "a tab.new call with the expected name but missing --argv is rejected: $(cat "$WORK/err")"
+else
+	fail 'a tab.new call with missing --argv was accepted' "exit=$c2_rc out=$c2_out log=$(cat "$c2_log")"
+fi
+
+# ------------------------------------------------------------ N4 exit status --
+new_case 'N4: a non-zero tab_probe exit status fails the tab command check even with valid probe JSON'
+c3_rc=0
+c3_detail=$(tab_command_check "$start_cmd_file" "$WORK/worker.jsonl" 180000 180000 1 WORKER_CONFIG_PROBE_FAIL=1) || c3_rc=$?
+if [ "$c3_rc" != 0 ] && [[ $c3_detail == *'exited 7'* ]]; then
+	pass "a failing tab_probe exit is rejected despite valid probe output: $c3_detail"
+else
+	fail 'a non-zero tab_probe exit status was not rejected' "exit=$c3_rc detail=$c3_detail"
+fi
+
 # ------------------------------------------- late override at exec (negative test) --
 new_case 'a late max-context override after the export is rejected at the final exec'
 late_cmd="$WORK/late-override.cmd.sh"
 printf 'cd %q && export AGENT_SLUG=w1 PI_WORKER_PORT=3410 PI_WORKER_PORTS=3419 && export PI_CONTEXT_MAX_TOKENS=180000 && exec env PI_CONTEXT_MAX_TOKENS=120000 %q --thinking medium -a\n' \
 	"$WORK/harness" "$PI_SPACE_ROOT/bin/pi-bare" >"$late_cmd"
-late_out=$(tab_probe "$late_cmd" "$WORK/worker.jsonl" 1)
-if [ -z "$late_out" ]; then
+late_rc=0
+late_out=$(tab_probe "$late_cmd" "$WORK/worker.jsonl" 1) || late_rc=$?
+if [ "$late_rc" != 0 ]; then
+	fail "the late-override probe exited $late_rc" "probe: $late_out" "stderr: $(cat "$WORK/err")"
+elif [ -z "$late_out" ]; then
 	fail 'the late-override command produced no probe output' "stderr: $(cat "$WORK/err")"
 else
 	got_low=$(probe_values "$late_out" 120000 120000)
