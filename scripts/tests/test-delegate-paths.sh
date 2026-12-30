@@ -223,14 +223,16 @@ esac
 git -C "$PROJ" worktree remove --force .worktrees/pb 2>/dev/null
 
 new_case "the spec's Files: line is the default"
-printf '# Worker pd\n\nFiles: docs/\n\nWrite the docs.\n' >"$(sd paths)/specs/pd.md" 2>/dev/null ||
+# `notes/` and not `docs/`: pb was spawned above with `--paths docs/`, and a declared path
+# claim is now held by the running worker until it closes (P1-3 redesign B, N1/F3).
+printf '# Worker pd\n\nFiles: notes/\n\nWrite the notes.\n' >"$(sd paths)/specs/pd.md" 2>/dev/null ||
 	{
 		mkdir -p "$(sd paths)/specs"
-		printf '# Worker pd\n\nFiles: docs/\n\nWrite the docs.\n' >"$(sd paths)/specs/pd.md"
+		printf '# Worker pd\n\nFiles: notes/\n\nWrite the notes.\n' >"$(sd paths)/specs/pd.md"
 	}
-run "$DELEGATE" spawn pd --cwd "$PROJ" "write the docs"
+run "$DELEGATE" spawn pd --cwd "$PROJ" "write the notes"
 if [ "$RC" -eq 0 ]; then pass 'the spawn reads the paths from the spec'; else fail 'the Files: line was not read' "$OUT"; fi
-if grep -q 'Files: docs/' "$(sd paths)/specs/pd.spawn.md" 2>/dev/null; then
+if grep -q 'Files: notes/' "$(sd paths)/specs/pd.spawn.md" 2>/dev/null; then
 	pass 'the spec the worker gets says what it touches'
 else
 	fail 'the spawn spec does not say what the worker touches' "$(cat "$(sd paths)/specs/pd.spawn.md" 2>/dev/null)"
