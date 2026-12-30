@@ -121,7 +121,9 @@ printf 'x\n' >"$PRJ/a.txt"
 SD="$PI_SPACE_ROOT/state/spaces/modes"
 REC="$SD/delegations.json"
 mkdir -p "$SD/reports" "$SD/state"
-: >"$REC"
+# An explicit empty record (`{}`): a zero-byte existing delegations.json is corrupt worker
+# inventory under the fail-closed rule, not "no workers".
+printf '{}\n' >"$REC"
 
 # probe_modes <win 0|1> — `shell_mode_ok` asked for every mode with shell_is_win stubbed to 0
 # (it is Windows) or 1 (it is not). One line per mode: `<mode> <exit status>`.
