@@ -19,7 +19,8 @@ S=""
 BG_PID=""
 READY_LINE=""
 CHILD_SEQ=0
-ALL_PIDS=()
+ACTIVE_PIDS=()
+OPEN_FDS=()
 declare -A BG_READY=()
 declare -A BG_GO=()
 declare -A BG_GOFD=()
@@ -49,21 +50,39 @@ assert_contains() { # <name> <haystack> <needle>
 	esac
 }
 
+remove_child() { # <pid>
+	local pid=$1 p fd
+	local -a kept_pids=() kept_fds=()
+	for p in "${ACTIVE_PIDS[@]}"; do
+		[ "$p" = "$pid" ] || kept_pids+=("$p")
+	done
+	ACTIVE_PIDS=("${kept_pids[@]}")
+	fd=${BG_GOFD[$pid]:-}
+	if [ -n "$fd" ]; then
+		for p in "${OPEN_FDS[@]}"; do
+			[ "$p" = "$fd" ] || kept_fds+=("$p")
+		done
+		OPEN_FDS=("${kept_fds[@]}")
+		exec {fd}>&- || true
+	fi
+	unset "BG_READY[$pid]" "BG_GO[$pid]" "BG_GOFD[$pid]" || true
+	if [ "$BG_PID" = "$pid" ]; then BG_PID=""; fi
+}
+
 cleanup_bg() {
 	local p fd
-	if [ "${#ALL_PIDS[@]}" -gt 0 ]; then
-		for p in "${ALL_PIDS[@]}"; do
+	if [ "${#ACTIVE_PIDS[@]}" -gt 0 ]; then
+		for p in "${ACTIVE_PIDS[@]}"; do
 			kill -9 "$p" 2>/dev/null || true
 			wait "$p" 2>/dev/null || true
 		done
 	fi
-	if [ "${#BG_GOFD[@]}" -gt 0 ]; then
-		for p in "${!BG_GOFD[@]}"; do
-			fd=${BG_GOFD[$p]}
-			exec {fd}>&- || true
-		done
-	fi
-	ALL_PIDS=()
+	ACTIVE_PIDS=()
+	for fd in "${OPEN_FDS[@]}"; do
+		exec {fd}>&- || true
+	done
+	OPEN_FDS=()
+	BG_PID=""
 	BG_READY=()
 	BG_GO=()
 	BG_GOFD=()
@@ -94,7 +113,8 @@ spawn_bg() { # <barrier-point> <logfile> <worker args...>
 	BG_READY[$BG_PID]=$ready
 	BG_GO[$BG_PID]=$go
 	BG_GOFD[$BG_PID]=$go_fd
-	ALL_PIDS+=("$BG_PID")
+	ACTIVE_PIDS+=("$BG_PID")
+	OPEN_FDS+=("$go_fd")
 }
 
 wait_ready_for() { # <pid>
@@ -135,10 +155,12 @@ kill_bg() { # <pid> [label]
 	if ! kill -9 "$pid" 2>/dev/null; then
 		fail "$label kill -9 failed for pid $pid"
 		wait "$pid" 2>/dev/null || true
+		remove_child "$pid"
 		return 1
 	fi
 	wait "$pid" 2>/dev/null
 	rc=$?
+	remove_child "$pid"
 	if [ "$rc" -ne 137 ]; then
 		fail "$label wait status was $rc, expected 137 (SIGKILL)"
 		return 1
@@ -167,6 +189,7 @@ wait_bounded() { # <pid> [seconds]
 	done
 	wait "$pid" 2>/dev/null
 	rc=$?
+	remove_child "$pid"
 	return "$rc"
 }
 
@@ -363,6 +386,13 @@ case3() {
 	assert_eq "3a pre-register exit 0" "$rc" "0"
 	assert_contains "3a pre-register succeeded" "$(cat "$S/pre.log")" "OK register id=evt-000001"
 	pre_id=$(sed -n 's/^OK register id=//p' "$S/pre.log")
+	: >"$S/ids.txt"
+	printf '%s\n' "$pre_id" >>"$S/ids.txt"
+	run_worker "$S/events.log" events
+	events_rc=$?
+	local pre_line="v1 kind=register actor=worker id=$pre_id payload=pre at_gen=0"
+	assert_eq "3a pre-register links to its exact stored record" \
+		"$(grep -Fxc -- "$pre_line" "$S/events.log")" "1"
 
 	for i in 1 2 3 4 5 6; do
 		spawn_bg start "$S/reg$i.log" register worker "p$i"
@@ -392,7 +422,6 @@ case3() {
 
 	accepted=0
 	refused=0
-	: >"$S/ids.txt"
 	for i in 1 2 3 4 5 6; do
 		p=${reg_pid[$i]}
 		rc=${rc_of[$p]}
@@ -433,6 +462,7 @@ case3() {
 		assert_eq "3a cancel $c exit 0" "$rc" "0"
 		if [[ $out =~ ^OK\ cancel\ id=(evt-[0-9]{6})\ target=${pre_id}$ ]]; then
 			ids=${BASH_REMATCH[1]}
+			printf '%s\n' "$ids" >>"$S/ids.txt"
 			local cancel_line
 			cancel_line=$(grep -Ec -- "^v1 kind=cancel actor=worker id=$ids target=$pre_id at_gen=[0-9]+$" "$S/events.log")
 			assert_eq "3a cancel $c links to its exact stored record" "$cancel_line" "1"
@@ -451,6 +481,13 @@ case3() {
 	ids=$(tail -n +2 "$S/events.log" | grep -o ' id=evt-[0-9][0-9][0-9][0-9][0-9][0-9] ' | sort -u | wc -l | tr -d ' ')
 	unique=$ids
 	assert_eq "3a no duplicate IDs" "$unique" "$expected"
+	local confirmed_total confirmed_unique stored_ids stored_ids_unique
+	confirmed_total=$(wc -l <"$S/ids.txt" | tr -d ' ')
+	assert_eq "3a returned register+cancel confirmations match expected count" "$confirmed_total" "$expected"
+	confirmed_unique=$(sort -u "$S/ids.txt")
+	stored_ids=$(awk '{for (i=1; i<=NF; i++) if ($i ~ /^id=evt-[0-9][0-9][0-9][0-9][0-9][0-9]$/) { sub(/^id=/, "", $i); print $i } }' "$PROOF_ROOT/events"/[0-9][0-9][0-9][0-9][0-9][0-9] | sort -u)
+	stored_ids_unique=$stored_ids
+	assert_eq "3a confirmed register+cancel ID set matches stored event ID set" "$confirmed_unique" "$stored_ids_unique"
 	local first_last expected_seq="" seq_i
 	for ((seq_i = 1; seq_i <= expected; seq_i++)); do
 		expected_seq+="$(printf '%06d ' "$seq_i")"
@@ -460,10 +497,10 @@ case3() {
 	local attached
 	attached=$(tail -n +2 "$S/events.log" | grep -c ' kind=register .* at_gen=1$' || true)
 	assert_eq "3a no accepted register attached to stopped generation" "$attached" "0"
-	if [ "$(sort -u "$S/ids.txt" | wc -l | tr -d ' ')" = "$accepted" ]; then
-		pass "3a returned accepted IDs are unique per process"
+	if [ "$(sort -u "$S/ids.txt" | wc -l | tr -d ' ')" = "$expected" ]; then
+		pass "3a returned register+cancel IDs are unique per confirmation"
 	else
-		fail "3a returned accepted IDs are not unique"
+		fail "3a returned register+cancel IDs are not unique"
 	fi
 
 	# clear authorization
@@ -626,7 +663,12 @@ case5() {
 	assert_contains "5b rejection names temp id change" "$(cat "$S/child.log")" "temp id changed before publish"
 	assert_eq "5b replacement caused no final generation" "$(count_finals "$PROOF_ROOT/gen")" "0"
 	assert_eq "5b foreign inode preserved" "$(file_id "$tmp")" "$foreign_id"
-	assert_eq "5b foreign byte-identical content preserved" "$(cat "$tmp")" "$expected"
+	if printf '%s\n' "$expected" | cmp -s - "$tmp"; then
+		pass "5b foreign byte-identical content preserved"
+	else
+		fail "5b foreign byte-identical content preserved"
+	fi
+	if [ -d "$PROOF_ROOT/lock.d" ]; then fail "5b lock not released after rejected publish"; else pass "5b lock released after rejected publish"; fi
 
 	init_state case5b2
 	spawn_bg before-publish "$S/child.log" stop interactive
@@ -660,7 +702,11 @@ case5() {
 	assert_eq "5c byte-identical final inode replacement detected exit 7" "$rc" "7"
 	assert_contains "5c rejection names post-publish verification" "$(cat "$S/child.log")" "post-publish verification failed"
 	assert_eq "5c foreign inode preserved at final" "$(file_id "$final")" "$foreign_id"
-	assert_eq "5c foreign byte-identical content preserved" "$(cat "$final")" "$expected"
+	if printf '%s\n' "$expected" | cmp -s - "$final"; then
+		pass "5c foreign byte-identical content preserved"
+	else
+		fail "5c foreign byte-identical content preserved"
+	fi
 	assert_eq "5c own temp cleaned after rejection" "$(count_temps "$PROOF_ROOT/gen")" "0"
 	if [ -d "$PROOF_ROOT/lock.d" ]; then fail "5c lock not released after rejected publish"; else pass "5c lock released after rejected publish"; fi
 
@@ -710,7 +756,11 @@ case5() {
 	assert_eq "5g no final generation after during-tempwrite replacement" "$(count_finals "$PROOF_ROOT/gen")" "0"
 	if [ -L "$tmp" ]; then pass "5g foreign symlink preserved"; else fail "5g foreign symlink not preserved"; fi
 	assert_eq "5g foreign target inode preserved" "$(file_id "$S/foreign-target")" "$target_id"
-	assert_eq "5g foreign target content unchanged" "$(cat "$S/foreign-target")" "FOREIGN-SYMLINK-TARGET"
+	if printf 'FOREIGN-SYMLINK-TARGET\n' | cmp -s - "$S/foreign-target"; then
+		pass "5g foreign target content unchanged"
+	else
+		fail "5g foreign target content unchanged"
+	fi
 	assert_eq "5g original opened inode received second half through its fd" "$(cat "$S/original-temp")" "$expected"
 
 	if grep -Ev '^[[:space:]]*#' "$HERE/ledger-model.sh" "$HERE/worker.sh" | grep -q 'chmod'; then

@@ -39,8 +39,8 @@ no port is opened (port block 3430-3439 stays unused).
   replacements with a different inode are rejected by the dev/ino check; in-place content edits
   are rejected by the content check. It uses no `chmod` on any path. Lock replacement, deletion
   or owner-stamp tamper before publish fails closed (exit 4); a barrier immediately before unlock
-  proves unlock also fails closed on deletion/tamper/same-token directory replacement and never
-  removes someone else's lock.
+  proves unlock fails closed on same-token directory replacement and leaves that foreign lock
+  untouched.
 - **Deterministic barriers**: FIFO handshakes in the lock/publication seam (`lock-acquired`,
   `lock-busy`, `during-tempwrite`, `before-publish`, `during-publish`, `before-unlock`,
   `clear-captured`, `start`) synchronize processes over per-child FIFOs with bounded parent waits
