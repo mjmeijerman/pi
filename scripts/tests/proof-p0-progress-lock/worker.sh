@@ -36,6 +36,7 @@ clear) op_clear "$@" ;;
 register) op_register "$@" ;;
 cancel) op_cancel "$@" ;;
 state) op_state "$@" ;;
+events) op_events "$@" ;;
 publish-test) op_publish_test "$@" ;;
 hold-records) op_hold_records "$@" ;;
 *)

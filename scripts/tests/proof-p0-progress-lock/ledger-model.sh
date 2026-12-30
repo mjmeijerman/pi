@@ -6,12 +6,15 @@
 #
 #   1. a private ledger lock using the same mkdir/owner/stale rules as bin/records-lib.sh,
 #      beside $PROOF_ROOT instead of the shared records_lock; stop never waits on records_lock;
-#   2. immutable numbered stop/clear generations, with clear only removing stops it observed
-#      before it started (so a concurrent stop is never cleared) and versioned events;
+#   2. immutable numbered stop/clear generations: clear records the maximum generation it
+#      observed before it started as `through`, state uses the maximum `through` over all clear
+#      generations, so a clear only clears stops it observed before it started (a concurrent or
+#      late stop is never cleared); versioned events are immutable numbered files;
 #   3. one private publish primitive under a trusted root: no symlink components below the
-#      root, temp dev/ino + full-byte-content verification before and after publish, exclusive
-#      final name, fail-closed on lock replacement/deletion, no chmod on any path, cleanup only
-#      of the inode this writer created;
+#      root, the temp file is created with noclobber and both halves are written through that
+#      single open descriptor, then dev/ino + full-byte-content are verified before and after
+#      an exclusive `ln` publish; fail-closed on lock replacement/deletion, no chmod on any
+#      path, cleanup only of the inode this writer created;
 #   4. deterministic barrier hooks in the lock/publish seam (FIFOs, no wchan/sleep as proof).
 #
 # State layout under $PROOF_ROOT:
@@ -172,6 +175,7 @@ lock_require() {
 }
 
 lock_release() {
+	barrier before-unlock "$LOCK_TOKEN $LOCK_ID"
 	if ! lock_verify; then
 		printf 'LOCK-REPLACED unlock left foreign lock alone\n' >&2
 		return 4
@@ -211,7 +215,7 @@ cleanup_own_inode() {
 
 publish_exclusive() { # <rel-dir> <final-name> <content>
 	local rel=$1 name=$2 content=$3
-	local root_real dest root_id dir_id tmp tmp_id final first rest
+	local root_real dest root_id dir_id tmp tmp_id tmp_fd final first rest
 	root_real=$(cd "$PROOF_ROOT" && pwd -P) || abort "cannot canonicalize PROOF_ROOT"
 	if ! check_no_symlink_under_root "$root_real" "$rel"; then
 		printf 'PUBLISH-REJECTED symlink-or-missing-component %s/%s\n' "$root_real" "$rel" >&2
@@ -224,23 +228,30 @@ publish_exclusive() { # <rel-dir> <final-name> <content>
 	root_id=$(file_id "$root_real") || abort "cannot stat root"
 	dir_id=$(file_id "$dest") || abort "cannot stat $dest"
 	tmp="$dest/.tmp.$$.$RANDOM"
-	if ! (set -C; : >"$tmp") 2>/dev/null; then
+	set -C
+	if ! exec {tmp_fd}>"$tmp"; then
+		set +C
 		printf 'PUBLISH-REJECTED temp exists %s\n' "$tmp" >&2
 		return 1
 	fi
+	set +C
 	tmp_id=$(file_id "$tmp") || abort "cannot stat temp"
 	first=${content:0:${#content}/2}
 	rest=${content:${#content}/2}
-	printf '%s' "$first" >"$tmp" || abort "temp write failed"
+	# Both halves go through the descriptor opened exclusively above; the path is never reopened
+	# for writing, so a replacement/symlink at $tmp during the barrier is not written through.
+	printf '%s' "$first" >&"$tmp_fd" || abort "temp write failed"
 	barrier during-tempwrite "$tmp"
-	printf '%s\n' "$rest" >>"$tmp" || abort "temp append failed"
+	printf '%s\n' "$rest" >&"$tmp_fd" || abort "temp append failed"
 	if [ "$(file_id "$tmp" 2>/dev/null)" != "$tmp_id" ]; then
-		printf 'PUBLISH-REJECTED temp id changed %s\n' "$tmp" >&2
+		printf 'PUBLISH-REJECTED temp id changed after tempwrite %s\n' "$tmp" >&2
+		exec {tmp_fd}>&-
 		return 1
 	fi
 	if ! printf '%s\n' "$content" | cmp -s - "$tmp"; then
 		printf 'PUBLISH-REJECTED temp content mismatch %s\n' "$tmp" >&2
 		cleanup_own_inode "$tmp" "$tmp_id"
+		exec {tmp_fd}>&-
 		return 1
 	fi
 	barrier before-publish "$tmp"
@@ -249,27 +260,38 @@ publish_exclusive() { # <rel-dir> <final-name> <content>
 	fi
 	if [ "$(file_id "$root_real" 2>/dev/null)" != "$root_id" ]; then
 		printf 'PUBLISH-REJECTED trusted root replaced\n' >&2
+		exec {tmp_fd}>&-
 		return 1
 	fi
 	if ! check_no_symlink_under_root "$root_real" "$rel"; then
 		printf 'PUBLISH-REJECTED symlink component before publish\n' >&2
+		exec {tmp_fd}>&-
 		return 1
 	fi
 	if [ "$(file_id "$dest" 2>/dev/null)" != "$dir_id" ]; then
 		printf 'PUBLISH-REJECTED destination directory replaced\n' >&2
+		exec {tmp_fd}>&-
 		return 1
 	fi
-	if [ "$(file_id "$tmp" 2>/dev/null)" != "$tmp_id" ] ||
-		! printf '%s\n' "$content" | cmp -s - "$tmp"; then
-		printf 'PUBLISH-REJECTED temp replaced before publish %s\n' "$tmp" >&2
+	if [ "$(file_id "$tmp" 2>/dev/null)" != "$tmp_id" ]; then
+		printf 'PUBLISH-REJECTED temp id changed before publish %s\n' "$tmp" >&2
+		exec {tmp_fd}>&-
+		return 1
+	fi
+	if ! printf '%s\n' "$content" | cmp -s - "$tmp"; then
+		printf 'PUBLISH-REJECTED temp content changed before publish %s\n' "$tmp" >&2
+		cleanup_own_inode "$tmp" "$tmp_id"
+		exec {tmp_fd}>&-
 		return 1
 	fi
 	final="$dest/$name"
 	if ! ln -- "$tmp" "$final" 2>/dev/null; then
 		printf 'PUBLISH-REJECTED final exists or link failed %s\n' "$final" >&2
 		cleanup_own_inode "$tmp" "$tmp_id"
+		exec {tmp_fd}>&-
 		return 1
 	fi
+	exec {tmp_fd}>&-
 	barrier during-publish "$final"
 	if [ "$LEDGER_LOCK_REQUIRED" = 1 ]; then
 		lock_require
@@ -491,6 +513,55 @@ op_cancel() { # <actor> <target-id>
 	lock_require
 	lock_release || exit 4
 	printf 'OK cancel id=%s target=%s\n' "$id" "$target"
+}
+
+read_events() { # prints validated versioned events in numbered order
+	local dir=$PROOF_ROOT/events f name line v k rest actor id target payload at_gen extra
+	shopt -s nullglob
+	for f in "$dir"/[0-9][0-9][0-9][0-9][0-9][0-9]; do
+		name=${f##*/}
+		line=$(cat "$f" 2>/dev/null) || return 2
+		read -r v k rest <<<"$line" || return 2
+		[ "$v" = v1 ] || return 2
+		case $k in
+		kind=register)
+			IFS=' ' read -r v k actor id payload at_gen extra <<<"$line" || return 2
+			[ -z "${extra:-}" ] || return 2
+			[ "${actor#actor=}" != "$actor" ] || return 2
+			[ "$id" = "id=evt-$name" ] || return 2
+			[ "${payload#payload=}" != "$payload" ] || return 2
+			[ "${at_gen#at_gen=}" != "$at_gen" ] || return 2
+			case ${at_gen#at_gen=} in '' | *[!0-9]*) return 2 ;; esac
+			;;
+		kind=cancel)
+			IFS=' ' read -r v k actor id target at_gen extra <<<"$line" || return 2
+			[ -z "${extra:-}" ] || return 2
+			[ "${actor#actor=}" != "$actor" ] || return 2
+			[ "$id" = "id=evt-$name" ] || return 2
+			[ "${target#target=}" != "$target" ] || return 2
+			[ "${at_gen#at_gen=}" != "$at_gen" ] || return 2
+			case ${at_gen#at_gen=} in '' | *[!0-9]*) return 2 ;; esac
+			;;
+		*) return 2 ;;
+		esac
+		printf '%s\n' "$line"
+	done
+	shopt -u nullglob
+	return 0
+}
+
+op_events() {
+	local out count
+	out=$(read_events) || {
+		printf 'EVENTS corrupt\n' >&2
+		exit 2
+	}
+	if [ -z "$out" ]; then
+		printf 'EVENTS 0\n'
+		return 0
+	fi
+	count=$(printf '%s\n' "$out" | wc -l | tr -d ' ')
+	printf 'EVENTS %s\n%s\n' "$count" "$out"
 }
 
 op_publish_test() { # <rel> <name> <content>
