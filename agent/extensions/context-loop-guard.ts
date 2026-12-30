@@ -71,6 +71,19 @@
  *     run via `pi.sendMessage(..., { triggerTurn: true })`, never after a cancel and never when
  *     Pi is already continuing on its own. `onError`/a synchronous throw clears the in-flight
  *     flag and says why, so an error path leaves the session usable and never stuck.
+ *  5. Active worker compaction (worker role only): an active worker run never reaches
+ *     `agent_settled` until the task is done, so a worker over its effective threshold (180000
+ *     by default; explicit settings/env overrides respected, resolved by the same functions as
+ *     Boss) returns Pi's own `compaction` boundary draft from `turn_end` instead: only on a
+ *     completed turn whose tool calls have their results, only with no compaction draft already
+ *     proposed, one in flight per session, reading the cut point from Pi's projection rules
+ *     (lib/compaction-boundary.ts) and summarizing asynchronously through the session's own
+ *     `ctx.modelRegistry.streamSimple` + `ctx.signal`. Pi commits the draft atomically after the
+ *     handler returns; the active run continues in the same run, nothing is aborted, no extra
+ *     turn/continuation is started, and queued/steering messages stay in Pi's queue and arrive
+ *     once after the compaction entry. An error, abort, invalid response or changed branch
+ *     commits no draft and leaves task, recent results and queue untouched. Boss and Overleg
+ *     sessions never take this path; their threshold and settle-time behaviour is unchanged.
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -78,6 +91,14 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+	BOUNDARY_KEEP_RECENT_TOKENS,
+	boundaryProjection,
+	planBoundaryCompaction,
+	summarizeBoundary,
+	type BoundarySummaryOutcome,
+	type ProjectedEntryLike,
+} from "./lib/compaction-boundary.ts";
 import { spaceForCwd } from "./space-rules.ts";
 
 const TREE = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -91,6 +112,7 @@ export const CONTINUE_CUSTOM_TYPE = "context-loop-guard-continue";
 export const CONTINUE_PROMPT =
 	"context-loop-guard: the context was just compacted; continue the open work without repeating steps or tool calls that already completed.";
 export const STATUS_KEY = "context-loop-guard";
+export const BOUNDARY_ORIGIN = "turn_end-boundary";
 
 /** Role hook bin/pi-bare exports; `overleg` is the one role with its own threshold key. */
 export const ROLE_ENV = "PI_CONTEXT_ROLE";
@@ -338,6 +360,24 @@ export function guardEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
 	return raw === "1" || raw === "true";
 }
 
+/**
+ * Does this completed `turn_end` carry the result of every tool call its assistant message made?
+ * Pi calls `finishTurn` after the turn's tool results; this guard also refuses an open tool call
+ * (a tool call without its result) so a boundary draft is never proposed over unfinished work.
+ */
+export function allToolResultsPresent(event: any): boolean {
+	const content = event?.message?.content;
+	if (!Array.isArray(content)) return true;
+	const calls = content.filter((block: any) => block?.type === "toolCall");
+	const results = Array.isArray(event.toolResults) ? event.toolResults : [];
+	if (results.length !== calls.length) return false;
+	const callIds = calls.map((call: any) => call.id);
+	if (callIds.some((id: any) => typeof id !== "string" || id.length === 0)) return false;
+	if (new Set(callIds).size !== callIds.length) return false;
+	const resultIds = results.map((result: any) => result?.toolCallId);
+	return callIds.every((id: string) => resultIds.includes(id));
+}
+
 /** Short stable identity for a summary text; comparisons only, not a security boundary. */
 export function summaryHash(text: string): string {
 	return createHash("sha256").update(String(text)).digest("hex").slice(0, 12);
@@ -511,6 +551,10 @@ export interface SessionState {
 	compactionsAtArm: number;
 	/** True from the ctx.compact() call until its onComplete/onError callback: one request. */
 	compacting: boolean;
+	/** One in-flight worker boundary compaction (turn_end draft + async summary) per session. */
+	boundaryCompacting: boolean;
+	/** Assistant entry ids whose completed turn already attempted a boundary compaction. */
+	boundaryTurns: string[];
 	/** The last settle boundary left open work the model still has to answer. */
 	openWork: boolean;
 }
@@ -545,6 +589,8 @@ export function getSessionState(store: SessionStore, id: string): SessionState {
 		pendingCompact: false,
 		compactionsAtArm: 0,
 		compacting: false,
+		boundaryCompacting: false,
+		boundaryTurns: [],
 		openWork: false,
 	};
 	store.sessions.set(key, state);
@@ -739,6 +785,199 @@ export default function contextLoopGuard(pi: ExtensionAPI, options: ContextLoopG
 		return { cancel: true };
 	});
 
+	/** Branch identity used to detect any branch change while a summary is awaited. */
+	const branchIdentity = (ctx: any): string =>
+		JSON.stringify(branchEntries(ctx).map((entry: any) => [entry?.id, entry?.type]));
+
+	const turnEntryIdOf = (event: any): string | null => {
+		const id = event.messageEntryId;
+		return typeof id === "string" && id.length > 0 ? id : null;
+	};
+
+	const rememberBoundaryTurn = (state: SessionState, turnEntryId: string | null): void => {
+		if (turnEntryId !== null) state.boundaryTurns.push(turnEntryId);
+		while (state.boundaryTurns.length > 16) state.boundaryTurns.shift();
+	};
+
+	const boundaryTurnSeen = (ctx: any, state: SessionState, event: any): boolean => {
+		const turnEntryId = turnEntryIdOf(event);
+		if (turnEntryId === null) return false;
+		if (state.boundaryTurns.includes(turnEntryId)) return true;
+		// A restarted guard reads the persisted diagnostic custom entry from the branch itself.
+		return branchEntries(ctx).some(
+			(entry: any) =>
+				entry?.type === "custom" &&
+				entry.customType === CUSTOM_TYPE &&
+				entry.data?.origin === BOUNDARY_ORIGIN &&
+				entry.data.turnEntryId === turnEntryId,
+		);
+	};
+
+	/** The latest committed compaction came from a persisted boundary allow row (survives restart). */
+	const branchHasBoundaryCompaction = (ctx: any): boolean => {
+		const branch = branchEntries(ctx);
+		let latest = -1;
+		// Stryker disable next-line EqualityOperator: equivalent. One extra read of
+		// branch[branch.length] is undefined and the optional chain ignores it.
+		for (let i = 0; i < branch.length; i++) {
+			if (branch[i]?.type === "compaction") latest = i;
+		}
+		const target = branch[latest];
+		for (let i = latest - 1; i >= 0; i--) {
+			const entry = branch[i];
+			if (entry?.type === "compaction") break;
+			if (
+				entry?.type === "custom" &&
+				entry.customType === CUSTOM_TYPE &&
+				entry.data?.origin === BOUNDARY_ORIGIN &&
+				entry.data.decision === "allow" &&
+				entry.data.firstKeptEntryId === target.firstKeptEntryId
+			) {
+				return true;
+			}
+		}
+		return false;
+	};
+
+	/** Strict worker boundary path: returns undefined, a draft result, or "fallback" for the idle arm. */
+	const workerBoundary = async (
+		event: any,
+		ctx: any,
+		state: SessionState,
+		active: { enabled: boolean; offReason: OffReason },
+		policy: Policy,
+		tokens: number | null,
+		atMs: number,
+	): Promise<{ entries: any[] } | undefined | "fallback"> => {
+		if (event?.outcome !== "completed") return "fallback";
+		if (boundaryTurnSeen(ctx, state, event)) {
+			state.pendingCompact = false;
+			return undefined;
+		}
+		if (state.boundaryCompacting) {
+			state.pendingCompact = false;
+			return undefined;
+		}
+		if (!allToolResultsPresent(event)) {
+			state.pendingCompact = false;
+			return undefined;
+		}
+		const proposals: any[] = Array.isArray(event.entries) ? event.entries : [];
+		const branch = branchEntries(ctx);
+		const lastBranchEntry = branch[branch.length - 1] as any;
+		if (lastBranchEntry && lastBranchEntry.type === "compaction") {
+			state.pendingCompact = false;
+			return undefined;
+		}
+		const contextProposal = proposals.some(
+			(entry: any) => entry?.type === "context_edit" || entry?.type === "custom_message",
+		);
+		const planEntries = (): ProjectedEntryLike[] | null => {
+			if (contextProposal) {
+				const preview = event.context?.contextEntries;
+				return Array.isArray(preview) ? (preview as ProjectedEntryLike[]) : null;
+			}
+			return boundaryProjection(ctx);
+		};
+		const beforeEntries = planEntries();
+		if (beforeEntries === null) {
+			// Earlier proposals change the model context but no canonical preview exists: refuse safely.
+			state.pendingCompact = false;
+			return undefined;
+		}
+		const plan = planBoundaryCompaction(beforeEntries, BOUNDARY_KEEP_RECENT_TOKENS);
+		if (!plan) {
+			if (branchHasBoundaryCompaction(ctx)) {
+				state.pendingCompact = false;
+				return undefined;
+			}
+			return "fallback";
+		}
+
+		// A real boundary attempt owns this turn: the idle settle fallback must not run as well,
+		// whether the summary succeeds, is deferred, or fails.
+		state.pendingCompact = false;
+		const turnEntryId = turnEntryIdOf(event);
+		rememberBoundaryTurn(state, turnEntryId);
+		const sessionBefore = sessionId(ctx);
+		const identityBefore = branchIdentity(ctx);
+		const planIdentityBefore = JSON.stringify(plan);
+		state.boundaryCompacting = true;
+		let outcome: BoundarySummaryOutcome;
+		try {
+			outcome = await summarizeBoundary(ctx, plan);
+		} finally {
+			state.boundaryCompacting = false;
+		}
+		if (!outcome.ok) {
+			if (outcome.reason !== "aborted") {
+				const detail = outcome.reason === "error" ? `: ${outcome.detail}` : "";
+				safeCall(
+					() =>
+						ctx.ui.notify(
+							`context-loop-guard: boundary compaction skipped (${outcome.reason}${detail}) — the next completed turn over the threshold retries`,
+							"warning",
+						),
+					undefined,
+				);
+			}
+			return undefined;
+		}
+		// Any session switch, branch change (append, edit, branch switch, any committed compaction)
+		// or changed summary input/cut while the summary was awaited makes the stale summary unusable.
+		if (sessionId(ctx) !== sessionBefore || branchIdentity(ctx) !== identityBefore) return undefined;
+		const afterEntries = planEntries();
+		if (afterEntries === null) return undefined;
+		const afterPlan = planBoundaryCompaction(afterEntries, BOUNDARY_KEEP_RECENT_TOKENS);
+		if (!afterPlan || JSON.stringify(afterPlan) !== planIdentityBefore) return undefined;
+		const hash = summaryHash(outcome.summary);
+		const decision = decideCompactionGuard(
+			{
+				...active,
+				manual: false,
+				overflow: false,
+				tokens,
+				contextWindowTokens: contextWindow(ctx),
+				reserveTokens: policy.reserveTokens,
+				draftSummaryHash: hash,
+				nowMs: atMs,
+			},
+			committedCompactions(branchEntries(ctx)),
+			policy,
+		);
+		recordDecision(store, state, {
+			atMs,
+			origin: BOUNDARY_ORIGIN,
+			decision: decision.decision,
+			reason: decision.reason,
+			summaryHash: hash,
+			backoffLevel: decision.backoffLevel,
+		});
+		const defer = decision.decision === "defer";
+		safeCall(
+			() =>
+				(pi as any).appendEntry(CUSTOM_TYPE, {
+					origin: BOUNDARY_ORIGIN,
+					decision: decision.decision,
+					reason: decision.reason,
+					summaryHash: hash,
+					backoffLevel: decision.backoffLevel,
+					turnEntryId,
+					...(defer
+						? { same: decision.same, cooldownUntilMs: decision.cooldownUntilMs }
+						: { firstKeptEntryId: plan.firstKeptEntryId }),
+				}),
+			undefined,
+		);
+		if (defer) {
+			announce(ctx, state, decision, [hash]);
+			return undefined;
+		}
+		return {
+			entries: [...proposals, { type: "compaction", summary: outcome.summary, firstKeptEntryId: plan.firstKeptEntryId }],
+		};
+	};
+
 	pi.on("turn_end", async (event: any, ctx: any) => {
 		const entries: any[] = Array.isArray(event?.entries) ? event.entries : [];
 		const drafts = entries.filter((entry) => entry && entry.type === "compaction");
@@ -757,6 +996,12 @@ export default function contextLoopGuard(pi: ExtensionAPI, options: ContextLoopG
 		// normal compaction rules still apply there.
 		const completed = event?.outcome === undefined || event.outcome === "completed";
 		if (drafts.length === 0 && completed) {
+			const workerAtThreshold =
+				sessionRole(env(), sessionFileOf(ctx)) === WORKER_ROLE && (tokens as number) >= policy.thresholdTokens;
+			if (workerAtThreshold) {
+				const result = await workerBoundary(event, ctx, state, active, policy, tokens, atMs);
+				if (result !== "fallback") return result;
+			}
 			if (tokens !== null && tokens >= policy.thresholdTokens) {
 				if (!state.pendingCompact) {
 					state.pendingCompact = true;
@@ -856,7 +1101,7 @@ export default function contextLoopGuard(pi: ExtensionAPI, options: ContextLoopG
 			state.openWork = false;
 			return undefined;
 		}
-		if (!state.pendingCompact || state.compacting) return undefined;
+		if (!state.pendingCompact || state.compacting || state.boundaryCompacting) return undefined;
 		const policy = policyForContext(ctx);
 		if (committedCompactions(branchEntries(ctx)).length !== state.compactionsAtArm) {
 			// Something compacted the session since the threshold was crossed (OM boundary draft,
