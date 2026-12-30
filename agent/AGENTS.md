@@ -1,7 +1,7 @@
 # Global rules
 
 - Antwoord altijd in het Nederlands.
-- Use codemode for 2+ calls; single calls go direct.
+- Use codemode for 2+ calls; one call direct.
 
 ## Every turn says what to do
 
@@ -25,7 +25,7 @@
 - Body gates: `make pr-check BODY=<file>` — same `pr-tier` verdict; tier in body (blips 17, 42): High = `agent/extensions/`, `agent/AGENTS.md`, `.github/`, `git-hooks/`, `sandbox/`, auth, secrets, money, deletion → read line by line; Medium = code, tests, migrations → diff read, tests green; Low = docs, comments, formatting → CI green, skim. Literal `Mission:` line (20+ chars); harness path = High.
 - `gh pr checks` prose proves nothing; local CI gates hand-over: `bin/preflight --ci`; `delegate finish` refuses without it. A worker starting or reporting is not news.
 - Vague request, >1 file or design choice → `/grill` first; no code before answers (blip 13).
-- Work agreements (`agent/space-rules.md`): smaller, independently publishable changes; max two correction rounds per change (previous rounds count, worker switch does not reset), then stop and reconsider the design; no scope expansion in corrections; out-of-diff problems on the agenda separately unless they affect safety or correct operation of this change; all gates kept, every finding answered, no bypass or narrowing; no merge-authority exceptions.
+- Work agreements (`agent/space-rules.md`): smaller, independently publishable changes; max two correction rounds per change (previous rounds count, worker switch does not reset), then stop and reconsider the design; no scope expansion in corrections; out-of-diff problems on the agenda separately unless they affect safety or correct operation; all gates kept, every finding answered, no bypass or narrowing; no merge-authority exceptions.
 
 ## Harness sources
 
