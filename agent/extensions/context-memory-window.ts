@@ -9,7 +9,7 @@
  * 93,895-character summary injected four times in 37 seconds; a small memory map no longer
  * hides a large JOURNEY or observation buffer once the whole block is bounded.
  *
- * Verified payload and hook order (installed Pi 1.10.0 and pi-observational-memory):
+ * Verified payload and hook order (installed Pi 1.12.0 and pi-observational-memory):
  *   - OM renders the summary with `renderSummary(journey, map, observations)` in
  *     `src/ledger/render.ts`: the fixed instructions block first, then optional
  *     `## Journey`, `## Memory map`, `## Observations` sections in that order.

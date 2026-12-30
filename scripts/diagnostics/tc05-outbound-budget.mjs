@@ -3,7 +3,7 @@
 //
 // Radar blip 29 (harness quality evaluation) and blip 26 (context profiling): the harness has
 // no single enforceable pre-send budget contract. This probe runs the real outbound Pi path
-// (Pi 1.10.0 SDK -> real ExtensionRunner context/turn_start/before_provider_request hooks ->
+// (Pi 1.12.0 SDK -> real ExtensionRunner context/turn_start/before_provider_request hooks ->
 // the harness's real extensions -> real OpenAI Chat Completions serialization) with a fake
 // in-process provider and fake fetch/counter. No socket, no real provider, no credentials, no
 // real session/transcript is read or written outside throwaway synthetic temp folders.

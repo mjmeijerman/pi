@@ -1,7 +1,7 @@
 /**
  * Covers agent/extensions/context-loop-guard.ts (worker boundary compaction) and
  * agent/extensions/lib/compaction-boundary.ts against the REAL installed Pi runtime
- * (@earendil-works/pi-coding-agent 1.10.0) with a faux/stub model provider:
+ * (@earendil-works/pi-coding-agent 1.12.0) with a faux/stub model provider:
  *
  *  - the boundary-draft contract: a `turn_end` handler returning a `compaction` draft gets it
  *    committed atomically after all handlers, without abort, without an extra turn/continuation
@@ -23,9 +23,9 @@ import { after, describe, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 // Load the real Pi packages BEFORE the test stubs map the pi-* specifiers, so their own
 // internal imports resolve to the real runtime rather than the minimal stubs. The version is
-// pinned numerically to 1.10.0: the shared stub loader sorts version strings and could pick an
+// pinned numerically to 1.12.0: the shared stub loader sorts version strings and could pick an
 // older "1.8.0", which would make this mandatory offline proof run against the wrong runtime.
-const PINNED_PI_VERSION = "1.10.0";
+const PINNED_PI_VERSION = "1.12.0";
 function pinnedPackageDir(name: string): string {
 	const links = join(
 		process.env.PI_PNPM_LINKS ?? join(homedir(), ".local", "share", "pnpm", "store", "v11", "links"),
@@ -67,7 +67,7 @@ const realPi: any = await loadPinnedPackage("pi-coding-agent");
 const realAi: any = await loadPinnedPackage("pi-ai");
 const realCompaction: any = await loadPinnedModule("pi-coding-agent", "dist/core/compaction/compaction.js");
 const realUtils: any = await loadPinnedModule("pi-coding-agent", "dist/core/compaction/utils.js");
-assert.equal(realPi.VERSION, PINNED_PI_VERSION, "the boundary proof is pinned to the installed Pi 1.10.0 runtime");
+assert.equal(realPi.VERSION, PINNED_PI_VERSION, "the boundary proof is pinned to the installed Pi 1.12.0 runtime");
 
 await import("./helpers/hooks.ts");
 const helper = await import("../lib/compaction-boundary.ts");

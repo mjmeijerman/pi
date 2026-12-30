@@ -41,15 +41,15 @@ jobs:
 
       # The stubs delegate to the real pi-ai / pi-tui so cost and width math is
       # pi's own, and the boundary proof loads the real installed Pi runtime
-      # (@earendil-works/pi-coding-agent 1.10.0, with pi-ai 1.10.0) that the local
+      # (@earendil-works/pi-coding-agent 1.12.0, with pi-ai 1.12.0) that the local
       # pnpm store provides. It cannot skip without it, so the install is not
-      # optional and installs exactly the 1.10.0 runtime the proof pins.
+      # optional and installs exactly the 1.12.0 runtime the proof pins.
       - name: install pinned pi packages
         # Deliberately outside a lockfile: these packages are already pinned to
         # exact versions here, and --no-save/--no-package-lock keep the agent
         # lockfile from being rewritten by a test-only dependency.
         # zizmor: ignore[adhoc-packages]
-        run: npm install --no-save --no-package-lock @earendil-works/pi-coding-agent@1.10.0 @earendil-works/pi-ai@1.10.0 @earendil-works/pi-tui@1.10.0
+        run: npm install --no-save --no-package-lock @earendil-works/pi-coding-agent@1.12.0 @earendil-works/pi-ai@1.12.0 @earendil-works/pi-tui@1.12.0
 
       - name: test
         env:
@@ -82,11 +82,11 @@ jobs:
       - name: install
         run: npm ci
 
-      # The test run needs the same real installed Pi runtime 1.10.0 as the
+      # The test run needs the same real installed Pi runtime 1.12.0 as the
       # extension tests, or its initial test run fails on the boundary proof.
       - name: install pinned pi packages
         # zizmor: ignore[adhoc-packages]
-        run: npm install --no-save --no-package-lock @earendil-works/pi-coding-agent@1.10.0 @earendil-works/pi-ai@1.10.0 @earendil-works/pi-tui@1.10.0
+        run: npm install --no-save --no-package-lock @earendil-works/pi-coding-agent@1.12.0 @earendil-works/pi-ai@1.12.0 @earendil-works/pi-tui@1.12.0
 
       # Incremental state makes the weekly run cheap: mutants whose source and
       # covering tests are unchanged keep their previous verdict.
@@ -214,12 +214,12 @@ jobs:
         run: npm ci
 
       # stryker's command runner executes the extension tests, and the boundary
-      # proof in them needs the real installed Pi runtime 1.10.0: same install
+      # proof in them needs the real installed Pi runtime 1.12.0: same install
       # and lookup as the extension-tests job, or the initial test run fails.
       - name: install pinned pi packages
         if: steps.changed.outputs.skip != 'true'
         # zizmor: ignore[adhoc-packages]
-        run: npm install --no-save --no-package-lock @earendil-works/pi-coding-agent@1.10.0 @earendil-works/pi-ai@1.10.0 @earendil-works/pi-tui@1.10.0
+        run: npm install --no-save --no-package-lock @earendil-works/pi-coding-agent@1.12.0 @earendil-works/pi-ai@1.12.0 @earendil-works/pi-tui@1.12.0
 
       # The wall time is the mutants, not the checkout: 710 of them cost 25m18s,
       # and a re-push on the same base asks about the same mutants again. Stryker
