@@ -43,7 +43,12 @@ for tool in node jq; do
 done
 
 WORK="$(mktemp -d)"
-trap 'rm -rf -- "$WORK"' EXIT
+WRITER=""
+cleanup() {
+	[ -z "${WRITER:-}" ] || { kill "$WRITER" 2>/dev/null || true; wait "$WRITER" 2>/dev/null || true; }
+	rm -rf -- "$WORK"
+}
+trap cleanup EXIT
 export HOME="$WORK/home"
 export PI_SPACE_ROOT="$WORK/root"
 export PI_BOSS_ROOT="$WORK/root"
@@ -109,12 +114,21 @@ last_line() { printf '%s\n' "$OUT" | tail -1; }
 # ------------------------------------------- 1. the ticks, and the total ----
 new_case 'a wait that ticks once a second'
 rm -f "$REPORT"
-( sleep 3; write_report 'the answer, three seconds later' ) &
-WRITER=$!
 ERR="$WORK/err-tick"
+: >"$ERR"
+(
+	deadline=$((SECONDS + 15))
+	while [ "$(grep -Fc -- 'waiting ' "$ERR" 2>/dev/null || true)" -lt 2 ]; do
+		[ "$SECONDS" -lt "$deadline" ] || break
+		sleep 0.1
+	done
+	write_report 'the answer, three seconds later'
+) &
+WRITER=$!
 OUT=$(PI_WAIT_TICK=1 "$DELEGATE" wait w1 --timeout 30 2>"$ERR")
 RC=$?
-wait "$WRITER" 2>/dev/null
+kill "$WRITER" 2>/dev/null || true
+wait "$WRITER" 2>/dev/null || true
 TICKS=$(stderr_count 'waiting ')
 if [ "$RC" -eq 0 ]; then pass 'the wait returns on the report'; else fail "the wait did not return (exit $RC)" "$OUT"; fi
 if [ "$TICKS" -ge 2 ] && [ "$TICKS" -le 3 ]; then
@@ -163,6 +177,53 @@ if [ "$(printf '%s\n' "$OUT" | grep -c .)" -eq 1 ]; then pass 'it prints one lin
 if printf '%s' "$OUT" | jq -e '.state == "reported"' >/dev/null 2>&1; then pass 'the object names the state'; else fail 'no state in the object' "$OUT"; fi
 if printf '%s' "$OUT" | jq -e '.waited_seconds | type == "number"' >/dev/null 2>&1; then pass 'the object names the seconds it waited'; else fail 'no waited_seconds in the object' "$OUT"; fi
 if has_stdout 'json answer'; then fail 'the report body was printed beside the object' "$OUT"; else pass 'the report body is not mixed into the object'; fi
+
+# ------------------- 3b. decimal args, plus signs, and safe bounds ----
+new_case 'decimal seconds, plus signs and overflow bounds'
+for pair in 08:8 010:10 000:0 288230376151711744:1000000000 99999999999999999999999999:1000000000; do
+	want=${pair#*:}
+	got=$(PI_WAIT_TICK=${pair%%:*} bash -c '. "$1" >/dev/null 2>&1; wait_tick_seconds' _ "$DELEGATE" 2>/dev/null)
+	if [ "$got" = "$want" ]; then pass "PI_WAIT_TICK=${pair%%:*} is ${want}s"; else fail "PI_WAIT_TICK=${pair%%:*} became [$got], expected ${want}s"; fi
+done
+for pair in "08:8" "010:10" "+08:8" "+010:10" " +010 :10" "000:0" "1000000000:1000000000" "1000000001:1000000000" "288230376151711744:1000000000" "99999999999999999999999999:1000000000"; do
+	raw=${pair%:*}
+	want=${pair##*:}
+	got=$(bash -c '. "$1" >/dev/null 2>&1; wait_decimal_seconds "$2"' _ "$DELEGATE" "$raw" 2>/dev/null)
+	if [ "$got" = "$want" ]; then pass "timeout [$raw] is ${want}s"; else fail "timeout [$raw] became [$got], expected ${want}s"; fi
+done
+if bash -c '. "$1" >/dev/null 2>&1; wait_decimal_seconds abc' _ "$DELEGATE" >/dev/null 2>&1; then
+	fail 'invalid timeout text was accepted as a number'
+else
+	pass 'invalid timeout text is still refused'
+fi
+t_i=0
+for t in +08 +010 010; do
+	t_i=$((t_i + 1))
+	rm -f "$REPORT"
+	( sleep 1; write_report "the answer for timeout $t" ) &
+	WRITER=$!
+	ERR="$WORK/err-timeout-arg-$t_i"
+	OUT=$(PI_WAIT_TICK=08 "$DELEGATE" wait w1 --timeout "$t" 2>"$ERR")
+	RC=$?
+	wait "$WRITER" 2>/dev/null
+	if [ "$RC" -eq 0 ]; then pass "--timeout $t and PI_WAIT_TICK=08 are accepted as decimal"; else fail "--timeout $t failed (exit $RC)" "$OUT" "$(cat "$ERR")"; fi
+	if has_stdout "the answer for timeout $t"; then pass "--timeout $t prints the report"; else fail "--timeout $t report body is missing" "$OUT"; fi
+	if [ "$(stderr_count 'waiting ')" -eq 0 ]; then pass "--timeout $t with 8s ticks stayed silent for a 1s wait"; else fail "a tick fired before the 8s decimal tick interval (--timeout $t)" "$(cat "$ERR")"; fi
+done
+h_i=0
+for huge in 288230376151711744 99999999999999999999999999; do
+	h_i=$((h_i + 1))
+	rm -f "$REPORT"
+	( sleep 1; write_report "the overflow answer $h_i" ) &
+	WRITER=$!
+	ERR="$WORK/err-overflow-$h_i"
+	OUT=$(timeout 20 env PI_WAIT_TICK=288230376151711744 "$DELEGATE" wait w1 --timeout "$huge" 2>"$ERR")
+	RC=$?
+	wait "$WRITER" 2>/dev/null
+	if [ "$RC" -eq 0 ]; then pass "overflowing tick/timeout $huge are capped safely"; else fail "overflowing tick/timeout $huge failed (exit $RC)" "$OUT" "$(cat "$ERR")"; fi
+	if has_stdout "the overflow answer $h_i"; then pass "overflowing args $huge still print the report"; else fail "overflowing args $huge lost the report" "$OUT"; fi
+	if [ "$(stderr_count 'waiting ')" -eq 0 ]; then pass "overflowing tick $huge stayed silent for a 1s wait"; else fail "overflowing tick $huge fired a tick" "$(cat "$ERR")"; fi
+done
 
 # --------------------------------- 4. a slug nobody records is not a wait ----
 new_case 'a slug no space records'

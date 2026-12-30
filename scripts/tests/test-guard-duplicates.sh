@@ -228,7 +228,7 @@ HERDR_SPACE_NEW_SLEEP=1 timeout 60 "$GUARD" --once --space zeta >"$WORK/g2.out" 
 G2=$!
 wait "$G1" "$G2"
 if [ "$(space_news)" = 1 ]; then pass 'exactly one space.new reached herdr-app'; else fail "expected 1 space.new, got $(space_news)" "$(herdr)" "$(cat "$WORK/g1.out" "$WORK/g2.out")"; fi
-if cat "$WORK/g1.out" "$WORK/g2.out" | grep -q 'claimed this rebuild'; then
+if grep -Fq -- 'claimed this rebuild' "$WORK/g1.out" "$WORK/g2.out"; then
 	pass 'the other guard says the claim stopped it'
 else
 	fail 'no guard named the claim' "$(cat "$WORK/g1.out" "$WORK/g2.out")"
