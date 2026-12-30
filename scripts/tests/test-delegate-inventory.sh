@@ -81,7 +81,17 @@ if [ "$1 $2" = "pr list" ] && [ -n "${GH_LIST_FAIL_FROM:-}" ]; then
 	if [ "$n" -ge "$GH_LIST_FAIL_FROM" ]; then printf 'gh: list call %s failed\n' "$n" >&2; exit 1; fi
 fi
 if [ "$1 $2" = "pr view" ]; then
-	exit 1
+	[ "${GH_DIFF_FAIL:-0}" = 1 ] && exit 1
+	NUMBER=$3 node -e '
+		const fs = require("fs");
+		let files = [];
+		try {
+			const raw = fs.readFileSync(process.env.GH_DIFF_DIR + "/" + process.env.NUMBER, "utf8");
+			const lines = raw.split("\n"); if (lines.length && lines[lines.length - 1] === "") lines.pop();
+			files = lines.map((path) => ({ path }));
+		} catch {}
+		process.stdout.write(JSON.stringify({ number: Number(process.env.NUMBER), files }));'
+	exit 0
 fi
 if [ "${GH_FAIL:-0}" = 1 ]; then
 	printf 'gh: could not read pull requests\n' >&2

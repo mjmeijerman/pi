@@ -80,7 +80,7 @@ if [ "$1 $2" = "pr view" ]; then
 		let j = [];
 		try { j = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch {}
 		const p = (Array.isArray(j) ? j : []).find((x) => x && String(x.number) === process.env.NUMBER);
-		if (p) process.stdout.write(JSON.stringify({ number: p.number, headRefName: p.headRefName, url: p.url }));' \
+		if (p) process.stdout.write(JSON.stringify({ number: p.number, headRefName: p.headRefName, url: p.url, files: [] }));' \
 		"${GH_PRS:-/nonexistent}"
 	exit 0
 fi

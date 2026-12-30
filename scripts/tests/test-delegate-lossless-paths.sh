@@ -658,6 +658,12 @@ printf '{not json\n' >"$GH_FILES_DIR/11"
 run "$DELEGATE" spawn prbadview --cwd "$PROJPR3" --paths another-disjoint.txt "touch a disjoint file"
 rm -f "$GH_FILES_DIR/11"
 if [ "$RC" -ne 0 ] && has 'structured file list is malformed'; then pass 'a malformed structured PR answer refuses without falling back to lines'; else fail 'a malformed structured PR answer fell back to a lossy source' "$OUT"; fi
+printf '' >"$GH_DIFF_DIR/11"
+rm -f "$GH_FILES_DIR/11"
+before_tabs=$(tabs)
+run "$DELEGATE" spawn prempty --cwd "$PROJPR3" --paths empty-fallback-disjoint.txt "touch a disjoint file"
+if [ "$RC" -ne 0 ] && has 'PR #11' && has 'line-based changed-path output is empty' && has 'structured gh pr view --json files'; then pass 'an empty line-based PR fallback refuses fail-closed with the structured source named'; else fail 'an empty line-based PR fallback was treated as no claims' "$OUT"; fi
+if [ "$(tabs)" = "$before_tabs" ]; then pass 'no tab was opened for the empty fallback refusal'; else fail 'a tab was opened despite empty PR fallback'; fi
 
 # ============================================================ N1: `-` is an ordinary claim, not a sentinel
 

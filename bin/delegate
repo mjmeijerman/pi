@@ -2644,16 +2644,13 @@ paths_node() {
 				// exactly one non-empty, non-quoted path terminated by one newline, where there is no
 				// newline ambiguity; refuse every multi-line/control-character response and require
 				// the structured `gh pr view --json files` source instead of guessing.
-				if (txt === "") {
-					rawPaths = [];
-				} else {
-					if (!txt.endsWith("\n")) fail(ctx + ": its line-based changed-path output is not newline-terminated, so its path claim cannot be proven lossless or complete — use structured gh pr view --json files");
-					const body = txt.slice(0, -1);
-					if (body === "") fail(ctx + ": its line-based changed-path output contains only an empty line, so it cannot be proven lossless or complete — use structured gh pr view --json files");
-					if (body.includes("\n") || body.includes("\r") || /[\x00-\x1f\x7f]/.test(body)) fail(ctx + ": its line-based changed-path output has multiple lines or control characters, so it is ambiguous and cannot be proven lossless or complete — use structured gh pr view --json files");
-					if (body.startsWith("\"") || body.endsWith("\"")) fail(ctx + ": its changed path " + body + " is Git-quoted and cannot be represented losslessly");
-					rawPaths = [body];
-				}
+				if (txt === "") fail(ctx + ": its line-based changed-path output is empty, so its path claim cannot be proven complete — use structured gh pr view --json files");
+				if (!txt.endsWith("\n")) fail(ctx + ": its line-based changed-path output is not newline-terminated, so its path claim cannot be proven lossless or complete — use structured gh pr view --json files");
+				const body = txt.slice(0, -1);
+				if (body === "") fail(ctx + ": its line-based changed-path output contains only an empty line, so it cannot be proven lossless or complete — use structured gh pr view --json files");
+				if (body.includes("\n") || body.includes("\r") || /[\x00-\x1f\x7f]/.test(body)) fail(ctx + ": its line-based changed-path output has multiple lines or control characters, so it is ambiguous and cannot be proven lossless or complete — use structured gh pr view --json files");
+				if (body.startsWith("\"") || body.endsWith("\"")) fail(ctx + ": its changed path " + body + " is Git-quoted and cannot be represented losslessly");
+				rawPaths = [body];
 			}
 			out({ holder: "PR #" + num, paths: canonList(rawPaths, ctx + ": its changed path", false) });
 		} else if (sub === "worker-claim") {
