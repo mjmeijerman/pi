@@ -54,7 +54,7 @@ import { fileURLToPath } from "node:url";
 // The argv judgement and the line it implies are one reading, shared with `bin/guard`: a second
 // copy is how two programs start disagreeing about whether a terminal is a shell. See
 // `scripts/herdr-terminal.mjs`.
-import { isQuietShell, isShellArgv, piWitness, programName, resumeLine, runningProgram, shellFamily, startedWitness } from "./herdr-terminal.mjs";
+import { appStatus, isPiArgv, isPlainShellArgv, isQuietShell, isShellArgv, piWitness, programAlive, programName, resumeLine, runningProgram, shellFamily, startedWitness } from "./herdr-terminal.mjs";
 /**
  * The Boss's model, pinned to its provider before a restored session is started.
  *
@@ -202,6 +202,8 @@ function waitForTerminal(terminal, deadline) {
 		if (next) {
 			facts = next;
 			if (facts.state !== "live") return facts;
+			// Validate app fields before any conversion or shell judgement; main logs the skip.
+			if (appStatus(facts).reason) return facts;
 			// A wrapped pi (`bash …/pi-sandbox.sh -- pi …`) reads as a shell by `argv[0]` and is
 			// a live Boss: returning here is what let a resume line be typed into one.
 			if (isQuietShell(facts)) return facts;
@@ -219,6 +221,30 @@ function waitForStart(terminal, deadline) {
 		if (Date.now() >= deadline) return null;
 		sleep(500);
 	}
+}
+
+/**
+ * Is a retry safe? Only a freshly read, live, demonstrably available ordinary
+ * shell with no Pi signal may receive the line a second time. Returns the reason
+ * it is not safe, or "" when it is.
+ */
+function retryBlocker(facts) {
+	if (!facts) return "the terminal did not answer";
+	if (facts.state !== "live") return `the terminal is ${facts.state ?? "unknown"}`;
+	const apps = appStatus(facts);
+	if (apps.reason) return apps.reason;
+	const busy = piWitness(facts);
+	if (busy) return `busy (${busy})`;
+	if (isPiArgv(facts.argv)) return `busy (facts argv ${(facts.argv ?? []).join(" ")})`;
+	if (apps.names.length > 0 && !apps.names.every((name) => isShellArgv([name]))) return `unknown app status (app ${apps.names.join(" vs ")})`;
+	const foreground = facts.foreground;
+	if (!Array.isArray(foreground?.argv) || foreground.argv.length === 0) return "no foreground program";
+	if (!isPlainShellArgv(foreground.argv)) return `busy (${foreground.argv.join(" ")})`;
+	if (!isShellArgv(facts.argv)) return `hc holds ${(facts.argv ?? []).join(" ") || "no argv"}, not a recovered shell`;
+	if (!isPlainShellArgv(facts.argv)) return `hc holds ${facts.argv.join(" ")}, not an ordinary shell`;
+	if (typeof foreground.pid !== "number") return "the foreground has no pid";
+	if (!programAlive(facts)) return "the foreground pid is gone";
+	return "";
 }
 
 /** The kernel's boot id: a service rerun in the same boot must not type twice. */
@@ -479,6 +505,12 @@ function main() {
 			log(`skip ${where}: terminal is ${facts.state}`);
 			continue;
 		}
+		const apps = appStatus(facts);
+		if (apps.reason) {
+			// Invalid or contradictory app fields are not evidence of a quiet shell.
+			log(`skip ${where}: unknown app status (${apps.reason})`);
+			continue;
+		}
 		const busy = piWitness(facts);
 		if (busy) {
 			// A live pi, whoever wraps it: one paste into a person's Boss is the bug.
@@ -504,28 +536,49 @@ function main() {
 			log(`skip ${where}: hc still holds the launch argv (${(facts.argv ?? []).join(" ")}), not a recovered shell`);
 			continue;
 		}
+		if (apps.names.length > 0 && !apps.names.every((name) => isShellArgv([name]))) {
+			// A shell foreground with an app that is neither a shell nor pi is contradictory:
+			// not a demonstrably ordinary shell, so nothing is typed into it.
+			log(`skip ${where}: unknown app status (app ${apps.names.join(" vs ")})`);
+			continue;
+		}
 		const line = resumeLine({ ...effective, argv: resumeArgv(effective.argv) }, facts);
 		if (dryRun) {
 			log(`would send ${where}: ${line}`);
 			continue;
 		}
 		let started = false;
+		let attempts = 0;
+		let blocker = "";
 		for (let attempt = 1; attempt <= 2 && !started; attempt += 1) {
+			if (attempt > 1) {
+				// Re-check before every retry: the terminal may have become a live pi,
+				// another app, a dead pid, a running script or gone altogether since
+				// the first send. Log the retry only once that check passed.
+				blocker = retryBlocker(hcJson(["get", terminal, "--json"]));
+				if (blocker) {
+					log(`no retry ${where}: ${blocker}`);
+					break;
+				}
+				log(`retry ${where}: the line was typed but nothing started`);
+			}
+			attempts += 1;
 			const send = hc(["send", terminal, line]);
 			if (!send.ok) {
 				log(`failed ${where}: hc send exited non-zero (${send.error.trim() || "no stderr"})`);
 				break;
 			}
 			started = waitForStart(terminal, Date.now() + startMs) !== null;
-			if (!started && attempt === 1) {
-				// The shell took the keystrokes but ran nothing. The usual cause is a
-				// first-run prompt eating the first character of the pasted line; the
-				// shell is at a clean prompt now, so the same line works once more.
-				log(`retry ${where}: the line was typed but nothing started`);
-			}
 		}
 		if (!started) {
 			const after = hcJson(["get", terminal, "--json"]);
+			const afterApps = after ? appStatus(after) : null;
+			if (afterApps?.reason) {
+				// Validate app fields before isQuietShell/piWitness so an invalid JSON value
+				// is neither a quiet shell nor a crash after a blocked retry.
+				log(`failed ${where}: unknown app status (${afterApps.reason}), entry left unmarked`);
+				continue;
+			}
 			if (after && !isQuietShell(after)) {
 				// The line went into something that was not a shell — a live program that
 				// ignores pasted text. Marked for this boot, never retried on every pass.
@@ -533,7 +586,8 @@ function main() {
 				markAttempted(path, effective, boot);
 				continue;
 			}
-			log(`failed ${where}: nothing started after two attempts, entry left unmarked`);
+			if (attempts >= 2) log(`failed ${where}: nothing started after two attempts, entry left unmarked`);
+			else log(`failed ${where}: nothing started after ${attempts} attempt${attempts === 1 ? "" : "s"}${blocker ? ` (no retry: ${blocker})` : ""}, entry left unmarked`);
 			continue;
 		}
 		markRestored(path, effective, boot);

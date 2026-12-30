@@ -259,9 +259,16 @@ writeFileSync(
 		"fs.writeFileSync(logFile, JSON.stringify(calls));",
 		'const answer = (value) => { process.stdout.write(JSON.stringify(value)); process.exit(0); };',
 		'if (args[0] === "server" && args[1] === "status") answer({ core: { id: "fixture" }, live: 1 });',
-		'if (args[0] === "send") answer({ sent: true });',
+		'if (args[0] === "send") {',
+		'	const failure = state.sendFails === true || (Array.isArray(state.sendFailures) && state.sendFailures[sendsBefore] === true);',
+		'	if (failure) { process.stderr.write("send refused\\n"); process.exit(1); }',
+		"	answer({ sent: true });",
+		"}",
 		'if (args[0] === "get") {',
-		"\tif (state.afterSend && sendsBefore > 0) answer(state.afterSend);",
+		"\tif (state.afterSend && sendsBefore > 0) {",
+		"\t\tconst after = Array.isArray(state.afterSend) ? state.afterSend[Math.min(sendsBefore - 1, state.afterSend.length - 1)] : state.afterSend;",
+		"\t\tanswer(after);",
+		"\t}",
 		'\tconst seen = calls.filter((call) => call[0] === "get").length - 1;',
 		"\tconst sequence = state.sequence ?? [];",
 		"\tanswer(sequence[Math.min(seen, sequence.length - 1)]);",
@@ -287,6 +294,69 @@ const startedPi = {
 	...attachedShell,
 	argv: [process.execPath, fakePi],
 	foreground: { argv: [process.execPath, fakePi], name: "node", pid: process.pid },
+};
+/**
+ * After `exec` through the sandbox wrapper: `argv[0]` is still bash and the pid is unchanged,
+ * but the whole foreground argv names pi and pi reports itself.
+ */
+const wrappedPi = {
+	...attachedShell,
+	argv: ["bash", "/home/mark/.pi/sandbox/pi-sandbox.sh", "--", "pi", "--session", sessionPath],
+	foreground: {
+		argv: ["bash", "/home/mark/.pi/sandbox/pi-sandbox.sh", "--", "pi", "--session", sessionPath],
+		name: "bash",
+		pid: process.pid,
+	},
+	status: { app: "pi", state: "working" },
+};
+/** A shell foreground with a status app that is neither a shell nor pi: contradictory. */
+const unknownApp = {
+	...attachedShell,
+	status: { app: "mystery", state: "working" },
+};
+/** A live non-shell whose app status is unknown: must never count as restored. */
+const unknownResumedApp = {
+	...attachedShell,
+	argv: ["vim"],
+	foreground: { argv: ["vim"], name: "vim", pid: process.pid },
+	status: { app: "mystery", state: "working" },
+};
+/** A shell that is actually running a script, not sitting at an interactive prompt. */
+const scriptShell = {
+	...attachedShell,
+	argv: ["bash"],
+	foreground: { argv: ["bash", "/tmp/other-program.sh"], name: "bash", pid: process.pid },
+};
+/** Foreground looks like a plain shell, but hc's held argv still names a pi launcher. */
+const piInFactsArgv = {
+	...attachedShell,
+	argv: ["bash", "/home/mark/.pi/sandbox/pi-sandbox.sh", "--", "pi", "--session", sessionPath],
+	foreground: { argv: ["bash"], name: "bash", pid: process.pid },
+};
+/** Invalid and conflicting optional app fields. */
+const invalidApp = {
+	...attachedShell,
+	status: { app: {}, state: "working" },
+};
+const conflictingApp = {
+	...attachedShell,
+	status: { app: "bash", state: "working" },
+	app: "pi",
+};
+/** A non-shell after a send whose app is explicitly invalid (empty status.app). */
+const invalidResumedApp = {
+	...attachedShell,
+	argv: ["vim"],
+	foreground: { argv: ["vim"], name: "vim", pid: process.pid },
+	status: { app: "", state: "working" },
+};
+/** A non-shell after a send whose two app fields conflict. */
+const conflictingResumedApp = {
+	...attachedShell,
+	argv: ["vim"],
+	foreground: { argv: ["vim"], name: "vim", pid: process.pid },
+	status: { app: "bash", state: "working" },
+	app: "pi",
 };
 
 function writeFake(sequence, extra = {}) {
@@ -421,12 +491,16 @@ test("a terminal whose foreground stays the launched shell counts as started whe
 
 test("a shell that never reports a program is still not a restore", () => {
 	// The other side of the same coin: the foreground stays a shell and nothing ever writes
-	// a status, so the line was typed and nothing can be said about whether it ran.
+	// a status, so the line was typed and nothing can be said about whether it ran. hc's held
+	// launch argv carries `-Command`, so it is not an ordinary interactive prompt and the retry
+	// is refused instead of typing into it again.
 	writeFake([windowsShell], { afterSend: windowsShell });
 
 	const out = runFake({ PI_HERDR_RESUME_START_MS: "800" });
 	assert.equal(out.status, 0, out.stderr);
-	assert.match(out.stdout, /nothing started after two attempts, entry left unmarked/);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, "a launch argv with -Command is not a safe shell retry");
+	assert.match(out.stdout, /no retry terminal t7: hc holds .* not an ordinary shell/);
+	assert.match(out.stdout, /nothing started after 1 attempt .* entry left unmarked/);
 	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
 });
 
@@ -492,4 +566,293 @@ test("a recovered POSIX shell still gets the exec line", () => {
 	const sent = fakeCallLog().filter((call) => call[0] === "send").map((call) => call[2]);
 	assert.equal(sent.length, 1);
 	assert.match(sent[0], /^exec /);
+});
+
+test("a shell that becomes a wrapped Pi after exec is restored from exactly one send", () => {
+	writeFake([attachedShell], { afterSend: wrappedPi });
+
+	const out = runFake({ PI_HERDR_RESUME_START_MS: "300" });
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, "the line must be typed once, not retried into the live Boss");
+	assert.match(out.stdout, /restored terminal t7: exec /);
+	const saved = JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8"));
+	assert.equal(typeof saved.restored_at, "string", "the wrapped Pi is a restore");
+	assert.equal(saved.attempted_at, undefined, "a restored entry is not marked attempted");
+});
+
+test("a transition to Pi just before a retry causes no second injection", () => {
+	writeFake([attachedShell, attachedShell, wrappedPi]);
+
+	const out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, "the retry must re-check the terminal before typing");
+	assert.match(out.stdout, /no retry terminal t7: busy \(/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
+});
+
+test("an already-active Pi causes no injection", () => {
+	writeFake([wrappedPi]);
+
+	const out = runFake();
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 0, "a live Pi must never receive the line");
+	assert.match(out.stdout, /terminal is busy \(/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
+});
+
+test("an unknown app status causes no injection and no false restored", () => {
+	writeFake([unknownApp]);
+
+	let out = runFake();
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 0, "contradictory status is not a shell");
+	assert.match(out.stdout, /unknown app status \(app mystery\)/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
+
+	// The same unknown status appearing after one swallowed send is not a restore and not retried.
+	writeFake([attachedShell, attachedShell, unknownApp]);
+	out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, "the retry must not type into an unknown app");
+	assert.match(out.stdout, /nothing started after 1 attempt \(no retry: unknown app status/);
+	assert.doesNotMatch(out.stdout, /two attempts/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
+});
+
+test("an unknown app after the first send never marks the entry restored", () => {
+	writeFake([attachedShell], { afterSend: unknownResumedApp });
+
+	const out = runFake({ PI_HERDR_RESUME_START_MS: "300" });
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, "the first line was sent, and the unknown app is not a start");
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined, "startedWitness must reject an unknown app");
+});
+
+test("a retry is refused when the shell is running a script", () => {
+	writeFake([attachedShell, attachedShell, scriptShell]);
+
+	const out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, "a shell with script args is not an available prompt");
+	assert.match(out.stdout, /no retry terminal t7: busy \(bash \/tmp\/other-program\.sh\)/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
+});
+
+test("a retry is refused when hc's held argv names pi", () => {
+	writeFake([attachedShell, attachedShell, piInFactsArgv]);
+
+	const out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, "a pi launcher in facts.argv blocks the retry");
+	assert.match(out.stdout, /no retry terminal t7: busy \(facts argv bash \/home\/mark\/\.pi\/sandbox\/pi-sandbox\.sh/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
+});
+
+test("invalid or conflicting app status blocks injection and restore", () => {
+	writeFake([invalidApp]);
+	let out = runFake();
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 0, "an object status.app is not a quiet shell");
+	assert.match(out.stdout, /unknown app status \(invalid app status\)/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
+
+	writeFake([conflictingApp]);
+	out = runFake();
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 0, "conflicting status.app and app block the first send");
+	assert.match(out.stdout, /unknown app status \(conflicting app status \(bash vs pi\)\)/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
+
+	writeFake([attachedShell, attachedShell, conflictingApp]);
+	out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, "the conflicting app also blocks the retry");
+	assert.match(out.stdout, /no retry terminal t7: conflicting app status \(bash vs pi\)/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
+});
+
+test("explicitly empty or null app values block injection and retry on both locations", () => {
+	const preSendCases = [
+		["empty status.app", { ...attachedShell, status: { app: "" } }],
+		["null status.app", { ...attachedShell, status: { app: null } }],
+		["empty top-level app", { ...attachedShell, status: {}, app: "" }],
+		["null top-level app", { ...attachedShell, status: {}, app: null }],
+		["object top-level app", { ...attachedShell, status: {}, app: {} }],
+	];
+	for (const [label, facts] of preSendCases) {
+		writeFake([facts]);
+		const out = runFake();
+		assert.equal(out.status, 0, `${label}: ${out.stderr}`);
+		assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 0, `${label} must not inject`);
+		assert.match(out.stdout, /unknown app status \(invalid app status\)/, label);
+		assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined, `${label} must not restore`);
+	}
+
+	const retryCases = [
+		["empty status.app", { ...attachedShell, status: { app: "" } }],
+		["null top-level app", { ...attachedShell, status: {}, app: null }],
+	];
+	for (const [label, facts] of retryCases) {
+		writeFake([attachedShell, attachedShell, facts]);
+		const out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+		assert.equal(out.status, 0, `${label}: ${out.stderr}`);
+		assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, `${label} must block the retry`);
+		assert.match(out.stdout, /no retry terminal t7: invalid app status/, label);
+		assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined, `${label} must not restore`);
+	}
+});
+
+test("an explicitly invalid app during start detection never marks restored", () => {
+	const cases = [
+		["empty status.app", { ...invalidResumedApp, status: { app: "", state: "working" } }],
+		["null status.app", { ...invalidResumedApp, status: { app: null, state: "working" } }],
+		["empty top-level app", { ...invalidResumedApp, status: {}, app: "" }],
+		["null top-level app", { ...invalidResumedApp, status: {}, app: null }],
+	];
+	for (const [label, facts] of cases) {
+		writeFake([attachedShell], { afterSend: facts });
+		const out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+		assert.equal(out.status, 0, `${label}: ${out.stderr}`);
+		assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, `${label} sends once`);
+		assert.match(out.stdout, /no retry terminal t7: invalid app status/, label);
+		assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined, `${label} must not be marked restored by startedWitness`);
+	}
+});
+
+test("conflicting app fields during start detection never mark restored", () => {
+	const cases = [
+		["status.app bash vs top-level app pi", { ...conflictingResumedApp, status: { app: "bash", state: "working" }, app: "pi" }],
+		["status.app pi vs top-level app bash", { ...conflictingResumedApp, status: { app: "pi", state: "working" }, app: "bash" }],
+	];
+	for (const [label, facts] of cases) {
+		writeFake([attachedShell], { afterSend: facts });
+		const out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+		assert.equal(out.status, 0, `${label}: ${out.stderr}`);
+		assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, `${label} sends once`);
+		assert.match(out.stdout, /no retry terminal t7: conflicting app status/, label);
+		assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined, `${label} must not be marked restored by startedWitness`);
+	}
+});
+
+test("a retry is refused when bash runs a script after --", () => {
+	const dashDashScript = {
+		...attachedShell,
+		argv: ["bash"],
+		foreground: { argv: ["bash", "--", "-job.sh"], name: "bash", pid: process.pid },
+	};
+	writeFake([attachedShell, attachedShell, dashDashScript]);
+
+	const out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, "a script after -- is not an interactive prompt");
+	assert.match(out.stdout, /no retry terminal t7: busy \(bash -- -job\.sh\)/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
+});
+
+test("a retry is refused for a case-insensitive PowerShell command option", () => {
+	const pwshCommand = {
+		...attachedShell,
+		argv: ["pwsh"],
+		foreground: { argv: ["pwsh", "-Command", "-1"], name: "pwsh", pid: process.pid },
+	};
+	writeFake([attachedShell, attachedShell, pwshCommand]);
+
+	const out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, "PowerShell -Command is case-insensitive, not a safe shell");
+	assert.match(out.stdout, /no retry terminal t7: busy \(pwsh -Command -1\)/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
+});
+
+test("a failed hc send counts as an attempt", () => {
+	writeFake([attachedShell, attachedShell, attachedShell], { sendFailures: [true] });
+	let out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1);
+	assert.match(out.stdout, /failed terminal t7: hc send exited non-zero/);
+	assert.match(out.stdout, /nothing started after 1 attempt/);
+	assert.doesNotMatch(out.stdout, /after 0 attempts/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
+
+	writeFake([attachedShell], { afterSend: [attachedShell, attachedShell], sendFailures: [false, true] });
+	out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 2);
+	assert.match(out.stdout, /nothing started after two attempts/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined);
+});
+
+test("an object app with toString:null never crashes or restores on either location", () => {
+	const cases = [
+		["status.app", { ...attachedShell, status: { app: { toString: null }, state: "working" } }],
+		["top-level app", { ...attachedShell, status: {}, app: { toString: null } }],
+	];
+	for (const [label, facts] of cases) {
+		writeFake([facts]);
+		const out = runFake();
+		assert.equal(out.status, 0, `${label} pre-send crashed: ${out.stderr}`);
+		assert.doesNotMatch(out.stderr, /TypeError/, label);
+		assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 0, `${label} must not inject`);
+		assert.match(out.stdout, /unknown app status \(invalid app status\)/, label);
+		assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined, `${label} must not restore`);
+	}
+});
+
+test("an object app with toString:null during start detection never crashes or restores", () => {
+	const nonShell = { ...attachedShell, argv: ["vim"], foreground: { argv: ["vim"], name: "vim", pid: process.pid } };
+	const cases = [
+		["status.app", { ...nonShell, status: { app: { toString: null }, state: "working" } }],
+		["top-level app", { ...nonShell, status: {}, app: { toString: null } }],
+	];
+	for (const [label, facts] of cases) {
+		writeFake([attachedShell], { afterSend: facts });
+		const out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+		assert.equal(out.status, 0, `${label} start-detection crashed: ${out.stderr}`);
+		assert.doesNotMatch(out.stderr, /TypeError/, label);
+		assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, `${label} sends once`);
+		assert.match(out.stdout, /no retry terminal t7: invalid app status/, label);
+		assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined, `${label} must not restore`);
+	}
+});
+
+test("an object app with toString:null after a blocked retry never crashes or sends again", () => {
+	const cases = [
+		["status.app", { ...attachedShell, status: { app: { toString: null }, state: "working" } }],
+		["top-level app", { ...attachedShell, status: {}, app: { toString: null } }],
+	];
+	for (const [label, facts] of cases) {
+		writeFake([attachedShell, attachedShell, facts]);
+		const out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+		assert.equal(out.status, 0, `${label} blocked-retry crashed: ${out.stderr}`);
+		assert.doesNotMatch(out.stderr, /TypeError/, label);
+		assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, `${label} sends once`);
+		assert.match(out.stdout, /no retry terminal t7: invalid app status/, label);
+		assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, undefined, `${label} must not restore`);
+	}
+});
+
+test("a legitimate ordinary shell retry still works within its bound", () => {
+	writeFake([attachedShell], { afterSend: [attachedShell, startedPi] });
+
+	const out = runFake({ PI_HERDR_RESUME_START_MS: "0" });
+	assert.equal(out.status, 0, out.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 2, "one swallowed line gets exactly one retry");
+	assert.match(out.stdout, /retry terminal t7: the line was typed but nothing started/);
+	assert.match(out.stdout, /restored terminal t7: exec /);
+	assert.equal(typeof JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, "string");
+});
+
+test("repeated restore in the same boot is idempotent", () => {
+	writeFake([attachedShell], { afterSend: wrappedPi });
+
+	const first = runFake({ PI_HERDR_RESUME_START_MS: "300" });
+	assert.equal(first.status, 0, first.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1);
+	const restoredAt = JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at;
+
+	const second = runFake({ PI_HERDR_RESUME_START_MS: "300" });
+	assert.equal(second.status, 0, second.stderr);
+	assert.equal(fakeCallLog().filter((call) => call[0] === "send").length, 1, "a second pass in the same boot must type nothing");
+	assert.match(second.stdout, /already restored in this boot/);
+	assert.equal(JSON.parse(readFileSync(join(fakeDir, "t7.json"), "utf8")).restored_at, restoredAt);
 });

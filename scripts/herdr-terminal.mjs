@@ -27,6 +27,47 @@ export function isShellArgv(argv) {
 }
 
 /**
+ * Options that leave a shell at an interactive/login prompt: per shell family, an explicit
+ * allowlist of short flags (single letters that may be combined) and safe long options. Unknown
+ * options, `--`, positional/script arguments and command options are all refused. PowerShell
+ * options are case-insensitive; POSIX shell options are not.
+ */
+const SHELL_OPTION_ALLOWLIST = new Map([
+	["sh", { short: "il", long: new Set(["--login"]) }],
+	["bash", { short: "il", long: new Set(["--login", "--interactive"]) }],
+	["zsh", { short: "il", long: new Set(["--login", "--interactive"]) }],
+	["dash", { short: "il", long: new Set(["--login"]) }],
+	["ksh", { short: "il", long: new Set(["--login", "--interactive"]) }],
+	["fish", { short: "il", long: new Set(["--login", "--interactive"]) }],
+	["nu", { short: "il", long: new Set(["--login", "--interactive"]) }],
+	["elvish", { short: "i", long: new Set(["--interactive"]) }],
+	["xonsh", { short: "il", long: new Set(["--login", "--interactive"]) }],
+	["pwsh", { short: "", long: new Set(["-noexit", "-nologo", "-noprofile", "-login"]), foldCase: true }],
+	["powershell", { short: "", long: new Set(["-noexit", "-nologo", "-noprofile", "-login"]), foldCase: true }],
+]);
+
+/**
+ * A plain interactive shell at its prompt: the shell itself and at most harmless login/interactive
+ * flags from its own allowlist. A shell running a script (`bash /tmp/script.sh`, `bash -- -job.sh`)
+ * or a command (`bash -c …`, `pwsh -Command …`) is a busy program, not a prompt a resume line may
+ * be typed into.
+ */
+export function isPlainShellArgv(argv) {
+	if (!isShellArgv(argv)) return false;
+	const spec = SHELL_OPTION_ALLOWLIST.get(programName(argv[0]));
+	if (!spec) return false;
+	for (let i = 1; i < argv.length; i += 1) {
+		const raw = argv[i];
+		if (typeof raw !== "string" || raw.length === 0 || raw === "-" || raw === "--") return false;
+		const arg = spec.foldCase ? raw.toLowerCase() : raw;
+		if (spec.long.has(arg)) continue;
+		if (spec.short && /^-[a-z]+$/.test(arg) && [...arg.slice(1)].every((ch) => spec.short.includes(ch))) continue;
+		return false;
+	}
+	return true;
+}
+
+/**
  * One word of an argv, as the kernel would name the program: no folder, no `.exe`.
  *
  * Both separators, always, and never `node:path`'s `basename`: that one answers in the *host's*
@@ -35,8 +76,9 @@ export function isShellArgv(argv) {
  * (PR #262, job `scripts tests`). The path's own spelling decides, not the host's.
  */
 export function programName(word) {
-	const text = String(word ?? "");
-	const name = text.slice(Math.max(text.lastIndexOf("/"), text.lastIndexOf("\\")) + 1);
+	// Never coerce arbitrary JSON values: an object with `toString: null` throws in String().
+	if (typeof word !== "string") return "";
+	const name = word.slice(Math.max(word.lastIndexOf("/"), word.lastIndexOf("\\")) + 1);
 	return name.toLowerCase().replace(/\.exe$/, "");
 }
 
@@ -56,14 +98,43 @@ export function isPiArgv(argv) {
  */
 export function piWitness(facts) {
 	const foreground = facts?.foreground?.argv;
-	if (isPiArgv(foreground)) return `foreground ${foreground.join(" ")}`;
-	const app = programName(facts?.status?.app ?? facts?.app ?? "");
-	if (PI_LAUNCHERS.has(app)) return `app ${app}`;
+	if (isPiArgv(foreground)) return `foreground ${foreground.filter((word) => typeof word === "string").join(" ")}`;
+	const apps = appStatus(facts);
+	if (apps.reason) return apps.reason;
+	const app = apps.names.find((name) => PI_LAUNCHERS.has(name)) ?? "";
+	if (app) return `app ${app}`;
 	return "";
+}
+
+/**
+ * Validate both app fields hc may answer (`status.app` and the older top-level `app`) separately.
+ * Returns the distinct names and, for an invalid or contradictory pair, the reason it cannot be
+ * trusted. An absent optional field is fine; a present `null`, `""`, whitespace, object, empty
+ * name, or `status.app: "bash"` with `app: "pi"` is not.
+ */
+export function appStatus(facts) {
+	const names = [];
+	const values = [];
+	const status = facts && typeof facts === "object" && !Array.isArray(facts) ? facts.status : undefined;
+	if (status && typeof status === "object" && !Array.isArray(status) && Object.prototype.hasOwnProperty.call(status, "app")) {
+		values.push(status.app);
+	}
+	if (facts && typeof facts === "object" && !Array.isArray(facts) && Object.prototype.hasOwnProperty.call(facts, "app")) {
+		values.push(facts.app);
+	}
+	for (const raw of values) {
+		if (typeof raw !== "string" || raw.trim() === "") return { names: [], reason: "invalid app status" };
+		const name = programName(raw);
+		if (!name) return { names: [], reason: "invalid app status" };
+		if (!names.includes(name)) names.push(name);
+	}
+	if (names.length > 1) return { names: [], reason: `conflicting app status (${names.join(" vs ")})` };
+	return { names, reason: "" };
 }
 
 /** A plain shell at a prompt: recovery's outcome, and the only thing safe to type into. */
 export function isQuietShell(facts) {
+	if (appStatus(facts).reason) return false;
 	return isShellArgv(facts?.foreground?.argv) && piWitness(facts) === "";
 }
 
@@ -193,17 +264,29 @@ export const IS_WIN = process.platform === "win32";
  * that witness a resumed Windows tab read as "nothing started", and the second
  * attempt was typed into the pi the first attempt had started.
  *
- * That second witness is Windows-only, and off Windows it can only hurt: there hc
- * answers the real foreground, so a tab that came back as a shell whose status
- * still claims `app: pi` has *not* started — counting it as started would leave
- * the exec line untyped and the tab a plain shell, the exact failure this service
- * exists to end. So the platform picks the branch, and off Windows the pi witness
- * is never consulted. `onWindows` is a parameter only so both answers can be
- * exercised on one machine (`scripts/tests/herdr-resume-witness.test.mjs`).
+ * That second witness stays Windows-only for an app-only answer: off Windows a
+ * bare shell whose status still claims `app: pi` has *not* started — counting it
+ * as started would leave the exec line untyped and the tab a plain shell, the
+ * exact failure this service exists to end.
+ *
+ * Off Windows, `exec` through a sandbox wrapper keeps `bash` as the foreground
+ * program and keeps the pid: `bash …/pi-sandbox.sh -- pi …` is a live Boss even
+ * though `argv[0]` is a shell. That shape is positively proven by the whole
+ * foreground argv (the existing `piWitness` foreground branch), not by `status.app`
+ * alone, so a bare shell with an unknown or pi app status is still not a start.
+ * `onWindows` is a parameter only so both answers can be exercised on one machine
+ * (`scripts/tests/herdr-resume-witness.test.mjs`).
  */
 export function startedWitness(facts, onWindows = IS_WIN) {
+	if (facts?.state !== "live") return false;
+	const apps = appStatus(facts);
+	if (apps.reason) return false;
+	// An app that is neither absent nor a pi launcher contradicts a restored pi.
+	const appOk = apps.names.length === 0 || apps.names.every((name) => PI_LAUNCHERS.has(name));
 	const foreground = facts?.foreground?.argv;
-	const started = Array.isArray(foreground) && foreground.length > 0 && !isShellArgv(foreground) && programAlive(facts);
-	if (onWindows) return started || piWitness(facts) !== "";
-	return facts?.state === "live" && started;
+	const started = appOk && Array.isArray(foreground) && foreground.length > 0 && !isShellArgv(foreground) && programAlive(facts);
+	const witness = piWitness(facts);
+	if (onWindows) return started || (appOk && witness !== "");
+	// Off Windows the app-only witness is not proof; a foreground argv that names pi is.
+	return started || (appOk && witness.startsWith("foreground ") && programAlive(facts));
 }
