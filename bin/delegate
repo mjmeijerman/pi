@@ -4780,7 +4780,7 @@ Declare the one measurement, or re-run with --allow-matrix --reason '<why this o
 		# Compatibility for model-less fixture homes that predate model settings. It is marked
 		# unverifiable, can never authorize max, and refuses max/ultra or any partial config.
 		jev_level=$jev_effort
-		thinking_map=$(printf '{"level":"%s","model":"unknown","provider":"","modelId":"","source":"legacy-no-settings","rule":"unverifiable-legacy","deepseek":null}' "$jev_level")
+		thinking_map=$(printf '{"level":"%s","map":"legacy-no-settings","model":"","provider":"","modelId":"","source":"legacy-no-settings","rule":"","deepseek":null}' "$jev_level")
 	fi
 	[ -n "$jev_level" ] || die "could not map jev's thinking effort '$jev_effort' to a level: $thinking_map"
 	jev_effort_level=$jev_level
