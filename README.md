@@ -18,11 +18,11 @@ This repository is the pi coding-agent configuration for this machine: skills, a
 | `bin/` | `space` makes a durable space for one project; `delegate` runs one worker at a time in it and `notify-boss` tells the Boss tab that a worker (or a self-learn learner) has news, so a boss that is not polling is told rather than polling; `publish` opens or refreshes a worker's pull request from its report, whose `Title:` line names it (else the branch's first commit); `guard` is the supervisor that puts those spaces and their Boss tabs back; `notify` posts one line to a Discord webhook (`--set` / `--test` / `--dry-run` / post); `preview-check` opens a local page in chromium, clicks it and asserts what changed, so a UI diff gets a screenshot and one summary line beside the tests |
 | `scripts/` | session report / prune helpers + Herdr pane launcher |
 | `docs/` | Radar conformance audit and the agent working playbook |
-| `install.mjs` | the installer engine, one file for Linux, macOS and Windows (config, hooks, bin entries, services) |
+| `install.mjs` | the installer engine for the existing Linux install (config, hooks, bin entries, services); the bootstrap is being retired slice by slice |
 | `setup.mjs` | the interactive pass: per skill, per extension, per AGENT rule and per key, then `install.mjs` |
-| `install.sh`, `setup.sh`, `setup.ps1` | the entry points: `install.sh` execs the engine, `setup.sh` and `setup.ps1` install Node (and git) first, then exec `setup.mjs` |
-| `INSTALL.md` | quick start on a bare machine: prerequisites, one command per OS, the questions in order |
-| `docs/install.md` | the install reference: every flag, the environment overrides, what lands where, per-OS facts, uninstall, troubleshooting, secrets |
+| `install.sh`, `setup.sh` | the Linux bootstrap entry points: `install.sh` execs the engine, `setup.sh` installs Node (and git) first, then execs `setup.mjs` |
+| `INSTALL.md` | quick start on a bare machine: prerequisites, the commands, the questions in order |
+| `docs/install.md` | the install reference for Linux: every flag, the environment overrides, what lands where, Linux specifics, uninstall, troubleshooting, secrets |
 | `Makefile` | `setup` / `bootstrap` / `verify` / `hooks` / `update` / `uninstall`, plus `mutate` / `mutate-full` for mutation testing (blip 2) |
 
 ## Rebuild this exact machine on another PC
@@ -36,17 +36,20 @@ pi
 
 `setup.sh` installs Node 24 (and git) through the OS package manager when it is
 missing, then runs `setup.mjs` (the questions) and `install.mjs` (the install) —
-both plain Node 24 with no dependencies. On Windows `setup.ps1` is that first
-step. They run on **Linux, macOS and Windows**.
+both plain Node 24 with no dependencies. **Linux-only**: this tree supports the
+existing Linux install and nothing else, and the bootstrap in the tree is being
+retired slice by slice.
 
 Quick start for a bare machine: [INSTALL.md](INSTALL.md). The reference — what it
-asks in which order, every flag, the per-OS differences, uninstall and
-troubleshooting — is [docs/install.md](docs/install.md). `node setup.mjs --help`
-prints the flag list from the same table the parser reads; do not restate the
-flags here, they have one home.
+asks in which order, every flag, the Linux specifics, uninstall and
+troubleshooting — is [docs/install.md](docs/install.md). Repairing and verifying
+an existing Linux install by hand is
+[docs/recover-linux.md](docs/recover-linux.md). `node setup.mjs --help` prints the
+flag list from the same table the parser reads; do not restate the flags here,
+they have one home.
 
 Preflight, once per machine: Node 24 (`.node-version`, pinned from `mise.toml`)
-and `git`. On Windows, run them from Git Bash or PowerShell.
+and `git`.
 
 `install.mjs` is non-interactive and idempotent: skills, extensions,
 `settings.json`/`models.json`/`keybindings.json`/`i-have-adhd.json`/`package.json`,
@@ -65,17 +68,15 @@ place: Herdr mods, `herdr-app/programs.json`, anything outside the
 `# >>> pi sandbox >>>` markers, and an existing `AGENTS.md` rule set (that one
 `setup.mjs` asks about).
 
-| What | Linux | macOS | Windows |
-|---|---|---|---|
-| sandbox (`bubblewrap`) | installed and wraps `pi` | not available — one line, no failure | not available — one line, no failure |
-| bin entries in `~/.local/bin` | symlinks | symlinks | copies (a symlink needs elevation or Developer Mode) |
-| guard service | systemd user unit, enabled | launchd plist, installed by default (`PI_SKIP_SYSTEMD=1` turns it off) | Task Scheduler entry at logon, installed by default, running the guard through the Git for Windows `bash.exe` it resolves |
-| session resume | `systemd/herdr-resume.service` at login | none yet — a reboot leaves each tab a plain shell | Task Scheduler entry `pi-resume` at logon, installed by default, running `scripts/herdr-resume.mjs` hidden through `wscript.exe` |
-| weekly timers (`pi-evals`, `pi-retro`) | systemd timers | skipped, one line | skipped, one line |
-| `herdr-app` | `curl … install.sh \| sh` | same | `irm … install.ps1 \| iex` |
+On this Linux install:
 
-Everything above is one table in `scripts/install-lib.mjs` (`OS_PLAN`) plus one
-copy-vs-symlink helper — three places at most, on purpose.
+- sandbox (`bubblewrap`): installed and wraps `pi`
+- bin entries in `~/.local/bin`: symlinks
+- guard service: systemd user unit, enabled (`PI_SKIP_SYSTEMD=1` copies the units
+  and enables nothing)
+- session resume: `systemd/herdr-resume.service` at login
+- weekly timers (`pi-evals`, `pi-retro`): systemd timers
+- `herdr-app`: `curl … install.sh | sh`
 
 `setup.mjs` asks, with a default on every question and `-y` for the defaults:
 skills (one per `agent/skills/` entry), extensions (one per
@@ -89,26 +90,12 @@ offers, both defaulting to no, are the local ollama model (`qwen3.8:27b`, ~17 GB
 and the faster-whisper venv for dictation (~2.5 GB).
 
 `./setup.sh -y --no-keys --no-apt --no-verify` is the CI-shaped run: it is what
-`.github/workflows/install-matrix.yml` executes on `ubuntu-latest`
-and `windows-latest`, twice, with a throwaway `HOME` and
-`PI_SKIP_NETWORK=1`, then asserts the manifest and that the second run changed
-nothing (`scripts/verify-install.mjs`).
+`.github/workflows/install-matrix.yml` executes on `ubuntu-latest` twice, with a
+throwaway `HOME` and `PI_SKIP_NETWORK=1`, then asserts the manifest and that the
+second run changed nothing (`scripts/verify-install.mjs`).
 
 `make setup` runs `./setup.sh`. `make bootstrap` runs the subset that touches no
 secrets and no system packages (`--no-apt --no-verify`).
-
-### When to stop and go back (revert triggers)
-
-The port is worth keeping only while these hold. Hitting one means report it and
-stop, not grind:
-
-1. a Windows install that needs manual fixes to work;
-2. per-OS special cases spreading past three places (the `OS_PLAN` table, the
-   copy-vs-symlink helper, and the service step);
-3. the CI matrix unavailable — no Windows or macOS runner, or a job that has to
-   be skipped to stay green;
-4. more than one worker-day across two attempts without a green matrix run;
-5. start-at-login on macOS or Windows proving flaky.
 
 ### Spaces
 
@@ -304,12 +291,10 @@ and the tab was empty. Two pieces close that gap, and nothing else:
    reproduces the launch (wrapper, flags, model), the folder, and the space/tab
    labels. It rewrites it on a session switch, and does nothing at all outside a
    Herdr terminal (`$HC_TERMINAL_ID` unset).
-2. `scripts/herdr-resume.mjs` runs once per login: `systemd/herdr-resume.service` on
-   Linux, and the `pi-resume` Task Scheduler entry on Windows (macOS registers no
-   entry yet — there a reboot still leaves each tab a plain shell). It waits for
-   the core, then for each terminal that came back as a *shell* it
-   types `exec <the recorded command> --session <the recorded file>` into that
-   terminal. Same tab, same folder, same conversation; pi starts idle, waiting
+2. `scripts/herdr-resume.mjs` runs once per login from
+   `systemd/herdr-resume.service`. It waits for the core, then for each terminal
+   that came back as a *shell* it types
+   `exec <the recorded command> --session <the recorded file>` into that terminal. Same tab, same folder, same conversation; pi starts idle, waiting
    for you.
 
 What it refuses to do: resume a terminal something is already running in (never
@@ -411,12 +396,11 @@ Repo-local hooks are preserved: the global wrappers chain to your repo's own `.g
   entry), `PI_SKIP_SYSTEMD=1` or its alias `PI_SKIP_SERVICES=1`
   (copy units, enable nothing, register no login entry — the guard is what
   repairs a space after a reboot, so this is the one way out of it),
-  `PI_ENABLE_SERVICES=1` (accepted, no longer needed: the macOS/Windows login
-  entry is the default),
+  `PI_ENABLE_SERVICES=1` (accepted, no longer needed: the guard's systemd user
+  unit is enabled by default),
   `PI_ALLOW_MISSING_PI=1` (skip pi on a box without it — CI only; the installer
   installs pi by default),
-  `PI_DRY_RUN=1`, `PI_PLATFORM=win32|darwin|linux` (exercise another OS's
-  branches from one host — the CI matrix and the tests use it)
+  `PI_DRY_RUN=1`
 
 ## Updating
 
