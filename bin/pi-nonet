@@ -28,4 +28,8 @@ seeds=()
 for d in "$root/specs" "$root/reports"; do
 	[ -d "$d" ] && seeds+=(--rw "$d")
 done
+# Native OSC 7577 resume stays off for harness Pi: the terminal's token is dropped right before
+# the exec, so pi inside the sandbox reports no native resume command to hc and the harness's own
+# restore (scripts/herdr-resume.mjs) brings the tab back by its saved role, wrapper and space.
+unset OSC7577_TOKEN
 exec "$sandbox" --no-net "${seeds[@]+"${seeds[@]}"}" -- "$@"

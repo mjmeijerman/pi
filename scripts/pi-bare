@@ -90,4 +90,8 @@ boss_oauth_gate "$@" || exit 1
 # the Windows one, which has no `env` in it at all. Measured 2026-11-25: every boot the harness
 # Boss tab came back as `pi-bare: line 26: exec: env: not found` and a prompt with no agent in it.
 export PI_BARE=1
+# Native OSC 7577 resume stays off for harness Pi: the terminal's token is dropped right before the
+# exec, so pi reports no native resume command to hc and the harness's own restore
+# (scripts/herdr-resume.mjs) brings the tab back by its saved role, wrapper and space.
+unset OSC7577_TOKEN
 pi_exec "$@"
