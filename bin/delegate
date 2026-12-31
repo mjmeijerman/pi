@@ -24,7 +24,8 @@ fi
 #   delegate spawn <slug> --cwd DIR [--space SLUG] [--mode bare|sandboxed|no-net] [--thinking LEVEL]
 #                  [--paths a,b,c] [--acceptance] [--patch FILE] [--updates PR]
 #                  [--allow-matrix --reason TEXT]
-#                  [--override-jev --reason TEXT] "<task>"
+#                  [--override-jev --reason TEXT] [--thinking-reason TEXT]
+#                  [--deepseek-max-consent TEXT] "<task>"
 #   delegate wait <slug> [--space SLUG] [--timeout SECONDS] [--forever] [--json]
 #   delegate list [--space SLUG]
 #   delegate status <slug> [--json]   (one word: working, reported, closed or unknown)
@@ -290,9 +291,18 @@ fi
 # high | max: it cannot know which thinking levels the worker's model supports. So the effort is
 # mapped here, against the model the worker will actually start with
 # (worker_thinking_level): the user's pi settings name that model, the model catalogue says
-# which levels it supports (thinkingLevelMap, where null marks an unsupported level), and the
-# effort goes to the nearest supported level, ties to the lower one. When the catalogue cannot
-# be read the effort name is passed through and pi clamps it to the model.
+# which levels it supports (same rule as Pi's getSupportedThinkingLevels), DeepSeek uses its own
+# per-model reference translation and refuses an unsupported target, and other models keep their
+# own supported levels. When the catalogue cannot be read the effort name is passed through and
+# pi clamps it to the model.
+#
+# A mode/netwerk --override-jev --reason never changes thinking: an explicit --thinking-reason is
+# the only thinking deviation, with its own reason. DeepSeek max (including the ultra alias,
+# jev advice, manual override and restart/retry) is fail-closed unless the caller gives
+# --deepseek-max-consent for that exact case; the consent is not carried to a restart or repair.
+# GPT and Astra are unchanged. The thinking row and record keep advice, choice, applied (always
+# null with source "niet geobserveerd" unless runtime observation exists), model and safe reasons
+# separate; mode/netwerk reasons stay in their own fields.
 #
 # Every decision lands in state/decisions.jsonl as one JSON line: timestamp, command, task
 # text, jev decision, jev reason, whether it was overridden, and the resulting slug. The route
@@ -525,7 +535,7 @@ JS
 delegations_final_registration_js() {
 	delegations_validator_js
 	cat <<'JS'
-		const fs=require('fs');const [state,slug,space,tab,pane,terminal,cwd,mode,thinking,spec,report,jevEffort,overridden,reason,branch,acceptance,sourceSpec,spaceName,updates,portSlot,port,portLast,paths,attempt,portFirst,token]=process.argv.slice(1);
+		const fs=require('fs');const [state,slug,space,tab,pane,terminal,cwd,mode,thinking,spec,report,jevEffort,overridden,reason,branch,acceptance,sourceSpec,spaceName,updates,portSlot,port,portLast,paths,attempt,portFirst,token,extra]=process.argv.slice(1);
 		let j={};
 		try{j=JSON.parse(fs.readFileSync(state,'utf8'))}catch(e){console.error('worker record '+state+' could not be read ('+e.message+')');process.exit(4)}
 		const bad=(m)=>{console.error(m);process.exit(4)};
@@ -546,6 +556,7 @@ delegations_final_registration_js() {
 			// Durable task delivery: `pending` until pi has the task in hand, so a spawn that dies
 			// during the banner wait is recovered (or reported unsent), never read as working.
 			taskDelivery:'pending',taskDelivered:false,taskDeliveredAt:null};
+		if(extra)try{Object.assign(j[slug],JSON.parse(extra))}catch(e){console.error('thinking extra could not be parsed: '+e.message);process.exit(4)}
 		process.stdout.write(JSON.stringify(j,null,2)+'\n');
 JS
 }
@@ -3822,6 +3833,48 @@ defaults_json() {
 	printf '{"defaults":[%s]}' "$out"
 }
 
+# non_ws <text> — true only when the text has at least one non-whitespace character. Used before
+# any authorization check so tabs, CR/LF and mixed whitespace are refused as empty, never accepted
+# and then normalized to nothing.
+non_ws() { [[ ${1:-} == *[^[:space:]]* ]]; }
+
+# safe_reason <text> — compatibility fallback for callers that still ask for a safe reason. It
+# never returns caller, task or Jev prose: a non-empty input becomes one fixed bounded category, so
+# secrets, uppercase/scheme variants and task paraphrases cannot reach state through this helper.
+safe_reason() {
+	non_ws "${1:-}" || { printf ''; return 0; }
+	printf 'recorded-category'
+}
+
+# thinking_extra_json <defaults> <adviceEffort> <adviceLevel> <adviceDefaulted> <choiceLevel>
+#   <model> <provider> <modelId> <modelSource> <rule> <modeReason> <routeReason> <thinkingReason>
+#   <maxConsent> <maxConsentReason> <modeOverridden> <routeOverridden> <thinkingOverridden>
+#   <thinkingStatus> <requestedLevel> <requestedModeOverridden> <requestedRouteOverridden>
+#   <requestedThinkingOverridden> — the extra fields shared by the thinking decision row and the
+# worker record. applied is always null ("niet geobserveerd"): the harness never derives a runtime
+# result from a mapping, a clamp or an argv. Reasons are bounded categories, never raw caller/Jev
+# prose; requested and executed override/choice fields are separate so a refused spawn records
+# choiceLevel null and no executed override.
+thinking_extra_json() {
+	node -e '
+		const [defaults,adviceEffort,adviceLevel,adviceDefaulted,choiceLevel,model,modelProvider,modelId,modelSource,rule,modeReason,routeReason,thinkingReason,maxConsent,maxConsentReason,modeOverridden,routeOverridden,thinkingOverridden,thinkingStatus,requestedLevel,requestedModeOverridden,requestedRouteOverridden,requestedThinkingOverridden]=process.argv.slice(1);
+		const o={
+			adviceEffort:adviceEffort||null,adviceLevel:adviceLevel||null,adviceDefaulted:adviceDefaulted==="true",
+			choiceLevel:choiceLevel||null,applied:null,appliedSource:"niet geobserveerd",
+			thinkingStatus:thinkingStatus||null,requestedLevel:requestedLevel||null,
+			model:model||null,modelProvider:modelProvider||null,modelId:modelId||null,modelSource:modelSource||null,
+			rule:rule||null,modeReason:modeReason||null,routeReason:routeReason||null,thinkingReason:thinkingReason||null,
+			deepseekMaxConsent:maxConsent==="true",
+			modeOverridden:modeOverridden==="true",routeOverridden:routeOverridden==="true",thinkingOverridden:thinkingOverridden==="true",
+			requestedModeOverridden:requestedModeOverridden==="true",requestedRouteOverridden:requestedRouteOverridden==="true",requestedThinkingOverridden:requestedThinkingOverridden==="true"
+		};
+		if(maxConsentReason)o.deepseekMaxConsentReason=maxConsentReason;
+		const d=String(defaults||"").split(/\s+/).filter(Boolean);
+		if(d.length)o.defaults=d;
+		process.stdout.write(JSON.stringify(o));
+	' "$@"
+}
+
 # repo_slug <remote-url> — `owner/name`, the shape `gh -R` takes, or nothing when the url is not
 # one repository. `delegate finish` writes it beside the PR number, so `open-work`'s probe asks the
 # repo that owns the number instead of whichever checkout the agent happens to sit in.
@@ -3872,72 +3925,177 @@ record_decision() {
 		"$DECISIONS" "$cmd" "$task" "$decision" "$reason" "$overridden" "$slug" "$jev" "$extra"
 }
 
-# worker_thinking_level <effort> — map Jev's abstract effort (low|medium|high|max) to a thinking
-# level the worker's model actually supports; prints {"level":…,"map":…,"model":…,"source":…}.
+# worker_thinking_level <effort> — map an abstract effort (off|minimal|low|medium|high|xhigh|max|ultra)
+# to the level the worker's model actually supports; prints one JSON object with level, map, model,
+# provider, modelId, source, supported, rule, deepseek, input and requested.
 #
-# The model is the one a fresh `pi` starts with: settings.json defaultProvider/defaultModel.
-# Its `reasoning` flag and `thinkingLevelMap` come from the user's models.json first and the
-# generated models-store.json second. Per pi's docs a level the map does not mention uses the
-# provider default up through "high", xhigh and max are unsupported unless mapped, and null
-# marks a level unsupported. A non-reasoning model runs "off". Nothing readable: the effort is
-# passed through unchanged and pi clamps it, which its docs say it does.
+# The model is the one a fresh `pi` starts with: settings.json defaultProvider/defaultModel. Its
+# `reasoning` flag and `thinkingLevelMap` come from the user's models.json first and the generated
+# models-store.json second. Supported levels use the same rule as Pi 1.10.0 getSupportedThinkingLevels:
+# a reasoning model supports every named level unless its map marks it null, and xhigh/max only when
+# mapped. DeepSeek gets its own per-model reference translation (minimal->low, medium->high,
+# xhigh->high, max/ultra->max) and refuses a target its catalogue entry does not support, rather than
+# falling back blindly. Other models pass through their own supported levels or take the nearest
+# supported level, ties to the lower one. A non-reasoning model runs "off". Nothing readable: the
+# effort is passed through as unknown/fallback and pi clamps it, which its docs say it does.
 worker_thinking_level() {
 	local effort=$1 out
 	out=$(node -e '
 		const fs = require("fs"), path = require("path");
 		const effort = process.argv[1];
+		const requested = effort === "ultra" ? "max" : effort;
 		const ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-		const read = (f) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return null; } };
-		const home = process.env.HOME || "";
-		const settings = read(path.join(home, ".pi/agent/settings.json")) || {};
-		const provider = settings.defaultProvider || "";
-		const model = settings.defaultModel || "";
 		const emit = (o) => { process.stdout.write(JSON.stringify(o)); process.exit(0); };
-		if (!model) emit({ level: effort, map: "pass-through", model: "unknown", source: "fallback-clamp" });
+		const home = process.env.HOME || "";
+		const labelOf = (p, m) => (p ? p + "/" : "") + m;
+		const fail = (label, provider, model, source, msg) => emit({
+			level: "", map: "unverifiable", model: label, provider: provider || "", modelId: model || "",
+			source: source || "unverifiable", rule: "unverifiable", supported: [], deepseek: null,
+			input: effort, requested, error: msg
+		});
+		const readJson = (f) => {
+			let raw;
+			try { raw = fs.readFileSync(f, "utf8"); }
+			catch (e) { return { ok: false, missing: e && e.code === "ENOENT", err: e && e.message ? e.message : String(e) }; }
+			try { return { ok: true, val: JSON.parse(raw) }; }
+			catch (e) { return { ok: false, missing: false, err: e && e.message ? e.message : String(e) }; }
+		};
+		const settingsPath = path.join(home, ".pi/agent/settings.json");
+		const settingsSt = readJson(settingsPath);
+		if (!settingsSt.ok) fail(labelOf("", ""), "", "", "settings.json",
+			"model settings at " + settingsPath + " are missing, unreadable or invalid (" + (settingsSt.err || "unknown") + "); refusing an unverifiable thinking mapping");
+		const settings = settingsSt.val;
+		if (!settings || typeof settings !== "object" || Array.isArray(settings))
+			fail("", "", "", "settings.json", "settings.json is not an object; refusing an unverifiable thinking mapping");
+		const provider = typeof settings.defaultProvider === "string" ? settings.defaultProvider.trim() : "";
+		const model = typeof settings.defaultModel === "string" ? settings.defaultModel.trim() : "";
+		if (!model)
+			fail(labelOf(provider, ""), provider, "", "settings.json", "settings.json names no defaultModel; refusing an unverifiable thinking mapping");
 
-		let entry = null, from = "";
+		let entry = null, from = "", foundProvider = "";
 		for (const f of [".pi/agent/models.json", ".pi/agent/models-store.json"]) {
-			const j = read(path.join(home, f)) || {};
-			// models.json wraps its providers in "providers"; the generated models-store.json is
-			// the provider map itself. Both are read the same way once the wrapper is gone.
+			const fp = path.join(home, f);
+			const st = readJson(fp);
+			if (!st.ok) {
+				if (st.missing) continue;
+				fail(labelOf(provider, model), provider, model, "unverifiable", "model catalogue " + f + " is unreadable or invalid (" + (st.err || "unknown") + "); refusing an unverifiable thinking mapping");
+			}
+			const j = st.val;
+			if (!j || typeof j !== "object" || Array.isArray(j))
+				fail(labelOf(provider, model), provider, model, "unverifiable", "model catalogue " + f + " is not an object; refusing an unverifiable thinking mapping");
 			const providers = j.providers || j;
-			let hit = null;
+			if (!providers || typeof providers !== "object" || Array.isArray(providers))
+				fail(labelOf(provider, model), provider, model, "unverifiable", "model catalogue " + f + " has no provider map; refusing an unverifiable thinking mapping");
+			let hit = null, hitProvider = "";
 			for (const [pid, pv] of Object.entries(providers)) {
 				if (provider && pid !== provider) continue;
-				if (!pv || !Array.isArray(pv.models)) continue;
-				hit = pv.models.find((m) => m.id === model) || null;
-				if (hit) break;
+				if (!pv || typeof pv !== "object" || !Array.isArray(pv.models)) continue;
+				const m = pv.models.find((x) => x && typeof x === "object" && x.id === model);
+				if (m) { hit = m; hitProvider = pid; break; }
 			}
-			if (hit) { entry = hit; from = f; break; }
+			if (hit) { entry = hit; from = f; foundProvider = hitProvider; break; }
 		}
-		if (!entry) emit({ level: effort, map: "pass-through", model: provider + "/" + model, source: "fallback-clamp" });
+		const chosenProvider = provider || foundProvider;
+		const label = labelOf(chosenProvider, model);
+		if (!entry)
+			fail(label, chosenProvider, model, "unverifiable", "no catalogue entry for " + label + " in models.json or models-store.json; refusing an unverifiable thinking mapping");
+		if (typeof entry.reasoning !== "boolean")
+			fail(label, chosenProvider, model, from, "catalogue entry " + label + " has no boolean reasoning flag; refusing an unverifiable thinking mapping");
+		if (entry.thinkingLevelMap !== undefined) {
+			const mp = entry.thinkingLevelMap;
+			if (!mp || typeof mp !== "object" || Array.isArray(mp))
+				fail(label, chosenProvider, model, from, "catalogue entry " + label + " has a malformed thinkingLevelMap; refusing an unverifiable thinking mapping");
+			for (const v of Object.values(mp))
+				if (v !== null && typeof v !== "string")
+					fail(label, chosenProvider, model, from, "catalogue entry " + label + " has a non-string thinkingLevelMap value; refusing an unverifiable thinking mapping");
+		}
 
-		const label = provider + "/" + model;
+		const deepseek = chosenProvider.toLowerCase() === "deepseek" || /(^|[\/~_-])deepseek/i.test(model);
 		if (entry.reasoning !== true)
-			emit({ level: "off", map: effort + "→off", model: label, source: from, note: "non-reasoning model" });
+			emit({ level: "off", map: effort + "→off", model: label, provider: chosenProvider, modelId: model,
+				source: from, supported: ["off"], rule: "non-reasoning", deepseek, input: effort, requested });
 
 		const map = entry.thinkingLevelMap || {};
-		const supported = ORDER.filter((l) =>
-			l === "off" ? true : l === "xhigh" || l === "max" ? Boolean(map[l]) : map[l] !== null);
+		// Pi 1.10.0 getSupportedThinkingLevels: every named level is supported unless its map
+		// entry is null; xhigh and max are supported only when the map explicitly names them.
+		const supported = ORDER.filter((l) => {
+			const mapped = map[l];
+			if (mapped === null) return false;
+			return l === "xhigh" || l === "max" ? mapped !== undefined : true;
+		});
 		const candidates = supported.filter((l) => l !== "off");
-		let level = effort;
-		if (!supported.includes(effort)) {
-			// Nearest supported level, ties to the lower one: jev asked for the lowest effort that
-			// does the task, so rounding up spends tokens it did not ask for. "off" is the last
-			// resort, never a tie-break: it drops reasoning the task was said to need.
+		let level = requested;
+		let rule = "nearest-supported";
+		if (deepseek) {
+			rule = "deepseek-reference";
+			const ref = { off: "off", minimal: "low", low: "low", medium: "high", high: "high", xhigh: "high", max: "max" };
+			const wanted = ref[requested] ?? requested;
+			if (!supported.includes(wanted))
+				emit({ level: "", map: effort + "→" + wanted + " (unsupported)", model: label, provider: chosenProvider,
+					modelId: model, source: from, supported, rule, deepseek, input: effort, requested,
+					error: "DeepSeek reference maps " + effort + " to " + wanted + ", which " + label + " does not support; refusing an unfounded fallback" });
+			level = wanted;
+		} else if (!supported.includes(requested)) {
+			// Nearest supported level, ties to the lower one. This is the delegate rule; the Pi
+			// clamp searches upward first and then downward, so the two are kept distinct.
 			if (!candidates.length) level = "off";
 			else {
-				const target = ORDER.indexOf(effort);
+				const target = ORDER.indexOf(requested);
 				level = candidates[0];
 				for (const l of candidates)
 					if (Math.abs(ORDER.indexOf(l) - target) < Math.abs(ORDER.indexOf(level) - target)) level = l;
 			}
 		}
 		emit({ level, map: level === effort ? effort + " (supported)" : effort + "→" + level,
-			model: label, source: from, supported });
+			model: label, provider: chosenProvider, modelId: model, source: from, supported, rule, deepseek,
+			input: effort, requested });
 	' "$effort") || out=""
-	[ -n "$out" ] || out=$(printf '{"level":"%s","map":"pass-through","model":"unknown","source":"fallback-clamp"}' "$effort")
-	printf '%s' "$out"
+	if [ -n "$out" ]; then printf '%s' "$out"; return 0; fi
+	printf '{"level":"","map":"unverifiable","model":"unknown","provider":"","modelId":"","source":"unverifiable","rule":"unverifiable","supported":[],"deepseek":null,"input":"%s","requested":"%s","error":"worker_thinking_level failed"}' "$effort" "$effort"
+}
+
+# deepseek_max_needs_consent <level> — true when the configured worker model is DeepSeek and the
+# level would make a DeepSeek max call, or when the mapping cannot be verified at all. The guard is
+# fail-closed: an unverifiable resolver answer is never permission, and only a proven non-DeepSeek
+# max (deepseek === false) is allowed without the DeepSeek consent path.
+deepseek_max_needs_consent() {
+	local map deepseek mapped
+	map=$(worker_thinking_level "${1:-}")
+	deepseek=$(printf '%s' "$map" | json_field deepseek)
+	mapped=$(printf '%s' "$map" | json_field level)
+	[ -n "$mapped" ] || return 0
+	[ "$mapped" = max ] || return 1
+	[ "$deepseek" = false ] && return 1
+	return 0
+}
+
+# recovery_max_allowed <slug> <level> — whether task_recover may redeliver an existing worker's
+# task. Automatic recovery cannot inherit per-case DeepSeek max consent, so a DeepSeek max worker is
+# refused from the existing record even if the global default model has since changed; an
+# unverifiable record or resolver is never permission. Only an explicitly proven non-DeepSeek max
+# (record model/provider/rule and current resolver both say non-DeepSeek) is allowed.
+recovery_max_allowed() {
+	local slug=$1 level=${2:-} rec_provider rec_model rec_model_id rec_rule map mapped deepseek
+	[ -n "$level" ] || return 0
+	[ "$level" = max ] || return 0
+	rec_provider=$(delegation_field "$slug" modelProvider)
+	rec_model=$(delegation_field "$slug" model)
+	rec_model_id=$(delegation_field "$slug" modelId)
+	rec_rule=$(delegation_field "$slug" rule)
+	case "${rec_provider}|${rec_model}|${rec_model_id}|${rec_rule}" in
+	*deepseek*|*DeepSeek*) return 1 ;;
+	esac
+	[ -n "$rec_provider" ] || return 1
+	[ -n "$rec_rule" ] || return 1
+	[ "$rec_provider" != deepseek ] || return 1
+	[ -n "$rec_model$rec_model_id" ] || return 1
+	case "${rec_model}|${rec_model_id}|${rec_rule}" in *deepseek*|*DeepSeek*|*unverifiable*) return 1 ;; esac
+	map=$(worker_thinking_level "$level")
+	mapped=$(printf '%s' "$map" | json_field level)
+	deepseek=$(printf '%s' "$map" | json_field deepseek)
+	[ -n "$mapped" ] || return 1
+	[ "$deepseek" = false ] || return 1
+	return 0
 }
 
 # fresh_trunk_branch <cwd> — the branch origin's HEAD points at, else the first of
@@ -4324,11 +4482,28 @@ deliver_task() {
 
 # task_recover <slug> — re-deliver a task a record says was never delivered, in the tab that already
 # exists. Never opens a second tab. Called from list/status/tell and `delegate repair`.
+# This shared recovery path authorizes BEFORE any redelivery: a DeepSeek max worker (or an
+# unverifiable record/resolver) is refused fail-closed from the existing worker record, so neither
+# `hc send` nor `hc keys` can re-submit a Max task automatically or inherit an old consent.
 task_recover() {
-	local slug=${1:-} delivery terminal spec report first last text rc=0
+	local slug=${1:-} delivery terminal spec report first last text rc=0 recover_level
 	[ -n "$slug" ] || return 2
 	delivery=$(delegation_field "$slug" taskDelivery)
 	case $delivery in pending | failed | draft) ;; *) return 2 ;; esac
+	recover_level=$(delegation_field "$slug" choiceLevel)
+	[ -n "$recover_level" ] || recover_level=$(delegation_field "$slug" thinking)
+	if ! recovery_max_allowed "$slug" "$recover_level"; then
+		local recover_space recover_decision_file recover_extra
+		recover_space=$(delegation_field "$slug" spaceName)
+		recover_decision_file=$DECISIONS
+		if [ -n "$recover_space" ] && space_exists "$recover_space"; then
+			recover_decision_file=$(space_dir "$recover_space")/state/decisions.jsonl
+		fi
+		recover_extra='{"thinkingStatus":"refused","requestedLevel":"'"$recover_level"'"}' 
+		DECISIONS=$recover_decision_file record_decision recover "$slug" refused "DeepSeek max recovery refused: per-case consent never carries to automatic recovery or retry; no task was re-sent" false "$slug" "" "$recover_extra"
+		printf '%s: refusing to recover %s (taskDelivery=%s): DeepSeek max or unverifiable max needs Mark'"'"'s fresh per-case consent; automatic recovery never redelivers it and no hc send/keys was issued.\n' "$prog" "$slug" "$delivery" >&2
+		return 1
+	fi
 	terminal=$(delegation_field "$slug" terminal)
 	[ -n "$terminal" ] || return 1
 	spec=$(delegation_field "$slug" spec)
@@ -4343,8 +4518,8 @@ task_recover() {
 }
 
 cmd_spawn() {
-	local slug="" cwd="" space_opt="" mode="" thinking="" task="" override_jev=0 allow_matrix=0 reason="" runner="" acceptance=0 patch="" patch_given=0 updates=0 paths=""
-	[ "$#" -ge 1 ] || die 'usage: delegate spawn <slug> --cwd DIR [--space SLUG] [--mode M] [--thinking LEVEL] [--paths a,b] [--acceptance] [--patch FILE] [--updates PR] [--allow-matrix --reason TEXT] [--override-jev --reason TEXT] "<task>"'
+	local slug="" cwd="" space_opt="" mode="" thinking="" task="" override_jev=0 allow_matrix=0 reason="" thinking_reason_input="" deepseek_max_consent="" thinking_reason_given=0 deepseek_max_consent_given=0 runner="" acceptance=0 patch="" patch_given=0 updates=0 paths=""
+	[ "$#" -ge 1 ] || die 'usage: delegate spawn <slug> --cwd DIR [--space SLUG] [--mode M] [--thinking LEVEL] [--paths a,b] [--acceptance] [--patch FILE] [--updates PR] [--allow-matrix --reason TEXT] [--override-jev --reason TEXT] [--thinking-reason TEXT] [--deepseek-max-consent TEXT] "<task>"'
 	# A worker that spawns a worker is the mistake above wearing a different hat: two workers, one
 	# slug's worth of waiting, and nobody left to write the report. Refused before jev is asked and
 	# before a space is touched, so a worker that tries costs one line and no money.
@@ -4366,6 +4541,8 @@ cmd_spawn() {
 		--allow-matrix) allow_matrix=1; shift ;;
 		--override-jev) override_jev=1; shift ;;
 		--reason) reason=${2:-}; shift 2 ;;
+		--thinking-reason) thinking_reason_input=${2:-}; thinking_reason_given=1; shift 2 ;;
+		--deepseek-max-consent) deepseek_max_consent=${2:-}; deepseek_max_consent_given=1; shift 2 ;;
 		--*) die "unknown option $1" ;;
 		*) words+=("$1"); shift ;;
 		esac
@@ -4386,6 +4563,12 @@ cmd_spawn() {
 	# A patch spawn with no task text is still a task: the patch is the change, and the spec below is
 	# where it is described. Named with its own path so the measure check and the spec agree on it.
 	[ -n "$task" ] || task="Apply the patch at \`$patch\` to \`$cwd\`, word for word."
+	if [ "$thinking_reason_given" = 1 ] && ! non_ws "$thinking_reason_input"; then
+		die "--thinking-reason needs a non-empty reason; whitespace-only input (spaces, tabs, CR/LF) is refused"
+	fi
+	if [ "$deepseek_max_consent_given" = 1 ] && ! non_ws "$deepseek_max_consent"; then
+		die "--deepseek-max-consent needs a non-empty per-case consent statement; whitespace-only input (spaces, tabs, CR/LF) is refused"
+	fi
 	# The space decides where the spec, the report and the record live. It is read from --cwd
 	# unless --space names it, and a folder no space claims is refused before jev costs a call.
 	# --space against a --cwd another space claims is refused naming both: a space is one project,
@@ -4513,8 +4696,8 @@ To open a new one instead:  $BIN/delegate spawn <slug> --cwd $up_project \"<task
 	fi
 	space_paths_gate "$SPACE" "$cwd_real" "$(space_field "$SPACE" remote)" "$paths" "$updates"
 	case $thinking in
-	"" | off | minimal | low | medium | high | xhigh | max) ;;
-	*) die "thinking must be off, minimal, low, medium, high, xhigh or max: '$thinking'" ;;
+	"" | off | minimal | low | medium | high | xhigh | max | ultra) ;;
+	*) die "thinking must be off, minimal, low, medium, high, xhigh, max or ultra: '$thinking'" ;;
 	esac
 	# One measurement, declared on a `Measure:` line (AGENTS.md rule 10: proof proportional to the
 	# diff). The matrix refused here is the one a worker already ran: twenty minutes after its
@@ -4573,16 +4756,19 @@ Declare the one measurement, or re-run with --allow-matrix --reason '<why this o
 	#    still recorded on its own line below, so a reader cannot tell the difference in the log.
 	local jev_mode jev_route jev_effort plan_reason overridden=false
 	local mode_reason route_reason thinking_reason
+	local mode_reason_cat="jev" route_reason_cat="jev" thinking_reason_cat="jev"
 	local mode_overridden=false thinking_overridden=false route_overridden=false
+	local thinking_provider="" thinking_model_label="" thinking_model_id="" thinking_source="" thinking_rule="" thinking_deepseek=false
 	local task_ctx="spawn:$slug" reason_given=0
-	if [ -n "${reason// /}" ]; then reason_given=1; fi
+	if non_ws "$reason"; then reason_given=1; fi
 	plan_jev "$task" "$task_ctx" "$override_jev" "$reason_given"
 	jev_mode=$JEV_MODE
 	jev_route=$JEV_ROUTE
 	jev_effort=$JEV_THINKING
 	plan_reason=$JEV_REASON
 	# One reason for three decisions: jev gave one sentence for one judgement, and a line that
-	# invented two more would be recording prose nobody wrote.
+	# invented two more would be recording prose nobody wrote. A caller override replaces only the
+	# decision it belongs to; mode/netwerk reasons never leak into thinking.
 	mode_reason=$plan_reason
 	route_reason=$plan_reason
 	thinking_reason=$plan_reason
@@ -4590,8 +4776,20 @@ Declare the one measurement, or re-run with --allow-matrix --reason '<why this o
 	local thinking_map jev_level jev_effort_level
 	thinking_map=$(worker_thinking_level "$jev_effort")
 	jev_level=$(printf '%s' "$thinking_map" | json_field level)
+	if [ -z "$jev_level" ] && [ "$jev_effort" != max ] && [ "$jev_effort" != ultra ] && [ ! -e "$HOME/.pi/agent/settings.json" ]; then
+		# Compatibility for model-less fixture homes that predate model settings. It is marked
+		# unverifiable, can never authorize max, and refuses max/ultra or any partial config.
+		jev_level=$jev_effort
+		thinking_map=$(printf '{"level":"%s","map":"legacy-no-settings","model":"","provider":"","modelId":"","source":"legacy-no-settings","rule":"","deepseek":null}' "$jev_level")
+	fi
 	[ -n "$jev_level" ] || die "could not map jev's thinking effort '$jev_effort' to a level: $thinking_map"
 	jev_effort_level=$jev_level
+	thinking_provider=$(printf '%s' "$thinking_map" | json_field provider)
+	thinking_model_label=$(printf '%s' "$thinking_map" | json_field model)
+	thinking_model_id=$(printf '%s' "$thinking_map" | json_field modelId)
+	thinking_source=$(printf '%s' "$thinking_map" | json_field source)
+	thinking_rule=$(printf '%s' "$thinking_map" | json_field rule)
+	thinking_deepseek=$(printf '%s' "$thinking_map" | json_field deepseek)
 
 	# The fields that defaulted, and jev's own answer for them: the row says what jev said and
 	# `defaults` says why the decision differs from it. A field with no answer at all (a dead
@@ -4617,49 +4815,101 @@ Declare the one measurement, or re-run with --allow-matrix --reason '<why this o
 		printf '%s: note: %s; using mode=%s route=%s thinking=%s.\n' \
 			"$prog" "$JEV_DEFAULTS_NOTE" "$jev_mode" "$jev_route" "$jev_effort" >&2
 	fi
+	local thinking_defaulted=false
+	case " $JEV_DEFAULTS " in *" thinking "*) thinking_defaulted=true ;; esac
+	local advice_effort=$jev_effort
+	[ "$thinking_defaulted" = true ] && advice_effort=$JEV_ANSWER_THINKING
+	local advice_level=$ev_thinking_answer
+
+	# A caller's --thinking is an input to the same per-model translation, never a blind pass-through.
+	local caller_thinking_level="" caller_map
+	if [ -n "$thinking" ]; then
+		caller_map=$(worker_thinking_level "$thinking")
+		caller_thinking_level=$(printf '%s' "$caller_map" | json_field level)
+		[ -n "$caller_thinking_level" ] || die "could not map thinking '$thinking' to a level: $caller_map"
+	fi
 
 	# 2. A caller's mode and thinking level must agree with Jev for this exact task text,
 	#    and a task Jev calls local refuses: local work needs no space, no spec and no agent.
 	#    Jev's answer is recorded either way: a refusal is a decision too, and the audit line
 	#    says why nothing spawned. An override without a reason is a guess, so it refuses too.
+	#    Thinking has its own --thinking-reason: a shared mode/route override never changes it.
 	local refusal="" refuse_mode=0 refuse_thinking=0 refuse_route=0
 	if [ -n "$mode" ] && [ "$mode" != "$jev_mode" ]; then refuse_mode=1; fi
-	if [ -n "$thinking" ] && [ "$thinking" != "$jev_level" ]; then refuse_thinking=1; fi
+	if [ -n "$thinking" ] && [ "$caller_thinking_level" != "$jev_level" ]; then refuse_thinking=1; fi
 	if [ "$jev_route" = local ]; then refuse_route=1; fi
 
 	if [ "$override_jev" = 1 ] && [ "$reason_given" = 0 ]; then
 		refusal="--override-jev needs a non-empty --reason: an override without a reason is a guess"
-	elif [ "$override_jev" = 1 ]; then
-		# An override is per decision: only the line whose answer the caller contradicted is
-		# marked. Nothing to overrule is not an override.
-		if [ "$refuse_mode" = 1 ]; then mode_overridden=true; fi
-		if [ "$refuse_thinking" = 1 ]; then thinking_overridden=true; fi
-		if [ "$refuse_route" = 1 ]; then route_overridden=true; fi
-		if [ "$mode_overridden" = true ] || [ "$thinking_overridden" = true ] ||
-			[ "$route_overridden" = true ]; then
-			overridden=true
+	else
+		if [ "$override_jev" = 1 ]; then
+			# An override is per decision: only the line whose answer the caller contradicted is
+			# marked. Nothing to overrule is not an override.
+			if [ "$refuse_mode" = 1 ]; then mode_overridden=true; mode_reason=$reason; mode_reason_cat="caller-override"; fi
+			if [ "$refuse_route" = 1 ]; then route_overridden=true; route_reason=$reason; route_reason_cat="caller-override"; fi
 		fi
-	elif [ "$refuse_mode" = 1 ]; then
-		refusal="--mode $mode contradicts jev, which answered '$jev_mode' for this task ($mode_reason).
+		if [ "$refuse_thinking" = 1 ] && non_ws "$thinking_reason_input"; then
+			thinking_overridden=true
+			thinking_reason=$thinking_reason_input
+			thinking_reason_cat="caller-override"
+		fi
+		if [ -z "$refusal" ] && [ "$refuse_mode" = 1 ] && [ "$mode_overridden" != true ]; then
+			refusal="--mode $mode contradicts jev, which answered '$jev_mode' for this task ($mode_reason).
 Re-run without --mode to use jev's answer, or re-run with --override-jev --reason '<why>' to overturn jev."
-	elif [ "$refuse_thinking" = 1 ]; then
-		refusal="--thinking $thinking contradicts jev, which answered effort '$jev_effort' — level '$jev_level' for this task ($thinking_reason).
-Re-run without --thinking to use jev's level, or re-run with --override-jev --reason '<why>' to overturn jev."
-	elif [ -n "$mode" ] && ! host_mode_ok "$mode"; then
-		# Named by the caller and cannot run here: refused before tab.new, so there is no dead tab
-		# to clean up, and the flag that works is in the sentence.
-		refusal="--mode $mode cannot run on this host: $(host_mode_reason "$mode").
+		elif [ -z "$refusal" ] && [ "$refuse_thinking" = 1 ] && [ "$thinking_overridden" != true ]; then
+			refusal="--thinking $thinking contradicts jev, which answered effort '$jev_effort' — level '$jev_level' for this task ($thinking_reason).
+Re-run without --thinking to use jev's level, or re-run with --thinking-reason '<why>' to overturn thinking. A shared --override-jev --reason for mode/route does not change thinking."
+		elif [ -z "$refusal" ] && [ -n "$mode" ] && ! host_mode_ok "$mode"; then
+			# Named by the caller and cannot run here: refused before tab.new, so there is no dead tab
+			# to clean up, and the flag that works is in the sentence.
+			refusal="--mode $mode cannot run on this host: $(host_mode_reason "$mode").
 Re-run with --mode bare, which is the mode that works here."
-	elif [ "$refuse_route" = 1 ]; then
-		refusal="jev routes this task local, so a space and an agent are more than it needs ($route_reason).
+		elif [ -z "$refusal" ] && [ "$refuse_route" = 1 ] && [ "$route_overridden" != true ]; then
+			refusal="jev routes this task local, so a space and an agent are more than it needs ($route_reason).
 Run it here instead:  $BIN/local-run \"<task>\"
 Forcing a remote worker needs --override-jev --reason '<why this cannot run locally>'."
+		fi
+	fi
+	if [ "$mode_overridden" = true ] || [ "$thinking_overridden" = true ] || [ "$route_overridden" = true ]; then
+		overridden=true
 	fi
 
+	local choice_level=$jev_level
+	if [ "$thinking_overridden" = true ]; then choice_level=$caller_thinking_level; fi
+	local max_consent_given=false
+	if non_ws "$deepseek_max_consent"; then max_consent_given=true; fi
+	if [ -z "$refusal" ] && [ "$thinking_deepseek" = true ] && [ "$choice_level" = max ] && [ "$max_consent_given" != true ]; then
+		refusal="DeepSeek thinking max for $thinking_model_label needs Mark's explicit per-case consent, so this spawn refuses fail-closed without making a DeepSeek max call. Re-run with --deepseek-max-consent '<per-case consent>' only when Mark gave it for this worker; a previous consent does not carry to a retry or restart."
+	fi
+	local max_consent_used=false
+	if [ "$thinking_deepseek" = true ] && [ "$choice_level" = max ] && [ "$max_consent_given" = true ]; then
+		max_consent_used=true
+	fi
+	local safe_mode_reason="$mode_reason_cat" safe_route_reason="$route_reason_cat" safe_thinking_reason="$thinking_reason_cat" safe_consent_reason="" thinking_extra
+	if [ "$max_consent_used" = true ]; then
+		safe_consent_reason="explicit-per-case-consent"
+		if ! non_ws "$safe_consent_reason"; then
+			refusal="DeepSeek thinking max for $thinking_model_label needs a non-empty final per-case consent statement; refusing fail-closed."
+			max_consent_used=false
+			safe_consent_reason=""
+		fi
+	fi
+	local thinking_status=started extra_choice_level=$choice_level
+	local extra_mode_overridden=$mode_overridden extra_route_overridden=$route_overridden extra_thinking_overridden=$thinking_overridden
 	if [ -n "$refusal" ]; then
-		record_decision mode "$task" "$jev_mode" "$mode_reason" false "-" "$ev_mode_answer" "$defaults_extra"
-		record_decision route "$task" "$jev_route" "$route_reason" false "-" "$ev_route_answer" "$defaults_extra"
-		record_decision thinking "$task" "$jev_level" "$thinking_reason (jev effort $jev_effort → $jev_level)" false "-" "$ev_thinking_answer" "$defaults_extra"
+		thinking_status=refused
+		extra_choice_level=""
+		extra_mode_overridden=false
+		extra_route_overridden=false
+		extra_thinking_overridden=false
+	fi
+	thinking_extra=$(thinking_extra_json "$JEV_DEFAULTS" "$advice_effort" "$advice_level" "$thinking_defaulted" "$extra_choice_level" "$thinking_model_label" "$thinking_provider" "$thinking_model_id" "$thinking_source" "$thinking_rule" "$safe_mode_reason" "$safe_route_reason" "$safe_thinking_reason" "$max_consent_used" "$safe_consent_reason" "$extra_mode_overridden" "$extra_route_overridden" "$extra_thinking_overridden" "$thinking_status" "$choice_level" "$mode_overridden" "$route_overridden" "$thinking_overridden")
+	local thinking_reason_text="$safe_thinking_reason"
+
+	if [ -n "$refusal" ]; then
+		record_decision mode "$task" "$jev_mode" "$safe_mode_reason" false "-" "$ev_mode_answer" "$defaults_extra"
+		record_decision route "$task" "$jev_route" "$safe_route_reason" false "-" "$ev_route_answer" "$defaults_extra"
+		record_decision thinking "$task" refused "$thinking_reason_text" false "-" "$ev_thinking_answer" "$thinking_extra"
 		die "$refusal"
 	fi
 
@@ -4674,24 +4924,33 @@ Forcing a remote worker needs --override-jev --reason '<why this cannot run loca
 		mode_unavailable_line "$mode"
 		mode_reason="$mode_reason; fell back to bare because $(host_mode_reason "$mode")"
 		mode=bare
+		mode_reason_cat="${mode_reason_cat}+host-fallback"
+		safe_mode_reason="$mode_reason_cat"
+		thinking_extra=$(thinking_extra_json "$JEV_DEFAULTS" "$advice_effort" "$advice_level" "$thinking_defaulted" "$choice_level" "$thinking_model_label" "$thinking_provider" "$thinking_model_id" "$thinking_source" "$thinking_rule" "$safe_mode_reason" "$safe_route_reason" "$safe_thinking_reason" "$max_consent_used" "$safe_consent_reason" "$mode_overridden" "$route_overridden" "$thinking_overridden" started "$choice_level" "$mode_overridden" "$route_overridden" "$thinking_overridden")
 	fi
-	# A --thinking that survives to here either agrees with jev or was overridden on purpose.
-	if [ -z "$thinking" ] || [ "$refuse_thinking" != 1 ]; then thinking=$jev_level; fi
-	jev_level=$thinking
+	jev_level=$choice_level
+	thinking=$choice_level
 	case $mode in bare|sandboxed) runner=$(bin_prog "pi-$mode") ;; no-net) runner=$(bin_prog pi-nonet) ;; *) die "mode must be bare, sandboxed or no-net: '$mode'" ;; esac
 	[ -f "$runner" ] || die "no runner for mode $mode ($runner)"
 
 	# 3. A local route survives only as an override, and the note says so out loud.
 	if [ "$jev_route" = local ]; then
-		printf '%s: note: jev routes this task local (%s); spawning because --override-jev --reason was given.\n' "$prog" "$route_reason" >&2
+		printf '%s: note: jev routes this task local (%s); spawning because --override-jev --reason was given.\n' "$prog" "$safe_route_reason" >&2
+	fi
+
+	local override_record_reason=""
+	if [ "$mode_overridden" = true ] || [ "$route_overridden" = true ]; then
+		override_record_reason="caller-override"
+	elif [ "$thinking_overridden" = true ]; then
+		override_record_reason="caller-override"
 	fi
 
 	# 4. Record the three decisions before doing any work. `overridden` sits on the line whose
 	#    decision was actually overturned, `jev` carries jev's own answer on every line, and
-	#    `defaults` names the fields jev was not sure enough about to decide.
-	record_decision mode "$task" "$mode" "$mode_reason" "$mode_overridden" "$slug" "$ev_mode_answer" "$defaults_extra"
-	record_decision route "$task" "$jev_route" "$route_reason" "$route_overridden" "$slug" "$ev_route_answer" "$defaults_extra"
-	record_decision thinking "$task" "$jev_level" "$thinking_reason (jev effort $jev_effort → $jev_level)" "$thinking_overridden" "$slug" "$ev_thinking_answer" "$defaults_extra"
+	#    the thinking extra names advice, choice, applied (unknown), model and separate reasons.
+	record_decision mode "$task" "$mode" "$safe_mode_reason" "$mode_overridden" "$slug" "$ev_mode_answer" "$defaults_extra"
+	record_decision route "$task" "$jev_route" "$safe_route_reason" "$route_overridden" "$slug" "$ev_route_answer" "$defaults_extra"
+	record_decision thinking "$task" "$jev_level" "$thinking_reason_text" "$thinking_overridden" "$slug" "$ev_thinking_answer" "$thinking_extra"
 
 	# 4b. Review sets the pace in the area the work is in, not across the whole directory. An
 	#     unread report blocks only when the worker's branch touches a path this task names; the
@@ -5060,8 +5319,8 @@ Open it again, or make a new space and start there:
 	local res_token=$SPAWN_RESERVATION_TOKEN reg_rc=0 reg_err
 	reg_err=$(records_mutate "$DELEGATIONS_WRITE" "$(delegations_final_registration_js)" \
 		"$spawn_slug" "$space" "$tab" "$pane" "$terminal" "$cwd" "$mode" "$thinking" "$record_spec" "$report" \
-		"$jev_effort" "$overridden" "$reason" "${updates_branch:-$base_branch}" "$acceptance_bool" "$source_spec" "$SPACE" "$updates" \
-		"$port_slot" "$port_first" "$port_last" "$paths" "$attempt" "$port_first" "$SPAWN_RESERVATION_TOKEN" 2>&1) || reg_rc=$?
+		"$jev_effort" "$overridden" "$override_record_reason" "${updates_branch:-$base_branch}" "$acceptance_bool" "$source_spec" "$SPACE" "$updates" \
+		"$port_slot" "$port_first" "$port_last" "$paths" "$attempt" "$port_first" "$SPAWN_RESERVATION_TOKEN" "$thinking_extra" 2>&1) || reg_rc=$?
 	if [ "$reg_rc" -ne 0 ]; then
 		# Disarm the exit trap: what happens to our reservation and the open tab is decided here,
 		# token-bound, and a replacement reservation is never touched.
@@ -5190,11 +5449,42 @@ Open it again, or make a new space and start there:
 # that this is run 2 and not a second task.
 restart_worker() {
 	local slug=$1 attempt=$2 spec report cwd mode level runner argv out space tab terminal port_first port_last
+	local raw_level map mapped_level map_model map_provider map_id map_source map_rule map_deepseek update_model=false rec_provider rec_model rec_rule
 	spec=$(delegation_field "$slug" spec)
 	report=$(report_path "$slug")
 	cwd=$(delegation_field "$slug" cwd)
 	mode=$(delegation_field "$slug" mode)
-	level=$(delegation_field "$slug" thinking)
+	raw_level=$(delegation_field "$slug" thinking)
+	[ -n "$raw_level" ] || raw_level=$(delegation_field "$slug" choiceLevel)
+	level=$raw_level
+	if [ -n "$raw_level" ]; then
+		map=$(worker_thinking_level "$raw_level")
+		mapped_level=$(printf '%s' "$map" | json_field level)
+		map_model=$(printf '%s' "$map" | json_field model)
+		map_provider=$(printf '%s' "$map" | json_field provider)
+		map_id=$(printf '%s' "$map" | json_field modelId)
+		map_source=$(printf '%s' "$map" | json_field source)
+		map_rule=$(printf '%s' "$map" | json_field rule)
+		map_deepseek=$(printf '%s' "$map" | json_field deepseek)
+		rec_provider=$(delegation_field "$slug" modelProvider)
+		rec_model=$(delegation_field "$slug" model)
+		rec_rule=$(delegation_field "$slug" rule)
+		if [ -n "$mapped_level" ]; then
+			if [ "$mapped_level" = max ] && [ "$map_deepseek" != false ]; then
+				die "refusing to restart $slug at thinking '$raw_level' mapped to '$mapped_level' on DeepSeek or an unverifiable model: Mark's explicit per-case consent does not carry to a restart or retry, so no DeepSeek max call is made fail-closed. Spawn the work again with --deepseek-max-consent only if Mark gives it for this case."
+			fi
+			level=$mapped_level
+			update_model=true
+		else
+			# A record that names a model/provider/rule cannot be silently restarted on an
+			# unverifiable mapping; a legacy record without model fields (pre-feature fixtures)
+			# keeps its old non-max level so existing restart behavior is unchanged.
+			if [ "$raw_level" = max ] || [ "$raw_level" = ultra ] || [ -n "$rec_provider" ] || [ -n "$rec_model" ] || [ -n "$rec_rule" ]; then
+				die "cannot restart $slug: thinking '$raw_level' has an unverifiable mapping for the current model ($map), so the restart is refused fail-closed instead of passing an unvalidated level to the worker."
+			fi
+			level=$raw_level
+		fi
+	fi
 	[ -n "$spec" ] && [ -f "$spec" ] || die "cannot restart $slug: its spec ($spec) is not on disk"
 	[ -n "$cwd" ] && [ -d "$cwd" ] || die "cannot restart $slug: its record names no usable cwd ($cwd)"
 	# The recorded mode is read back and checked, not trusted: a worker recorded as `sandboxed` by a
@@ -5247,7 +5537,7 @@ It is a bash this Windows can spell: install Git for Windows, or set PI_GIT_BASH
 	# `hc send` below is after the unlock.
 	records_mutate "$DELEGATIONS_WRITE" '
 		const fs=require("fs");
-		const [file,slug,space,tab,terminal,attempt]=process.argv.slice(1);
+		const [file,slug,space,tab,terminal,attempt,newLevel,updateModel,model,provider,modelId,modelSource,rule]=process.argv.slice(1);
 		let j={};try{j=JSON.parse(fs.readFileSync(file,"utf8"))}catch{}
 		if (j[slug]) {
 			const e=j[slug];
@@ -5263,9 +5553,19 @@ It is a bash this Windows can spell: install Git for Windows, or set PI_GIT_BASH
 			e.restartList=Array.isArray(e.restartList)?e.restartList:[];
 			e.restartList.push({attempt:Number(attempt),space,terminal:terminal||"",at:new Date().toISOString()});
 			e.taskDelivery="pending";e.taskDelivered=false;e.taskDeliveredAt=null;
+			// A restart is not a runtime observation and never inherits a per-case max consent.
+			// One validated resolution feeds argv and record: keep model, level, choice and rule in
+			// step when the mapping succeeded; applied stays explicitly unobserved.
+			if(newLevel){e.thinking=newLevel;e.choiceLevel=newLevel;e.thinkingStatus="started";}
+			if(updateModel==="true"){
+				e.model=model||null;e.modelProvider=provider||null;e.modelId=modelId||null;
+				e.modelSource=modelSource||null;e.rule=rule||null;
+			}
+			e.applied=null;e.appliedSource="niet geobserveerd";
+			e.deepseekMaxConsent=false;delete e.deepseekMaxConsentReason;
 		}
 		process.stdout.write(JSON.stringify(j,null,2)+"\n");' \
-		"$slug" "$space" "$tab" "$terminal" "$attempt" \
+		"$slug" "$space" "$tab" "$terminal" "$attempt" "$level" "$update_model" "$map_model" "$map_provider" "$map_id" "$map_source" "$map_rule" \
 		|| printf '%s: warning: restart %s of %s could not be recorded in %s\n' "$prog" "$attempt" "$slug" "$DELEGATIONS_WRITE" >&2
 
 	record_decision restart "$spec" "restarted" "the terminal was gone before a report; restart $attempt of 3 as $slug-r$attempt$mode_note" false "$slug"
@@ -8474,6 +8774,12 @@ $refuse  herdr-app do tab.close --id <tab>
 	fi
 	word=$(worker_word "$slug") ||
 		die "no such worker: $slug — nothing to repair. What is tracked: $BIN/delegate list"
+	local repair_level
+	repair_level=$(delegation_field "$slug" choiceLevel)
+	[ -n "$repair_level" ] || repair_level=$(delegation_field "$slug" thinking)
+	if [ -n "$repair_level" ] && ! recovery_max_allowed "$slug" "$repair_level"; then
+		die "refusing to repair $slug at thinking '$repair_level' on DeepSeek or with an unverifiable max mapping: a retry needs Mark's explicit per-case consent again and a previous consent does not carry, so no DeepSeek max call is made fail-closed. Spawn a fresh worker with --deepseek-max-consent only if Mark gives it for this retry."
+	fi
 	task_recover "$slug" || rc=$?
 	word=$(worker_word "$slug") || true
 	printf '%s\n' "$word"
