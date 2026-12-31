@@ -1,16 +1,6 @@
-# pi agent setup — one-command install for a new machine.
-# Usage:  make setup   (or just: make)
+# pi agent tasks: verify, hooks, mutation, audit, evals, retro, gates and tests.
 
-.PHONY: setup bootstrap verify hooks update uninstall mutate mutate-changed mutate-full audit evals evals-install retro retro-install pr-check scripts-test offline-test
-
-# Full provisioning on a new machine: config, hooks, system packages, API key,
-# pi packages, optional local model / dictation venv, then verification.
-setup:
-	@$(CURDIR)/setup.sh
-
-# Config and hooks only — no secrets, no system packages, no optional extras.
-bootstrap:
-	@$(CURDIR)/setup.sh --no-apt --no-verify
+.PHONY: verify hooks uninstall mutate mutate-changed mutate-full audit evals evals-install retro retro-install pr-check scripts-test offline-test
 
 verify:
 	@echo "== pi:            $$(command -v pi || echo MISSING)"
@@ -134,13 +124,9 @@ scripts-test:
 offline-test:
 	@bash $(CURDIR)/scripts/ci-offline.sh
 
-update:
-	@git pull --ff-only
-	@$(CURDIR)/install.sh
-
 # Install and start the weekly eval timer: systemd/pi-evals.{service,timer} copied
-# into ~/.config/systemd/user with %h expanded, then enabled. install.sh does the same
-# on a full setup; this target re-installs after editing the units.
+# into ~/.config/systemd/user with %h expanded, then enabled. Run this after editing
+# the units.
 evals-install:
 	@install -d "$${XDG_CONFIG_HOME:-$$HOME/.config}/systemd/user"
 	@for f in systemd/pi-evals.service systemd/pi-evals.timer; do \
@@ -152,8 +138,8 @@ evals-install:
 	@systemctl --user list-timers pi-evals.timer --no-pager
 
 # Install and start the weekly retro timer: systemd/pi-retro.{service,timer} copied
-# into ~/.config/systemd/user with %h expanded, then enabled. install.sh does the same
-# on a full setup; this target re-installs after editing the units.
+# into ~/.config/systemd/user with %h expanded, then enabled. Run this after editing
+# the units.
 retro-install:
 	@install -d "$${XDG_CONFIG_HOME:-$$HOME/.config}/systemd/user"
 	@for f in systemd/pi-retro.service systemd/pi-retro.timer; do \

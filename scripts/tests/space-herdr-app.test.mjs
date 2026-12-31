@@ -58,21 +58,6 @@ function spaceRun(args, env, cwd) {
 }
 
 /** install — the real engine, into a throwaway HOME. */
-function install(home, env) {
-	const run = spawnSync(process.execPath, [path.join(ROOT, 'install.mjs')], {
-		cwd: ROOT,
-		env: {
-			...env,
-			PI_SKIP_NETWORK: '1',
-			PI_SKIP_SYSTEMD: '1',
-			PI_SKIP_PREREQS: '1',
-			PI_ALLOW_MISSING_PI: '1',
-		},
-		encoding: 'utf8',
-	});
-	return { ...run, out: `${run.stdout}${run.stderr}` };
-}
-
 /** A project folder and the state root a test may write, both inside the temp home. */
 function sandbox(t, home) {
 	const project = path.join(home, 'project');
@@ -144,28 +129,4 @@ test('with no app at all nothing is recorded, and the refusal names the command 
 	// The by-hand line is the one that would have run, focus flag and all.
 	assert.match(made.out, /herdr-app is not on PATH/, made.out);
 	assert.match(made.out, /herdr-app do space\.new --name noapp .*--focus false/, made.out);
-});
-
-test('a second install over the record present asks no app at all, so the count cannot move', (t) => {
-	const home = tempHome(t);
-	const stub = stubHerdrApp(home);
-	const env = withStub(cleanEnv(home), stub);
-
-	const first = install(home, env);
-	assert.equal(first.status, 0, `the first install failed:\n${first.out}`);
-	assert.ok(fs.existsSync(path.join(home, '.pi', 'state', 'spaces', 'harness', 'space.json')), `no harness record:\n${first.out}`);
-	const afterFirst = calls(stub).filter((line) => line.startsWith('do space.new'));
-	assert.equal(afterFirst.length, 1, `the install opened ${afterFirst.length} spaces, not one: ${JSON.stringify(calls(stub))}`);
-	assert.ok(afterFirst[0].includes('--focus false'), `the install's space step grabbed focus: ${afterFirst[0]}`);
-
-	// The count is the claim: a run with the record in place must not ask the app for a space.
-	const before = calls(stub).length;
-	const second = install(home, env);
-	assert.equal(second.status, 0, `the second install failed:\n${second.out}`);
-	assert.equal(
-		calls(stub).filter((line) => line.startsWith('do space.new')).length,
-		afterFirst.length,
-		`the second install opened another space: ${JSON.stringify(calls(stub).slice(before))}`,
-	);
-	assert.match(second.out, /^== space harness: recorded for .*left as it is$/m, `the second run did not say it left the record alone:\n${second.out}`);
 });
