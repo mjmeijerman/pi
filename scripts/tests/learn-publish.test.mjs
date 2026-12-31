@@ -441,7 +441,7 @@ test("a proposal without a Radar line publishes no invented Radar line", () => {
 	assert.equal(r.status, 0, r.stderr);
 
 	const body = readFileSync(PR_BODY(f), "utf8");
-	assert.doesNotMatch(body, /^[*_[:space:]]*Radar[*_[:space:]]*:/im, "no Radar line is invented for a proposal that has none");
+	assert.doesNotMatch(body, /^[*_\t ]*Radar[*_\t ]*:/im, "no Radar line is invented for a proposal that has none");
 	assert.doesNotMatch(body, /blip 11/, "the old forced blip fallback is gone");
 	assert.match(body, /^Mission: Publish the fix a dead learner wrote/m);
 	assert.match(body, /^Review tier: Medium$/m);

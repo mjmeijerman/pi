@@ -443,22 +443,26 @@ test("make pr-check is the documented local caller of the same script", () => {
 });
 
 // The radar gate was removed (decision D15/D16): the old gate name is not a gate
-// that silently passes, it is an unknown gate and a usage error.
+// that silently passes, it is an unknown gate and a usage error. A code path is
+// used, not a doc path: the old radar gate already let a docs-only diff through,
+// so only a code diff can tell a returning code requirement apart.
+const CODE_PATH = "scripts/pr-gate.sh";
+
 test("gate radar is no longer a gate: it is refused as an unknown gate", () => {
-	const r = gate({ body: `${MISSION}\n\nReview tier: High\n`, paths: [DOC], gateName: "radar" });
+	const r = gate({ body: `${MISSION}\n\nReview tier: High\n`, paths: [CODE_PATH], gateName: "radar" });
 	assert.equal(r.status, 2, r.out);
 	assert.match(r.out, /--gate takes all\|mission\|tier\|test-change/);
 	assert.doesNotMatch(r.out, /pr-gate: green/, r.out);
 });
 
-test("a body with no Radar line is green on every remaining gate", () => {
+test("a code diff body with no Radar line is green on every remaining gate", () => {
 	const body = `${MISSION}\n\nReview tier: High\n`;
 	for (const gateName of ["mission", "tier", "test-change"]) {
-		const r = gate({ body, paths: [DOC], gateName });
+		const r = gate({ body, paths: [CODE_PATH], gateName });
 		assert.equal(r.status, 0, `${gateName}: ${r.out}`);
 		assert.match(r.out, /pr-gate: green/, r.out);
 	}
-	const all = gate({ body, paths: [DOC] });
+	const all = gate({ body, paths: [CODE_PATH] });
 	assert.equal(all.status, 0, all.out);
 	assert.match(all.out, /pr-gate: green/, all.out);
 });

@@ -164,7 +164,7 @@ fi
 # for, and no decision changed because of it. `--allow-matrix --reason '<why>'` goes through and
 # lands in state/decisions.jsonl, so a matrix is a decision somebody made and can be argued with.
 #
-# The report skeleton is spawn's to write: reports/<slug>.md is created with the four lines every
+# The report skeleton is spawn's to write: reports/<slug>.md is created with the lines every
 # report carries — `Mission:`, `Review tier:`, `Test change:`, `## Evidence` (which asks
 # for `bin/preflight` by name) and `Commit:` — each left as a `<fill …>` placeholder. The worker
 # fills them in or overwrites the file. `delegate close` already refuses a report that still carries a
