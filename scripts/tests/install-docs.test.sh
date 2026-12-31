@@ -769,10 +769,18 @@ rc_fixture
 load_recover_block rc
 cp "$H/.bashrc" "$DIR/bashrc.orig"
 cp "$H/.zshrc" "$DIR/zshrc.orig"
+cat >"$BIN/zsh" <<SH
+#!/bin/bash
+printf '%s\n' "\$*" >>"$DIR/zsh.log"
+exit 0
+SH
+chmod +x "$BIN/zsh"
+EXTRA_PATH="$BIN"
 run_in_home "$H" recover_rc_append "$H/.bashrc" bash
 case_succeeded 'appended the pi sandbox block'
 run_in_home "$H" recover_rc_append "$H/.zshrc" zsh
 case_succeeded 'appended the pi sandbox block'
+case_require "the zsh check ran with -n" grep -qF -- '-n ' "$DIR/zsh.log"
 case_require "the bash backup matches the bash original" cmp -s "$DIR/bashrc.orig" "$H/.pi-recover-backup/rc.bashrc.bak"
 case_require "the zsh backup matches the zsh original" cmp -s "$DIR/zshrc.orig" "$H/.pi-recover-backup/rc.zshrc.bak"
 case_require "the bash backup is not the zsh file" grep -qF 'BASH_MARKER' "$H/.pi-recover-backup/rc.bashrc.bak"
