@@ -74,8 +74,12 @@ const ctx = (file = "/tmp/session.jsonl", id = "sid-1", mode = "tui") => ({
 });
 
 async function load(pi: any, tag: string) {
-  const mod = await import(`../herdr-agent-state.ts?tag=${tag}-${Date.now()}-${Math.random()}`);
+  const stamp = `${tag}-${Date.now()}-${Math.random()}`;
+  const mod = await import(`../herdr-agent-state.ts?tag=${stamp}`);
   mod.default(pi);
+  // Role policy lives beside the unmodified stock integration; load both as pi does.
+  const role = await import(`../herdr-role-state.ts?tag=role-${stamp}`);
+  role.default(pi);
   return mod;
 }
 
