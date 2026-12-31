@@ -1316,32 +1316,6 @@ check_doc_metadata() {
 	done
 }
 
-check_radar_basis() {
-	local files=() file rel
-	# The stock Herdr Pi integration is installed and managed by Herdr; it must stay
-	# byte-identical to upstream v9, whose header has no Radar basis line. Exempt only
-	# that exact content by its sha256, never a comment-based bypass.
-	local stock_pi_rel="agent/extensions/herdr-agent-state.ts"
-	local stock_pi_sha="2c5272d732b475bbf91a027203b1f98d25fe43d2c1402530a442b288aeaca1e4"
-	shopt -s nullglob
-	files=("$ROOT"/agent/extensions/*.ts)
-	shopt -u nullglob
-	if [ "${#files[@]}" -eq 0 ]; then
-		verdict extension-radar-basis - 0 "no extensions found"
-		return
-	fi
-	for file in "${files[@]}"; do
-		rel="${file#"$ROOT"/}"
-		if grep -qi 'Radar basis' "$file"; then
-			verdict extension-radar-basis "$rel" 1 "declares its Radar basis"
-		elif [ "$rel" = "$stock_pi_rel" ] && [ "$(sha256_of "$file")" = "$stock_pi_sha" ]; then
-			verdict extension-radar-basis "$rel" 1 "unmodified stock Herdr v9 (managed file; sha256 match)"
-		else
-			verdict extension-radar-basis "$rel" 0 "no 'Radar basis' header line — cite blips or delete the extension"
-		fi
-	done
-}
-
 # A Review: line can carry prose after the date ("2027-02-13 — quarterly"),
 # so take the leading date token instead of the whole line. Parsing the line
 # whole made every comparison fail silently and the check passed on nothing.
@@ -2337,7 +2311,6 @@ if [ "$QUICK" = 0 ]; then
 
 	section "metadata — ownership and provenance"
 	check_doc_metadata
-	check_radar_basis
 	check_radar_blips
 	check_review_freshness
 	check_spec_deltas

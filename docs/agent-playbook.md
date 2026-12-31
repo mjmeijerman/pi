@@ -199,7 +199,6 @@ Hard budgets, checked when you edit the harness:
 
 - `agent/AGENTS.md` ≤ 3 KB. It loads on every turn, in every project.
 - Any skill > 150 lines: split it or cut it.
-- Every extension declares its Radar basis in the file header, or it gets deleted.
 
 When an agent gets something wrong, the order of fixes is: deterministic check (hook, test,
 lint rule) → then an instruction. Instructions are the weakest enforcement you have.

@@ -390,20 +390,14 @@ no_test_line() {
 	printf '%s' "$proof"
 }
 
-# A code diff needs a Radar citation (agent/AGENTS.md, checked by
-# `scripts/pr-gate.sh --gate radar`). Only the proposal knows which blip this
-# learner answers, so its line is carried when it has one; a learner branch is
-# the feedback flywheel itself, so that blip and the learner's own test are the
-# honest default rather than an invented number.
-RADAR_BLIP=11
+# A `Radar:` line in the proposal is an optional reference, not a requirement. It
+# is carried when the proposal states one, and nothing is invented or defaulted
+# here: a proposal without a Radar line publishes a body without one.
 radar_line() {
 	local claim=""
 	if [ -n "$PROPOSAL" ] && [ -r "$PROPOSAL" ]; then
 		claim=$(grep -im1 -E '^[*[:space:]]*radar:' "$PROPOSAL" \
 			| sed -E 's/^[*[:space:]]*[Rr]adar[*[:space:]]*:[[:space:]]*[*[:space:]]*//; s/[*`]//g; s/[[:space:]]*$//')
-	fi
-	if [ -z "$claim" ]; then
-		claim="blip $RADAR_BLIP — the failure a learner diagnosed reaches main as a reviewed pull request, checked by the learner's own test"
 	fi
 	printf '%s' "$claim"
 }
@@ -411,14 +405,15 @@ radar_line() {
 # The pull request body, as the gate reads it. Plain lines and no backticks: the
 # spec may be read in a shell, and the gate strips emphasis instead.
 pr_body_body() {
-	local reason proof
+	local reason proof radar
 	printf 'Mission: %s\n' "$(mission_line)"
 	printf 'Review tier: %s\n' "$TIER"
 	reason=$(test_change_line)
 	[ -z "$reason" ] || printf 'Test change: %s\n' "$reason"
 	proof=$(no_test_line)
 	[ -z "$proof" ] || printf 'No test: %s\n' "$proof"
-	printf 'Radar: %s\n' "$(radar_line)"
+	radar=$(radar_line)
+	[ -z "$radar" ] || printf 'Radar: %s\n' "$radar"
 	printf 'Proposal: %s\n' "$PROPOSAL"
 	printf 'Written by a self-learn learner; published by a pi agent space.\n'
 }

@@ -377,18 +377,11 @@ function gate(f, bodyFile, paths) {
 	});
 }
 
-test("the body the spec hands to gh passes the repo's own pr-gate", () => {
-	const f = fixture("after");
-	f.pane = f.publishingPane;
-	const proposal = join(f.dir, "agent", "proposals", "p.md");
-	writeFileSync(
-		proposal,
-		"# Publish the fix a dead learner wrote, so the same FAIL stops being re-learned\n\n**Verdict:** change\n**Risk tier:** Medium (`scripts/`)\n**Radar:** blip 11 — the diagnosed failure reaches main as a reviewed pull request, checked by the learner's own test\n",
-	);
-	// A learner's branch moves a script and its test together, and a learner's
-	// checkout has the origin/main ref the diff is read against. That pair is
-	// exactly what pr-tier asked for a `Test change:` reason on, and what the
-	// old body did not carry.
+// A learner's branch moves a script and its test together, and a learner's
+// checkout has the origin/main ref the diff is read against. That pair is
+// exactly what pr-tier asked for a `Test change:` reason on, and what the old
+// body did not carry.
+function harnessLearnerBranch(f) {
 	const main = spawnSync("git", ["rev-parse", "main"], { cwd: f.dir, encoding: "utf8" }).stdout.trim();
 	spawnSync("git", ["update-ref", "refs/remotes/origin/main", main], { cwd: f.dir, encoding: "utf8" });
 	spawnSync("git", ["checkout", "-q", "learn/test-slug"], { cwd: f.dir, env: GIT_ENV, encoding: "utf8" });
@@ -406,6 +399,17 @@ test("the body the spec hands to gh passes the repo's own pr-gate", () => {
 		encoding: "utf8",
 	});
 	spawnSync("git", ["checkout", "-q", "main"], { cwd: f.dir, env: GIT_ENV, encoding: "utf8" });
+}
+
+test("the body the spec hands to gh passes the repo's own pr-gate", () => {
+	const f = fixture("after");
+	f.pane = f.publishingPane;
+	const proposal = join(f.dir, "agent", "proposals", "p.md");
+	writeFileSync(
+		proposal,
+		"# Publish the fix a dead learner wrote, so the same FAIL stops being re-learned\n\n**Verdict:** change\n**Risk tier:** Medium (`scripts/`)\n**Radar:** blip 11 — the diagnosed failure reaches main as a reviewed pull request, checked by the learner's own test\n",
+	);
+	harnessLearnerBranch(f);
 	const r = run(f, ["test-slug", "--proposal", proposal]);
 	assert.equal(r.status, 0, r.stderr);
 
@@ -413,8 +417,34 @@ test("the body the spec hands to gh passes the repo's own pr-gate", () => {
 	assert.match(body, /^Mission: Publish the fix a dead learner wrote/, "the proposal's H1 becomes the mission");
 	assert.match(body, /^Review tier: Medium$/m, "the gate's spelling, not `Tier:`");
 	assert.match(body, /^Test change: /m, "a test moved beside its source, so the reason is stated");
-	assert.match(body, /^Radar: blip 11 /m, "a code diff cites the blip it answers, and how it is measured");
+	assert.match(body, /^Radar: blip 11 /m, "an explicit Radar line from the proposal is carried as an optional reference");
 	assert.doesNotMatch(body, /^Tier:/m, "the old literal is not the body");
+
+	const verdict = gate(f, PR_BODY(f), pathsFile(f));
+	assert.equal(verdict.status, 0, `pr-gate rejects the published body:\n${verdict.stdout}${verdict.stderr}`);
+	assert.match(verdict.stdout + verdict.stderr, /green/);
+});
+
+test("a proposal without a Radar line publishes no invented Radar line", () => {
+	// The Radar citation is no longer required (decision D15/D16): a learner's
+	// proposal that names no blip must not get the old hard-coded blip 11 line
+	// glued onto the body.
+	const f = fixture("after");
+	f.pane = f.publishingPane;
+	const proposal = join(f.dir, "agent", "proposals", "p.md");
+	writeFileSync(
+		proposal,
+		"# Publish the fix a dead learner wrote, so the same FAIL stops being re-learned\n\n**Verdict:** change\n**Risk tier:** Medium (`scripts/`)\n",
+	);
+	harnessLearnerBranch(f);
+	const r = run(f, ["test-slug", "--proposal", proposal]);
+	assert.equal(r.status, 0, r.stderr);
+
+	const body = readFileSync(PR_BODY(f), "utf8");
+	assert.doesNotMatch(body, /^[*_\t ]*Radar[*_\t ]*:/im, "no Radar line is invented for a proposal that has none");
+	assert.doesNotMatch(body, /blip 11/, "the old forced blip fallback is gone");
+	assert.match(body, /^Mission: Publish the fix a dead learner wrote/m);
+	assert.match(body, /^Review tier: Medium$/m);
 
 	const verdict = gate(f, PR_BODY(f), pathsFile(f));
 	assert.equal(verdict.status, 0, `pr-gate rejects the published body:\n${verdict.stdout}${verdict.stderr}`);
