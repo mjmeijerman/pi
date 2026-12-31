@@ -1,21 +1,13 @@
 // The argv a worker's tab is started with, pinned where it is built.
 //
-// What went wrong: `bin/delegate` handed herdr `["sh","-lc","…"]`, herdr types that
-// argv into the tab's own shell, and on Windows that shell is PowerShell — no `sh` on
-// its PATH. The tab printed "The term 'sh' is not recognized" and stayed a prompt;
-// `delegate spawn` printed its JSON anyway, so the failure was silent. So the first
-// word is resolved (`bin/worker-argv.sh`), and it is resolved the way PowerShell reads
-// it: an absolute Windows path, forward slashes, drive letter.
-//
-// These tests drive the builder directly — it is a sourced function and pure argv in,
-// argv out — so the Windows answer is pinned from any host, and they read `bin/delegate`
-// for the two call sites, because "the spawn was fixed and the restart was not" is
-// exactly how the two spellings drift apart again.
+// On Linux the tab's shell is POSIX, so the first word is always `sh`: a sourced
+// function and pure argv in, argv out. The tests also read `bin/delegate` for the two
+// call sites, because "the spawn was fixed and the restart was not" is exactly how the
+// two spellings drift apart again.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -27,19 +19,12 @@ const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 function hostBash() {
 	// bash first, and not `$SHELL`: the builder is sourced by bash in production
 	// (`bin/delegate`, `scripts/agent-pane.sh`), and a zsh login shell has no `BASH_SOURCE` —
-	// running it under one tested a shell the file never claimed. `$SHELL` and `PI_GIT_BASH`
-	// stay last, as the fallback for a host whose bash is not on the usual PATH.
+	// running it under one tested a shell the file never claimed. `$SHELL` stays last, as the
+	// fallback for a host whose bash is not on the usual PATH.
 	const tries = [];
-	// An absolute path a Windows host can spawn: `command -v bash` answers a POSIX one
-	// (`/usr/bin/bash`), which CreateProcess does not find, so cygpath spells it first.
-	for (const probe of [
-		'cygpath -m "$(command -v bash)" 2>/dev/null || command -v bash',
-		'command -v bash',
-	]) {
-		const r = spawnSync('bash', ['-c', probe], { encoding: 'utf8' });
-		if (r.status === 0 && (r.stdout || '').trim()) tries.push(r.stdout.trim());
-	}
-	tries.push(process.env.PI_GIT_BASH, process.env.SHELL);
+	const r = spawnSync('bash', ['-c', 'command -v bash'], { encoding: 'utf8' });
+	if (r.status === 0 && (r.stdout || '').trim()) tries.push(r.stdout.trim());
+	tries.push(process.env.SHELL);
 	for (const candidate of tries) {
 		if (!candidate) continue;
 		if (spawnSync(candidate, ['-c', 'exit 0'], { stdio: 'ignore' }).status === 0) return candidate;
@@ -57,95 +42,23 @@ function bashOut(script, { bash, env }) {
 	return { status: r.status, stdout: (r.stdout || '').trim(), stderr: (r.stderr || '').trim() };
 }
 
-function tempDir(t) {
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-worker-argv-'));
-	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-	return dir;
-}
-
-/** A "bash.exe" that is only a file: `[ -f ]` is what the resolver asks of it on Windows. */
-function fakeBash(dir) {
-	const file = path.join(dir, 'bash.exe');
-	fs.writeFileSync(file, '');
-	fs.chmodSync(file, 0o755);
-	return file;
-}
-
-/** A fake `cygpath` that answers the one question the builder asks: the Windows spelling. */
-function fakeCygpath(dir, answer) {
-	const file = path.join(dir, 'cygpath');
-	fs.writeFileSync(file, `#!/bin/sh\nprintf '%s\\n' '${answer}'\n`);
-	fs.chmodSync(file, 0o755);
-	return dir;
-}
-
 // The builder is a function, so the test does not need a herdr, a space record or a
 // spawn — none of which exist in a test, and all of which would hide the argv in the
-// middle of a log. `unset OSTYPE MSYSTEM` is what lets a Windows host answer the
-// non-Windows question: PI_PLATFORM is the switch the resolver reads when the shell
-// does not announce itself as MSYS.
-const BUILD = (platform, line) =>
-	[
-		'unset OSTYPE MSYSTEM',
-		`export PI_PLATFORM=${platform}`,
-		'. bin/worker-argv.sh',
-		`worker_tab_argv ${JSON.stringify(line)}`,
-	].join('\n');
+// middle of a log.
+const BUILD = (line) =>
+	['. bin/worker-argv.sh', `worker_tab_argv ${JSON.stringify(line)}`].join('\n');
 
 const bash = hostBash();
 
-test('a host that is not Windows keeps exactly the argv it always had: sh -lc', (t) => {
+test('worker argv on Linux is sh -lc with the command line as one word', (t) => {
 	if (!bash) return t.skip('no bash on this host to run the builder with');
-	const { status, stdout, stderr } = bashOut(BUILD('linux', 'exec pi -a'), {
+	const { status, stdout, stderr } = bashOut(BUILD('exec pi -a'), {
 		bash,
 		env: { PATH: process.env.PATH },
 	});
 	assert.equal(status, 0, stderr);
-	assert.deepEqual(JSON.parse(stdout), ['sh', '-lc', 'exec pi -a']);
-});
-
-test('on Windows the argv starts with the absolute bash, spelled the way PowerShell resolves it', (t) => {
-	if (!bash) return t.skip('no bash on this host to run the builder with');
-	const dir = tempDir(t);
-	const win = 'C:/Windows/System32/fake/bash.exe';
-	// cygpath is the one thing that turns a POSIX path into a Windows one, and a test
-	// host need not have Git for Windows, so the answer is fixed instead of looked up.
-	const pathEnv = [fakeCygpath(dir, win), path.dirname(process.execPath)].join(path.delimiter);
-	const { status, stdout, stderr } = bashOut(BUILD('win32', 'exec pi -a'), {
-		bash,
-		env: { PATH: pathEnv, PI_GIT_BASH: fakeBash(dir) },
-	});
-	assert.equal(status, 0, stderr);
 	const argv = JSON.parse(stdout);
-	assert.equal(argv[0], win, 'the first word is not the absolute Windows bash');
-	assert.equal(argv[1], '-lc');
-	assert.equal(argv[2], 'exec pi -a');
-	// Three words, never one: herdr types argv as argv, and a joined command line would
-	// be re-split by whatever shell types it.
-	assert.equal(argv.length, 3);
-});
-
-test('no bash is a refusal with the line that fixes it, never a tab that types nothing', (t) => {
-	if (!bash) return t.skip('no bash on this host to run the builder with');
-	// PATH holds neither cygpath nor a bash: the resolver's own "no bash found" line.
-	const empty = tempDir(t);
-	const none = bashOut(BUILD('win32', 'exec pi -a'), {
-		bash,
-		env: { PATH: [empty, path.dirname(process.execPath)].join(path.delimiter), PI_GIT_BASH: '' },
-	});
-	assert.notEqual(none.status, 0, 'a spawn with no bash reported success');
-	assert.equal(none.stdout, '', 'it printed an argv anyway');
-	assert.match(none.stderr, /PI_GIT_BASH/);
-
-	// A bash that is there but cannot be spelled for Windows: `/tmp/x/bash.exe` is not a
-	// path PowerShell finds, and printing it would be the same silent dead tab.
-	const unspellable = bashOut(BUILD('win32', 'exec pi -a'), {
-		bash,
-		env: { PATH: [empty, path.dirname(process.execPath)].join(path.delimiter), PI_GIT_BASH: fakeBash(empty) },
-	});
-	assert.notEqual(unspellable.status, 0, 'a POSIX path was handed to PowerShell');
-	assert.equal(unspellable.stdout, '');
-	assert.match(unspellable.stderr, /PI_GIT_BASH/);
+	assert.deepEqual(argv, ['sh', '-lc', 'exec pi -a']);
 });
 
 test('a shell with no BASH_SOURCE is told to source it from bash, not handed a bad substitution', (t) => {
@@ -172,10 +85,10 @@ test('a shell with no BASH_SOURCE is told to source it from bash, not handed a b
 
 test('an empty command line is refused instead of started', (t) => {
 	if (!bash) return t.skip('no bash on this host to run the builder with');
-	const { status, stdout } = bashOut(
-		['unset OSTYPE MSYSTEM', 'export PI_PLATFORM=linux', '. bin/worker-argv.sh', "worker_tab_argv ''"].join('\n'),
-		{ bash, env: { PATH: process.env.PATH } },
-	);
+	const { status, stdout } = bashOut(['. bin/worker-argv.sh', "worker_tab_argv ''"].join('\n'), {
+		bash,
+		env: { PATH: process.env.PATH },
+	});
 	assert.notEqual(status, 0);
 	assert.equal(stdout, '');
 });

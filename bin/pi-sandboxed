@@ -7,11 +7,7 @@
 # checkout that still keeps specs/ and reports/ at its root, and they are added only when they exist.
 #
 # Where pi and the sandbox runner are is resolved at runtime (bin/pi-resolve.sh, $HOME), never
-# carried in this file: one wrapper for every platform, and no path from this developer's laptop.
-#
-# Windows: native Windows has no bwrap and no pisandbox, so this mode refuses with the honest line
-# and a non-zero exit instead of silently running bare or dying on a missing path. The WSL2-backed
-# entry is the one marked place at the bottom.
+# carried in this file: no path from this developer's laptop.
 set -uo pipefail
 here=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
 root=$(cd -- "$here/.." && pwd)
@@ -21,20 +17,6 @@ root=$(cd -- "$here/.." && pwd)
 # on the startup path of every tab must not depend on a variable to know where it lives.
 # shellcheck source=bin/pi-resolve.sh
 . "$here/pi-resolve.sh"
-
-win=0
-pi_is_win && win=1
-
-# --- WSL2 wiring (follow-up worker) ------------------------------------------
-# The only sandbox native Windows can have is a Linux kernel, i.e. WSL2. When that lands it goes
-# here, and nowhere else: detect the distro, then hand this same file to it so the sandbox below is
-# exactly the Linux one —
-#   exec wsl.exe -e bash "$here/pi-sandboxed" "$@"
-# Until then the honest line is the whole of the Windows behaviour.
-if [ "$win" = 1 ]; then
-	printf 'pi-sandboxed: no sandbox on native Windows; run pi under WSL2 (docs/install.md#sandboxing-on-windows)\n' >&2
-	exit 1
-fi
 
 # The pi this session runs, and the directory the sandbox needs on PATH to find it again.
 pi_resolve || exit 127

@@ -21,21 +21,18 @@
 #      `agent/extensions/lib/context-limits.ts` — reading the process environment the launcher
 #      produced and measuring the actual compaction request boundary (one token below and on it).
 #
-# Covers S1-S8 of state/spaces/harness/specs/overleg-role-restore.md:
-#   S1 POSIX official Overleg on a timestamp session (both role vars, 64000 meter and trigger);
-#   S2 PowerShell: pure structure tests always, the real pwsh/powershell execution test when the
-#      host has it (a missing host is reported as SKIP/ONBEWEZEN, never counted green);
+# Covers the Linux/POSIX cases of state/spaces/harness/specs/overleg-role-restore.md:
+#   S1 official Overleg on a timestamp session (both role vars, 64000 meter and trigger);
 #   S3 Werk-Boss 120000; S4 unregistered/Tijdelijk overleg 120000 via the fallback;
 #   S5 unregistered, conflicting, duplicate, empty/whitespace registration fail closed;
 #   S6 worker markers keep 180000; S7 valid overrides and one-off PI_CONTEXT_MAX_TOKENS;
-#   S8 exactly one --session per entry shape and cmd.exe carries no role environment.
+#   S8 exactly one --session per entry shape.
 #
 # No network, no model call, no real tabs, sessions or state; temporary folders and env only.
 set -uo pipefail
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 RESUME="$ROOT/scripts/herdr-resume.mjs"
-TERMINAL="$ROOT/scripts/herdr-terminal.mjs"
 GUARD="$ROOT/agent/extensions/context-loop-guard.ts"
 METER="$ROOT/agent/extensions/context-usage-meter.ts"
 LIMITS="$ROOT/agent/extensions/lib/context-limits.ts"
@@ -99,9 +96,7 @@ if (args[0] === "get") {
 		process.stdout.write(JSON.stringify({ state: "live", argv: ["pi"], foreground: { argv: ["pi"], name: "pi", pid: 1 } }));
 		process.exit(0);
 	}
-	const shell = process.env.FAKE_HC_SHELL === "cmd"
-		? ["C:\\WINDOWS\\system32\\cmd.exe"]
-		: ["/usr/bin/zsh"];
+	const shell = ["/usr/bin/zsh"];
 	process.stdout.write(JSON.stringify({ state: "live", argv: shell, foreground: { argv: shell, name: shell[0], pid: process.pid } }));
 	process.exit(0);
 }
@@ -246,10 +241,10 @@ fail() {
 
 field() { node -e 'const o=JSON.parse(process.argv[1]);const k=process.argv[2];process.stdout.write(String(k.split(".").reduce((a,p)=>a==null?a:a[p],o)))' "$1" "$2"; }
 
-# run_resume <entry-json> [posix|cmd] — run the real restore script on one entry; leaves the log in
+# run_resume <entry-json> — run the real restore script on one entry; leaves the log in
 # $WORK/last-resume.log and the send calls in $WORK/hc-calls.json.
 run_resume() {
-	local entry="$1" shell="${2:-posix}"
+	local entry="$1"
 	rm -rf -- "$WORK/entries"
 	mkdir -p -- "$WORK/entries"
 	printf '%s\n' "$entry" >"$WORK/entries/t.json"
@@ -261,7 +256,6 @@ run_resume() {
 		PI_HERDR_RESUME_ENTRY_MS=0 \
 		PI_HERDR_RESUME_START_MS=1500 \
 		FAKE_HC_LOG="$WORK/hc-calls.json" \
-		FAKE_HC_SHELL="$shell" \
 		node "$RESUME" >"$WORK/last-resume.log" 2>&1
 }
 send_count() {
@@ -270,10 +264,10 @@ send_count() {
 sent_line() {
 	node -e 'const fs=require("node:fs");const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));const s=c.filter(x=>x[0]==="send");process.stdout.write(s.length?s[0][2]:"")' "$WORK/hc-calls.json"
 }
-# resume_line <entry-json> [posix|cmd] — the exact line the restore script typed; fails loudly
-# when it typed none or more than one.
+# resume_line <entry-json> — the exact line the restore script typed; fails loudly when it
+# typed none or more than one.
 resume_line() {
-	run_resume "$1" "${2:-posix}"
+	run_resume "$1"
 	local n
 	n=$(send_count)
 	if [ "$n" != 1 ]; then
@@ -284,7 +278,7 @@ resume_line() {
 	sent_line
 }
 resume_none() {
-	run_resume "$1" "${2:-posix}"
+	run_resume "$1"
 	local n
 	n=$(send_count)
 	if [ "$n" != 0 ]; then
@@ -379,124 +373,6 @@ expect "$OUT" role overleg
 expect "$OUT" envRole overleg
 expect "$OUT" maxTokens 64000
 expect "$OUT" threshold 64000
-
-# ------------------------------------------------------------------------------ S2 PowerShell ---
-new_case "S2 PowerShell pure string and structure checks (always run)"
-PURE=$(node --input-type=module -e '
-import { pathToFileURL } from "node:url";
-const { resumeLine } = await import(pathToFileURL(process.argv[1]).href);
-const facts = { state: "live", foreground: { argv: ["C:\\Program Files\\PowerShell\\7\\pwsh.exe"] } };
-const cmdFacts = { state: "live", foreground: { argv: ["C:\\WINDOWS\\system32\\cmd.exe"] } };
-const entry = { argv: ["C:\\stub.js"], session_path: "C:\\s.jsonl" };
-const role = resumeLine(entry, facts, "overleg");
-const none = resumeLine(entry, facts);
-const invalid = resumeLine(entry, facts, "admin");
-const boss = resumeLine(entry, facts, "boss");
-const cmdPlain = resumeLine(entry, cmdFacts);
-const cmdRole = resumeLine(entry, cmdFacts, "overleg");
-process.stdout.write(JSON.stringify({
-  startsBlock: role.startsWith("& { "),
-  hasTry: role.includes("try { "),
-  savesBeforeSet: role.indexOf("$piResumeRoleCtxSet=$false") < role.indexOf("try { "),
-  savesBoth: role.includes("if (Test-Path Env:PI_CONTEXT_ROLE) { $piResumeRoleCtx=$env:PI_CONTEXT_ROLE; $piResumeRoleCtxSet=$true }") && role.includes("if (Test-Path Env:PI_SPACE_ROLE) { $piResumeRoleSpace=$env:PI_SPACE_ROLE; $piResumeRoleSpaceSet=$true }"),
-  changedAfterInventory: role.includes("$piResumeRoleChanged=$false") && role.indexOf("$piResumeRoleSpaceSet=$true") < role.indexOf("$piResumeRoleChanged=$true") && role.indexOf("$piResumeRoleChanged=$true") < role.indexOf("$env:PI_CONTEXT_ROLE="),
-  setsInside: role.includes("$env:PI_CONTEXT_ROLE=\x27overleg\x27; $env:PI_SPACE_ROLE=\x27overleg\x27; & "),
-  keepsExit: role.includes("$piResumeRoleExit=$LASTEXITCODE") && role.includes("if ($null -ne $piResumeRoleExit) { $global:LASTEXITCODE=$piResumeRoleExit }"),
-  hasFinally: role.includes("} finally { "),
-  restoresOnlyAfterChange: role.includes("} finally { if ($piResumeRoleChanged) { if ($piResumeRoleCtxSet) { $env:PI_CONTEXT_ROLE=$piResumeRoleCtx } else { Remove-Item Env:PI_CONTEXT_ROLE -ErrorAction SilentlyContinue }; if ($piResumeRoleSpaceSet) { $env:PI_SPACE_ROLE=$piResumeRoleSpace } else { Remove-Item Env:PI_SPACE_ROLE -ErrorAction SilentlyContinue } }; if ($null -ne $piResumeRoleExit)"),
-  noUserVars: !/\$r1|\$r2/.test(role),
-  noExec: !/\bexec\b/.test(role),
-  oneSession: (role.match(/--session/g) || []).length === 1,
-  nonePlain: none.startsWith("& ") && !/PI_CONTEXT_ROLE|PI_SPACE_ROLE|try \{|finally/.test(none),
-  invalidPlain: invalid === none,
-  bossRole: boss.includes("$env:PI_CONTEXT_ROLE=\x27boss\x27"),
-  cmdNoEnv: cmdRole === cmdPlain && !/PI_CONTEXT_ROLE|PI_SPACE_ROLE/.test(cmdRole),
-}));
-' "$TERMINAL")
-for check in startsBlock hasTry savesBeforeSet savesBoth changedAfterInventory setsInside keepsExit hasFinally restoresOnlyAfterChange noUserVars noExec oneSession nonePlain invalidPlain bossRole cmdNoEnv; do
-	if [ "$(field "$PURE" "$check")" = "true" ]; then
-		pass "structure: $check"
-	else
-		fail "structure: $check" "$PURE"
-	fi
-done
-
-PWSH=$(command -v pwsh || command -v powershell || true)
-if [ -z "$PWSH" ]; then
-	printf 'SKIP %s: no pwsh/powershell on this host — the real PowerShell execution test is ONBEWEZEN (open decision point), never green\n' "$CASE"
-	PWSH_SKIP=1
-else
-	PWSH_SKIP=0
-	PS_LOG="$WORK/ps-starts.log"
-	: >"$PS_LOG"
-	cat >"$WORK/stub/ps-ok.js" <<'JS'
-const fs = require("node:fs");
-process.stdout.write(`STUB [${process.env.PI_CONTEXT_ROLE ?? ""}] [${process.env.PI_SPACE_ROLE ?? ""}]\n`);
-fs.appendFileSync(process.env.PS_STUB_LOG, "ok\n");
-JS
-	cat >"$WORK/stub/ps-fail.js" <<'JS'
-const fs = require("node:fs");
-process.stdout.write(`STUB [${process.env.PI_CONTEXT_ROLE ?? ""}] [${process.env.PI_SPACE_ROLE ?? ""}]\n`);
-fs.appendFileSync(process.env.PS_STUB_LOG, "fail\n");
-process.exit(7);
-JS
-	ps_line() { # <js-path> <role or "">
-		node --input-type=module -e '
-			import { pathToFileURL } from "node:url";
-			const { resumeLine } = await import(pathToFileURL(process.argv[1]).href);
-			const facts = { state: "live", foreground: { argv: ["C:\\Program Files\\PowerShell\\7\\pwsh.exe"] } };
-			const role = process.argv[3];
-			process.stdout.write(resumeLine({ argv: [process.argv[2]], session_path: "C:\\s.jsonl" }, facts, role));
-		' "$TERMINAL" "$1" "$2"
-	}
-	PS_OK=$(ps_line "$WORK/stub/ps-ok.js" overleg)
-	PS_FAIL=$(ps_line "$WORK/stub/ps-fail.js" boss)
-	PS_PLAIN=$(ps_line "$WORK/stub/ps-ok.js" "")
-	{ # success, failure, restore absent and present, user $r1/$r2, next plain call
-		printf '%s\n' "Remove-Item Env:PI_CONTEXT_ROLE -ErrorAction SilentlyContinue" "Remove-Item Env:PI_SPACE_ROLE -ErrorAction SilentlyContinue"
-		printf '%s\n' '$r1="user1"; $r2="user2"'
-		printf '%s\n' "$PS_OK"
-		printf '%s\n' '"[ok-exit] $LASTEXITCODE"' '"[ok-env] [$env:PI_CONTEXT_ROLE] [$env:PI_SPACE_ROLE]"' '"[vars] $r1 $r2"'
-		printf '%s\n' "$PS_FAIL"
-		printf '%s\n' '"[fail-exit] $LASTEXITCODE"' '"[fail-env] [$env:PI_CONTEXT_ROLE] [$env:PI_SPACE_ROLE]"'
-		printf '%s\n' '$env:PI_CONTEXT_ROLE="keep"; $env:PI_SPACE_ROLE="keep2"'
-		printf '%s\n' "$PS_OK"
-		printf '%s\n' '"[present-env] [$env:PI_CONTEXT_ROLE] [$env:PI_SPACE_ROLE]"'
-		printf '%s\n' "Remove-Item Env:PI_CONTEXT_ROLE -ErrorAction SilentlyContinue" "Remove-Item Env:PI_SPACE_ROLE -ErrorAction SilentlyContinue"
-		printf '%s\n' "$PS_PLAIN"
-		printf '%s\n' '"[plain-env] [$env:PI_CONTEXT_ROLE] [$env:PI_SPACE_ROLE]"'
-	} >"$WORK/ps-run.ps1"
-	PS_OUT=$(PS_STUB_LOG="$PS_LOG" "$PWSH" -NoProfile -NonInteractive -File "$WORK/ps-run.ps1" 2>&1)
-	ps_has() { case $PS_OUT in *"$1"*) pass "$2" ;; *) fail "$2 (missing: $1)" "$PS_OUT" ;; esac; }
-	ps_has "[ok-exit] 0" "the successful stub leaves LASTEXITCODE 0"
-	ps_has "[ok-env] [] []" "the role env is removed again when it was absent"
-	ps_has "[vars] user1 user2" "the user's \$r1/\$r2 are untouched"
-	ps_has "[fail-exit] 7" "the failing stub's real LASTEXITCODE 7 survives the restore"
-	ps_has "[fail-env] [] []" "the failed call leaks no role env"
-	ps_has "[present-env] [keep] [keep2]" "existing env values are restored after the call"
-	ps_has "[plain-env] [] []" "the next plain call inherits no role"
-	ps_has "STUB [overleg] [overleg]" "the stub received both explicit role variables"
-	ps_has "STUB [boss] [boss]" "the failing stub received its registered role"
-	# invalid role: no env at all
-	PS_BAD=$(ps_line "$WORK/stub/ps-ok.js" "admin")
-	if [ "$PS_BAD" = "$PS_PLAIN" ]; then pass "an invalid role produces a plain call with no env"; else fail "an invalid role must produce no env" "$PS_BAD"; fi
-	# failing preparation with pre-existing values: both originals are inventoried before any change,
-	# pi must not start, and existing env values must NOT be removed by finally
-	{ printf '%s\n' '$env:PI_CONTEXT_ROLE="keep"; $env:PI_SPACE_ROLE="keep2"'
-		printf '%s\n' '$r1="user1"; $r2="user2"'
-		printf '%s\n' "function Test-Path { param(\$p) if (\$p -eq 'Env:PI_SPACE_ROLE') { throw 'prep boom' } else { Microsoft.PowerShell.Management\\Test-Path \$p } }"
-		printf '%s\n' "\$ErrorActionPreference='Stop'" "\$caught=''" 'try {' "$PS_OK" '} catch { $caught="yes" }'
-		printf '%s\n' '"[prep] [$caught] [$env:PI_CONTEXT_ROLE] [$env:PI_SPACE_ROLE] [$r1] [$r2]"'
-	} >"$WORK/ps-prep.ps1"
-	PREP_OUT=$(PS_STUB_LOG="$PS_LOG" "$PWSH" -NoProfile -NonInteractive -File "$WORK/ps-prep.ps1" 2>&1)
-	case $PREP_OUT in
-	*"[prep] [yes] [keep] [keep2] [user1] [user2]"*) pass "a failing preparation keeps pre-existing env values and user vars" ;;
-	*) fail "a failing preparation must leave pre-existing env values untouched" "$PREP_OUT" ;;
-	esac
-	# count starts: 4 from ps-run (ok, fail, ok-present, plain) + 0 from the failed preparation
-	STARTS=$(wc -l <"$PS_LOG" | tr -d ' ')
-	if [ "$STARTS" = 4 ]; then pass "a failing preparation started no pi"; else fail "expected 4 stub starts (failed preparation starts none), got $STARTS" "$(cat "$PS_LOG")"; fi
-fi
 
 # ---------------------------------------------------------------------------------- S3 Boss ---
 new_case "S3 Werk-Boss with a timestamp session, registered by boss_claim.tab and terminals"
@@ -712,7 +588,7 @@ expect "$OUT" meterInput 140000
 expect "$OUT" below 0
 expect "$OUT" at 1
 
-# ------------------------------------------------------------------------ S8 session/cmd ---
+# ---------------------------------------------------------------------------- S8 session ---
 new_case "S8 an unregistered entry with stale --session options gets exactly one --session and keeps the rest"
 LINE=$(resume_line "$(printf '{"version":1,"terminal":"t3tmp","tab":"tb-tijdelijk","space":"sp1","mode":"plain","cwd":"%s","session_path":"%s","session_id":"s1","argv":["%s/stub/plain-cli.js","--session","/old/one.jsonl","--session=/old/two.jsonl","-c","--thinking","high"],"labels":{"herdr.space":"sp1","herdr.tab":"tb-tijdelijk"}}' "$WORK/harness" "$SESSION_TIME" "$WORK")")
 [ "$(session_count "$LINE")" = 1 ] && pass "exactly one --session on an unregistered line" || fail "exactly one --session" "$LINE"
@@ -725,37 +601,5 @@ case $LINE in
 *) fail "the other arguments must be kept" "$LINE" ;;
 esac
 
-new_case "S8 cmd.exe carries no role environment and reports the role it cannot carry"
-CMD_ROLE_REPORT=$(node --input-type=module -e '
-import { pathToFileURL } from "node:url";
-const { roleNotCarried } = await import(pathToFileURL(process.argv[1]).href);
-process.stdout.write(roleNotCarried("overleg", "cmd"));
-' "$TERMINAL")
-if [ "$CMD_ROLE_REPORT" = "cmd cannot carry an explicit environment" ]; then
-	pass "the caller is told that cmd cannot carry the role"
-else
-	fail "roleNotCarried must report the missing cmd role" "$CMD_ROLE_REPORT"
-fi
-# A cmd-terminal foreground is not one of the recovered shells (main has never typed into cmd), so
-# the resume loop leaves it alone: nothing is sent and the busy reason is logged.
-resume_none "$(printf '{"version":1,"terminal":"t3cy","tab":"tb-overleg","space":"sp1","mode":"plain","cwd":"%s","session_path":"%s","session_id":"s1","argv":["C:\\\\stale\\\\cli.js"],"labels":{"herdr.space":"sp1","herdr.tab":"tb-overleg"}}' "$WORK/harness" "$SESSION_OVERLEG")" cmd && pass "no line typed into a cmd terminal"
-LOG=$(cat "$WORK/last-resume.log")
-case $LOG in
-*"terminal is busy (C:\\WINDOWS\\system32\\cmd.exe)"*) pass "the cmd terminal is left busy" ;;
-*) fail "the cmd terminal must be left alone as busy" "$LOG" ;;
-esac
-
-new_case "S8 cmd.exe skips a contradictory overleg.jsonl fallback with a message"
-resume_none "$(printf '{"version":1,"terminal":"t3tmp","tab":"tb-unregistered","space":"sp1","mode":"plain","cwd":"%s","session_path":"%s","session_id":"s1","argv":["%s/bin/pi-bare","--provider","openai","--model","gpt-6.3-astra","--thinking","medium"],"labels":{"herdr.space":"sp1","herdr.tab":"tb-unregistered"}}' "$WORK/harness" "$OVERLEG_JSONL" "$ROOT")" cmd && pass "cmd types nothing for the contradictory fallback"
-LOG=$(cat "$WORK/last-resume.log")
-case $LOG in
-*"would still claim overleg"*) pass "the cmd skip reason is logged" ;;
-*) fail "cmd must log why the fallback was skipped" "$LOG" ;;
-esac
-
-printf '\n%s: %d passed, %d failed' "${0##*/}" "$PASS_N" "$FAIL_N"
-if [ "${PWSH_SKIP:-0}" = 1 ]; then
-	printf ' (S2 real PowerShell execution: SKIP/ONBEWEZEN — no pwsh/powershell on this host)'
-fi
-printf '\n'
+printf '\n%s: %d passed, %d failed\n' "${0##*/}" "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]

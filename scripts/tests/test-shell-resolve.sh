@@ -2,16 +2,15 @@
 # Tests for bin/shell-resolve.sh: the one answer to "which bash runs this file", sourced at the top
 # of every bash entry point in bin/.
 #
-# Why these exist: each of those files starts `#!/usr/bin/env bash` and then trusted it. On Windows
-# the shell that runs them may be cmd.exe, PowerShell, or a minimal Git Bash where only sh.exe sits
-# on PATH, so the first bash-only construct failed ten lines deep with "command not found" and the
-# script's own message never appeared. The fix is: nothing runs until the shell running it *is* bash,
-# and a shell that is not bash re-execs under one it resolves, original argv untouched, once. This
-# file is the check that the "once", the argv and the one-line miss still hold — and that the file
-# copied out of a separate checkout into ~/.pi/bin still parses under `sh`, which is the shell that
-# reaches it before any of that.
+# Why these exist: each of those files starts `#!/usr/bin/env bash` and then trusted it. Started
+# from a minimal `sh` where `bash` is not on PATH, the first bash-only construct failed ten lines
+# deep with "command not found" and the script's own message never appeared. The fix is: nothing
+# runs until the shell running it *is* bash, and a shell that is not bash re-execs under one it
+# resolves, original argv untouched, once. This file is the check that the "once", the argv and the
+# one-line miss still hold — and that the file copied out of a separate checkout into ~/.pi/bin
+# still parses under `sh`, which is the shell that reaches it before any of that.
 #
-# Cheap on purpose: no network, no pi session, no Windows host, temp dirs under one mktemp -d.
+# Cheap on purpose: no network, no pi session, temp dirs under one mktemp -d.
 set -uo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"

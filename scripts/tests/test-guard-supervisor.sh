@@ -90,7 +90,7 @@ if [ "$1" = send ]; then
 			const fs = require("fs");
 			// pid 1: `startedWitness` asks whether the foreground pid is still alive, and a made-up
 			// one answers "already exited", which reads as a fill that started nothing.
-			fs.writeFileSync(process.env.HC_FACTS_FILE, JSON.stringify({ address: process.argv[1], state: "live", argv: ["node.exe", "C:/pi/cli.js"], foreground: { argv: ["node.exe", "C:/pi/cli.js"], pid: 1 }, status: { app: "pi", state: "idle" } }) + "\n");
+			fs.writeFileSync(process.env.HC_FACTS_FILE, JSON.stringify({ address: process.argv[1], state: "live", argv: ["node", "/pi/cli.js"], foreground: { argv: ["node", "/pi/cli.js"], pid: 1 }, status: { app: "pi", state: "idle" } }) + "\n");
 		' "$2"
 	fi
 	exit 0
@@ -176,19 +176,17 @@ worker() { # <slug> <worker> <report?>
 	' "$(sd "$1")" "$2" "${3:-}"
 }
 spaces() { printf '%s\n' "$1" >"$HERDR_SPACES"; }
-# hc_facts <terminal> <shell|pi> — what herdr-core says about one terminal: `shell` is the reboot's
-# empty Boss (a live plain PowerShell), `pi` a live Boss (node in the foreground, `app: pi`).
+# hc_facts <terminal> <shell|bash|pi> — what herdr-core says about one terminal: `shell` is the
+# reboot's empty Boss (a live plain shell), `pi` a live Boss (node in the foreground, `app: pi`).
 hc_facts() {
 	node -e '
 		const fs = require("fs"), [file, terminal, kind] = process.argv.slice(1);
 		// `argv` is the launch command hc still holds for the terminal, as real hc answers it: for a
 		// tab herdr handed back, the replacement shell. A fill reads it, because a terminal whose
 		// launch argv is still the program was quit by the person, not lost to a reboot.
-		const shell = { address: terminal, state: "live", argv: ["C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"], foreground: { argv: ["C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"], pid: 16328 } };
-		// A POSIX tab, which is what a Linux/macOS boot hands back and the shell family whose line is
-		// `exec …`: the PowerShell shape above gets `& …`, because PowerShell has no `exec`.
-		const bashShell = { address: terminal, state: "live", argv: ["/bin/bash"], foreground: { argv: ["/bin/bash"], pid: 1 } };
-		const pi = { address: terminal, state: "live", argv: ["node.exe", "C:/pi/cli.js"], foreground: { argv: ["node.exe", "C:/pi/cli.js"], pid: 4242 }, status: { app: "pi", state: "idle" } };
+		const shell = { address: terminal, state: "live", argv: ["/bin/bash"], foreground: { argv: ["/bin/bash"], pid: 1 } };
+		const bashShell = shell;
+		const pi = { address: terminal, state: "live", argv: ["node", "/pi/cli.js"], foreground: { argv: ["node", "/pi/cli.js"], pid: 4242 }, status: { app: "pi", state: "idle" } };
 		const facts = kind === "pi" ? pi : kind === "bash" ? bashShell : shell;
 		fs.writeFileSync(file, JSON.stringify(facts) + "\n");
 	' "$HC_FACTS_FILE" "$1" "$2"

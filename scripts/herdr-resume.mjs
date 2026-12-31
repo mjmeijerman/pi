@@ -54,7 +54,7 @@ import { fileURLToPath } from "node:url";
 // The argv judgement and the line it implies are one reading, shared with `bin/guard`: a second
 // copy is how two programs start disagreeing about whether a terminal is a shell. See
 // `scripts/herdr-terminal.mjs`.
-import { appStatus, isPiArgv, isPlainShellArgv, isQuietShell, isShellArgv, piWitness, programAlive, programName, resumeLine, roleEnvPrefix, roleNotCarried, runningProgram, shellFamily, startedWitness, stripSessionArgs } from "./herdr-terminal.mjs";
+import { appStatus, isPiArgv, isPlainShellArgv, isQuietShell, isShellArgv, piWitness, programAlive, programName, resumeLine, roleEnvPrefix, runningProgram, startedWitness, stripSessionArgs } from "./herdr-terminal.mjs";
 /**
  * The Boss's model, pinned to its provider before a restored session is started.
  *
@@ -88,7 +88,7 @@ export function resumeArgv(argv) {
 	return words;
 }
 
-export { resumeLine, roleEnvPrefix, roleNotCarried, shellFamily, startedWitness, stripSessionArgs };
+export { resumeLine, roleEnvPrefix, startedWitness, stripSessionArgs };
 
 const env = process.env;
 const home = env.HOME ?? "";
@@ -562,12 +562,6 @@ function main() {
 			continue;
 		}
 		const line = resumeLine({ ...effective, argv: resumeArgv(effective.argv) }, facts, effective.role);
-		const missingRole = roleNotCarried(effective.role, shellFamily(facts.foreground?.argv));
-		if (missingRole) {
-			// cmd.exe cannot carry an explicit environment on one command: the line stays as it was
-			// and the missing role is said out loud instead of silently dropped.
-			log(`role ${effective.role} not passed for ${where}: ${missingRole}`);
-		}
 		if (dryRun) {
 			log(`would send ${where}: ${line}`);
 			continue;

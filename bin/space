@@ -71,17 +71,6 @@ if [ -f "$here/shell-resolve.sh" ]; then . "$here/shell-resolve.sh"; fi
 # a symlink lands in otherwise — so this file never works it out a second way.
 pi_home=$_space_home
 pi_bare=$pi_home/bin/pi-bare
-# On Windows Herdr starts a program, and an extensionless bash script is a text file there: the
-# `.cmd` the install writes beside the entry is the only spelling that opens a Boss tab. It is
-# looked for where that install puts it — beside this tool when it runs from the bin directory,
-# otherwise in the bin directory under HOME — and on POSIX neither file exists, so the bare script
-# stays the answer. (Without this, a Windows record carried a path nothing there can start.)
-for boss_cmd in "$here/pi-bare.cmd" "${HOME:-}/.local/bin/pi-bare.cmd"; do
-	if [ -f "$boss_cmd" ]; then
-		pi_bare=$boss_cmd
-		break
-	fi
-done
 # A new Boss's default model, provider and thinking level: DeepSeek Flash at high thinking,
 # pinned to the provider beside it. Workers keep their own model (`bin/delegate`, deepseek-flash);
 # an explicit `--argv` (including an OpenAI Astra one) is recorded as given, never rewritten.

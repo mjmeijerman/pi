@@ -2,8 +2,8 @@
 # guard — the supervisor for durable spaces.
 #
 # bash is resolved at runtime, before anything else runs: see bin/shell-resolve.sh. It re-execs this
-# script under a bash it finds when the shell that started it is not bash (cmd.exe, PowerShell, or a
-# minimal Git Bash with only sh.exe), and says so when there is none.
+# script under a bash it finds when the shell that started it is not bash (for example sh), and says
+# so when there is none.
 # shellcheck source=bin/shell-resolve.sh
 shell_dir=$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")")
 if [ -f "$shell_dir/shell-resolve.sh" ]; then
@@ -107,9 +107,9 @@ fi
 # The app is asked once per pass (`herdr-app ls`) — and once more, under the record lock, before a
 # missing space is rebuilt (`rebuild_guarded`): a recovery that finished between the two readings is
 # the difference between one space and two. Every action is one line, and that line is also
-# appended to `state/guard.log`: the Windows logon entry runs this through a hidden `.vbs`
-# (`state/guard-hidden.vbs`), whose stdout goes nowhere, so a pass that supervised nothing used to
-# read exactly like a pass with nothing to do — silence. `--once` runs exactly one pass so a test
+# appended to `state/guard.log`: the hidden launcher's stdout goes nowhere, so a pass that
+# supervised nothing used to read exactly like a pass with nothing to do — silence. `--once` runs
+# exactly one pass so a test
 # costs a second. It runs under `env -i` with `PATH` and `HOME` because the runner and the sandbox
 # both do: no git config, no login shell, no caller's environment — which is also why `herdr-app`,
 # `hc` and `node` are resolved here instead of trusted to the PATH (see `tool_path`).
@@ -199,16 +199,15 @@ MODE=pass
 # tool_path <env override> <name> [candidate…] — the absolute path of a program this file needs, or
 # nothing when no answer exists.
 #
-# Why this is not `command -v` and done: the Windows logon entry runs the guard through
-# `state/guard-hidden.vbs`, and the task it starts has the Task Scheduler's environment. `herdr-app`
-# and `hc` live on the *user* PATH only (they install under the profile), and `node` is a third
-# case, so a guard started from there found no app, supervised nothing — and said so to a hidden
-# process. Measured 2026-11-26: with a machine-only PATH, `bin/guard --once` printed "herdr-app did
-# not answer, so no space can be supervised" and adopted nothing, while the same pass from a login
-# shell adopted herdr's new space id in one go. Order, best first: the override install.mjs writes
-# into the launcher (the way `resume-hidden.vbs` passes `PI_HERDR_RESUME_HC`), then PATH, then the
-# vendor's own install folders. An override that is not executable falls through instead of
-# shadowing a working program with a deleted one.
+# Why this is not `command -v` and done: the hidden launcher runs the guard from a stripped
+# environment where `herdr-app` and `hc` live on the *user* PATH only (they install under the
+# profile), and `node` is a third case, so a guard started from there found no app, supervised
+# nothing — and said so to a hidden process. Measured 2026-11-26: with a machine-only PATH,
+# `bin/guard --once` printed "herdr-app did not answer, so no space can be supervised" and adopted
+# nothing, while the same pass from a login shell adopted herdr's new space id in one go. Order,
+# best first: the override the launcher sets, then PATH, then the vendor's own install folders.
+# An override that is not executable falls through instead of shadowing a working program with a
+# deleted one.
 tool_path() {
 	local override=${1:-} name=${2:-} c
 	shift 2
@@ -230,17 +229,13 @@ tool_path() {
 	return 0
 }
 NODE=$(tool_path "${PI_GUARD_NODE:-}" node \
-	"${ProgramFiles:-}/nodejs/node.exe" "${HOME:-}/.local/share/pnpm/bin/node" \
+	"${HOME:-}/.local/share/pnpm/bin/node" \
 	"/usr/local/bin/node" "/usr/bin/node")
 HERDR_APP=$(tool_path "${PI_GUARD_HERDR_APP:-}" herdr-app \
-	"${LOCALAPPDATA:-}/Programs/herdr-app/herdr-app.exe" \
-	"${HOME:-}/AppData/Local/Programs/herdr-app/herdr-app.exe" \
 	"${HOME:-}/.local/share/herdr-app/herdr-app" "${HOME:-}/.local/bin/herdr-app")
 # herdr-core's CLI: the only thing that answers what program a terminal's foreground holds.
 # `herdr-app ls` names the app a terminal reports and nothing about the program in front of it.
 HC=$(tool_path "${PI_GUARD_HC:-}" hc \
-	"${LOCALAPPDATA:-}/Programs/herdr-core/hc.exe" \
-	"${HOME:-}/AppData/Local/Programs/herdr-core/hc.exe" \
 	"${HOME:-}/.local/share/herdr-core/hc" "${HOME:-}/.local/bin/hc")
 # node is the one program this file cannot do without — every matcher here, and in space-lib, is a
 # node one-liner that asks for `node` by name — so a resolved node that is not on PATH becomes PATH.
@@ -260,8 +255,6 @@ app_installed() {
 	[ -n "${HERDR_APP:-}" ] || return 1
 	real=$(readlink -f -- "$HERDR_APP" 2>/dev/null || printf '%s' "$HERDR_APP")
 	for cand in \
-		"${LOCALAPPDATA:-}/Programs/herdr-app/herdr-app.exe" \
-		"${HOME:-}/AppData/Local/Programs/herdr-app/herdr-app.exe" \
 		"${HOME:-}/.local/share/herdr-app/herdr-app" "${HOME:-}/.local/bin/herdr-app"; do
 		[ -n "$cand" ] || continue
 		[ "$real" = "$(readlink -f -- "$cand" 2>/dev/null || printf '%s' "$cand")" ] && return 0
@@ -321,9 +314,7 @@ Typical use:
   4. bin/guard status --space <slug>   (then bin/guard cancel --space <slug> if recovery is needed)
 
 Guard reload after changing this file:
-  systemctl --user restart pi-guard.service   (Linux)
-  launchctl kickstart -k gui/$(id -u)/dev.herdr.pi-guard   (macOS)
-  schtasks /End /TN pi-guard && schtasks /Run /TN pi-guard   (Windows)
+  systemctl --user restart pi-guard.service
 Or run one pass by hand: bin/guard --once --space <slug>
 Log: ~/.pi/state/guard.log
 EOF
@@ -953,7 +944,7 @@ boss_terminals() {
 # boss_live <terminal…> — is pi in the Boss tab? Answered by `scripts/herdr-fill.mjs --judge`, whose
 # reading of the terminal is `scripts/herdr-terminal.mjs`'s: the *whole* foreground argv (a sandboxed
 # Boss reads as `bash …/pi-sandbox.sh -- pi …`, so `argv[0]` alone calls a live Boss a shell) and hc's
-# own `app` (a Windows pi is `node …/cli.js`, and neither word is a launcher). That file is the only
+# own `app` (pi reports itself while the foreground names a wrapper). That file is the only
 # reading of a terminal's argv in this tree — `scripts/herdr-resume.mjs` imports the same one — so the
 # question "is pi in there" and the line a fill types can never be answered by two different rules.
 #
@@ -1273,7 +1264,7 @@ guard_arm() {
 	say "canary arm armed for $name: space_id $mid, tab ${tab_id:-unread}, terminal $terminal, session $session, expires $left (${ttl}s)"
 	say "next: quit the Boss yourself in terminal $terminal now (Ctrl-C twice or /quit); do not start pi there"
 	say "the guard is the only launcher: its next pass fills that same tab once with $CANARY canary --provider $CANARY_PROVIDER --model $CANARY_MODEL --thinking $CANARY_THINKING --session $session"
-	say "status: bin/guard status --space $slug   cancel/recovery: bin/guard cancel --space $slug   log: $LOG   reload: systemctl --user restart pi-guard.service (Linux), launchctl kickstart -k gui/\$(id -u)/dev.herdr.pi-guard (macOS), schtasks /End /TN pi-guard && schtasks /Run /TN pi-guard (Windows)"
+	say "status: bin/guard status --space $slug   cancel/recovery: bin/guard cancel --space $slug   log: $LOG   reload: systemctl --user restart pi-guard.service"
 	return 0
 }
 
@@ -2436,7 +2427,7 @@ pass() {
 		# (`is the app running?`). Both land in the log, which is the only place a person can read
 		# them when the logon entry started this with its window hidden.
 		if [ -z "$HERDR_APP" ]; then
-			say "harness: herdr-app was not found on PATH or in herdr's install folder, so no space can be supervised — set PI_GUARD_HERDR_APP to herdr-app.exe (log: $LOG)"
+			say "harness: herdr-app was not found on PATH or in herdr's install folder, so no space can be supervised — set PI_GUARD_HERDR_APP to the herdr-app path (log: $LOG)"
 		else
 			say "harness: herdr-app did not answer ($HERDR_APP ls), so no space can be supervised — is the app running? (log: $LOG)"
 		fi
@@ -2468,7 +2459,7 @@ pass() {
 # one-liners. Said once, in the log, and not looped over: a guard that cannot read a record is a
 # logon entry that would otherwise sit in silence forever.
 if [ -z "$NODE" ]; then
-	say "harness: node was not found on PATH or in its install folder, so no record can be read — set PI_GUARD_NODE to node.exe (PATH: $PATH)"
+	say "harness: node was not found on PATH or in its install folder, so no record can be read — set PI_GUARD_NODE to the node binary (PATH: $PATH)"
 	exit 1
 fi
 
