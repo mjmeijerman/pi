@@ -247,23 +247,69 @@ if [ "$DRY" = 1 ]; then
 fi
 
 # --- run ----------------------------------------------------------------------------------------
+LIB="${PI_TEST_PROCESS_GROUP_LIB:-$self_root/scripts/lib/test-process-group.sh}"
+[ -r "$LIB" ] || die "cannot read process-group library: $LIB"
+# shellcheck source=scripts/lib/test-process-group.sh
+. "$LIB" || die "cannot load process-group library: $LIB"
+
 start=$(date +%s)
 fails=()
-run_one() { # <label> <output-log> <command...>
-	local label=$1 log=$2
-	shift 2
-	if [ "$TIMEOUT" -gt 0 ] && command -v timeout >/dev/null 2>&1; then
-		timeout "$TIMEOUT" "$@" >"$log" 2>&1
-	else
-		"$@" >"$log" 2>&1
+active_pid=""
+stuck_pids=()
+stop_failure=0
+
+run_one_in() { # <cwd> <label> <output-log> <command...>
+	local dir=$1 label=$2 log=$3
+	shift 3
+	local rc
+	pg_start_with_timeout "$TIMEOUT" bash -c 'cd "$1" || exit 127; shift; exec "$@"' _ "$dir" "$@" >"$log" 2>&1
+	active_pid=$PG_PID
+	wait "$active_pid" 2>/dev/null
+	rc=$?
+	if ! pg_stop "$active_pid"; then
+		printf 'test-changed: FAILED stop %s (process group %s still running)\n' "$label" "$active_pid" >&2
+		stop_failure=1
+		stuck_pids+=("$active_pid")
+		[ "$rc" != 0 ] || rc=1
 	fi
-	local rc=$?
+	active_pid=""
 	[ "$rc" = 0 ] || fails+=("$label|$rc|$log")
 	return 0
 }
 
+run_one() { # <label> <output-log> <command...>
+	local label=$1 log=$2
+	shift 2
+	run_one_in "$ROOT" "$label" "$log" "$@"
+}
+
 work=$(mktemp -d "${TMPDIR:-/tmp}/test-changed.XXXXXX") || die "cannot make a temporary directory"
-trap 'rm -rf -- "$work"' EXIT
+cleanup() {
+	local rc=$? p
+	trap - EXIT INT TERM
+	if [ -n "$active_pid" ]; then
+		stuck_pids+=("$active_pid")
+		active_pid=""
+	fi
+	for p in "${stuck_pids[@]}"; do
+		[ -n "$p" ] || continue
+		if ! pg_stop "$p"; then
+			[ "$stop_failure" = 1 ] || printf 'test-changed: FAILED stop process group %s (still running)\n' "$p" >&2
+			stop_failure=1
+		fi
+	done
+	if [ "$stop_failure" = 0 ]; then
+		rm -rf -- "$work"
+	else
+		printf 'test-changed: kept %s: a process group was not stopped\n' "$work" >&2
+		rc=1
+	fi
+	[ "$stop_failure" = 0 ] || rc=1
+	exit "$rc"
+}
+trap 'cleanup' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Shell suites first, one at a time: they are the cheap half and their output names the suite.
 i=0
@@ -286,21 +332,7 @@ fi
 if [ "${#node_ts[@]}" -gt 0 ]; then
 	# The agent suites run from agent/ on purpose: `agent/package.json test` runs them there, and a
 	# test that reads process.cwd() must see the directory CI gives it.
-	(
-		cd agent || exit 127
-		if [ "$TIMEOUT" -gt 0 ] && command -v timeout >/dev/null 2>&1; then
-			timeout "$TIMEOUT" node --test "${node_ts[@]}" >"$work/node-ts.log" 2>&1
-		else
-			node --test "${node_ts[@]}" >"$work/node-ts.log" 2>&1
-		fi
-		rc=$?
-		# A subshell cannot append to the parent's array: the verdict comes back through a file.
-		[ "$rc" = 0 ] || printf 'agent node --test|%s|%s\n' "$rc" "$work/node-ts.log" >"$work/fails.txt"
-	)
-	if [ -s "$work/fails.txt" ]; then
-		while IFS='|' read -r label rc log; do fails+=("$label|$rc|$log"); done <"$work/fails.txt"
-		rm -f "$work/fails.txt"
-	fi
+	run_one_in "$ROOT/agent" "agent node --test" "$work/node-ts.log" node --test "${node_ts[@]}"
 fi
 
 end=$(date +%s)

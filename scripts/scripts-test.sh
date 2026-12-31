@@ -26,8 +26,10 @@
 # ============================================================================
 set -uo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 DIR="$ROOT/scripts/tests"
+LIB="${PI_TEST_PROCESS_GROUP_LIB:-$SCRIPT_DIR/lib/test-process-group.sh}"
 
 JOBS=${JOBS:-$(nproc 2>/dev/null || echo 4)}
 while [ "$#" -gt 0 ]; do
@@ -77,6 +79,16 @@ DIRABS="$(cd "$DIR" 2>/dev/null && pwd)" || {
 	exit 2
 }
 
+[ -r "$LIB" ] || {
+	printf 'scripts-test: cannot read process-group library: %s\n' "$LIB" >&2
+	exit 2
+}
+# shellcheck source=scripts/lib/test-process-group.sh
+. "$LIB" || {
+	printf 'scripts-test: cannot load process-group library: %s\n' "$LIB" >&2
+	exit 2
+}
+
 shopt -s nullglob
 suites=("$DIRABS"/*.test.sh)
 shopt -u nullglob
@@ -103,10 +115,55 @@ mkdir -p "$RUN" || {
 
 LOG=()
 PID=()
+STUCK=()
+REPORTED=()
 used=0
 finished=0
 printed=0
 failed=0
+
+st_finalize() {
+	local i p rc=0
+	for i in "${!PID[@]}"; do
+		p=${PID[$i]:-}
+		[ -n "$p" ] || continue
+		if pg_stop "$p"; then
+			PID[i]=""
+		else
+			printf '== scripts-test: FAILED stop %s (process group %s still running)\n' "${suites[$i]}" "$p" >&2
+			REPORTED[i]=1
+			rc=1
+		fi
+	done
+	for i in "${!STUCK[@]}"; do
+		p=${STUCK[$i]:-}
+		[ -n "$p" ] || continue
+		if pg_stop "$p"; then
+			STUCK[i]=""
+		else
+			rc=1
+		fi
+	done
+	return "$rc"
+}
+
+st_on_signal() { # <exit status>
+	local code=$1
+	trap '' INT TERM
+	st_finalize || code=1
+	exit "$code"
+}
+
+st_on_exit() {
+	local rc=$?
+	trap - EXIT INT TERM
+	st_finalize || rc=1
+	exit "$rc"
+}
+
+trap 'st_on_exit' EXIT
+trap 'st_on_signal 130' INT
+trap 'st_on_signal 143' TERM
 
 # The block for suite N, in glob order: a suite whose rc file exists is done, so
 # its block appears the moment every suite before it has been printed.
@@ -134,11 +191,8 @@ while [ "$finished" -lt "$total" ]; do
 	while [ "$used" -lt "$JOBS" ] && [ "$finished" -lt "$total" ] && [ "$((${#LOG[@]}))" -lt "$total" ]; do
 		i=$((${#LOG[@]}))
 		LOG[i]=$RUN/$i.log
-		(
-			bash "${suites[i]}" >"${LOG[i]}" 2>&1
-			printf '%s\n' "$?" >"${LOG[i]}.rc"
-		) &
-		PID[i]=$!
+		pg_start bash -c 'bash "$1" >"$2" 2>&1; printf "%s\n" "$?" >"$2.rc"' _ "${suites[i]}" "${LOG[i]}"
+		PID[i]=$PG_PID
 		used=$((used + 1))
 	done
 
@@ -152,8 +206,15 @@ while [ "$finished" -lt "$total" ]; do
 		for ((i = 0; i < ${#LOG[@]}; i++)); do
 			[ -n "${PID[i]:-}" ] || continue
 			[ -f "${LOG[i]}.rc" ] || continue
-			wait "${PID[i]}" 2>/dev/null || true
-			PID[i]=""
+			if pg_stop "${PID[i]}"; then
+				PID[i]=""
+			else
+				printf '== scripts-test: FAILED stop %s (process group %s still running)\n' "${suites[i]}" "${PID[i]}" >&2
+				STUCK[i]=${PID[i]}
+				REPORTED[i]=1
+				failed=$((failed + 1))
+				PID[i]=""
+			fi
 			used=$((used - 1))
 			finished=$((finished + 1))
 			moved=1
@@ -164,6 +225,7 @@ while [ "$finished" -lt "$total" ]; do
 	st_flush
 done
 st_flush
+st_finalize || true
 
 [ "$failed" -eq 0 ] || printf '== scripts-test: %d of %d bash suite(s) failed\n' "$failed" "$total" >&2
 [ "$failed" -eq 0 ]
