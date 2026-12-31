@@ -88,16 +88,6 @@ jobs:
         # zizmor: ignore[adhoc-packages]
         run: npm install --no-save --no-package-lock @earendil-works/pi-coding-agent@1.12.0 @earendil-works/pi-ai@1.12.0 @earendil-works/pi-tui@1.12.0
 
-      # Incremental state makes the weekly run cheap: mutants whose source and
-      # covering tests are unchanged keep their previous verdict.
-      - name: restore incremental state
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: agent/reports/stryker/stryker-incremental.json
-          key: stryker-incremental-${{ github.run_id }}
-          restore-keys: |
-            stryker-incremental-
-
       - name: stryker run
         env:
           PI_REAL_PACKAGES_DIR: ${{ github.workspace }}/agent/node_modules/@earendil-works
@@ -146,7 +136,7 @@ jobs:
     # deterministically, file then line, so the same diff always tests the same
     # 200 and two pushes of it stay comparable. What the cap defers is not
     # forgotten: it is printed into the job summary and it is what the weekly
-    # `mutation` job (uncapped, break null, its own cache) sweeps in full.
+    # `mutation` job (uncapped, break null) sweeps in full.
     # --cap lives in scripts/mutate-changed.sh, next to the range rule it spends;
     # --cap 0 means no cap, which is why the weekly path passes nothing at all.
     timeout-minutes: 60
@@ -221,46 +211,20 @@ jobs:
         # zizmor: ignore[adhoc-packages]
         run: npm install --no-save --no-package-lock @earendil-works/pi-coding-agent@1.12.0 @earendil-works/pi-ai@1.12.0 @earendil-works/pi-tui@1.12.0
 
-      # The wall time is the mutants, not the checkout: 710 of them cost 25m18s,
-      # and a re-push on the same base asks about the same mutants again. Stryker
-      # keeps their verdicts in an incremental report, and until now this job
-      # threw it away (the derived config below set `incremental: false`, because
-      # 10.1.1 has no CLI flag for it — `--incremental false` is read as a config
-      # path and dies with `ConfigReaderError: Invalid config file "false"`, and
-      # `--force` skips the file instead of trusting it). Persisting it is only
-      # sound if the key changes whenever anything that decides a verdict does:
+      # The derived config below inherits `incremental: false` from
+      # stryker.conf.json, so this job restores no incremental cache: a cached
+      # Kill is a gate that passes a mutant nobody decided, and
+      # scripts/tests/stryker-config.test.mjs pins that the derived config keeps
+      # reuse off.
       #
-      #   * every TypeScript file under agent/extensions, tests included. The
-      #     command runner reports no per-test coverage, so stryker's own reuse
-      #     rule degenerates to "same mutant, same result" — a weakened test would
-      #     inherit a cache that predates it. Hashing the whole tree is what makes
-      #     a changed test a cache miss instead of a stale Killed.
-      #   * stryker.conf.json and the lockfile: a new stryker, timeout or mutator
-      #     set is a different verdict on the same code.
-      #   * the base sha, last, so a base move still restores through the
-      #     restore-key prefix; reuse is by mutant identity, which a base move
-      #     does not touch.
-      #
-      # The weekly `mutation` job has its own cache and its own key; that path is
-      # never capped and never inherits this one.
-      - name: restore incremental state
-        if: steps.changed.outputs.skip != 'true'
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: agent/reports/stryker/stryker-incremental.json
-          key: stryker-pr-${{ hashFiles('agent/extensions/**/*.ts') }}-${{ hashFiles('agent/stryker.conf.json', 'agent/package-lock.json', '.node-version') }}-${{ github.event.pull_request.base.sha }}
-          restore-keys: |
-            stryker-pr-${{ hashFiles('agent/extensions/**/*.ts') }}-${{ hashFiles('agent/stryker.conf.json', 'agent/package-lock.json', '.node-version') }}-
-
       # stryker 10's CLI has no --thresholds flag (it rejects
       # --thresholds.break) and no boolean `--incremental` value at all, so the PR
       # verdict is built from the weekly config with two keys changed: break 100,
       # so one surviving mutant fails the job, and its own report paths, so a
       # capped PR run never overwrites the weekly run's report. `incremental`
-      # stays on — that is the cache above — and it is keyed so that nothing which
-      # decides a mutant's verdict can be older than the cache. Derived, not
-      # copied: the two configs cannot drift.
-      - name: pr mutation config (break 100, cache-friendly)
+      # stays false, inherited from the base config. Derived, not copied: the
+      # two configs cannot drift.
+      - name: pr mutation config (break 100)
         if: steps.changed.outputs.skip != 'true'
         run: |
           set -euo pipefail
