@@ -85,6 +85,26 @@ EOF
 	chmod +x "$path"
 }
 
+# fake_job_log <path> <fail-runs> <log file> — like fake_job, but the failing run prints the log
+# file's lines instead of one fixed line, so a case can control what the job's output looks like.
+fake_job_log() { # <path> <fail-runs> <log file>
+	local path=$1 fails=$2 log=$3 count="$1.count"
+	cat >"$path" <<EOF
+#!/usr/bin/env bash
+n=0
+[ -f "$count" ] && n=\$(cat "$count")
+n=\$((n + 1))
+printf '%s\n' "\$n" >"$count"
+if [ "\$n" -le $fails ]; then
+	cat $(printf '%q' "$log")
+	exit 1
+fi
+printf 'ok 1 — the same test, second time\n'
+exit 0
+EOF
+	chmod +x "$path"
+}
+
 runs_of() { # <job path> — how many times the runner started that job
 	local count="$1.count"
 	if [ -f "$count" ]; then cat "$count"; else printf '0'; fi
@@ -197,7 +217,46 @@ expect_rc 0 "a passing job passes"
 out_lacks 'flake:' "a green job is not a flake"
 [ "$(flake_lines)" = 0 ] && pass "no flake object was written" || fail "no flake object was written" "$(cat "$FLAKES" 2>/dev/null)"
 
-# --- 7. the check bites: a ci that writes into the checkout must fail it -------------------------
+# --- 7. an `ok` line that mentions FAIL is not the failure signature ----------------------------
+# The old signature regex matched FAIL anywhere on a line, so `ok  a tampered skill: the FAIL
+# names the tampered file` (scripts/test-skills-lock.sh:108) was stored as the flake's cause — 89
+# of 95 records in state/flakes.jsonl. The ok line comes first in the log here, so a regex that
+# matches it anywhere still loses to the real `not ok` line below it.
+case_start "ok-line-mentions-fail"
+reset_flakes
+cat >"$WORK/log-okfail" <<'LOG'
+ok 1 — a tampered skill: the FAIL names the tampered file
+not ok 2 — deadlock in the watcher
+LOG
+fake_job_log "$WORK/okfail" 1 "$WORK/log-okfail"
+run_ci "$(one_job_table "$WORK/okfail" okfail)"
+expect_rc 0 "the job that fails once then passes is green"
+if grep -Fq '"signature":"not ok 2' "$FLAKES" 2>/dev/null; then pass 'the signature is the real fail line'; else fail 'the signature is the real fail line' "$(cat "$FLAKES" 2>/dev/null)"; fi
+if grep -Fq 'the FAIL names the tampered file' "$FLAKES" 2>/dev/null; then fail 'the ok line with FAIL in it is not the signature' "$(cat "$FLAKES" 2>/dev/null)"; else pass 'the ok line with FAIL in it is not the signature'; fi
+
+# --- 8. a real FAIL status at the line's start is still a signature, and no fail line falls back ----
+case_start "fail-status-and-fallback"
+reset_flakes
+cat >"$WORK/log-failstatus" <<'LOG'
+ok 1 — a tampered skill: the FAIL names the tampered file
+FAIL scripts/tests/test-skills-lock.sh: the tampered file was accepted
+LOG
+fake_job_log "$WORK/failstatus" 1 "$WORK/log-failstatus"
+run_ci "$(one_job_table "$WORK/failstatus" failstatus)"
+expect_rc 0 "a job failing once on a FAIL status line is green on retry"
+if grep -Fq '"signature":"FAIL scripts/tests/test-skills-lock.sh' "$FLAKES" 2>/dev/null; then pass 'a FAIL status line at the start is captured'; else fail 'a FAIL status line at the start is captured' "$(cat "$FLAKES" 2>/dev/null)"; fi
+reset_flakes
+cat >"$WORK/log-nofail" <<'LOG'
+ok 1 — a tampered skill: the FAIL names the tampered file
+summary: one test did not pass
+LOG
+fake_job_log "$WORK/nofail" 1 "$WORK/log-nofail"
+run_ci "$(one_job_table "$WORK/nofail" nofail)"
+expect_rc 0 "a job with no fail line still flakes green on retry"
+if grep -Fq '"signature":"summary: one test did not pass"' "$FLAKES" 2>/dev/null; then pass 'with no fail line the signature falls back to the last log line'; else fail 'with no fail line the signature falls back to the last log line' "$(cat "$FLAKES" 2>/dev/null)"; fi
+if grep -Fq 'the FAIL names the tampered file' "$FLAKES" 2>/dev/null; then fail 'the fallback does not pick the ok line either' "$(cat "$FLAKES" 2>/dev/null)"; else pass 'the fallback does not pick the ok line either'; fi
+
+# --- 9. the check bites: a ci that writes into the checkout must fail it -------------------------
 # Without this the assertion above is a claim, not a measurement: the file it compares exists in a
 # checkout that records real flakes, so "it did not grow" has to be shown able to say "it grew".
 case_start "checkout-bite"

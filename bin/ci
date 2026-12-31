@@ -255,8 +255,13 @@ ci_json_str() { # <text> — safe inside a JSON string; a quote becomes ' rather
 }
 
 ci_flake_signature() { # <log> — the failing test's own name, when the job printed one
+	# The marker has to be the line's own status, not a word inside a test name: an `ok` line
+	# such as `ok 1 - the FAIL names the tampered file` is a pass and must never become the
+	# signature (89 of 95 old records were exactly that). So `not ok`, `FAIL` as status and
+	# `✗` only count at the line's start, after indentation; no fail line at all falls back
+	# to the job's last line.
 	local line
-	line=$(grep -aE '(^|[[:space:]])(not ok|FAIL|✗)' -- "$1" 2>/dev/null | head -n 1)
+	line=$(grep -aE '^[[:space:]]*(not ok([[:space:]]|$)|FAIL([[:space:]:]|$)|✗)' -- "$1" 2>/dev/null | head -n 1)
 	[ -n "$line" ] || line=$(ci_last_line "$1")
 	line=${line#"${line%%[![:space:]]*}"}
 	line=${line%"${line##*[![:space:]]}"}
