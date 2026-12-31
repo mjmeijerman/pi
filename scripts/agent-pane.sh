@@ -67,8 +67,7 @@ need() { command -v "$1" >/dev/null 2>&1 || die "$1 not found in PATH"; }
 
 # The argv a tab is started with: `bin/worker-argv.sh` is the one spelling, shared with
 # `bin/delegate`, so a tab opened here and a worker started there cannot disagree about the
-# first word. It matters on Windows, where herdr types that argv into PowerShell and `sh` is
-# not a name it knows. Sourced lazily like space_lib: the hidden path never builds one.
+# first word. Sourced lazily like space_lib: the hidden path never builds one.
 worker_lib() {
 	local dir
 	dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")/../bin" 2>/dev/null && pwd) || return 1

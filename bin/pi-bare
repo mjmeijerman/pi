@@ -8,7 +8,7 @@
 # with an explicit PI_CONTEXT_ROLE/PI_SPACE_ROLE first, and exported explicitly either way.
 #
 # Where pi is lives in bin/pi-resolve.sh, shared with the two sandboxed modes: this file carries no
-# home directory, so the same wrapper starts pi on Linux, macOS and Git Bash on Windows.
+# home directory, so the same wrapper starts pi on Linux.
 set -uo pipefail
 here=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
 # shellcheck source=bin/pi-resolve.sh

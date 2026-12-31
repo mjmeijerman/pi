@@ -13,8 +13,8 @@
 //
 // reads the terminal (`hc get <terminal> --json`), judges it with the same reading of argv
 // `herdr-resume` uses (`scripts/herdr-terminal.mjs`), and only when it is a *quiet shell* types the
-// record's argv into it — `exec …` on POSIX, `& …` on PowerShell, the line for cmd — then waits a
-// bounded time for the foreground to stop being that shell. Answers one JSON object:
+// record's argv into it (`exec …`), then waits a bounded time for the foreground to stop being that
+// shell. Answers one JSON object:
 //
 //   {"outcome":"filled",         "terminal":"t1","line":"exec …"}
 //   {"outcome":"busy",           "terminal":"t1","reason":"foreground pi"}

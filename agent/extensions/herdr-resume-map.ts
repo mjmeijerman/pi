@@ -45,14 +45,12 @@ export interface Launch {
 }
 
 /** The shells hc starts a lost program back with (`hc --skill`, recovery). */
-const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "nu", "pwsh", "powershell", "elvish", "xonsh"]);
+const SHELLS = new Set("sh bash zsh dash ksh fish nu elvish xonsh".split(" "));
 
 /** True when this argv is a shell, i.e. what recovery leaves behind. */
 export function isShellArgv(argv: string[] | null | undefined): boolean {
 	if (!Array.isArray(argv) || argv.length === 0) return false;
-	const name = basename(String(argv[0]))
-		.toLowerCase()
-		.replace(/\.exe$/, "");
+	const name = basename(String(argv[0])).toLowerCase();
 	return SHELLS.has(name);
 }
 

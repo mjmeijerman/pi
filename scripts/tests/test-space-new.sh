@@ -498,22 +498,11 @@ case $OUT in
 esac
 if [ "$(tab_names tabspace)" = "Boss,logs" ]; then pass 'the record is unchanged'; else fail 'the refused verb removed the entry' "$(cat "$(record tabspace)")"; fi
 
-new_case 'the Boss argv is the .cmd in the bin directory when there is one'
-# Windows starts a program, not a shebang: the install writes `<bin dir>/pi-bare.cmd`
-# and Herdr cannot start the extensionless script the record used to carry. The
-# file only exists there on Windows, so its presence is the whole test. The default
-# argv now also carries the Boss's provider, model and thinking level (DeepSeek Flash,
-# high, pinned with --provider deepseek) after the bare entry.
+new_case 'the default Boss argv is the pi-bare script plus provider/model/thinking flags'
 PC="$WORK/projcmd"
 project "$PC"
-run "$SPACE" new --name posixboss --project "$PC"
-if node -e 'const j=require(process.argv[1]);process.exit(JSON.stringify(j.boss_argv)===JSON.stringify([process.argv[2],"--provider","deepseek","--model","deepseek-flash","--thinking","high"])?0:1)' "$(record posixboss)" "$ROOT/bin/pi-bare"; then pass 'without a .cmd the bare script plus the provider/model/thinking flags is recorded'; else fail 'the default Boss argv is not the script beside bin/ plus the new defaults' "$(cat "$(record posixboss)")"; fi
-mkdir -p "$HOME/.local/bin"
-printf '@echo off\r\n' >"$HOME/.local/bin/pi-bare.cmd"
-run "$SPACE" new --name winboss --project "$PC"
-if [ "$RC" -eq 0 ]; then pass 'the space is made with a .cmd present'; else fail 'space new failed with a .cmd present' "$OUT"; fi
-if node -e 'const j=require(process.argv[1]);process.exit(JSON.stringify(j.boss_argv)===JSON.stringify([process.argv[2],"--provider","deepseek","--model","deepseek-flash","--thinking","high"])?0:1)' "$(record winboss)" "$HOME/.local/bin/pi-bare.cmd"; then pass 'the .cmd plus the provider/model/thinking flags is recorded as the Boss argv'; else fail 'the record does not name the .cmd with the new defaults' "$(cat "$(record winboss)")"; fi
-rm -f "$HOME/.local/bin/pi-bare.cmd"
+run "$SPACE" new --name bossargv --project "$PC"
+if node -e 'const j=require(process.argv[1]);process.exit(JSON.stringify(j.boss_argv)===JSON.stringify([process.argv[2],"--provider","deepseek","--model","deepseek-flash","--thinking","high"])?0:1)' "$(record bossargv)" "$ROOT/bin/pi-bare"; then pass 'the bare script plus the provider/model/thinking flags is recorded'; else fail 'the default Boss argv is not the script beside bin/ plus the new defaults' "$(cat "$(record bossargv)")"; fi
 
 printf '\n%d passed, %d failed\n' "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]

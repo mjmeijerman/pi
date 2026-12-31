@@ -11,7 +11,7 @@
 import { existsSync } from "node:fs";
 
 /** Every word that is a plain shell at a prompt. Mirrors `isShellArgv` in agent/extensions/herdr-resume-map.ts. */
-export const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "nu", "pwsh", "powershell", "elvish", "xonsh"]);
+export const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "nu", "elvish", "xonsh"]);
 
 /**
  * Every word that means a pi session is the thing in the terminal: the bare launcher, the
@@ -27,10 +27,10 @@ export function isShellArgv(argv) {
 }
 
 /**
- * Options that leave a shell at an interactive/login prompt: per shell family, an explicit
- * allowlist of short flags (single letters that may be combined) and safe long options. Unknown
- * options, `--`, positional/script arguments and command options are all refused. PowerShell
- * options are case-insensitive; POSIX shell options are not.
+ * Options that leave a shell at an interactive/login prompt: per shell, an explicit allowlist of
+ * short flags (single letters that may be combined) and safe long options. Unknown options, `--`,
+ * positional/script arguments and command options are all refused; POSIX shell options are
+ * case-sensitive.
  */
 const SHELL_OPTION_ALLOWLIST = new Map([
 	["sh", { short: "il", long: new Set(["--login"]) }],
@@ -42,15 +42,12 @@ const SHELL_OPTION_ALLOWLIST = new Map([
 	["nu", { short: "il", long: new Set(["--login", "--interactive"]) }],
 	["elvish", { short: "i", long: new Set(["--interactive"]) }],
 	["xonsh", { short: "il", long: new Set(["--login", "--interactive"]) }],
-	["pwsh", { short: "", long: new Set(["-noexit", "-nologo", "-noprofile", "-login"]), foldCase: true }],
-	["powershell", { short: "", long: new Set(["-noexit", "-nologo", "-noprofile", "-login"]), foldCase: true }],
 ]);
 
 /**
  * A plain interactive shell at its prompt: the shell itself and at most harmless login/interactive
  * flags from its own allowlist. A shell running a script (`bash /tmp/script.sh`, `bash -- -job.sh`)
- * or a command (`bash -c …`, `pwsh -Command …`) is a busy program, not a prompt a resume line may
- * be typed into.
+ * or a command (`bash -c …`) is a busy program, not a prompt a resume line may be typed into.
  */
 export function isPlainShellArgv(argv) {
 	if (!isShellArgv(argv)) return false;
@@ -59,27 +56,24 @@ export function isPlainShellArgv(argv) {
 	for (let i = 1; i < argv.length; i += 1) {
 		const raw = argv[i];
 		if (typeof raw !== "string" || raw.length === 0 || raw === "-" || raw === "--") return false;
-		const arg = spec.foldCase ? raw.toLowerCase() : raw;
-		if (spec.long.has(arg)) continue;
-		if (spec.short && /^-[a-z]+$/.test(arg) && [...arg.slice(1)].every((ch) => spec.short.includes(ch))) continue;
+		if (spec.long.has(raw)) continue;
+		if (spec.short && /^-[a-z]+$/.test(raw) && [...raw.slice(1)].every((ch) => spec.short.includes(ch))) continue;
 		return false;
 	}
 	return true;
 }
 
 /**
- * One word of an argv, as the kernel would name the program: no folder, no `.exe`.
+ * One word of an argv, as the kernel would name the program: no folder.
  *
- * Both separators, always, and never `node:path`'s `basename`: that one answers in the *host's*
- * flavour, so on a Linux host `basename("C:\\WINDOWS\\…\\powershell.exe")` is the whole string and
- * a Windows tab classified as POSIX — six green cases on Windows and six red ones in CI
- * (PR #262, job `scripts tests`). The path's own spelling decides, not the host's.
+ * Never `node:path`'s `basename`: that one answers in the *host's* flavour, and the reading must
+ * not depend on the host that runs a test.
  */
 export function programName(word) {
 	// Never coerce arbitrary JSON values: an object with `toString: null` throws in String().
 	if (typeof word !== "string") return "";
-	const name = word.slice(Math.max(word.lastIndexOf("/"), word.lastIndexOf("\\")) + 1);
-	return name.toLowerCase().replace(/\.exe$/, "");
+	const name = word.slice(word.lastIndexOf("/") + 1);
+	return name.toLowerCase();
 }
 
 /**
@@ -144,45 +138,6 @@ export function shellQuote(word) {
 	return `'${String(word).replace(/'/g, `'\\''`)}'`;
 }
 
-/** A word as a recovered PowerShell reads it: `'…'`, and a quote inside is `''`. */
-export function psQuote(word) {
-	return `'${String(word).replace(/'/g, "''")}'`;
-}
-
-/** A word as a recovered cmd.exe reads it. */
-export function cmdQuote(word) {
-	return `"${String(word).replace(/"/g, '""')}"`;
-}
-
-/**
- * A word neither shell will take apart: no space, no quote, no `@`, no sigil. Everything else is
- * quoted, which is what makes a `C:\Program Files\…` path and npm's `@earendil-works` folder work.
- */
-export function plainWord(word) {
-	return /^[A-Za-z0-9_+:,./\\-]+$/.test(String(word));
-}
-
-export function psWord(word) {
-	return plainWord(word) ? String(word) : psQuote(word);
-}
-
-export function cmdWord(word) {
-	return plainWord(word) ? String(word) : cmdQuote(word);
-}
-
-/**
- * Which shell owns a recovered terminal. herdr hands out `powershell.exe` on Windows, and
- * PowerShell has no `exec`: the POSIX line was typed there every boot and every boot it was a
- * `CommandNotFoundException` in the tab, so the Boss came back as a prompt full of red text
- * (measured 2026-11-24: `hc read t15`, the same four lines, one pair per attempt).
- */
-export function shellFamily(argv) {
-	const name = programName(argv?.[0]);
-	if (name === "powershell" || name === "pwsh") return "powershell";
-	if (name === "cmd") return "cmd";
-	return "posix";
-}
-
 /** Every role bin/pi-bare accepts as an explicit PI_CONTEXT_ROLE/PI_SPACE_ROLE. Anything else is no role. */
 export const EXPLICIT_ROLES = new Set(["boss", "overleg", "worker"]);
 
@@ -191,67 +146,16 @@ function explicitRole(role) {
 }
 
 /**
- * The explicit role environment a restored POSIX tab carries. The role is handed over on the
- * resume line, never inferred later from the tab name or the session file name: bin/pi-bare reads
+ * The explicit role environment a restored tab carries. The role is handed over on the resume line,
+ * never inferred later from the tab name or the session file name: bin/pi-bare reads
  * PI_CONTEXT_ROLE/PI_SPACE_ROLE first and validates them fail-closed, and bin/context-settings then
- * gives that role its effective limit. POSIX runs the command through `/usr/bin/env`, which affects
- * that one process and nothing in the recovered shell.
- *
- * PowerShell sets `$env:` on the shell's own process, so `psRoleCall` puts both values back
- * afterwards; cmd.exe has no safe way to prefix one command, so it adds nothing — the existing line
- * and the default role stay as they were (fail-closed, no role escalation) and the caller logs the
- * missing role.
+ * gives that role its effective limit. `/usr/bin/env` affects that one process and nothing in the
+ * recovered shell.
  */
-export function roleEnvPrefix(role, family) {
+export function roleEnvPrefix(role) {
 	const value = explicitRole(role);
 	if (!value) return "";
-	if (family === "posix") return `/usr/bin/env PI_CONTEXT_ROLE=${value} PI_SPACE_ROLE=${value} `;
-	return "";
-}
-
-/**
- * PowerShell has no `exec` and no `env`: the two role variables are set on the shell itself, so the
- * whole call runs in a scriptblock `& { }` with local variables of its own (never the user's `$r1`
- * or `$r2`) and the environment is put back in `finally` — including the difference between absent
- * and present, and on the failure path too. Both original states are inventoried before any change;
- * the `$piResumeRoleChanged` flag is set only once the preparation is complete and just before the
- * first `$env:` assignment, and `finally` restores only when that phase was reached. A preparation
- * that throws before it leaves the environment untouched and starts nothing. The launcher's real
- * `$LASTEXITCODE` (0 on success, 7 when the launched program fails) is carried out of the
- * scriptblock; a scope-local assignment would be lost, so it is written to `$global:` after the
- * restore. Without a valid role the command is untouched (no env at all).
- */
-function psRoleCall(role, command) {
-	const value = explicitRole(role);
-	if (!value) return command;
-	const restoreOne = (variable, saved, flag) =>
-		`if ($${flag}) { $env:${variable}=$${saved} } else { Remove-Item Env:${variable} -ErrorAction SilentlyContinue }`;
-	return (
-		"& { " +
-		"$piResumeRoleCtxSet=$false; $piResumeRoleSpaceSet=$false; $piResumeRoleCtx=$null; $piResumeRoleSpace=$null; $piResumeRoleExit=$null; $piResumeRoleChanged=$false; " +
-		"try { " +
-		"if (Test-Path Env:PI_CONTEXT_ROLE) { $piResumeRoleCtx=$env:PI_CONTEXT_ROLE; $piResumeRoleCtxSet=$true }; " +
-		"if (Test-Path Env:PI_SPACE_ROLE) { $piResumeRoleSpace=$env:PI_SPACE_ROLE; $piResumeRoleSpaceSet=$true }; " +
-		"$piResumeRoleChanged=$true; " +
-		`$env:PI_CONTEXT_ROLE='${value}'; $env:PI_SPACE_ROLE='${value}'; ` +
-		`${command}; $piResumeRoleExit=$LASTEXITCODE ` +
-		"} finally { " +
-		`if ($piResumeRoleChanged) { ${restoreOne("PI_CONTEXT_ROLE", "piResumeRoleCtx", "piResumeRoleCtxSet")}; ${restoreOne("PI_SPACE_ROLE", "piResumeRoleSpace", "piResumeRoleSpaceSet")} }; ` +
-		"if ($null -ne $piResumeRoleExit) { $global:LASTEXITCODE=$piResumeRoleExit } " +
-		"} }"
-	);
-}
-
-/**
- * Why a registered role did not fit on the line for this shell family, or "" when it did. cmd.exe
- * has no safe per-command environment, so the role cannot travel; the caller says so out loud
- * instead of dropping it silently.
- */
-export function roleNotCarried(role, family) {
-	const value = explicitRole(role);
-	if (!value) return "";
-	if (family === "posix" || family === "powershell") return "";
-	return `${family} cannot carry an explicit environment`;
+	return `/usr/bin/env PI_CONTEXT_ROLE=${value} PI_SPACE_ROLE=${value} `;
 }
 
 /**
@@ -275,27 +179,18 @@ export function stripSessionArgs(argv) {
 }
 
 /**
- * launchLine(argv, facts) — the line that runs `argv` in the shell this terminal holds, in that
- * shell's own syntax.
+ * launchLine(argv, facts) — the line that runs `argv` in the shell this terminal holds.
  *
- * POSIX gets `exec …`: the shell is replaced, so the tab's program *is* pi and a second paste has
- * nothing to land in. Windows has no `exec`, so there the line runs pi inside the shell (`& …`)
- * and the prompt returns when pi exits — the only thing PowerShell can promise.
- *
- * `argv[0]` is `…/cli.js`, a script and not a program. A POSIX shell runs it through its shebang;
- * PowerShell and cmd would hand it to the file association, which is whatever that machine happens
- * to have, so the interpreter already running this script is named explicitly instead.
+ * Linux gets `exec …`: the shell is replaced, so the tab's program *is* pi and a second paste has
+ * nothing to land in. A `.js` argv[0] runs through the kernel's shebang handling like any other
+ * executable.
  *
  * Two callers ask for this line and ask for it once each: `herdr-resume` types it into a recovered
  * tab, `bin/guard` fills an empty Boss tab with it. One sentence, so the two cannot drift.
  */
 export function launchLine(argv, facts, role = "") {
-	const family = shellFamily(facts?.foreground?.argv);
 	const words = Array.isArray(argv) ? argv.map(String) : [];
-	if (family === "posix") return `exec ${roleEnvPrefix(role, "posix")}${words.map(shellQuote).join(" ")}`;
-	const program = /\.[cm]?js$/i.test(String(words[0])) ? [process.execPath, ...words] : words;
-	if (family === "powershell") return psRoleCall(role, `& ${program.map(psWord).join(" ")}`);
-	return program.map(cmdWord).join(" ");
+	return `exec ${roleEnvPrefix(role)}${words.map(shellQuote).join(" ")}`;
 }
 
 /**
@@ -333,44 +228,20 @@ export function runningProgram(facts) {
 }
 
 /**
- * The platform this one decision is made for, in one place, so both answers can be
- * asked on a host that is only one of them. Not a `PI_*` value: this is a fact about
- * the machine, not a setting to tune.
- */
-export const IS_WIN = process.platform === "win32";
-
-/**
  * Did the line we typed start something? A shell that is still the foreground
  * did not run it: a first-run prompt or a stray keystroke can swallow the start
  * of a pasted line, and without this check that failure would be recorded as a
  * restore. The pid cannot answer this — `exec` replaces the shell in place and
  * keeps its pid — so the check is "not a shell, and that process is alive".
  *
- * On Windows that check cannot be trusted alone, so pi announces itself instead.
- * herdr launches a tab as `powershell.exe -NoExit -Command "& '<program>'"`, and
- * hc sometimes keeps answering that launch program as the terminal's `foreground`
- * after the program has replaced the shell — measured 2026-11-24, a bash tab
- * running node answered `foreground {name: "bash.exe", pid: 5940}` from the first
- * poll to the last. A Windows pi is launched as `node …/cli.js`, and neither word
- * is in PI_LAUNCHERS, so a live Boss is recognised by its own report and not by
- * its argv: `status {app: "pi"}` while the foreground says `node.exe`. Without
- * that witness a resumed Windows tab read as "nothing started", and the second
- * attempt was typed into the pi the first attempt had started.
- *
- * That second witness stays Windows-only for an app-only answer: off Windows a
- * bare shell whose status still claims `app: pi` has *not* started — counting it
- * as started would leave the exec line untyped and the tab a plain shell, the
- * exact failure this service exists to end.
- *
- * Off Windows, `exec` through a sandbox wrapper keeps `bash` as the foreground
- * program and keeps the pid: `bash …/pi-sandbox.sh -- pi …` is a live Boss even
- * though `argv[0]` is a shell. That shape is positively proven by the whole
- * foreground argv (the existing `piWitness` foreground branch), not by `status.app`
- * alone, so a bare shell with an unknown or pi app status is still not a start.
- * `onWindows` is a parameter only so both answers can be exercised on one machine
- * (`scripts/tests/herdr-resume-witness.test.mjs`).
+ * An app-only answer (`status {app: "pi"}` over a bare shell) is not proof: counting
+ * it as started would leave the exec line untyped and the tab a plain shell. `exec`
+ * through a sandbox wrapper keeps `bash` as the foreground program and keeps the pid:
+ * `bash …/pi-sandbox.sh -- pi …` is a live Boss even though `argv[0]` is a shell, and
+ * that shape is positively proven by the whole foreground argv. A bare shell with an
+ * unknown or pi app status is still not a start.
  */
-export function startedWitness(facts, onWindows = IS_WIN) {
+export function startedWitness(facts) {
 	if (facts?.state !== "live") return false;
 	const apps = appStatus(facts);
 	if (apps.reason) return false;
@@ -379,7 +250,5 @@ export function startedWitness(facts, onWindows = IS_WIN) {
 	const foreground = facts?.foreground?.argv;
 	const started = appOk && Array.isArray(foreground) && foreground.length > 0 && !isShellArgv(foreground) && programAlive(facts);
 	const witness = piWitness(facts);
-	if (onWindows) return started || (appOk && witness !== "");
-	// Off Windows the app-only witness is not proof; a foreground argv that names pi is.
 	return started || (appOk && witness.startsWith("foreground ") && programAlive(facts));
 }

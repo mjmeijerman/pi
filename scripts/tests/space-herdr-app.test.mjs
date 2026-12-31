@@ -50,11 +50,10 @@ function cleanEnv(home, extra = {}) {
 /**
  * spaceRun — `bin/space` with the arguments, env and cwd a person would give it.
  *
- * On Windows the file is a bash program and CreateProcess reads no shebang, so it is started the
- * way the installer starts it: through bash. On Linux and macOS the entry runs itself.
+ * On Linux the entry runs itself.
  */
 function spaceRun(args, env, cwd) {
-	const run = process.platform === 'win32' ? spawnSync('bash', [SPACE, ...args], { cwd, env, encoding: 'utf8' }) : spawnSync(SPACE, args, { cwd, env, encoding: 'utf8' });
+	const run = spawnSync(SPACE, args, { cwd, env, encoding: 'utf8' });
 	return { ...run, out: `${run.stdout || ''}${run.stderr || ''}` };
 }
 

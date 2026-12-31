@@ -68,7 +68,7 @@ pi_at() {
 	chmod +x "$1"
 }
 
-mkdir -p "$WORK/home" "$WORK/empty" "$WORK/bin" "$WORK/custom" "$WORK/pnpm" "$WORK/appdata/npm" \
+mkdir -p "$WORK/home" "$WORK/empty" "$WORK/bin" "$WORK/custom" "$WORK/pnpm" \
 	"$WORK/home/.local/bin" "$WORK/elsewhere" "$WORK/core"
 # pi_take needs dirname, and the hit cases must run with no pi on PATH: a PATH of two symlinks is
 # both. Anything that is not listed here is absent on purpose, including any pi the host has.
@@ -113,16 +113,9 @@ resolve "$RESOLVE"
 if [ "$RC" -eq 0 ] && [ "$OUT" = "$WORK/home/.local/bin/pi" ]; then pass 'prints the ~/.local/bin hit'; else fail "rc=$RC out=$OUT err=$ERR"; fi
 rm -f "$WORK/home/.local/bin/pi"
 
-# ------------------------------------------- 5. native Windows --
-case_start "win32: %APPDATA%\\npm is searched, and needs no exec bit"
-pi_at "$WORK/appdata/npm/pi"
-chmod -x "$WORK/appdata/npm/pi"
-resolve "$RESOLVE" PI_PLATFORM=win32 APPDATA="$WORK/appdata"
-if [ "$RC" -eq 0 ] && [ "$OUT" = "$WORK/appdata/npm/pi" ]; then pass 'prints the npm hit without the executable bit'; else fail "rc=$RC out=$OUT err=$ERR"; fi
-
-case_start "win32: a miss is still the one line and 127"
-rm -rf "$WORK/appdata/npm"
-resolve "$RESOLVE" PI_PLATFORM=win32 APPDATA="$WORK/appdata"
+# ------------------------------------------- 5. a miss on Linux --
+case_start "a miss is still the one line and 127"
+resolve "$RESOLVE"
 if [ "$RC" -eq 127 ]; then pass 'exits 127'; else fail "expected 127, got $RC"; fi
 if err_has 'cannot find pi' && err_has 'PI_BIN'; then pass 'names PI_BIN on stderr'; else fail "stderr: $ERR"; fi
 if [ -z "$OUT" ]; then pass 'prints nothing on stdout'; else fail "stdout: $OUT"; fi

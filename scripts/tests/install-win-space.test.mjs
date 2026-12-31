@@ -96,7 +96,7 @@ test('with no Git Bash the space step is skipped and names the .cmd a person can
 	assert.equal(fs.existsSync(RECORD(home)), false, 'a record was written with nothing to open the space');
 });
 
-test('with Git Bash the space step runs bin/space through it, and the record names pi-bare.cmd', (t) => {
+test('with Git Bash the space step runs bin/space through it, and the record names pi-bare', (t) => {
 	const home = tempHome(t);
 	const bash = realBash(t, home);
 	const run = install(home, { PI_GIT_BASH: bash.file });
@@ -111,14 +111,14 @@ test('with Git Bash the space step runs bin/space through it, and the record nam
 	assert.ok(logged.includes('bin/space new --name harness --project '), `bash was not handed \`space new\`: ${logged}`);
 	assert.ok(logged.includes('--kind harness'), `the arguments the step passed lost --kind: ${logged}`);
 
-	// And the record Herdr reopens after a reboot names the `.cmd`, never the
-	// extensionless script, followed by the Boss's default provider, model and thinking flags.
+	// And the record Herdr reopens after a reboot names the Linux `pi-bare` script,
+	// followed by the Boss's default provider, model and thinking flags.
 	assert.ok(fs.existsSync(RECORD(home)), `no space record:\n${out}`);
 	const record = JSON.parse(fs.readFileSync(RECORD(home), 'utf8'));
 	assert.deepEqual(
 		record.boss_argv,
-		[path.join(BIN_DIR(home), 'pi-bare.cmd'), '--provider', 'deepseek', '--model', 'deepseek-flash', '--thinking', 'high'],
-		`the Boss argv is not the .cmd on PATH with the new defaults: ${JSON.stringify(record.boss_argv)}`,
+		[path.join(ROOT, 'bin', 'pi-bare'), '--provider', 'deepseek', '--model', 'deepseek-flash', '--thinking', 'high'],
+		`the Boss argv is not pi-bare with the new defaults: ${JSON.stringify(record.boss_argv)}`,
 	);
 	assert.ok(fs.existsSync(record.boss_argv[0]), `the recorded Boss argv does not exist: ${record.boss_argv[0]}`);
 });

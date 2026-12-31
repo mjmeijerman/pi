@@ -67,8 +67,8 @@ if [ "$1" = send ]; then
 			fs.mkdirSync(dir, { recursive: true });
 			fs.writeFileSync(path.join(dir, process.argv[1] + ".json"), JSON.stringify({
 				address: process.argv[1], state: "live",
-				argv: ["node.exe", "C:/pi/cli.js"],
-				foreground: { argv: ["node.exe", "C:/pi/cli.js"], pid: 1 },
+				argv: ["node", "/pi/cli.js"],
+				foreground: { argv: ["node", "/pi/cli.js"], pid: 1 },
 				status: { app: "pi", state: "idle" },
 			}) + "\n");
 		' "$2"
@@ -145,16 +145,15 @@ two_spaces_json() { # <slug1> <sid1> <tab1> <term1> <slug2> <sid2> <tab2> <term2
 		] }));
 	'
 }
-hc_facts() { # <terminal> <shell|bash|pi|none>
+hc_facts() { # <terminal> <bash|pi|none>
 	local terminal=$1 kind=$2
 	if [ "$kind" = none ]; then rm -f "$HC_FACTS_DIR/$terminal.json"; return 0; fi
 	node -e '
 		const fs = require("fs"), path = require("path"), [dir, terminal, kind] = process.argv.slice(1);
 		fs.mkdirSync(dir, { recursive: true });
-		const shell = { address: terminal, state: "live", argv: ["C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"], foreground: { argv: ["C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"], pid: 16328 } };
 		const bash = { address: terminal, state: "live", argv: ["/bin/bash"], foreground: { argv: ["/bin/bash"], pid: 1 } };
-		const pi = { address: terminal, state: "live", argv: ["node.exe", "C:/pi/cli.js"], foreground: { argv: ["node.exe", "C:/pi/cli.js"], pid: 4242 }, status: { app: "pi", state: "idle" } };
-		const facts = kind === "pi" ? pi : kind === "bash" ? bash : shell;
+		const pi = { address: terminal, state: "live", argv: ["node", "/pi/cli.js"], foreground: { argv: ["node", "/pi/cli.js"], pid: 4242 }, status: { app: "pi", state: "idle" } };
+		const facts = kind === "pi" ? pi : bash;
 		fs.writeFileSync(path.join(dir, terminal + ".json"), JSON.stringify(facts) + "\n");
 	' "$HC_FACTS_DIR" "$terminal" "$kind"
 }
