@@ -3,7 +3,6 @@
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=pi
 // HERDR_INTEGRATION_VERSION=9
-// Radar basis: #95 Herdr.
 // @ts-nocheck
 
 import net from "node:net";
@@ -15,37 +14,6 @@ const socketEndpoint =
   process.platform === "win32" && socketPath ? `\\\\.\\pipe\\${socketPath}` : socketPath;
 const paneId = process.env.HERDR_PANE_ID;
 const source = "herdr:pi";
-
-const ROLE_ENV = "PI_SPACE_ROLE";
-const CONTEXT_ROLE_ENV = "PI_CONTEXT_ROLE";
-const OVERLEG_ROLE = "overleg";
-const OVERLEG_SESSION = "overleg.jsonl";
-
-function namedRole(env = process.env) {
-  const raw = env[ROLE_ENV] ?? env[CONTEXT_ROLE_ENV];
-  return typeof raw === "string" ? raw.trim().toLowerCase() : "";
-}
-
-/** Role-bound: only the Overleg role may send pane.report_agent status pings. */
-// Stryker disable BlockStatement: equivalent. An empty catch falls through to undefined, also falsy.
-function detectOverlegRole(ctx?: any): boolean {
-  const named = namedRole();
-  if (named) return named === OVERLEG_ROLE;
-  if (!ctx) return false;
-  const manager = ctx.sessionManager;
-  if (!manager) return false;
-  if (typeof manager.getSessionFile !== "function") return false;
-  let file: unknown;
-  try {
-    file = manager.getSessionFile();
-  } catch {
-    return false;
-  }
-  if (typeof file !== "string") return false;
-  return path.basename(file) === OVERLEG_SESSION;
-}
-
-let overlegRole: boolean | undefined;
 
 function enabled() {
   return HERDR_ENV === "1" && !!socketPath && !!paneId;
@@ -208,11 +176,10 @@ async function drainStateQueue(): Promise<void> {
   }
 }
 
-export default function (pi: any) {
+export default function (pi) {
   if (!enabled()) {
     return;
   }
-  overlegRole = detectOverlegRole();
 
   let agentActive = false;
   let blockedCount = 0;
@@ -232,7 +199,6 @@ export default function (pi: any) {
   }
 
   function publishState(force = false) {
-    if (!overlegRole) return;
     const next = desiredState();
     if (!force && next.state === lastState && next.message === lastMessage) {
       return;
@@ -267,7 +233,6 @@ export default function (pi: any) {
       return;
     }
     rootSession = true;
-    overlegRole = detectOverlegRole(ctx);
     updateSessionRef(ctx);
     await reportSession(event?.reason);
     // A reload can replace this extension mid-run without emitting another agent_start.
@@ -285,22 +250,8 @@ export default function (pi: any) {
     publishState();
   });
 
-  pi.on("agent_end", (_event, ctx) => {
-    if (!rootSession) {
-      return;
-    }
-    // Retries, auto-compaction and queued continuations keep isIdle() false; when it is true
-    // the run is really over, so the status clears without waiting for the settle event.
-    if (ctx?.isIdle?.() === true) {
-      agentActive = false;
-      publishState();
-    }
-  });
-
   pi.on("agent_settled", (_event, ctx) => {
-    // Only an explicit "not idle" withholds idle; a context without isIdle (older pi) is not
-    // a reason to stay "working" forever.
-    if (!rootSession || ctx?.isIdle?.() === false) {
+    if (!rootSession || ctx?.isIdle?.() !== true) {
       return;
     }
 

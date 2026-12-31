@@ -1068,9 +1068,12 @@ test("herdr agent state emits no report_agent statuses on lifecycle events or er
 	process.env.HERDR_PANE_ID = "pane-1";
 	process.env.PI_CONTEXT_ROLE = "boss";
 	try {
-		const mod = await import(`../../agent/extensions/herdr-agent-state.ts?chat-test=${Date.now()}`);
+		const stamp = Date.now();
+		const mod = await import(`../../agent/extensions/herdr-agent-state.ts?chat-test=${stamp}`);
+		const role = await import(`../../agent/extensions/herdr-role-state.ts?chat-test-role=${stamp}`);
 		const fake = createFakePi();
 		mod.default(fake.pi);
+		role.default(fake.pi);
 		const ctx = {
 			mode: "tui",
 			sessionManager: { getSessionFile: () => "/tmp/s.jsonl", getSessionId: () => "s" },

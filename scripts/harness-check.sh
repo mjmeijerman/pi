@@ -1349,6 +1349,11 @@ check_doc_metadata() {
 
 check_radar_basis() {
 	local files=() file rel
+	# The stock Herdr Pi integration is installed and managed by Herdr; it must stay
+	# byte-identical to upstream v9, whose header has no Radar basis line. Exempt only
+	# that exact content by its sha256, never a comment-based bypass.
+	local stock_pi_rel="agent/extensions/herdr-agent-state.ts"
+	local stock_pi_sha="2c5272d732b475bbf91a027203b1f98d25fe43d2c1402530a442b288aeaca1e4"
 	shopt -s nullglob
 	files=("$ROOT"/agent/extensions/*.ts)
 	shopt -u nullglob
@@ -1360,6 +1365,8 @@ check_radar_basis() {
 		rel="${file#"$ROOT"/}"
 		if grep -qi 'Radar basis' "$file"; then
 			verdict extension-radar-basis "$rel" 1 "declares its Radar basis"
+		elif [ "$rel" = "$stock_pi_rel" ] && [ "$(sha256_of "$file")" = "$stock_pi_sha" ]; then
+			verdict extension-radar-basis "$rel" 1 "unmodified stock Herdr v9 (managed file; sha256 match)"
 		else
 			verdict extension-radar-basis "$rel" 0 "no 'Radar basis' header line — cite blips or delete the extension"
 		fi
