@@ -5,45 +5,42 @@ Review: 2027-05-20 — whenever the flag table in `scripts/install-lib.mjs`
 (`ENGINE_FLAGS`) changes: `node setup.mjs --help` is the copy this page has to
 match, and `scripts/tests/install-help.test.mjs` holds the help text to the parser.
 
-`setup.mjs` asks, then installs. `install.mjs` is the non-interactive engine that
-does the installing. `setup.sh` and `setup.ps1` are the bootstraps: they install
-what the engine needs (Node, and git where they can) before `node setup.mjs` can
-run at all, because a shim that starts with `exec node` cannot install node.
-`install.sh` stays a five-line shim over `install.mjs`. Windows has no bash, so
-`setup.ps1` is the entry point there and `node install.mjs` the non-interactive
-one.
 
-Quick start: [../INSTALL.md](../INSTALL.md).
+
+`setup.mjs` asks, then installs. `install.mjs` is the non-interactive engine that
+does the installing. `setup.sh` is the bootstrap: it installs what the engine
+needs (Node, and git where it can) before `node setup.mjs` can run at all,
+because a shim that starts with `exec node` cannot install node. `install.sh`
+stays a five-line shim over `install.mjs`; `node install.mjs` is the
+non-interactive entry point.
+
+Quick start: [../INSTALL.md](../INSTALL.md). Repairing and verifying an existing
+Linux install by hand is [docs/recover-linux.md](recover-linux.md).
 
 Contents:
 
-1. [Prerequisites, per OS](#prerequisites-per-os)
+1. [Prerequisites](#prerequisites)
 2. [The questions, in order](#the-questions-in-order)
 3. [Flags](#flags)
 4. [Environment overrides](#environment-overrides)
 5. [What lands where](#what-lands-where)
-6. [Per-OS differences](#per-os-differences)
-7. [Sandboxing on Windows](#sandboxing-on-windows)
-8. [Second run, and switching things off](#second-run-and-switching-things-off)
-9. [Troubleshooting](#troubleshooting)
-10. [Secrets](#secrets)
+6. [Linux specifics](#linux-specifics)
+7. [Second run, and switching things off](#second-run-and-switching-things-off)
+8. [Troubleshooting](#troubleshooting)
+9. [Secrets](#secrets)
 
-## Prerequisites, per OS
+## Prerequisites
 
-One of these, and the installer does the rest:
+The installer does the rest:
 
 ```bash
-./setup.sh              # Linux, macOS, Git Bash
+./setup.sh
 ```
 
-```powershell
-powershell -ExecutionPolicy Bypass -File setup.ps1   # Windows
-```
-
-Each bootstrap installs Node at the major `.node-version` pins — 24, the same
-number `mise.toml` writes — and npm, plus git where the platform lets it, through
-the first package manager it finds: `apt-get`, `dnf`, `pacman`, `brew`, `winget`
-or `mise`. It announces every command before running it, says so before `sudo`,
+The bootstrap installs Node at the major `.node-version` pins — 24, the same
+number `mise.toml` writes — and npm, plus git where the package manager allows
+it, through the first package manager it finds: `apt-get`, `dnf`, `pacman` or
+`mise`. It announces every command before running it, says so before `sudo`,
 re-reads `node` from `PATH` afterwards (a fresh install is usually not in the
 `PATH` this shell inherited) — looking where the manager that ran puts its
 binaries, so a `node` that was already earlier on `PATH` cannot answer for the
@@ -54,80 +51,18 @@ the line that does it by hand and the next prerequisite still runs. Nothing need
 `PI_SKIP_PREREQS=1` or `--skip-prereqs` turns the whole step into skip lines —
 CI, and anyone who manages node with mise/nvm/asdf on purpose.
 
-The blocks below are what the bootstraps run, and the manual answer when a machine
-has no package manager at all or a policy blocks the install. Each one checks
-itself: `git --version`, `node --version` and npm answering is the whole of "is my
-machine ready". Reopen the shell after installing by hand, because `PATH` is read
-once at start; the bootstraps do that re-read for you.
-
-Windows comes first because its install is the one that goes wrong: a fresh
-Windows machine has no `git`, no Node, and a policy that refuses npm's script.
-macOS and Linux are one package manager line each.
-
-### Windows, in PowerShell
-
-Not bash. `winget` ships with Windows 10 1809+ and 11, and is what `setup.ps1`
-uses for both packages. By hand — git first, because the clone needs it:
-
-```powershell
-winget install --id Git.Git -e --source winget
-winget install --id OpenJS.NodeJS.LTS -e --source winget
-Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
-git --version
-node --version
-npm.cmd --version
-where.exe git node
-```
-
-`node --version` must print `v24.x`; that number is `.node-version`'s. Put the
-`PATH` block a fresh winget wrote in front of this window before the check lines,
-or use `setup.ps1`, which does it: `$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')`.
-The third line exists because Node installs its npm entry points as scripts
-(`npm.ps1`), and the default `Restricted` execution policy refuses to run any
-script:
-
-```
-npm.ps1 cannot be loaded because running scripts is disabled on this system.
-```
-
-`RemoteSigned` runs local scripts and still requires a signature on downloaded
-ones. Refusing it is fine: keep `Restricted`, call the `.cmd` form instead, and
-nothing else changes — a batch shim is not a script, so the policy does not touch
-it. `setup.ps1` sidesteps the policy entirely with `-ExecutionPolicy Bypass` on
-the invocation. That is also why every line here is a separate command: Windows
-PowerShell 5.1, which is what a fresh install opens, has no `&&` and answers
-`the token && is not a valid statement separator in this version`. `&&` arrived
-in PowerShell 7. Use separate lines, or `;`, and do not paste the block below it.
-
-### macOS, in Terminal
-
-`setup.sh` installs node@24 with brew when brew is there. By hand:
-
-```bash
-xcode-select --install                    # git; or: brew install git
-brew install node@24
-echo 'export PATH="/opt/homebrew/opt/node@24/bin:$PATH"' >> ~/.zshrc
-```
-
-Reopen the terminal, or `source ~/.zshrc`, then check the four answers:
-
-```bash
-git --version
-node --version
-npm --version
-which git node
-```
-
-On an Intel Mac the prefix is `/usr/local/opt/node@24/bin`. `brew install node`
-installs whatever is current; `node@24` is the one that matches `.node-version`.
-Without brew, `mise use -g node@24` is the other answer the bootstrap knows.
+The block below is what the bootstrap runs, and the manual answer when a machine
+has no package manager at all. It checks itself: `git --version`,
+`node --version` and npm answering is the whole of "is my machine ready". Reopen
+the shell after installing by hand, because `PATH` is read once at start; the
+bootstrap does that re-read for you.
 
 ### Linux, in bash or zsh
 
 `setup.sh` picks the first of `apt-get`, `dnf`, `pacman`; by hand:
 
 ```bash
-# Debian, Ubuntu, WSL
+# Debian, Ubuntu
 sudo apt-get install -y git nodejs npm
 # Fedora, RHEL
 sudo dnf install -y git nodejs npm
@@ -142,13 +77,11 @@ command -v git node
 Only the first block applies to your machine; the other two are there so nobody
 has to translate `apt-get` by hand. A distro `nodejs` below 24 fails the
 `node --version` line: `mise use -g node@24` (or nvm) is the fix, not a second
-package manager. WSL is this block, not the Windows one — the bootstraps follow
-the platform they run on.
+package manager.
 
 ## The questions, in order
 
-`node setup.mjs`, or `./setup.sh` (Windows: `powershell -ExecutionPolicy Bypass
--File setup.ps1`). Run it from the clone. Every question has a default and `-y`
+`node setup.mjs`, or `./setup.sh`. Run it from the clone. Every question has a default and `-y`
 takes all of them; with no terminal (`stdin` not a TTY) the defaults are used and
 each line says so.
 
@@ -156,12 +89,12 @@ each line says so.
 |---|---|---|---|
 | 1 | prerequisites | git, node and npm: whatever is missing is installed with the first package manager found, each command printed before it runs. No question — it happens before the questions, and `--skip-prereqs` turns it into skip lines | **install** |
 | 2 | pi | `install pi with npm?`, asked only when no `pi` is on PATH (a pi found on disk under pnpm or `/usr/local/bin` is put on `PATH` instead of asked about); the sub-line is the exact command that will run | **yes** |
-| 3 | system packages | `sudo apt-get install -y` for the binaries missing from `bwrap`, `jq`, `arecord`, `curl`, `gh` — Linux only, other OSes print one line | **no** |
+| 3 | system packages | `sudo apt-get install -y` for the binaries missing from `bwrap`, `jq`, `arecord`, `curl`, `gh` | **no** |
 | 4 | skills | one question per skill directory in `agent/skills/`, plus anything already in `~/.pi/skills` that the repo does not carry. Description read from the skill's `SKILL.md` | **keep** |
 | 5 | extensions | one question per `agent/extensions/*.ts`, description read from the file's first comment | **keep** |
 | 6 | agent rules | one question per bullet rule in `agent/AGENTS.md`, shown as `rule 4 of 17 — <first line>`, walked through the 7 sections in file order | **keep** |
 | 7 | keys | the DeepSeek key, then `TYPESAFE_API_KEY` for jev | empty **skips** |
-| 8 | optional extras | pull the local model `qwen3.8:27b` (~17 GB) with ollama; build the faster-whisper venv (~2.5 GB) and install `dictation/requirements.lock` into it — skipped on Windows, where recording uses `arecord` | **no**, both |
+| 8 | optional extras | pull the local model `qwen3.8:27b` (~17 GB) with ollama; build the faster-whisper venv (~2.5 GB) and install `dictation/requirements.lock` into it | **no**, both |
 
 A 17-rule answer set has 17 answers, and the installed `AGENTS.md` is written from
 them: drop a rule and its paragraph goes with it, and a section whose rules are
@@ -205,7 +138,7 @@ the parser and by `--help`, and
 | `--no-keys` | setup | Never ask for a key |
 | `--dry-run` | both | Print what would be written (and each command), change nothing — including the state file |
 | `--reask` | setup | Ask again about everything the state file records, and overwrite the answers |
-| `--no-apt` | setup | Never call `sudo apt-get`, even on Linux |
+| `--no-apt` | setup | Never call `sudo apt-get` |
 | `--skip-prereqs` | both | Never check or install git, node and npm — the same as `PI_SKIP_PREREQS=1` |
 | `--no-verify` | setup | Skip the verification block |
 | `--force-key` | setup | Replace an existing `deepseek.key` instead of leaving it alone |
@@ -231,20 +164,19 @@ variable one of the two engines or `scripts/install-lib.mjs` reads.
 |---|---|---|
 | `PI_AGENT_DIR` | both | The agent config directory, default `~/.pi/agent`. Everything else (`~/.pi`, hooks, state file) is derived from it |
 | `PI_SPACE_ROOT` | install | Where the space records go, default `~/.pi/state` — `bin/space` and `bin/delegate` read the same variable |
-| `PI_HOME` | both | The checkout a copied `space`, `delegate` or `guard` reads `state/` and `agent/space-rules.md` from. The installer writes it into each copy it makes (copy mode has no symlink to follow back), so a `%USERPROFILE%\.local\bin\space` finds `%USERPROFILE%\.pi\state`; a symlink install never needs it. `bin/space list` names the directory it read, and `PI_HOME` is the answer to a wrong one |
+| `PI_HOME` | both | The checkout a copied `space`, `delegate` or `guard` reads `state/` and `agent/space-rules.md` from. The installer writes it into each copy it makes (copy mode has no symlink to follow back), so a copied tool finds its checkout's `state/`; a symlink install never needs it. `bin/space list` names the directory it read, and `PI_HOME` is the answer to a wrong one |
 | `PI_SKIP_NETWORK=1` | both | No vendor download, no package reconciliation |
 | `PI_SKIP_PREREQS=1` | both | No package manager is called: the prerequisites step prints skip lines. What CI uses, since a runner has no package manager to install for |
-| `PI_SKIP_SYSTEMD=1` | install | The one way out of the service step: copy the systemd units without enabling them, and register no launchd plist and no scheduled task. The install itself makes the `harness` space; the guard only repairs it after a reboot, so off Linux this is what leaves a reboot unrepaired |
-| `PI_SKIP_SERVICES=1` | install | The same switch under a name that is honest on all three systems. Same effect, and the skip line names whichever variable you set |
-| `PI_ENABLE_SERVICES=1` | install | Accepted, and no longer needed: the macOS launchd plist and the Windows scheduled task install by default. Kept so a script written against the old opt-in flag keeps working — it changes nothing |
-| `PI_GIT_BASH` | install | The `bash.exe` the hidden Windows launcher runs `bin/guard` with, and the one every `.cmd` shim in `%USERPROFILE%\.local\bin` starts, when the search does not find Git for Windows. Replaces the whole candidate list, so a wrong value is reported instead of silently ignored |
+| `PI_SKIP_SYSTEMD=1` | install | The one way out of the service step: copy the systemd units without enabling them. The install itself makes the `harness` space; the guard only repairs it after a reboot, so with this set a reboot leaves it unrepaired |
+| `PI_SKIP_SERVICES=1` | install | The same switch under a name that is honest everywhere. Same effect, and the skip line names whichever variable you set |
+| `PI_ENABLE_SERVICES=1` | install | Accepted, and no longer needed: the systemd units install by default. Kept so a script written against the old opt-in flag keeps working — it changes nothing |
 | `PI_ALLOW_MISSING_PI=1` | both | Skip pi entirely — no question, no install — and carry on with one `== pi binary: PI_ALLOW_MISSING_PI=1 — config only` line. **CI only**: it exists so a runner with no `pi` can prove the config wires up. On a machine you are setting up, let the installer install pi instead |
 | `PI_DRY_RUN=1` | install | The same as `--dry-run`. `setup.mjs` reads the flag and sets this for the engine it calls |
-| `PI_PLATFORM` | both | Override the OS the per-OS plan comes from (`linux`, `darwin`, `win32`) — it exists so one host can exercise all three branches; a real install reads the platform it runs on |
+| `PI_PLATFORM` | both | Override the OS plan the installer reads; a real install reads the platform it runs on |
 | `PI_SKILLS=a b` | install | The skills to copy, space- or comma-separated. `setup.mjs` sets it from your answers |
 | `PI_EXTENSIONS=a.ts b.ts` | install | Same, for extensions |
 | `HERDR_MODS` | install | Where the Herdr mods go, default `~/.config/herdr-app/mods` |
-| `PI_GUARD_HERDR_APP` | guard, space | The absolute `herdr-app` to use, read before `PATH`. The logon task starts the guard with no useful `PATH`, and `bin/space` reads the same variable so one environment points every tool at one app — which is also how a test names a stub and makes the real app unreachable |
+| `PI_GUARD_HERDR_APP` | guard, space | The absolute `herdr-app` to use, read before `PATH`. The service starts the guard with no useful `PATH`, and `bin/space` reads the same variable so one environment points every tool at one app — which is also how a test names a stub and makes the real app unreachable |
 | `PI_LOCAL_MODEL` | setup | The ollama model the `local_llm` tool uses, default `qwen3.8:27b` |
 | `DEEPSEEK_API_KEY`, `TYPESAFE_API_KEY` | setup | A key in the environment is used instead of the prompt; neither is ever printed |
 | `PI_BIN`, `PI_BARE` | the shell wrapper | Which `pi` binary the wrapper runs, and `PI_BARE=1` for one unsandboxed session |
@@ -259,13 +191,13 @@ variable one of the two engines or `scripts/install-lib.mjs` reads.
 | answer record | `~/.pi/state/setup.json` |
 | global git hooks | `~/.pi/git-hooks/`, plus `core.hooksPath` pointing at it and an `init.templateDir` layer at `~/.git-templates` |
 | global gitignore | `~/.pi/gitignore_global`, plus `core.excludesFile` pointing at it |
-| bin entries | `~/.local/bin/` — `git-vuln-scan` (copied), `herdr-app`, and this checkout's own tools `pisandbox`, `pi-bare`, `pi-nonet`, `jev`, `delegate`, `guard`, `local-run`, `preflight`, `pr-ready`, `publish`, `space` (linked; copied on Windows); on Windows each bash wrapper also gets a `<name>.cmd` beside it |
-| `pi` itself, sandboxed | a `pi()` wrapper block, marked `# >>> pi sandbox >>>`, in `~/.bashrc` and `~/.zshrc` (Linux and macOS only) |
+| bin entries | `~/.local/bin/` — `git-vuln-scan` (copied), `herdr-app`, and this checkout's own tools `pisandbox`, `pi-bare`, `pi-nonet`, `jev`, `delegate`, `guard`, `local-run`, `preflight`, `pr-ready`, `publish`, `space` (linked) |
+| `pi` itself, sandboxed | a `pi()` wrapper block, marked `# >>> pi sandbox >>>`, in `~/.bashrc` and `~/.zshrc` |
 | Herdr mods and menu row | `~/.config/herdr-app/mods/`, `~/.config/herdr-app/programs.json` — the config directory is created when herdr-app has not run yet, so a fresh install gets its mods and menu row before the app's first launch; an existing `programs.json` is left alone and the line says what to add by hand |
-| `herdr-app` | Linux and macOS `~/.local/share/herdr-app/herdr-app` (`$XDG_DATA_HOME` when set), Windows `%LOCALAPPDATA%\Programs\herdr-app\herdr-app.exe` — then a bin entry |
-| the durable key | `~/.config/herdr-app/keys.json` — `alt-shift-n` opens the durable mod's New form as an overlay (`mod.open` with `{"name": "durable"}`): the name, the project, the clone toggle and the refusals, on all three platforms, with no argv to resolve. A `keys.json` that still carries the older binding (`terminal.open` running `space new`) is moved to the form and says so. Added only to a `keys.json` that is already there: Herdr rewrites only a file whose bytes are one of its own releases, so a key map written before the app's first start would be the whole file and every other shortcut would go. A machine whose app has never run says so, and the next install adds the key |
-| the harness space | `~/.pi/state/spaces/harness/space.json` — `bin/space new --name harness --project ~/.pi --kind harness`, once: a record that is already there is left byte for byte, and without `herdr-app` on PATH the step prints the command to run by hand. It opens the space with `--focus false`, so an install never moves the person's view. On Windows the step runs `bin/space` through Git Bash and prints `space.cmd` as the by-hand command: with no `bash.exe` there is nothing to run it with, and the extensionless script is a text file to Windows |
-| services | Linux `~/.config/systemd/user/`, macOS `~/Library/LaunchAgents/`, Windows a Task Scheduler entry — installed and started on all three by default, so a space a reboot forgets is repaired. `PI_SKIP_SYSTEMD=1` is the one way out |
+| `herdr-app` | `~/.local/share/herdr-app/herdr-app` (`$XDG_DATA_HOME` when set) — then a bin entry |
+| the durable key | `~/.config/herdr-app/keys.json` — `alt-shift-n` opens the durable mod's New form as an overlay (`mod.open` with `{"name": "durable"}`): the name, the project, the clone toggle and the refusals, with no argv to resolve. A `keys.json` that still carries the older binding (`terminal.open` running `space new`) is moved to the form and says so. Added only to a `keys.json` that is already there: Herdr rewrites only a file whose bytes are one of its own releases, so a key map written before the app's first start would be the whole file and every other shortcut would go. A machine whose app has never run says so, and the next install adds the key |
+| the harness space | `~/.pi/state/spaces/harness/space.json` — `bin/space new --name harness --project ~/.pi --kind harness`, once: a record that is already there is left byte for byte, and without `herdr-app` on PATH the step prints the command to run by hand. It opens the space with `--focus false`, so an install never moves the person's view |
+| services | `~/.config/systemd/user/` — installed and started by default, so a space a reboot forgets is repaired. `PI_SKIP_SYSTEMD=1` is the one way out |
 
 Nothing here touches `~/.pi/agent/auth.json`, sessions, `models-store.json`, or a
 file you may have edited in place.
@@ -276,10 +208,8 @@ Press `alt-shift-n` in Herdr: the durable mod's New form opens as an overlay and
 the three questions — name, folder, create it? — and writes the record the guard reopens
 after a reboot. From a shell, the same thing is `space new <name>`.
 
-The form runs `space` itself, and on Windows that is the `space.cmd` the installer writes
-beside the bash wrapper (`%USERPROFILE%\.local\bin\space.cmd`): Windows cannot exec the
-extensionless script, which is the `os error 193` the form used to die with. When neither
-file is there the form says which two paths it looked at instead of failing on a path.
+The form runs `space` itself. When no `space` is there the form says which
+paths it looked at instead of failing on a path.
 
 The `+` beside the spaces is not that. It is Herdr's own `space.new`: it opens a
 space with no record, so the guard does not keep it and a reboot takes it.
@@ -311,117 +241,20 @@ A machine with no webhook is silent, not broken: `notify` writes `skipped: no we
 `~/.pi/state/notify.log` and exits 0, and a failed post is `failed` in that log with the
 status. Nothing an extension spawns can end a turn in an error.
 
-## Per-OS differences
+## Linux specifics
 
-| | Linux | macOS | Windows |
-|---|---|---|---|
-| sandbox | bubblewrap: `pi` runs under `~/.pi/sandbox/pi-sandbox.sh` | not available — one line, no failure | not available natively — WSL2 and Docker provide it: [Sandboxing on Windows](#sandboxing-on-windows) |
-| bin entries | symlinks | symlinks | copies, and so are the `.sh` libraries the tools source (`space-lib.sh`, `records-lib.sh`, `shell-resolve.sh`, `pi-resolve.sh`, `receipts.sh`): a copy with its library left in the clone dies at its first line, and a copy that cannot reach the clone reads the wrong `state/` — so `space`, `delegate` and `guard` also carry one written `PI_HOME=` line naming the clone, which is what makes the copied `space list` show the same spaces as the symlinked one. A symlink needs elevation or Developer Mode. Every bash wrapper (the two in `scripts/`, plus `jev`, `delegate`, `local-run` from the clone) also gets a `<name>.cmd` that runs the resolved `bash.exe` on it, forwards `%*` and returns the exit status — PowerShell, `cmd.exe` and the Herdr menu row can only start a `.cmd`, and the list is read from the engine so a new wrapper is not forgotten |
-| `herdr-app` | `curl … install.sh \| sh` | same | `pwsh -NoProfile -Command "irm … install.ps1 \| iex"`, falling back to `powershell` when PowerShell 7 is not on `PATH` |
-| guard service | systemd user unit, `enable --now` then `restart` when a user manager answers | launchd plist, installed and `kickstart -k`-ed by default (`PI_SKIP_SYSTEMD=1` turns it off) | `schtasks /Create /SC ONLOGON` then `/Run`, installed and started by default (same switch); the task runs a generated `~/.pi/state/guard-hidden.vbs` through `wscript.exe` — no console window — and the launcher runs `bin/guard` through the Git for Windows `bash.exe` it resolves (see below) |
-| weekly timers (`pi-evals`, `pi-retro`) | systemd timers, enabled | skipped, one line | skipped, one line |
-| shell rc files updated | `~/.bashrc`, `~/.zshrc` | `~/.zshrc`, `~/.bashrc` | none: the wrapper is POSIX shell, so nothing is written and the summary points at `pi-bare` |
-| `core.hooksPath` spelling | `~/.pi/git-hooks` | same | the node-computed path (not the `/c/Users/…` form Git Bash writes), so a second run is not a change |
+| | Linux |
+|---|---|
+| sandbox | bubblewrap: `pi` runs under `~/.pi/sandbox/pi-sandbox.sh` |
+| bin entries | symlinks in `~/.local/bin/` |
+| `herdr-app` | `curl … install.sh \| sh` |
+| guard service | systemd user unit, `enable --now` then `restart` when a user manager answers |
+| weekly timers (`pi-evals`, `pi-retro`) | systemd timers, enabled |
+| shell rc files updated | `~/.bashrc`, `~/.zshrc` |
+| `core.hooksPath` spelling | `~/.pi/git-hooks` |
 
-`~/.local/bin` is where the bin entries land on all three systems. Linux and macOS
-normally have it on `PATH` already (many distros do not — check `echo $PATH`); on
-Windows nothing adds it, so add `%USERPROFILE%\.local\bin` to your user `PATH`
-once. This is the line — the installer prints it too, and never runs it:
-
-```powershell
-[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path','User') + ';' + "$env:USERPROFILE\.local\bin", 'User')
-```
-
-Open a new PowerShell window afterwards: a running one keeps the `PATH` it
-started with. On Windows, run the `.cmd` name (`pi-bare.cmd`, and `pi-bare` also
-works because `cmd.exe` appends the extension); Git Bash runs either one.
-
-## Sandboxing on Windows
-
-A native Windows install runs `pi` unsandboxed: the installer prints one line and
-carries on. That is a fact about Windows, not a missing step in this installer —
-AppContainer and job objects sandbox a *token*, not a filesystem tree, so there is
-no bubblewrap equivalent to install, and no flag to turn on. Four ways to get a
-real boundary, in the order they buy the most for the least.
-
-### WSL2 + bubblewrap (recommended)
-
-WSL2 runs a real Linux kernel, so everything on this page is the Linux path,
-unchanged: the same `~/.pi/sandbox/pi-sandbox.sh`, the same bubblewrap, the same
-systemd user units, the same mode bits. The installer detects WSL, prints
-`system : linux (WSL, sandbox available)`, and runs the Linux plan because that
-is what the host is.
-
-```powershell
-wsl --install -d Ubuntu
-```
-
-Then inside Ubuntu — git, Node 24, bubblewrap, then the installer:
-
-```bash
-sudo apt-get update
-sudo apt-get install -y git curl bubblewrap
-curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
-sudo apt-get install -y nodejs
-git clone https://github.com/mjmeijerman/pi.git ~/.pi
-cd ~/.pi
-./setup.sh
-```
-
-Keep the repo, `~/.pi` and `PI_SPACE_ROOT` under the **Linux** home (`~/`), never
-under `/mnt/c/`. That mount is 9p: Unix mode bits do not survive it (every file
-reads as 0777, so a hook script is "executable" whatever it says), symlinks need
-Developer Mode on the Windows side, and every write pays for a 9p round trip. The installer warns and names the offending path when it sees one; the fix
-is `mv` it under `~/` and re-run.
-
-Two costs that the Linux page shares, stated plainly:
-
-- **The network is not isolated.** The sandbox binds the filesystem; a process
-  inside it can still open a socket. `--no-net` exists for repo scripts, not for
-  agents — no network means no model.
-- **`herdr-app` sits on the other side of a filesystem wall.** An app installed
-  on Windows cannot see `/home/you` inside the distro. Either install it inside
-  WSL (WSLg puts its window on the Windows desktop), or keep the repos on `/mnt/c`
-  and lose the mode bits. One or the other; nothing can pick for you.
-
-### Docker Desktop (WSL2 backend)
-
-A stronger, disposable boundary: the host filesystem arrives only where you mount
-it, and `--rm` leaves nothing behind.
-
-```powershell
-docker run --rm -it -v "${PWD}:/work" -w /work node:24 bash
-```
-
-Inside the container, the sandbox is still bubblewrap:
-
-```bash
-apt-get update && apt-get install -y bubblewrap git
-```
-
-The cost is a second thing to keep in sync — the image is yours to rebuild when
-the Node major moves — plus a socket that has to be mounted deliberately, or not
-at all: the Docker socket is root on the host. Nothing persists past `--rm`, which
-is the point and also the annoyance.
-
-### Windows Sandbox
-
-A throwaway VM that ships with Windows: needs Pro or Enterprise and
-virtualization in the firmware, installs nothing on the host.
-
-```powershell
-Enable-WindowsOptionalFeature -Online -FeatureName 'Containers-DisposableClientVM' -All
-```
-
-Nothing persists — no repo, no keys, no `~/.pi` — so it is the right home for one
-untrusted thing and the wrong home for a workspace you come back to on Monday.
-
-### Cloud sandbox
-
-The most isolation and the least integration: a machine you reach over the
-network. It gives up the desktop entirely — no herdr window, no local repo under
-`~/`, nothing to open in an editor here. Right for a red-team run, wrong for a day
-of work.
+`~/.local/bin` is where the bin entries land. Many distros do not have it on
+`PATH` already — check `echo $PATH` and add it if needed.
 
 ## Second run, and switching things off
 
@@ -443,8 +276,8 @@ Dropping and re-adding later:
 
 | To | Do |
 |---|---|
-| drop a skill | `rm -rf ~/.pi/agent/skills/<name>` — the installer copies the ones you picked and never deletes; the answer stays in `state/setup.json` |
-| drop an extension | `rm ~/.pi/agent/extensions/<name>.ts` |
+| drop a skill | remove its directory under `~/.pi/agent/skills/` — the installer copies the ones you picked and never deletes; the answer stays in `state/setup.json` |
+| drop an extension | remove `~/.pi/agent/extensions/<name>.ts` |
 | add a skill or extension back | `./setup.sh --extensions=<name> --no-keys --no-apt --no-verify`, or `./setup.sh --reask` and answer again |
 | change the rule set | `./setup.sh --rules=drop:3,4` (applies immediately when no `AGENTS.md` conflict is pending) or `./setup.sh --reask` |
 | refresh the hook wrappers without a full install | `bash ~/.pi/git-hooks/install-hooks.sh` — writes the 15 wrappers and sets both git paths |
@@ -455,7 +288,6 @@ per unit it copied; the two timer services have no `[Install]` section, so they
 are named as comments and stopped by their timers):
 
 ```bash
-# Linux
 systemctl --user disable herdr-resume.service
 systemctl --user disable --now pi-evals.timer
 systemctl --user disable --now pi-retro.timer
@@ -463,73 +295,6 @@ systemctl --user disable --now pi-guard.service
 # pi-evals.service: started by its timer — nothing to disable
 # pi-retro.service: started by its timer — nothing to disable
 ```
-
-```bash
-# macOS
-launchctl unload -w ~/Library/LaunchAgents/dev.herdr.pi-guard.plist
-launchctl unload -w ~/Library/LaunchAgents/*.plist   # every pi login item
-```
-
-```cmd
-rem Windows: the delete stops the next logon, the second line stops the guard that
-rem is running now — its pid is in the file the hidden launcher wrote
-schtasks /Delete /TN pi-guard /F
-for /f "usebackq" %p in ("%USERPROFILE%\.pi\state\guard.pid") do taskkill /F /PID %p
-```
-
-The Windows entry shows no window, at logon or at install time. It used to
-register `bash.exe` — a console program — to run `bin/guard`, and the guard is a
-loop that never returns, so the install opened a console window that stayed open
-until the machine went down; the same window came back at every logon. The task
-now runs `wscript.exe "%USERPROFILE%\.pi\state\guard-hidden.vbs"`. wscript is a
-GUI program with no console, and that launcher starts the same Git Bash command
-line with window style 0 (hidden, not waited on) and exits. The guard itself is
-unchanged: same script, same interval, same space. The installer runs the very
-same entry on the spot with `schtasks /Run`, so neither start opens a window.
-
-The login entry is named after the program, not after a workspace: `pi-guard`.
-Every machine that installed an earlier version has the entry registered under
-the old name, and two login entries running one guard race on the same records —
-so a re-install disables and removes the old entry first, and says which one it
-replaced. Nothing to do by hand: an upgrade that prints `== guard unit: ...` or
-`== guard task: ...` did it.
-
-To see whether it is running, read the pid the launcher leaves beside the guard's
-log, and ask Windows whether it is alive. Task Scheduler reads `Ready` even while
-the guard runs — the launcher is not the loop — so the task's `Status:` is not the
-answer, the pid file is:
-
-```cmd
-schtasks /Query /TN pi-guard /FO LIST                   rem the entry exists (On Logon)
-type "%USERPROFILE%\.pi\state\guard.pid"               rem the guard's process id
-tasklist /FI "PID eq <that id>"                         rem and that process is alive
-tail -n 20 ~/.pi/state/guard.log                        rem what it did (Git Bash)
-```
-
-The interpreter is still resolved, not assumed, because Task Scheduler has no
-shebang: `bin/guard` starts `#!/usr/bin/env bash`, and a task pointing at the file
-itself started nothing at all — which is why the space never
-appeared on the first real Windows install. The launcher and the `.cmd` shims use
-that one answer: `PI_GIT_BASH` when set, otherwise `bash.exe` as `PATH` has it
-(skipping `%SystemRoot%\System32`, which is the WSL `bash.exe` and not Git Bash),
-then `git --exec-path` walked up to the install root that holds `bin\bash.exe`,
-then `%ProgramFiles%\Git`, the 32-bit counterpart and
-`%LOCALAPPDATA%\Programs\Git`, each looked for under both `bin` and `usr\bin`.
-It prints the exact command it registered — one `/TR` value, wscript and the
-launcher each quoted, so `C:\Program Files` survives — and the two disable lines
-above. No `bash.exe` means no launcher and no task: the step says so and names
-`PI_GIT_BASH` instead of registering a task that starts nothing.
-
-That login entry installs **and starts** by default on macOS and Windows, like
-the systemd unit does on Linux, and `PI_SKIP_SYSTEMD=1` is the one way out.
-Registering alone was not enough: `/SC ONLOGON` waits for the next logon, so the
-installer now runs `schtasks /Run` (or `launchctl kickstart -k`) and then waits up
-to twenty seconds for the space (`PI_GUARD_SPACE_WAIT_MS` changes the budget),
-printing `the harness space is there` or the three commands to look at. The space
-itself is the installer's, not the guard's: `bin/space new --name harness` runs
-before the service step, so it is there on a machine where no login entry was
-registered, and the guard's job is to repair it after a reboot. See
-[Herdr opens with no `harness` space](#herdr-opens-with-no-harness-space).
 
 The systemd step copies every unit in this repo's `systemd/` directory, because it
 reads that directory instead of a list: the guard's
@@ -544,67 +309,21 @@ restarted by the install, so the supervisor in `~/.pi/bin/guard` is what runs
 next. Nothing is left for you to run by hand after an
 install: `systemctl --user list-timers` shows both timers with a next run.
 
-Removing an install without touching sessions or keys:
+That service installs **and starts** by default, and `PI_SKIP_SYSTEMD=1` is the
+one way out. The space itself is the installer's, not the guard's:
+`bin/space new --name harness` runs before the service step, so it is there on a
+machine where no unit was enabled, and the guard's job is to repair it after a
+reboot. See [Herdr opens with no `harness` space](#herdr-opens-with-no-harness-space).
 
-```bash
-make uninstall      # unsets core.hooksPath, core.excludesFile, init.templateDir
-rm -rf ~/.pi/git-hooks ~/.pi/gitignore_global ~/.git-templates ~/.local/bin/git-vuln-scan
-```
-
-`make uninstall` only unsets the git keys; the files it names in its closing line
-are yours to remove. The clone at `~/.pi` holds `AGENTS.md`, your keys and the
-state file, so delete it last and only if you mean it: `rm -rf ~/.pi`. Sessions
-(`~/.pi/agent/sessions`), `auth.json` and the key files are never touched by any
-installer step.
+Removing an install without touching sessions or keys: `make uninstall` unsets
+`core.hooksPath`, `core.excludesFile` and `init.templateDir`; the files it names
+in its closing line are yours to remove by hand if you mean it. The clone at
+`~/.pi` holds `AGENTS.md`, your keys and the state file, so remove it last and
+only if you mean it. Sessions (`~/.pi/agent/sessions`), `auth.json` and the key
+files are never touched by any installer step. For the safe per-file procedure,
+read [docs/recover-linux.md](recover-linux.md).
 
 ## Troubleshooting
-
-**`git` is not recognized, right after installing it (Windows).** `setup.ps1`
-does not have this problem: it re-reads the machine and user `PATH` blocks after
-winget runs and before it calls node, so the window that installed can use what
-it installed. This entry is the by-hand install — the `winget` line finished, you opened a new PowerShell, and `git --version` prints
-`git : The term 'git' is not recognized as the name of a cmdlet, function,
-script file, or operable program.` The install landed; the shell did not see it.
-`winget` writes the machine `PATH`, and every process inherits the environment
-block of the Explorer that started it — a block copied at sign-in, before the
-install. A new window from the Start menu is the same Explorer, so it hands out
-the same old block. Four steps:
-
-1. Prove the files are there. `True` means the install landed:
-
-```powershell
-Test-Path 'C:\Program Files\Git\cmd\git.exe'
-Test-Path 'C:\Program Files\nodejs\node.exe'
-```
-
-2. Repair this session only. The append lasts until the window closes, which is
-long enough to finish the install:
-
-```powershell
-$env:Path += ';C:\Program Files\Git\cmd'
-git --version
-```
-
-3. Make it permanent by appending to the **user** `PATH`, not the machine one —
-the machine variable needs admin and already holds what `winget` wrote:
-
-```powershell
-$u = [Environment]::GetEnvironmentVariable('Path','User'); [Environment]::SetEnvironmentVariable('Path', "$u;C:\Program Files\Git\cmd", 'User')
-```
-
-Then sign out and back in. A new window from the Start menu is not enough:
-Explorer still hands out the block it copied before the install. Same for node —
-`C:\Program Files\nodejs` in place of `C:\Program Files\Git\cmd`.
-
-4. If step 1 printed `False`, the install did not finish. Ask what winget thinks
-it installed, then watch it run:
-
-```powershell
-winget list --id Git.Git
-winget install --id Git.Git -e --source winget
-winget list --id OpenJS.NodeJS.LTS
-winget install --id OpenJS.NodeJS.LTS -e --source winget
-```
 
 **`node` missing, or the wrong major.** `node -v` prints nothing or a number below
 24. Both engines install a missing node first now, so this is the case the
@@ -617,11 +336,9 @@ missing after the step, and warns `node v22.x is older than 24; pi 1.5.x expects
 number comes from `mise.toml`, not from this page.
 
 **The prerequisites step is about to run `sudo`.** That is `apt-get`, `dnf` or
-`pacman` on Linux, and the line above it says so before it happens — it is the
-only prompt in the step that is not the OS asking for a password. `--skip-prereqs`
-(or `PI_SKIP_PREREQS=1`) turns the whole step into skip lines and installs
-nothing. On macOS and Windows nothing in the step uses root; `brew` and `winget`
-install per user where they can.
+`pacman`, and the line above it says so before it happens — it is the only prompt
+in the step that is not the OS asking for a password. `--skip-prereqs` (or
+`PI_SKIP_PREREQS=1`) turns the whole step into skip lines and installs nothing.
 
 **`pi` not found.** The installer installs it for you: when no `pi` is on PATH it
 runs `npm install -g --ignore-scripts @earendil-works/pi-coding-agent` in the
@@ -631,7 +348,7 @@ rest of the run — nothing to fix.
 
 The one case it cannot handle is a machine with neither `pi` nor `npm`, because
 Node is the thing that would have installed it. The run stops before anything is
-written and names the command for that OS:
+written and names the command:
 
 ```
 !! no pi on PATH and no npm to install it with — Node (npm ships with it) is a prerequisite — nothing written yet
@@ -639,10 +356,9 @@ written and names the command for that OS:
    then re-run this installer: npm install -g --ignore-scripts @earendil-works/pi-coding-agent
 ```
 
-Fix: install Node 24 from
-[Prerequisites, per OS](#prerequisites-per-os), reopen the shell, re-run. To
-deliberately install without pi — a config-only box, a CI runner — pass
-`--no-install-pi` (or set `PI_ALLOW_MISSING_PI=1` where nobody can answer a
+Fix: install Node 24 from [Prerequisites](#prerequisites), reopen the shell,
+re-run. To deliberately install without pi — a config-only box, a CI runner —
+pass `--no-install-pi` (or set `PI_ALLOW_MISSING_PI=1` where nobody can answer a
 prompt): the rest of the install runs and `pi` stays missing.
 
 **herdr-app download skipped.** With `PI_SKIP_NETWORK=1`, or on a machine with no
@@ -651,8 +367,7 @@ that path exists and why it did not run — for example
 `== command  : not run — PI_SKIP_NETWORK=1 — the vendor installer was not downloaded`
 and then `== !! not installed — run: curl -fsSL https://releases.herdr.dev/app/install.sh | sh` —
 and continues without a bin entry. Fix: re-run without `PI_SKIP_NETWORK`, or run
-that paste-able line (`powershell -c "irm https://releases.herdr.dev/app/install.ps1 | iex"`
-on Windows). Every other step still runs.
+that paste-able line. Every other step still runs.
 
 **A read-only `~/.git-templates` line from `git-hooks/install-hooks.sh`.** Inside
 the sandbox `$HOME` is read-only except the paths the launcher binds, so the hook
@@ -674,9 +389,8 @@ files are already in `~/.config/systemd/user/`, so nothing else has to be copied
 
 **Herdr opens with no `harness` space.** The space is not the app's to create:
 the install makes it with `bin/space new --name harness --project ~/.pi --kind
-harness`, and `bin/guard` only repairs it — from a systemd user unit on Linux, a
-launchd plist on macOS, or a Task Scheduler task on Windows that the installer
-starts before it finishes. The record is the proof:
+harness`, and `bin/guard` only repairs it — from the systemd user unit that the
+installer starts before it finishes. The record is the proof:
 `~/.pi/state/spaces/harness/space.json`, with `"kind": "harness"` and `project`
 `~/.pi`. When the installer could not open it — no `herdr-app` on `PATH`, or the
 app refused — the transcript prints the `bin/space new` line to run by hand, and
@@ -685,45 +399,29 @@ says `== guard: registered and started, but no harness space appeared` and these
 commands are the whole diagnosis:
 
 ```bash
-schtasks /Query /TN pi-guard /V /FO LIST     # Windows: is the entry registered (and its Task To Run)
-type "%USERPROFILE%\.pi\state\guard.pid"               # Windows: the pid the launcher started
-launchctl print gui/$(id -u)/dev.herdr.pi-guard   # macOS: is the login item loaded?
 tail -n 20 ~/.pi/state/guard.log                      # what the guard itself did
 herdr-app ls                                          # does the app show the space?
 ```
 
-Three causes come before that, in the order they happen; each prints its own
+Two causes come before that, in the order they happen; each prints its own
 line in the install transcript:
 
 1. **The space was never made.** No `herdr-app` on `PATH` during the install (a
-   headless run, or Windows and macOS before the app is there). The transcript
-   says `== space harness: herdr-app is not on PATH — no space opened` and gives
-   the command: `~/.pi/bin/space new --name harness --project ~/.pi --kind harness`.
-   On Windows that command is `space.cmd`, and with no Git Bash on the machine
-   the step is skipped for a second reason — `bin/space` is a bash program, so
-   `== space harness: no Git Bash found and bin/space is a bash program` names
-   it. Install Git for Windows (or set `PI_GIT_BASH`), re-run, and the space is
-   made; the by-hand line then works as printed.
+   headless run, or before the app is there). The transcript says
+   `== space harness: herdr-app is not on PATH — no space opened` and gives the
+   command: `~/.pi/bin/space new --name harness --project ~/.pi --kind harness`.
+   Install `herdr-app`, re-run, and the space is made; the by-hand line then
+   works as printed.
 2. **The service step was turned off.** `PI_SKIP_SYSTEMD=1` (or
-   `PI_SKIP_SERVICES=1`) was in the environment, and the transcript says
-   `== guard service (launchd / Task Scheduler): PI_SKIP_SYSTEMD=1 — no login entry registered`.
-   Re-run without it. The space is still there; nothing repairs it after a reboot.
-3. **No Git Bash on Windows.** The guard is a bash script and Task Scheduler runs
-   a command line, never a shebang, so with no `bash.exe` to name the step says
-   `!! no Git Bash found` and registers nothing. Install Git for Windows, or set
-   `PI_GIT_BASH` to a `bash.exe`, then re-run.
+   `PI_SKIP_SERVICES=1`) was in the environment, and the transcript says the
+   guard service step was skipped. Re-run without it. The space is still there;
+   nothing repairs it after a reboot.
 
-Start it once by hand until the entry is back. It runs in the foreground and
+Start it once by hand until the service is back. It runs in the foreground and
 polls, so give it its own terminal:
 
 ```bash
-# Linux, macOS, Git Bash
 "$HOME/.pi/bin/guard"
-```
-
-```powershell
-# Windows: the guard is bash, so it is started through Git Bash
-& "C:\Program Files\Git\bin\bash.exe" "$env:USERPROFILE\.pi\bin\guard"
 ```
 
 Once it runs, the space comes back within one poll, and
@@ -743,7 +441,7 @@ A key is asked for with the terminal echo off, never printed, never logged, and
 written only to its own file. `--no-keys` skips both questions; an existing file is
 left alone unless you pass `--force-key`.
 
-### How the key reaches pi, on each platform
+### How the key reaches pi
 
 `agent/models.json` carries pi's `!command` form as the `deepseek` `apiKey` — not a
 tracked path, and not a variable somebody has to export first:
@@ -752,25 +450,17 @@ tracked path, and not a variable somebody has to export first:
 "apiKey": "!node -e \"…reads PI_CODING_AGENT_DIR/deepseek.key, else ~/.pi/agent/deepseek.key…\""
 ```
 
-pi runs a `!command` through `sh -c` on Linux and macOS, through Git Bash when it
-is installed on Windows, and through `cmd.exe` when it is not — so the command is a
-node one-liner with nothing either shell reads as syntax, and node is present by
-then because pi is a node program. It reads `$PI_CODING_AGENT_DIR/deepseek.key`
+pi runs a `!command` through `sh -c`, so the command is a node one-liner with
+nothing the shell reads as syntax, and node is present by then because pi is a
+node program. It reads `$PI_CODING_AGENT_DIR/deepseek.key`
 when that variable is set, and `~/.pi/agent/deepseek.key` otherwise: the same file
-the wizard writes, on every platform, with no export and nothing substituted at
-install time. A key therefore never lands in the clone — `models.json` is a
-committed file.
+the wizard writes, with no export and nothing substituted at install time. A key
+therefore never lands in the clone — `models.json` is a committed file.
 
-One command per platform says whether the key is where `models.json` looks. It
-prints `sk-` when it is, nothing when it is not, and never the key:
+One command says whether the key is where `models.json` looks. It prints `sk-`
+when it is, nothing when it is not, and never the key:
 
 ```bash
-# Linux, macOS, Git Bash
-node -e "const f=require('fs'),p=require('path');process.stdout.write(f.readFileSync(p.join(process.env.PI_CODING_AGENT_DIR||p.join(require('os').homedir(),'.pi','agent'),'deepseek.key'),'utf8').trim().slice(0,3)+'\n')"
-```
-
-```powershell
-# Windows, PowerShell: the same one-liner, cmd.exe quoting
 node -e "const f=require('fs'),p=require('path');process.stdout.write(f.readFileSync(p.join(process.env.PI_CODING_AGENT_DIR||p.join(require('os').homedir(),'.pi','agent'),'deepseek.key'),'utf8').trim().slice(0,3)+'\n')"
 ```
 

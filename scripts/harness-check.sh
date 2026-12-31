@@ -822,152 +822,121 @@ check_doc_facts() {
 	return 0
 }
 
-# ------------------------------------------------- the install quick start --
-# The first real Windows install failed twice on the instructions themselves:
-# `&&` pasted into Windows PowerShell 5.1, which has none, and `npm` refused by
-# the default execution policy before git and node were even on the machine. The
-# first commands a person runs have to be pasteable, so this checks the shape of
-# those blocks instead of leaving it to a reader (blip 36, blip 39).
+# ---------------------------------------- the Linux-only install docs ----
+# Linux-only decision: the tree supports the existing Linux install and the
+# manual repair guide in docs/recover-linux.md. The old gate held the Windows
+# blocks to PowerShell 5.1 (`&&`, `npm.cmd`), the execution policy, winget and
+# the WSL2 section; with those instructions gone, the checks below keep the
+# documents Linux-only and hold the manual guide to its sections and links
+# (blip 39, documentation sprawl; blip 36, instruction bloat). Structural,
+# fixed-literal checks only — no growing natural-language parser.
 INSTALL_DOCS=(INSTALL.md docs/install.md)
-
-install_docs_fenced() { # file, fence name -> line<TAB>text, one block's body
-	awk -v want="$2" '
-		/^[[:space:]]*(```|~~~)/ {
-			name = $0
-			sub(/^[[:space:]]*(```|~~~)/, "", name)
-			sub(/[[:space:]].*$/, "", name)
-			if (open) { open = 0; next }
-			open = (name == want)
-			next
-		}
-		open { printf "%d\t%s\n", NR, $0 }
-	' "$1" 2>/dev/null
-}
-
-install_docs_bare_npm() { # stdin line<TAB>text -> the lines that run npm, not npm.cmd
-	# `npm.cmd` and `npm.ps1` are the spellings that matter; both are dropped
-	# before the search, so a sentence explaining the .ps1 symptom stays quiet and
-	# a command that says `npm install` does not. Only a command counts: `npm` has
-	# to be followed by a subcommand or a flag.
-	sed -E 's/npm\.(cmd|ps1)//g' |
-		grep -E 'npm[[:space:]]+(-|install|update|exec|run|ci|i([[:space:]]|$)|version|view)'
-}
+RECOVER_DOC=docs/recover-linux.md
+README_DOC=README.md
+# Fixed short list of removed platform tokens that must not return to the
+# install docs: one spelling per token, literal and case-insensitive.
+INSTALL_DOC_BANNED=(windows macos powershell pwsh "git bash" wsl winget homebrew "brew install" "xcode-select" ".cmd" ".ps1")
+# Required level-2 headings in docs/recover-linux.md: label:literal-in-heading.
+RECOVER_SECTIONS=("dependencies:Dependencies" "path:PATH" "hooks:hooks" "sandbox:Sandbox" "wrappers:wrapper" "rollback:Rollback")
+# The guide's read-only verification block names this fixed command.
+RECOVER_VERIFY_LITERAL='systemctl --user list-units'
 
 check_install_docs() {
-	local rel file ln text faults=0 checked=0 prereq clone
-	for rel in "${INSTALL_DOCS[@]}"; do
+	local rel file ln text faults=0 checked=0 want entry label lit token
+	local headings
+
+	# 1. The four documents exist and are not empty.
+	for rel in "${INSTALL_DOCS[@]}" "$RECOVER_DOC" "$README_DOC"; do
 		file="$ROOT/$rel"
 		if [ ! -f "$file" ]; then
-			verdict install-docs "$rel" 0 "missing — the install instructions are not in the tree"
+			verdict install-docs "$rel" 0 "missing — the document is not in the tree"
+			faults=$((faults + 1))
+			continue
+		fi
+		if [ ! -s "$file" ]; then
+			verdict install-docs "$rel" 0 "empty — the document carries no text"
 			faults=$((faults + 1))
 			continue
 		fi
 		checked=$((checked + 1))
-
-		# PowerShell 5.1 has no `&&`: the line is one command per line, or `;`.
-		while IFS=$'\t' read -r ln text; do
-			record FAIL install-docs "$rel:$ln" \
-				"a powershell block joins commands with && — 5.1 rejects it, so use one line each or ';': $text"
-			faults=$((faults + 1))
-		done < <(install_docs_fenced "$file" powershell | grep -F -- '&&')
-
-		# A Windows command that says `npm` runs npm.ps1 under PowerShell, and the
-		# default Restricted policy refuses exactly that.
-		while IFS=$'\t' read -r ln text; do
-			record FAIL install-docs "$rel:$ln" \
-				"npm in a Windows context, without the .cmd form — the .ps1 it resolves to is the script the default policy blocks: $text"
-			faults=$((faults + 1))
-		done < <({
-			install_docs_fenced "$file" powershell
-			grep -niE 'windows|powershell' "$file" | sed -E 's/^([0-9]+):/\1\t/'
-		} | install_docs_bare_npm)
 	done
 
-	# The Windows PATH wall: winget wrote the machine PATH, the shell holds the
-	# block Explorer copied before it, and `git --version` answers "not
-	# recognized". The entry is only a fix while both halves are there — the
-	# symptom and the SetEnvironmentVariable repair — so deleting either fails.
-	file="$ROOT/docs/install.md"
-	if [ -f "$file" ]; then
-		if grep -qF 'is not recognized' "$file" && grep -qF 'SetEnvironmentVariable' "$file"; then
-			verdict install-docs docs/install.md 1 \
-				"names 'git is not recognized' and the SetEnvironmentVariable PATH repair"
+	# 2. The level-2 sections the manual Linux recovery guide has to keep, and
+	# its read-only verification block.
+	file="$ROOT/$RECOVER_DOC"
+	if [ -f "$file" ] && [ -s "$file" ]; then
+		headings=$(grep '^##[[:space:]]' "$file" 2>/dev/null || true)
+		for entry in "${RECOVER_SECTIONS[@]}"; do
+			label=${entry%%:*}
+			lit=${entry#*:}
+			if printf '%s\n' "$headings" | grep -qiF -- "$lit"; then
+				verdict install-docs "$RECOVER_DOC" 1 "has a '$label' ## section"
+			else
+				verdict install-docs "$RECOVER_DOC" 0 \
+					"no '$label' ## section — the manual Linux recovery guide has to cover it"
+				faults=$((faults + 1))
+			fi
+		done
+		if grep -qF -- "$RECOVER_VERIFY_LITERAL" "$file"; then
+			verdict install-docs "$RECOVER_DOC" 1 \
+				"carries the read-only verification block ('$RECOVER_VERIFY_LITERAL')"
 		else
-			verdict install-docs docs/install.md 0 \
-				"no 'git is not recognized' + 'SetEnvironmentVariable' pair — a Windows install that lands but stays off PATH has no documented fix"
+			verdict install-docs "$RECOVER_DOC" 0 \
+				"no read-only verification block — '$RECOVER_VERIFY_LITERAL' is missing; the guide must keep a verify step"
 			faults=$((faults + 1))
 		fi
 	fi
 
-	# Sandboxing on Windows: a native install runs unsandboxed, and the section
-	# that says so has to name the one path with a real Linux kernel under it.
-	# The heading and the command are one decision. A section without
-	# `wsl --install` tells a reader to use WSL2 and gives them no way to start;
-	# the command without the heading is a stray line nobody finds.
-	file="$ROOT/docs/install.md"
-	if [ -f "$file" ]; then
-		if grep -qiE '^#{1,6}[[:space:]]*sandboxing on windows[[:space:]]*$' "$file"; then
-			verdict install-docs docs/install.md 1 "has a 'Sandboxing on Windows' section"
+	# 3. A Markdown link whose target resolves to docs/recover-linux.md from
+	# the page's own directory: root pages use docs/recover-linux.md, and a
+	# page under docs/ uses recover-linux.md.
+	for rel in "${INSTALL_DOCS[@]}" "$README_DOC"; do
+		file="$ROOT/$rel"
+		[ -f "$file" ] && [ -s "$file" ] || continue
+		case "$rel" in
+		docs/*) want='](recover-linux.md)' ;;
+		*) want='](docs/recover-linux.md)' ;;
+		esac
+		if [ -f "$ROOT/$RECOVER_DOC" ] && grep -qF -- "$want" "$file"; then
+			verdict install-docs "$rel" 1 "links docs/recover-linux.md with a Markdown link target that resolves"
 		else
-			verdict install-docs docs/install.md 0 \
-				"no 'Sandboxing on Windows' heading — a Windows reader is told the sandbox is unavailable and given nowhere to look"
+			verdict install-docs "$rel" 0 \
+				"no Markdown link whose target resolves to docs/recover-linux.md — the manual repair guide is the path a reader has to be able to follow"
 			faults=$((faults + 1))
 		fi
-		if grep -qF 'wsl --install' "$file"; then
-			verdict install-docs docs/install.md 1 "names 'wsl --install', the command that creates the WSL2 path"
+	done
+
+	# 4. README.md is the front page of the support decision: it has to say
+	# Linux-only, not leave it to a reader to infer from missing platform rows.
+	file="$ROOT/$README_DOC"
+	if [ -f "$file" ] && [ -s "$file" ]; then
+		if grep -qiF -- 'Linux-only' "$file"; then
+			verdict install-docs "$README_DOC" 1 "states that support is Linux-only"
 		else
-			verdict install-docs docs/install.md 0 \
-				"no 'wsl --install' line — WSL2 is the recommended sandbox and the command that starts it is missing"
+			verdict install-docs "$README_DOC" 0 \
+				"does not say 'Linux-only' — the support decision belongs on the front page"
 			faults=$((faults + 1))
 		fi
 	fi
 
-	# `INSTALL.md` is the page a bare machine lands on, and "the version in
-	# .node-version" is a file that does not exist until after the clone. The
-	# section is a heading that names both Windows and PowerShell: a heading that
-	# says only "Windows" points a reader at prose, not at a command.
-	file="$ROOT/INSTALL.md"
-	if [ -f "$file" ]; then
-		prereq=$(grep -niE '^#{1,6}.*[[:space:]]?windows.*powershell' "$file" | head -1 | cut -d: -f1)
-		clone=$(grep -nF 'git clone' "$file" | head -1 | cut -d: -f1)
-		if [ -z "$prereq" ]; then
-			verdict install-docs INSTALL.md 0 \
-				"no Windows section — a Windows reader is told to bring Node and given no way to install it"
-			faults=$((faults + 1))
-		elif [ -n "$clone" ] && [ "$prereq" -ge "$clone" ]; then
-			verdict install-docs INSTALL.md 0 \
-				"the Windows prerequisites are at line $prereq, after the clone at line $clone — prerequisites come first"
-			faults=$((faults + 1))
-		else
-			verdict install-docs INSTALL.md 1 \
-				"Windows prerequisites at line $prereq, before the clone at line $clone"
-		fi
-		if grep -qF 'winget install' "$file"; then
-			verdict install-docs INSTALL.md 1 "names the winget command that installs git and Node"
-		else
-			verdict install-docs INSTALL.md 0 \
-				"no 'winget install' line — the Windows prerequisite is a link, not a command"
-			faults=$((faults + 1))
-		fi
-		if grep -qF 'Set-ExecutionPolicy' "$file"; then
-			verdict install-docs INSTALL.md 1 "states the execution-policy line that unblocks npm.ps1"
-		else
-			verdict install-docs INSTALL.md 0 \
-				"no 'Set-ExecutionPolicy' line — 'running scripts is disabled on this system' has no documented fix"
-			faults=$((faults + 1))
-		fi
-		if grep -qF 'npm.cmd --version' "$file"; then
-			verdict install-docs INSTALL.md 1 "its check block answers 'is my machine ready' with npm.cmd"
-		else
-			verdict install-docs INSTALL.md 0 \
-				"no 'npm.cmd --version' check line — the four-line readiness check is missing"
-			faults=$((faults + 1))
-		fi
-	fi
+	# 5. Fixed-literal platform tokens that must not come back into the install
+	# docs. Each hit names the file and line.
+	for rel in "${INSTALL_DOCS[@]}"; do
+		file="$ROOT/$rel"
+		[ -f "$file" ] && [ -s "$file" ] || continue
+		for token in "${INSTALL_DOC_BANNED[@]}"; do
+			while IFS=: read -r ln text; do
+				[ -n "$ln" ] || continue
+				record FAIL install-docs "$rel:$ln" \
+					"forbidden platform token '$token' — this tree supports the existing Linux install and docs/recover-linux.md is the repair path: $text"
+				faults=$((faults + 1))
+			done < <(grep -niF -- "$token" "$file" 2>/dev/null)
+		done
+	done
 
 	if [ "$faults" -eq 0 ] && [ "$checked" -gt 0 ]; then
-		verdict install-docs "${INSTALL_DOCS[*]}" 1 \
-			"$checked document(s): every powershell block is pasteable, Windows leads, npm is npm.cmd, the PATH entry is there, and the WSL2 sandbox section is named"
+		verdict install-docs "INSTALL.md docs/install.md $RECOVER_DOC README.md" 1 \
+			"$checked document(s): Linux-only install docs, the manual repair guide covers dependencies, PATH, hooks, sandbox, wrappers, verify and rollback, and every page links it"
 	fi
 	return 0
 }

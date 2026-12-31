@@ -1,18 +1,15 @@
 #!/bin/bash
-# The install instructions have to fail on a command a reader cannot paste.
+# The install instructions stay Linux-only and the manual recovery guide stays
+# linked and complete.
 #
-# Why these exist: the first real Windows install failed twice, and both failures
-# were the docs' fault. `INSTALL.md` said "you need git, and Node at the version
-# in .node-version" — a file that does not exist until after the clone — and the
-# Linux/macOS block carries `&&`, which Windows PowerShell 5.1 rejects with
-# `the token && is not a valid statement separator`. A third failure was one step
-# behind them: PowerShell resolves `npm` to `npm.ps1`, and the default
-# `Restricted` execution policy refuses to run it. Then the next wall: `winget`
-# wrote the machine PATH, the shell held the block Explorer copied before it, and
-# `git --version` said `not recognized` — so `docs/install.md` has to carry that
-# symptom and the `SetEnvironmentVariable` repair, both.
+# Why these exist: this tree supports the existing Linux install and nothing
+# else, and docs/recover-linux.md is the safe per-file repair path. The old gate
+# checked Windows/PowerShell pasteability; the docs are now Linux-only, so the
+# same gate holds existence, the guide's ## sections and verify block, the
+# Markdown link on every page, the README Linux-only statement, and a fixed list
+# of platform tokens out of INSTALL.md and docs/install.md.
 #
-# Same shape as doc-facts.test.sh: every case plants the two documents it argues
+# Same shape as doc-facts.test.sh: every case plants the documents it argues
 # about in a throwaway tree, runs the real check against it with --root, and the
 # last case runs it against this checkout so the guard cannot drift away from the
 # docs without a red test.
@@ -63,84 +60,68 @@ doc() { # path, then the text on stdin
 	cat >"$DIR/root/$1"
 }
 
-# good — both documents as they are supposed to look, so a case can plant exactly
-# one fault and blame it. Everything the check asks for is here once: a Windows
-# section before the clone, winget, the policy line, a check block with npm.cmd.
+# good — all four documents as they are supposed to look, so a case can plant
+# exactly one fault and blame it. The install docs link docs/recover-linux.md,
+# README says Linux-only and links it, and the guide has its required level-2
+# sections plus the read-only verify block.
 good() {
 	doc INSTALL.md <<'DOC'
 # Install pi on a bare machine
 
-## 1. git and Node 24, before the clone
-
-### Windows, in PowerShell
-
-`winget` is on Windows 10 1809+ and on 11. This is not the bash block.
-
-```powershell
-winget install --id Git.Git -e --source winget
-winget install --id OpenJS.NodeJS.LTS -e
-Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
-git --version
-node --version
-npm.cmd --version
-where.exe git node
-```
-
-`node --version` has to print `v24.x`. Node ships `npm` as `npm.ps1`, and
-`running scripts is disabled on this system` is the policy refusing it.
-
-### macOS, in Terminal
+## 1. git, before the clone
 
 ```bash
-xcode-select --install
+sudo apt-get install -y git
 git --version
-node --version
-npm --version
 ```
 
 ## 2. Clone, then run the installer
-
-macOS and Linux — bash or zsh, not PowerShell:
 
 ```bash
 git clone https://github.com/x/pi.git ~/.pi && cd ~/.pi && ./setup.sh
 ```
 
-Windows — PowerShell, one command per line:
-
-```powershell
-git clone https://github.com/x/pi.git $env:USERPROFILE\.pi
-cd $env:USERPROFILE\.pi
-node setup.mjs
-```
+Repairing and verifying an existing Linux install by hand is
+[docs/recover-linux.md](docs/recover-linux.md).
 DOC
 	doc docs/install.md <<'DOC'
 # Install reference
 
-## Prerequisites, per OS
-
-macOS and Linux, in bash or zsh:
+## Prerequisites
 
 ```bash
 git --version && node --version
 ```
 
-## Troubleshooting
+Repairing and verifying an existing Linux install by hand is
+[docs/recover-linux.md](recover-linux.md).
+DOC
+	doc docs/recover-linux.md <<'DOC'
+# Recover an existing Linux install by hand
 
-**`git` is not recognized, right after installing it (Windows).** The install
-landed; the shell holds the PATH Explorer copied before it.
+## 1. Dependencies and versions (read-only)
 
-```powershell
-$u = [Environment]::GetEnvironmentVariable('Path','User'); [Environment]::SetEnvironmentVariable('Path', "$u;C:\Program Files\Git\cmd", 'User')
+## 2. PATH and symlinks
+
+## 3. Git hooks
+
+## 4. Sandbox and the `pi()` wrapper
+
+## 5. Units and recovery after a reboot
+
+```bash
+systemctl --user list-units 'pi-*' 'herdr-*' --all
 ```
 
-## Sandboxing on Windows
+## 6. Rollback per file
+DOC
+	doc README.md <<'DOC'
+# pi agent config & security setup
 
-WSL2 runs a real Linux kernel and the same bubblewrap sandbox as Linux.
+**Linux-only**: this tree supports the existing Linux install and nothing else.
 
-```powershell
-wsl --install -d Ubuntu
-```
+Repairing and verifying an existing Linux install by hand is
+[docs/recover-linux.md](docs/recover-linux.md).
 DOC
 }
 
@@ -177,272 +158,137 @@ expect_pass_with() { # needle...
 }
 
 # ------------------------------------ the baseline fixture is actually clean ---
-case_start "the shape the check asks for passes, so a failure below is the planted fault"
+case_start "the Linux-only shape the check asks for passes, so a failure below is the planted fault"
 good
 check
-expect_pass_with 'PASS install-docs' 'every powershell block is pasteable'
+expect_pass_with 'PASS install-docs' 'Linux-only install docs'
 
-# --------------------------------------------------- && in a powershell block --
-case_start "a powershell block that joins commands with && is a FAIL, with the line"
+# ------------------------------------------- existence and non-empty documents --
+case_start "a missing INSTALL.md is a FAIL, with the path"
+good
+rm -f "$DIR/root/INSTALL.md"
+check
+expect_fail_with 'FAIL install-docs' 'INSTALL.md' 'missing'
+
+case_start "an empty docs/install.md is a FAIL, with the path"
+good
+: >"$DIR/root/docs/install.md"
+check
+expect_fail_with 'FAIL install-docs' 'docs/install.md' 'empty'
+
+# ------------------------------------------------- the recovery guide sections --
+case_start "a missing Rollback ## section in docs/recover-linux.md is a FAIL"
+good
+doc docs/recover-linux.md <<'DOC'
+# Recover an existing Linux install by hand
+
+## 1. Dependencies and versions (read-only)
+
+## 2. PATH and symlinks
+
+## 3. Git hooks
+
+## 4. Sandbox and the `pi()` wrapper
+
+## 5. Units and recovery after a reboot
+
+```bash
+systemctl --user list-units 'pi-*' 'herdr-*' --all
+```
+DOC
+check
+expect_fail_with 'FAIL install-docs' 'docs/recover-linux.md' "no 'rollback' ## section"
+
+case_start "a missing read-only verification block in docs/recover-linux.md is a FAIL"
+good
+doc docs/recover-linux.md <<'DOC'
+# Recover an existing Linux install by hand
+
+## 1. Dependencies and versions (read-only)
+
+## 2. PATH and symlinks
+
+## 3. Git hooks
+
+## 4. Sandbox and the `pi()` wrapper
+
+## 5. Units and recovery after a reboot
+
+## 6. Rollback per file
+DOC
+check
+expect_fail_with 'FAIL install-docs' 'docs/recover-linux.md' 'no read-only verification block'
+
+# --------------------------------------------------- the Markdown link on pages --
+case_start "INSTALL.md without a Markdown link to docs/recover-linux.md is a FAIL"
 good
 doc INSTALL.md <<'DOC'
 # Install pi on a bare machine
 
-### Windows, in PowerShell
-
-```powershell
-winget install --id Git.Git -e --source winget
-Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
-git clone https://github.com/x/pi.git $env:USERPROFILE\.pi && cd $env:USERPROFILE\.pi
-npm.cmd --version
-where.exe git node
-```
-
-## Clone
-
-```powershell
-git clone https://github.com/x/pi.git $env:USERPROFILE\.pi
-```
+Linux-only instructions belong in docs/recover-linux.md.
 DOC
 check
-expect_fail_with 'FAIL install-docs' 'INSTALL.md:8' 'joins commands with &&'
+expect_fail_with 'FAIL install-docs' 'INSTALL.md' 'no Markdown link whose target resolves to docs/recover-linux.md'
 
-case_start "the reference doc is held to the same rule, not just the quick start"
+case_start "docs/install.md without its relative Markdown link to the guide is a FAIL"
 good
 doc docs/install.md <<'DOC'
 # Install reference
 
-```powershell
-winget install --id Git.Git -e --source winget && node --version
-```
+Linux-only install reference.
 DOC
 check
-expect_fail_with 'FAIL install-docs' 'docs/install.md:4' 'joins commands with &&'
+expect_fail_with 'FAIL install-docs' 'docs/install.md' 'no Markdown link whose target resolves to docs/recover-linux.md'
+
+case_start "README.md without a Markdown link to docs/recover-linux.md is a FAIL"
+good
+doc README.md <<'DOC'
+# pi agent config & security setup
+
+**Linux-only**: this tree supports the existing Linux install and nothing else.
+DOC
+check
+expect_fail_with 'FAIL install-docs' 'README.md' 'no Markdown link whose target resolves to docs/recover-linux.md'
+
+# --------------------------------------------------- Linux-only README statement --
+case_start "README.md that drops the Linux-only statement is a FAIL"
+good
+doc README.md <<'DOC'
+# pi agent config & security setup
+
+This tree supports the existing install.
+
+[docs/recover-linux.md](docs/recover-linux.md)
+DOC
+check
+expect_fail_with 'FAIL install-docs' 'README.md' "does not say 'Linux-only'"
+
+# ------------------------------------------- fixed forbidden platform tokens ---
+case_start "a platform token in INSTALL.md is a FAIL, with file:line and the token"
+good
+doc INSTALL.md <<'DOC'
+# Install pi on a bare machine
+
+winget install --id Git.Git -e --source winget
+DOC
+check
+expect_fail_with 'FAIL install-docs' 'INSTALL.md:3' "forbidden platform token 'winget'"
+
+case_start "a .ps1 reference in docs/install.md is a FAIL, with file:line and the token"
+good
+doc docs/install.md <<'DOC'
+# Install reference
+
+Run setup.ps1 to install.
+DOC
+check
+expect_fail_with 'FAIL install-docs' 'docs/install.md:3' "forbidden platform token '.ps1'"
 
 # ----------------------------------- && in a bash block is correct, not a fault --
-case_start "a bash block keeps && — that is how the Linux and macOS clone is written"
+case_start "a bash block keeps && — that is how the Linux clone is written"
 good
 check
 expect_pass_with 'PASS install-docs'
-
-# --------------------------------------------- a missing Windows prerequisite --
-case_start "INSTALL.md with no Windows section fails: a Windows reader brings Node or leaves"
-good
-doc INSTALL.md <<'DOC'
-# Install pi on a bare machine
-
-You need `git` and Node at the version in `.node-version`.
-
-## Clone
-
-```bash
-git clone https://github.com/x/pi.git ~/.pi && cd ~/.pi && ./setup.sh
-```
-DOC
-check
-expect_fail_with 'FAIL install-docs' 'no Windows section'
-
-case_start "a Windows section that is not a PowerShell section fails: prose is not a command"
-good
-doc INSTALL.md <<'DOC'
-# Install pi on a bare machine
-
-### Windows notes
-
-Install git, Node and set the execution policy first.
-
-## Clone
-
-```powershell
-git clone https://github.com/x/pi.git $env:USERPROFILE\.pi
-```
-DOC
-check
-expect_fail_with 'FAIL install-docs' 'no Windows section'
-
-case_start "a Windows section after the clone fails: pre-clone facts are unreadable pre-clone"
-good
-doc INSTALL.md <<'DOC'
-# Install pi on a bare machine
-
-## 1. Clone
-
-```powershell
-git clone https://github.com/x/pi.git $env:USERPROFILE\.pi
-```
-
-## 2. Windows, in PowerShell
-
-```powershell
-winget install --id Git.Git -e --source winget
-Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
-npm.cmd --version
-where.exe git node
-```
-DOC
-check
-expect_fail_with 'FAIL install-docs' 'after the clone'
-
-case_start "a Windows section with no Set-ExecutionPolicy line fails"
-good
-doc INSTALL.md <<'DOC'
-# Install pi on a bare machine
-
-### Windows, in PowerShell
-
-```powershell
-winget install --id Git.Git -e --source winget
-npm.cmd --version
-where.exe git node
-```
-
-## Clone
-
-```powershell
-git clone https://github.com/x/pi.git $env:USERPROFILE\.pi
-```
-DOC
-check
-expect_fail_with 'FAIL install-docs' 'Set-ExecutionPolicy'
-
-# ------------------------------------- npm without the .cmd form on Windows ---
-case_start "npm in a powershell block without .cmd fails: that is npm.ps1, and the policy blocks it"
-good
-doc INSTALL.md <<'DOC'
-# Install pi on a bare machine
-
-### Windows, in PowerShell
-
-```powershell
-winget install --id Git.Git -e --source winget
-Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
-npm install -g --ignore-scripts @earendil-works/pi-coding-agent
-npm.cmd --version
-where.exe git node
-```
-
-## Clone
-
-```powershell
-git clone https://github.com/x/pi.git $env:USERPROFILE\.pi
-```
-DOC
-check
-expect_fail_with 'FAIL install-docs' 'npm in a Windows context' 'npm install -g'
-
-case_start "npm install in Windows prose fails too, not only in a fenced block"
-good
-doc INSTALL.md <<'DOC'
-# Install pi on a bare machine
-
-### Windows, in PowerShell
-
-On Windows, run npm install -g @earendil-works/pi-coding-agent before setup.
-
-```powershell
-winget install --id Git.Git -e --source winget
-Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
-npm.cmd --version
-where.exe git node
-```
-
-## Clone
-
-```powershell
-git clone https://github.com/x/pi.git $env:USERPROFILE\.pi
-```
-DOC
-check
-expect_fail_with 'FAIL install-docs' 'npm in a Windows context'
-
-case_start "naming npm.ps1 as the symptom is not a fault — that is the sentence that explains it"
-good
-check
-expect_pass_with 'PASS install-docs'
-
-# ----------------------------------- the Windows PATH entry cannot be deleted --
-case_start "a troubleshooting entry without the symptom is a FAIL: the fix has no name"
-good
-doc docs/install.md <<'DOC'
-# Install reference
-
-## Troubleshooting
-
-**`git` is not found on Windows.** Append to the user PATH and sign out.
-
-```powershell
-$u = [Environment]::GetEnvironmentVariable('Path','User'); [Environment]::SetEnvironmentVariable('Path', "$u;C:\Program Files\Git\cmd", 'User')
-```
-DOC
-check
-expect_fail_with 'FAIL install-docs' "'git is not recognized' + 'SetEnvironmentVariable' pair"
-
-case_start "a troubleshooting entry without the repair is a FAIL: the symptom has no fix"
-good
-doc docs/install.md <<'DOC'
-# Install reference
-
-## Troubleshooting
-
-**`git` is not recognized on Windows.** The shell holds the PATH Explorer copied
-before the install; open a new window from the Start menu.
-
-```powershell
-git --version
-```
-DOC
-check
-expect_fail_with 'FAIL install-docs' "'git is not recognized' + 'SetEnvironmentVariable' pair"
-
-# ------------------------------------------------- the WSL sandbox section ---
-# The one line a Windows reader got was "sandbox unavailable", which is true and
-# useless: it named no path with a real kernel under it. The heading and the
-# command are planted separately, because each half alone leaves the reader
-# without the thing they need — a section that says "use WSL2" and no command, or
-# a command with no section to find it in.
-case_start "deleting the 'Sandboxing on Windows' heading is a FAIL, even with the command left behind"
-good
-doc docs/install.md <<'DOC'
-# Install reference
-
-## Prerequisites, per OS
-
-```bash
-wsl --install -d Ubuntu
-```
-
-## Troubleshooting
-
-**`git` is not recognized, right after installing it (Windows).** The install
-landed; the shell holds the PATH Explorer copied before it.
-
-```powershell
-$u = [Environment]::GetEnvironmentVariable('Path','User'); [Environment]::SetEnvironmentVariable('Path', "$u;C:\Program Files\Git\cmd", 'User')
-```
-DOC
-check
-expect_fail_with 'FAIL install-docs' "no 'Sandboxing on Windows' heading"
-
-case_start "deleting 'wsl --install' from that section is a FAIL: the recommended path loses its first command"
-good
-doc docs/install.md <<'DOC'
-# Install reference
-
-## Troubleshooting
-
-**`git` is not recognized, right after installing it (Windows).** The install
-landed; the shell holds the PATH Explorer copied before it.
-
-```powershell
-$u = [Environment]::GetEnvironmentVariable('Path','User'); [Environment]::SetEnvironmentVariable('Path', "$u;C:\Program Files\Git\cmd", 'User')
-```
-
-## Sandboxing on Windows
-
-WSL2 runs a real Linux kernel and the same bubblewrap sandbox as Linux.
-DOC
-check
-expect_fail_with 'FAIL install-docs' "no 'wsl --install' line"
 
 # --------------------------------------------------- the real tree stays green --
 case_start "this checkout passes the check, so the guard and the docs agree"
