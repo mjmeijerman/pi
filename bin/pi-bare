@@ -195,4 +195,8 @@ if [ -z "$ctx_env" ] && [ "${PI_CONTEXT_SAVINGS:-}" != "0" ]; then
 	exit 1
 fi
 [ -z "$ctx_env" ] || eval "$ctx_env"
+# Native OSC 7577 resume stays off for harness Pi: the terminal's token is dropped right before the
+# exec, so pi reports no native resume command to hc and the harness's own restore
+# (scripts/herdr-resume.mjs) brings the tab back by its saved role, wrapper and space.
+unset OSC7577_TOKEN
 pi_exec "$@"

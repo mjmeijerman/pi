@@ -147,6 +147,11 @@ runner_line() {
 	for e in "${envs[@]+${envs[@]}}"; do
 		line="$line; export $(printf '%q' "$e")"
 	done
+	# Native OSC 7577 resume stays off for harness Pi: the terminal's token is dropped in this
+	# child right before the exec, so pi reports no native resume command to hc and the harness's
+	# own restore (scripts/herdr-resume.mjs) brings the tab back by its saved role, wrapper and
+	# space. Nothing global changes.
+	line="$line; unset OSC7577_TOKEN"
 	if [ "$sandboxed" = 1 ]; then
 		# Nothing after `--` but pi's own arguments: pi-sandbox.sh resolves the binary
 		# from PATH and runs it with the rest of the line, so handing it the absolute
