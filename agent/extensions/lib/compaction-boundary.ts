@@ -2,7 +2,7 @@
  * Boundary compaction helper for context-loop-guard: the small piece needed to return a Pi
  * `compaction` boundary draft at `turn_end` for an active worker.
  *
- * Rules mirror the installed Pi runtime (1.10.0):
+ * Rules mirror the installed Pi runtime (1.12.0):
  *  - projection (`buildSessionProjection`/`projectContextEntry`) and cut-point selection
  *    (`findProjectedCutPoint`), including recovery omission suffixes, context edits of system
  *    messages and split turns (ongoing turn prefix kept with the recent tail);
@@ -18,7 +18,7 @@
  * ok:false and commits nothing.
  */
 
-/** Pi 1.10.0 `DEFAULT_COMPACTION_SETTINGS.keepRecentTokens`, kept as an explicit policy. */
+/** Pi 1.12.0 `DEFAULT_COMPACTION_SETTINGS.keepRecentTokens`, kept as an explicit policy. */
 export const DEFAULT_KEEP_RECENT_TOKENS = 20000;
 /** Explicit name for the same boundary policy: what the guard keeps at the tail (tests pin it). */
 export const BOUNDARY_KEEP_RECENT_TOKENS = DEFAULT_KEEP_RECENT_TOKENS;
@@ -43,7 +43,7 @@ export const BRANCH_SUMMARY_PREFIX = `The following is a summary of a branch tha
 `;
 export const BRANCH_SUMMARY_SUFFIX = `</summary>`;
 
-/** Pi's summarization system prompt (runtime 1.10.0, `compaction/utils.js`). */
+/** Pi's summarization system prompt (runtime 1.12.0, `compaction/utils.js`). */
 export const SUMMARIZATION_SYSTEM_PROMPT =
 	"You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\n" +
 	"Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
@@ -352,7 +352,7 @@ export interface ProjectedCutPoint {
 }
 
 /**
- * Pi's `findProjectedCutPoint` (runtime 1.10.0, `core/compaction/compaction.js`): walk backwards
+ * Pi's `findProjectedCutPoint` (runtime 1.12.0, `core/compaction/compaction.js`): walk backwards
  * to `keepRecentTokens`, pick the closest valid cut point at or after the crossing entry, advance
  * a closed recovery-omission suffix, skip adjacent context-invisible metadata, and classify a
  * split turn (cut inside a turn, with its turn prefix kept as ongoing work).
