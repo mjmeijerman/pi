@@ -27,10 +27,6 @@
 - Vague request, >1 file or design choice → `/grill` first; no code before answers (blip 13).
 - Work agreements (`space-rules.md`): smaller, independently publishable changes; max two correction rounds per change (previous rounds count, worker switch does not reset), then stop and reconsider the design; no scope expansion in corrections; out-of-diff problems on the agenda separately unless they affect safety or correct operation of this change; all gates kept, every finding answered, no bypass or narrowing; no merge-authority exceptions.
 
-## Harness sources
-
-- Harness changes cite a Thoughtworks Radar blip (Vol. 35, Adopt preferred): problem fixed, how measured.
-
 ## Models
 
 - `local_llm` summarize/classify/extract/tidy/translate on local `qwen3.8:27b` (no API cost); `/local` checks the endpoint.

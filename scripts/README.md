@@ -147,7 +147,6 @@ Exit 0 when nothing `FAIL`s, 1 on any `FAIL`. What it checks:
 | `skill-lines` | every `agent/skills/*/SKILL.md` ≤ 150 lines. |
 | `doc-metadata` | every `docs/*.md` has `Owner:` and `Review:` (blip 39). |
 | `review-freshness` | no doc or skill past its own `Review:` date. |
-| `extension-radar-basis` | every `agent/extensions/*.ts` header cites its Radar blips. |
 | `npm-min-release-age` | npm refuses versions younger than 2 days — the value is in days, not minutes (blip 99). |
 | `config-schema` | `agent/settings.json` and `agent/models.json` match the shapes in `agent/config/schema.mjs`; an unknown key `FAIL`s with a one-edit suggestion, and `agent/keys.json` is checked by shape only, never by value (blip 102). |
 | `git-hooks-path` | global `core.hooksPath` is `~/.pi/git-hooks`. |

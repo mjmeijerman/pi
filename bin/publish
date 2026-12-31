@@ -90,7 +90,7 @@ fi
 #
 # What it carries from the report into the body: the Mission line (its label reduced to the bare
 # `Mission:` a body gate greps for, the text untouched), the `Radar:` line when the report has one
-# (a code diff needs a blip, and only the worker knows which one), the `Now possible:` sentence when the report
+# (an optional reference, carried verbatim and never invented), the `Now possible:` sentence when the report
 # has one, the bare review tier, the Evidence block, the Thrown away section when there is one, and
 # the worker's own `Test change:` line when the report has one (a target repo may require a reason
 # for a test changed beside its source; the worker knows it, so it is carried verbatim and never
@@ -826,11 +826,9 @@ if [ -n "$test_change" ]; then
 	test_change="Test change: $test_change"
 fi
 
-# A code diff needs a Radar citation (agent/AGENTS.md, checked by
-# `scripts/pr-gate.sh --gate radar`). The worker is the only one who knows which
-# blip this answers and how it is measured, so the report's line rides into the
-# body verbatim and nothing is invented here: a report that cites no blip
-# publishes a body the gate refuses, which is the right answer for that report.
+# A `Radar:` line in the report is an optional reference, not a gate requirement. When
+# the worker wrote one it rides into the body verbatim, and nothing is invented here:
+# a report that cites no blip still publishes a green body.
 radar=$(grep -m1 -iE '^[[:space:]]*[*_]*[[:space:]]*radar[*_]*:[[:space:]]*[*_]*' "$report" || true)
 if [ -n "$radar" ]; then
 	radar=$(printf '%s' "$radar" | sed -e 's/^[[:space:]]*[*_]*[[:space:]]*[Rr][Aa][Dd][Aa][Rr][*_]*[*[:space:]]*:[[:space:]]*[*_]*[[:space:]]*//')
