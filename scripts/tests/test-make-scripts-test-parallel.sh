@@ -52,8 +52,9 @@ out_has() { # <text> <why>
 
 # --- the fixture: five suites, one slow, and a copy of the runner beside them ------------------
 FIX=$WORK/fixture
-mkdir -p "$FIX/suites"
+mkdir -p "$FIX/suites" "$FIX/lib"
 cp "$RUNNER" "$FIX/scripts-test.sh"
+cp "$REPO/scripts/lib/test-process-group.sh" "$FIX/lib/test-process-group.sh"
 write_suite() { # <name> <sleep-seconds> [exit]
 	local name=$1 nap=$2 rc=${3:-0}
 	cat >"$FIX/suites/$name.test.sh" <<SUITE

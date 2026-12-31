@@ -31,6 +31,7 @@
 set -uo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LIB="${PI_TEST_PROCESS_GROUP_LIB:-$DIR/lib/test-process-group.sh}"
 
 JOBS=$(nproc 2>/dev/null || echo 4)
 while [ "$#" -gt 0 ]; do
@@ -63,6 +64,16 @@ case $JOBS in '' | *[!0-9]* | 0)
 	;;
 esac
 
+[ -r "$LIB" ] || {
+	printf 'ci-offline: cannot read process-group library: %s\n' "$LIB" >&2
+	exit 2
+}
+# shellcheck source=scripts/lib/test-process-group.sh
+. "$LIB" || {
+	printf 'ci-offline: cannot load process-group library: %s\n' "$LIB" >&2
+	exit 2
+}
+
 shopt -s nullglob
 suites=("$DIR"/test-*.sh "$DIR"/tests/test-*.sh)
 shopt -u nullglob
@@ -81,10 +92,53 @@ mkdir -p "$RUN" || {
 
 LOG=()
 PID=()
+STUCK=()
 used=0
 finished=0
 printed=0
 failed=0
+
+ci_finalize() {
+	local i p rc=0
+	for i in "${!PID[@]}"; do
+		p=${PID[$i]:-}
+		[ -n "$p" ] || continue
+		if pg_stop "$p"; then
+			PID[i]=""
+		else
+			printf '== ci-offline: FAILED stop %s (process group %s still running)\n' "${suites[$i]}" "$p" >&2
+			rc=1
+		fi
+	done
+	for i in "${!STUCK[@]}"; do
+		p=${STUCK[$i]:-}
+		[ -n "$p" ] || continue
+		if pg_stop "$p"; then
+			STUCK[i]=""
+		else
+			rc=1
+		fi
+	done
+	return "$rc"
+}
+
+ci_on_signal() { # <exit status>
+	local code=$1
+	trap '' INT TERM
+	ci_finalize || code=1
+	exit "$code"
+}
+
+ci_on_exit() {
+	local rc=$?
+	trap - EXIT INT TERM
+	ci_finalize || rc=1
+	exit "$rc"
+}
+
+trap 'ci_on_exit' EXIT
+trap 'ci_on_signal 130' INT
+trap 'ci_on_signal 143' TERM
 
 # The last block, flushed in glob order: a suite whose log exists and whose rc is written is done,
 # so its block can be printed the moment everything before it has been.
@@ -112,11 +166,8 @@ while [ "$finished" -lt "$total" ]; do
 	while [ "$used" -lt "$JOBS" ] && [ "$finished" -lt "$total" ] && [ "$((${#LOG[@]}))" -lt "$total" ]; do
 		i=$((${#LOG[@]}))
 		LOG[i]=$RUN/$i.log
-		(
-			bash "${suites[i]}" >"${LOG[i]}" 2>&1
-			printf '%s\n' "$?" >"${LOG[i]}.rc"
-		) &
-		PID[i]=$!
+		pg_start bash -c 'bash "$1" >"$2" 2>&1; printf "%s\n" "$?" >"$2.rc"' _ "${suites[i]}" "${LOG[i]}"
+		PID[i]=$PG_PID
 		used=$((used + 1))
 	done
 
@@ -129,8 +180,14 @@ while [ "$finished" -lt "$total" ]; do
 		for ((i = 0; i < ${#LOG[@]}; i++)); do
 			[ -n "${PID[i]:-}" ] || continue
 			[ -f "${LOG[i]}.rc" ] || continue
-			wait "${PID[i]}" 2>/dev/null || true
-			PID[i]=""
+			if pg_stop "${PID[i]}"; then
+				PID[i]=""
+			else
+				printf '== ci-offline: FAILED stop %s (process group %s still running)\n' "${suites[i]}" "${PID[i]}" >&2
+				STUCK[i]=${PID[i]}
+				failed=$((failed + 1))
+				PID[i]=""
+			fi
 			used=$((used - 1))
 			finished=$((finished + 1))
 			moved=1
@@ -141,6 +198,7 @@ while [ "$finished" -lt "$total" ]; do
 	ci_flush
 done
 ci_flush
+ci_finalize || true
 
 printf '\n== ci-offline: %d suite(s), %d failed\n' "$total" "$failed"
 [ "$failed" -eq 0 ]
