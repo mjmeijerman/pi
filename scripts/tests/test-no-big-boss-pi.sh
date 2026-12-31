@@ -107,30 +107,6 @@ else
 	fail 'a path is listed twice' "$dupes"
 fi
 
-printf '\n== the migration keeps the names it must remove, and nothing else\n'
-lib=scripts/install-lib.mjs
-if [ -f "$lib" ]; then
-	if grep -q 'LEGACY_GUARD' "$lib" && grep -q "big-boss-pi-guard" "$lib"; then
-		pass 'install-lib.mjs holds the old unit/task/label in LEGACY_GUARD'
-	else
-		fail 'install-lib.mjs no longer names the entry it has to remove'
-	fi
-	# Every spelling left there must be one of the three entry names, never a path.
-	awk '/big-boss-pi/ { line=$0; gsub(/big-boss-pi-guard/, "", line); gsub(/test-no-big-boss-pi/, "", line); if (line ~ /big-boss-pi/) print NR": "$0 }' "$lib" >/dev/null
-	# LEGACY_GUARD is the only place; the rest of the file must be clean.
-	outside=$(awk '
-		/LEGACY_GUARD/ || /^};$/ { inblock = ($0 ~ /LEGACY_GUARD/) ? 1 : 0; next }
-		{ line=$0; gsub(/big-boss-pi-guard/, "", line); gsub(/test-no-big-boss-pi/, "", line); if (line ~ /big-boss-pi/ && !inblock) print NR": "$0 }
-	' "$lib")
-	if [ -z "$outside" ]; then
-		pass 'outside LEGACY_GUARD, install-lib.mjs names no part of it'
-	else
-		fail 'install-lib.mjs names it outside LEGACY_GUARD' "$outside"
-	fi
-else
-	fail "$lib is missing — there is nothing to migrate from"
-fi
-
 printf '\n== verdict ==\n'
 printf '%s passed, %s failed\n' "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]

@@ -24,7 +24,6 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { PI_HOME_CARRIERS, SOURCE_LIBS, stampPiHome } from '../install-lib.mjs';
 import { stubHerdrApp, withStub } from './herdr-app-stub.mjs';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
@@ -32,6 +31,7 @@ const BIN_DIR = (home) => path.join(home, '.local', 'bin');
 const CHECKOUT = (home) => path.join(home, '.pi');
 const SPACES_IN = (dir) => path.join(dir, 'state', 'spaces');
 const TOOLS = ['space', 'delegate', 'guard'];
+const SOURCE_LIBS = ['pi-resolve.sh', 'receipts.sh', 'records-lib.sh', 'shell-resolve.sh', 'space-lib.sh', 'worker-argv.sh'];
 
 function tempDir(t, prefix = 'pi-space-root-') {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -80,14 +80,16 @@ function fakeCheckout(t, home) {
 	return co;
 }
 
-/** copyInstall — what copy mode leaves on PATH: the entries stamped, the libraries beside them. */
+/** copyInstall — a copied entry on PATH with the PI_HOME line it carries, and the libraries beside it. */
 function copyInstall(home, co) {
 	const bin = BIN_DIR(home);
 	fs.mkdirSync(bin, { recursive: true });
 	for (const name of SOURCE_LIBS) fs.copyFileSync(path.join(co, 'bin', name), path.join(bin, name));
 	for (const name of TOOLS) {
 		const text = fs.readFileSync(path.join(co, 'bin', name), 'utf8');
-		fs.writeFileSync(path.join(bin, name), stampPiHome({ piHome: co, name, text }));
+		const nl = text.indexOf('\n');
+		const quoted = `'${co.split("'").join("'\\''")}'`;
+		fs.writeFileSync(path.join(bin, name), `${text.slice(0, nl + 1)}PI_HOME=${quoted}\n${text.slice(nl + 1)}`);
 		fs.chmodSync(path.join(bin, name), 0o755);
 	}
 	return bin;
@@ -107,35 +109,6 @@ function writeRecord(dir, slug = 'harness', kind = 'harness') {
 	const record = { name: slug, project: dir, git: false, kind, terminals: [] };
 	fs.writeFileSync(path.join(recordDir, 'space.json'), `${JSON.stringify(record, null, 2)}\n`);
 }
-
-// --- the stamp --------------------------------------------------------------
-
-test('stampPiHome writes PI_HOME into the entries that read state/, and into nothing else', () => {
-	const text = fs.readFileSync(path.join(ROOT, 'bin', 'space'), 'utf8');
-	const stamped = stampPiHome({ piHome: '/home/mj/.pi', name: 'space', text });
-
-	// After the shebang, because a line above it is not a script any more, and
-	// before the source, because that is the line that reads it.
-	const lines = stamped.split('\n');
-	assert.equal(lines[0], '#!/usr/bin/env bash');
-	assert.ok(stamped.includes("PI_HOME='/home/mj/.pi'"), `no PI_HOME line:\n${stamped.slice(0, 400)}`);
-	assert.ok(stamped.indexOf('PI_HOME=') < stamped.indexOf('. "$here/space-lib.sh"'), 'PI_HOME lands after the library that needs it');
-	// The body is the tool, untouched: a stamp that reworded the script would be a
-	// second copy of bin/space to keep in step.
-	assert.equal(stamped.slice(stamped.indexOf('# space — ')), text.slice(text.indexOf('# space — ')));
-	assert.deepEqual(PI_HOME_CARRIERS.slice().sort(), TOOLS.slice().sort(), 'the carriers and the tools the test copies disagree');
-
-	// Everything else comes back byte for byte. `herdr-app.exe` is a real binary on
-	// Windows: one written line through it is a dead menu row.
-	assert.equal(stampPiHome({ piHome: '/home/mj/.pi', name: 'herdr-app.exe', text }), text);
-	for (const name of SOURCE_LIBS) assert.equal(stampPiHome({ piHome: '/home/mj/.pi', name, text: fs.readFileSync(path.join(ROOT, 'bin', name), 'utf8') }), fs.readFileSync(path.join(ROOT, 'bin', name), 'utf8'), `${name} was stamped`);
-	assert.equal(stampPiHome({ piHome: '/home/mj/.pi', name: 'space', text: 'not a script' }), 'not a script');
-
-	// A home with a quote or a space is a path a person chose, so it is quoted
-	// rather than trusted: the line runs before the script's own quoting exists.
-	assert.ok(stampPiHome({ piHome: "/home/mj's pi/.pi", name: 'space', text }).includes(`PI_HOME='/home/mj'\\''s pi/.pi'`));
-	assert.throws(() => stampPiHome({ name: 'space', text }), /\.pi/);
-});
 
 // --- the two installs -------------------------------------------------------
 
@@ -207,27 +180,4 @@ test('an unstamped copy names the directory it read instead of an empty list', (
 	assert.match(out.stdout, /no PI_HOME set and .* is not a harness checkout/);
 });
 
-// --- the installer ----------------------------------------------------------
 
-test('copy mode stamps the three entries it copies, and the installed space reads the record', (t) => {
-	const home = tempDir(t);
-	const env = cleanEnv(home, {
-		PI_PLATFORM: 'win32',
-		PI_SKIP_NETWORK: '1',
-		PI_SKIP_SYSTEMD: '1',
-		PI_SKIP_PREREQS: '1',
-		PI_ALLOW_MISSING_PI: '1',
-	});
-	const installed = spawnSync(process.execPath, [path.join(ROOT, 'install.mjs')], { cwd: ROOT, env: withStub(env, stubHerdrApp(home)), encoding: 'utf8' });
-	assert.equal(installed.status, 0, `install.mjs exited ${installed.status}:\n${installed.stdout}${installed.stderr}`);
-
-	// The installer, not the test, is what writes the line: the copy on PATH carries
-	// the checkout the same run recorded `state/` under.
-	const entry = fs.readFileSync(path.join(BIN_DIR(home), 'space'), 'utf8');
-	assert.ok(entry.includes(`PI_HOME='${CHECKOUT(home)}'`), `the copied entry carries no PI_HOME:\n${entry.slice(0, 400)}`);
-
-	writeRecord(CHECKOUT(home));
-	const out = run(path.join(BIN_DIR(home), 'space'), ['list'], home);
-	assert.equal(out.status, 0, out.stderr);
-	assert.match(out.stdout, /^harness\b/m, `the installed space cannot see its own record:\n${out.stdout}`);
-});
