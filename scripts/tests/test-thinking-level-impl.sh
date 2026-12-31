@@ -160,12 +160,18 @@ case "\$1 \$2" in
 *) printf '{}\n' ;;
 esac
 STUB
+export DELEGATE_TEST_HC_LOG="$WORK/hc.log"
 cat >"$WORK/stub/hc" <<'STUB'
 #!/usr/bin/env bash
+printf '%s\n' "$*" >>"$DELEGATE_TEST_HC_LOG"
 case "$1" in
 ls) printf '{"terminals":[{"id":"t-boss","state":"idle"}]}\n' ;;
 read) printf 'escape interrupt\n' ;;
+get)
+	if [ -n "${HC_GET_JSON:-}" ]; then printf '%s\n' "$HC_GET_JSON"; else printf '{}\n'; fi
+	;;
 send) exit 0 ;;
+keys) exit 0 ;;
 *) printf '{}\n' ;;
 esac
 STUB
@@ -203,6 +209,7 @@ reset_state() {
 	printf '{}\n' >"$REC"
 	: >"$DEC"
 	: >"$WORK/tabs.log"
+	: >"$WORK/hc.log"
 	rm -f "$SD/reports"/* "$SD/specs"/* 2>/dev/null || true
 }
 run_spawn() { # mode route thinking defaults answer then delegate spawn args
@@ -261,12 +268,12 @@ reset_state
 run_spawn bare remote medium '' '' w-mode --paths a.txt --cwd "$PRJ" --mode sandboxed --override-jev --reason 'netwerk nodig voor test' "task w-mode"
 if [ "$RC" -eq 0 ]; then pass 'spawn exits 0'; else fail "mode override spawn failed: $OUT"; fi
 if tabs_has '--thinking high'; then pass 'worker still starts at Jev mapped high'; else fail 'mode override changed thinking' "$(cat "$WORK/tabs.log")"; fi
-if assert_rec w-mode '{"mode":"sandboxed","thinking":"high","modeReason":"netwerk nodig voor test","thinkingReason":"stub jev","modeOverridden":true,"thinkingOverridden":false}'; then
+if assert_rec w-mode '{"mode":"sandboxed","thinking":"high","modeReason":"caller-override","thinkingReason":"jev","modeOverridden":true,"thinkingOverridden":false}'; then
 	pass 'record keeps modeReason and thinkingReason separate'
 else
 	fail 'mode/network reason leaked into thinking or was missing' "$(cat "$REC")"
 fi
-if assert_dec thinking '{"overridden":false,"thinkingReason":"stub jev","modeReason":"netwerk nodig voor test"}'; then
+if assert_dec thinking '{"overridden":false,"thinkingReason":"jev","modeReason":"caller-override"}'; then
 	pass 'thinking row is not marked overridden by a mode override'
 else
 	fail 'thinking row inherited the mode override' "$(tail -1 "$DEC")"
@@ -292,12 +299,12 @@ reset_state
 run_spawn bare remote medium '' '' w-tok --paths a.txt --cwd "$PRJ" --thinking low --thinking-reason 'kortere taak Bearer secret-token-123 api_key=abcdef' "task w-tok"
 if [ "$RC" -eq 0 ]; then pass 'deviation with separate thinking reason spawns'; else fail "spawn failed: $OUT"; fi
 if tabs_has '--thinking low'; then pass 'worker argv carries overridden low'; else fail 'override level missing from argv' "$(cat "$WORK/tabs.log")"; fi
-if assert_rec w-tok '{"thinking":"low","choiceLevel":"low","thinkingReason":"kortere taak Bearer [redacted] api_key=[redacted]","modeReason":"stub jev","modeOverridden":false,"thinkingOverridden":true}'; then
+if assert_rec w-tok '{"thinking":"low","choiceLevel":"low","thinkingReason":"caller-override","modeReason":"jev","modeOverridden":false,"thinkingOverridden":true}'; then
 	pass 'only thinking is overridden and its safe reason is recorded'
 else
 	fail 'thinking override record wrong or secret not redacted' "$(cat "$REC")"
 fi
-if assert_dec thinking '{"decision":"low","overridden":true,"thinkingReason":"kortere taak Bearer [redacted] api_key=[redacted]","modeReason":"stub jev"}'; then
+if assert_dec thinking '{"decision":"low","overridden":true,"thinkingReason":"caller-override","modeReason":"jev"}'; then
 	pass 'thinking row overridden with separate safe reason'
 else
 	fail 'thinking row did not record the override separately' "$(tail -1 "$DEC")"
@@ -347,7 +354,7 @@ reset_state
 run_spawn bare remote max '' '' w-consent --paths a.txt --cwd "$PRJ" --deepseek-max-consent 'Mark per-case 22:17' "task w-consent"
 if [ "$RC" -eq 0 ]; then pass 'consented max spawn exits 0'; else fail "consented spawn failed: $OUT"; fi
 if tabs_has '--thinking max'; then pass 'worker argv carries max'; else fail 'max argv missing' "$(cat "$WORK/tabs.log")"; fi
-if assert_rec w-consent '{"thinking":"max","choiceLevel":"max","applied":null,"appliedSource":"niet geobserveerd","deepseekMaxConsent":true,"deepseekMaxConsentReason":"Mark per-case 22:17"}'; then
+if assert_rec w-consent '{"thinking":"max","choiceLevel":"max","applied":null,"appliedSource":"niet geobserveerd","deepseekMaxConsent":true,"deepseekMaxConsentReason":"explicit-per-case-consent"}'; then
 	pass 'consent stored per case and applied stays unknown'
 else
 	fail 'consent record wrong' "$(cat "$REC")"
@@ -386,6 +393,162 @@ if assert_rec w-gptmax '{"thinking":"max","choiceLevel":"max","model":"openroute
 else
 	fail 'GPT/Astra max record wrong' "$(cat "$REC")"
 fi
+
+
+# ------------------------------------------- correction-round blockers B1-B6 --
+export HOME="$home_deep"
+hc_has() { grep -q -- "$1" "$WORK/hc.log"; }
+
+new_case 'B1 automatic recovery refuses DeepSeek max from the existing record before any hc send or keys'
+for delivery in pending failed draft; do
+	reset_state
+	printf '{"w-rec":{"slug":"w-rec","kind":"tab","space":"sp1","spaceName":"thinking","tab":"tb1","pane":"p1","terminal":"t1","cwd":"%s","mode":"bare","thinking":"max","choiceLevel":"max","model":"deepseek/deepseek-flash","modelProvider":"deepseek","modelId":"deepseek-flash","modelSource":".pi/agent/models.json","rule":"deepseek-reference","thinkingStatus":"started","spec":"%s/specs/w-rec.md","report":"%s/reports/w-rec.md","taskDelivery":"%s","deepseekMaxConsent":true}}\n' "$PRJ" "$SD" "$SD" "$delivery" >"$REC"
+	printf '# Worker w-rec\n' >"$SD/specs/w-rec.md"
+	OUT=$(timeout 30 "$DELEGATE" list 2>&1); RC=$?
+	if [ "$RC" -eq 0 ]; then pass "list with DeepSeek max $delivery still prints"; else fail "list failed for $delivery: $OUT"; fi
+	if hc_has '^send ' || hc_has '^keys '; then fail "recovery $delivery called hc send/keys for DeepSeek max" "$(cat "$WORK/hc.log")"; else pass "recovery $delivery made no hc send or hc keys call"; fi
+	if assert_dec recover '{"decision":"refused"}'; then pass "recovery $delivery recorded refused decision"; else fail "missing refused recovery decision for $delivery" "$(cat "$DEC")"; fi
+done
+reset_state
+printf '{"w-rec":{"slug":"w-rec","kind":"tab","space":"sp1","spaceName":"thinking","tab":"tb1","pane":"p1","terminal":"t1","cwd":"%s","mode":"bare","thinking":"max","choiceLevel":"max","model":"openrouter/~openai/gpt-astra-latest","modelProvider":"openrouter","modelId":"~openai/gpt-astra-latest","modelSource":".pi/agent/models.json","rule":"nearest-supported","thinkingStatus":"started","spec":"%s/specs/w-rec.md","report":"%s/reports/w-rec.md","taskDelivery":"pending"}}\n' "$PRJ" "$SD" "$SD" >"$REC"
+printf '# Worker w-rec\n' >"$SD/specs/w-rec.md"
+OUT=$(timeout 30 env HOME="$home_gpt" "$DELEGATE" list 2>&1); RC=$?
+if [ "$RC" -eq 0 ] && hc_has '^send '; then pass 'neighbour GPT max recovery still delivers through hc send'; else fail 'GPT max recovery did not send' "$OUT" "$(cat "$WORK/hc.log")"; fi
+reset_state
+printf '{"w-draft":{"slug":"w-draft","kind":"tab","space":"sp1","spaceName":"thinking","tab":"tb1","pane":"p1","terminal":"t1","cwd":"%s","mode":"bare","thinking":"low","choiceLevel":"low","model":"deepseek/deepseek-flash","modelProvider":"deepseek","modelId":"deepseek-flash","modelSource":".pi/agent/models.json","rule":"deepseek-reference","thinkingStatus":"started","spec":"%s/specs/w-draft.md","report":"%s/reports/w-draft.md","taskDelivery":"draft"}}\n' "$PRJ" "$SD" "$SD" >"$REC"
+printf '# Worker w-draft\n' >"$SD/specs/w-draft.md"
+OUT=$(PI_TASK_VERIFY_TRIES=1 PI_TASK_VERIFY_PAUSE=0 HC_GET_JSON='{"state":"live","first_message":{"sent":false}}' timeout 30 "$DELEGATE" list 2>&1); RC=$?
+if [ "$RC" -eq 0 ] && hc_has '^keys '; then pass 'neighbour non-max draft recovery still uses hc keys'; else fail 'draft recovery did not press keys' "$OUT" "$(cat "$WORK/hc.log")"; fi
+
+new_case 'B2 unverifiable mappings refuse fail-closed and OpenRouter DeepSeek is detected'
+home_missing="$WORK/home-missing"; mkdir -p "$home_missing/.pi/agent"
+home_nosettings="$WORK/home-nosettings"; mkdir -p "$home_nosettings/.pi/agent"
+home_bad="$WORK/home-bad"; mkdir -p "$home_bad/.pi/agent"
+printf '{not json\n' >"$home_bad/.pi/agent/settings.json"
+cp "$fixture" "$home_bad/.pi/agent/models.json"
+home_badcat="$WORK/home-badcat"; mkdir -p "$home_badcat/.pi/agent"
+printf '%s\n' '{"defaultProvider":"deepseek","defaultModel":"deepseek-flash"}' >"$home_badcat/.pi/agent/settings.json"
+printf '{not json\n' >"$home_badcat/.pi/agent/models.json"
+home_incomplete="$WORK/home-incomplete"; mkdir -p "$home_incomplete/.pi/agent"
+printf '%s\n' '{"defaultProvider":"deepseek","defaultModel":"missing-model"}' >"$home_incomplete/.pi/agent/settings.json"
+cp "$fixture" "$home_incomplete/.pi/agent/models.json"
+home_noflag="$WORK/home-noflag"; mkdir -p "$home_noflag/.pi/agent"
+printf '%s\n' '{"defaultProvider":"deepseek","defaultModel":"no-reasoning-flag"}' >"$home_noflag/.pi/agent/settings.json"
+printf '{"providers":{"deepseek":{"models":[{"id":"no-reasoning-flag","thinkingLevelMap":{"max":"max"}}]}}}\n' >"$home_noflag/.pi/agent/models.json"
+home_or="$WORK/home-or"; mkdir -p "$home_or/.pi/agent"
+printf '%s\n' '{"defaultProvider":"openrouter","defaultModel":"~deepseek/deepseek-chat"}' >"$home_or/.pi/agent/settings.json"
+printf '{"providers":{"openrouter":{"models":[{"id":"~deepseek/deepseek-chat","reasoning":true,"thinkingLevelMap":{"low":"low","high":"high","max":"max"}}]}}}\n' >"$home_or/.pi/agent/models.json"
+for h in "$home_missing" "$home_nosettings" "$home_bad" "$home_badcat" "$home_incomplete" "$home_noflag"; do
+	OUT=$(map_for "$h" max)
+	if printf '%s' "$OUT" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const j=JSON.parse(d);if(j.level!==""||j.deepseek!==null||!j.error)process.exit(1)})'; then
+		pass "unverifiable mapping $(basename "$h") has empty level, null deepseek and an error"
+	else
+		fail "mapping did not fail closed for $(basename "$h")" "$OUT"
+	fi
+	if HOME="$h" bash -c '. "$1"; deepseek_max_needs_consent max' _ "$DELEGATE"; then
+		pass "unknown mapping $(basename "$h") never authorizes max without consent"
+	else
+		fail "guard fail-open for $(basename "$h")"
+	fi
+done
+OUT=$(map_for "$home_or" max)
+if printf '%s' "$OUT" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const j=JSON.parse(d);if(j.level!=="max"||j.deepseek!==true)process.exit(1)})'; then
+	pass 'OpenRouter DeepSeek model is detected as deepseek:true'
+else
+	fail 'OpenRouter DeepSeek not detected' "$OUT"
+fi
+if HOME="$home_or" bash -c '. "$1"; deepseek_max_needs_consent max' _ "$DELEGATE"; then
+	pass 'OpenRouter DeepSeek max needs consent in the guard'
+else
+	fail 'OpenRouter DeepSeek max guard was open'
+fi
+OUT=$(map_for "$home_gpt" max)
+if printf '%s' "$OUT" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const j=JSON.parse(d);if(j.level!=="max"||j.deepseek!==false)process.exit(1)})'; then
+	pass 'proven non-DeepSeek keeps deepseek:false (distinct from unknown null)'
+else
+	fail 'GPT max no longer proves non-DeepSeek' "$OUT"
+fi
+reset_state
+OUT=$(HOME="$home_missing" STUB_JEV_MODE=bare STUB_JEV_ROUTE=remote STUB_JEV_THINKING=medium STUB_JEV_DEFAULTS='' STUB_JEV_ANSWER_THINKING='' timeout 60 "$DELEGATE" spawn w-or2 --paths a.txt --cwd "$PRJ" --thinking max --thinking-reason 'manual max' "task w-or2" 2>&1); RC=$?
+if [ "$RC" -ne 0 ] && tabs_empty; then pass 'spawn direct max with missing settings refuses without a tab'; else fail "missing-settings max spawn did not refuse: rc=$RC $OUT"; fi
+
+new_case 'B3 whitespace-only consent and thinking reason are refused, not normalized to empty'
+for label in tab cr lf mixed; do
+	case $label in tab) ws=$'\t' ;; cr) ws=$'\r' ;; lf) ws=$'\n' ;; mixed) ws=$' \t\r\n ' ;; esac
+	reset_state
+	run_spawn bare remote medium '' '' "w-ws-$label" --paths a.txt --cwd "$PRJ" --thinking low --thinking-reason "$ws" "task w-ws"
+	if [ "$RC" -ne 0 ] && tabs_empty; then pass "thinking-reason $label whitespace refused, no tab"; else fail "thinking-reason $label accepted: rc=$RC $OUT"; fi
+	reset_state
+	run_spawn bare remote max '' '' "w-wc-$label" --paths a.txt --cwd "$PRJ" --deepseek-max-consent "$ws" "task w-wc"
+	if [ "$RC" -ne 0 ] && tabs_empty; then pass "consent $label whitespace refused, no tab"; else fail "consent $label accepted: rc=$RC $OUT"; fi
+	case $OUT in *consent*) pass "consent $label refusal names consent" ;; *) fail "consent $label refusal reason missing" "$OUT" ;; esac
+done
+
+new_case 'B4 safe reasons are bounded categories and never echo task text, secrets or token case/spacing variants'
+if [ "$(bash -c '. "$1"; safe_reason "taak: klant X BEARER dummy-123 password = test"' _ "$DELEGATE")" = recorded-category ]; then
+	pass 'safe_reason literal task/secret text returns a fixed category'
+else
+	fail 'safe_reason echoed caller text'
+fi
+reset_state
+run_spawn bare remote medium '' '' w-bearer --paths a.txt --cwd "$PRJ" --thinking low --thinking-reason 'taak: klant X BEARER dummy-123 password = test' "task w-bearer klant X"
+if [ "$RC" -eq 0 ]; then pass 'spawn with task-like/reason-like text succeeds using bounded category'; else fail "spawn failed: $OUT"; fi
+if node -e '
+	const fs=require("fs");const rec=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))["w-bearer"]||{};
+	const rows=fs.readFileSync(process.argv[2],"utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+	const fields=["modeReason","routeReason","thinkingReason","overrideReason","deepseekMaxConsentReason"];
+	const raw=[...fields.map(k=>rec[k]),...rows.flatMap(r=>fields.map(k=>r[k]))].map(v=>String(v||"")).join("\n");
+	const bad=/BEARER|dummy-123|password\s*=\s*test|klant X|taak:/i.test(raw);
+	process.exit(bad?1:0)' "$REC" "$DEC"; then
+	pass 'no task text, uppercase bearer, spaced password or token in reason fields'
+else
+	fail 'caller text or secret leaked into reason fields' "$(cat "$REC")" "$(cat "$DEC")"
+fi
+reset_state
+run_spawn bare remote max '' '' w-bconsent --paths a.txt --cwd "$PRJ" --deepseek-max-consent 'Mark consent BEARER dummy-999 password = test task text' "task w-bconsent"
+if [ "$RC" -eq 0 ] && node -e '
+	const fs=require("fs");const rec=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))["w-bconsent"]||{};
+	const rows=fs.readFileSync(process.argv[2],"utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+	const fields=["modeReason","routeReason","thinkingReason","overrideReason","deepseekMaxConsentReason"];
+	const raw=[...fields.map(k=>rec[k]),...rows.flatMap(r=>fields.map(k=>r[k]))].map(v=>String(v||"")).join("\n");
+	const bad=/BEARER|dummy-999|password\s*=\s*test|task text/i.test(raw);
+	process.exit(bad?1:0)' "$REC" "$DEC"; then
+	pass 'consent reason is a bounded category without raw caller prose'
+else
+	fail 'consent text leaked into reason fields or spawn failed' "$OUT" "$(cat "$REC")" "$(cat "$DEC")"
+fi
+
+new_case 'B5 refused spawn records refusal status, requested level, null choice and no executed override'
+reset_state
+run_spawn bare remote medium '' '' w-ref --paths a.txt --cwd "$PRJ" --thinking max --thinking-reason 'manual max' "task w-ref"
+if [ "$RC" -ne 0 ] && tabs_empty; then pass 'refused max spawn still refused'; else fail "expected refusal rc=$RC $OUT"; fi
+if assert_dec thinking '{"decision":"refused","thinkingStatus":"refused","requestedLevel":"max","choiceLevel":null,"applied":null,"thinkingOverridden":false,"requestedThinkingOverridden":true,"deepseekMaxConsent":false}'; then
+	pass 'refused decision row separates requested level from executed choice/override'
+else
+	fail 'refused thinking decision fields wrong' "$(tail -1 "$DEC")"
+fi
+if node -e 'try{const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.exit(Object.keys(j).length===0?0:1)}catch{process.exit(1)}' "$REC"; then
+	pass 'refused spawn has no worker record'
+else
+	fail 'refused spawn wrote a worker record' "$(cat "$REC")"
+fi
+
+new_case 'B6 restart uses one validated resolution for argv and record across model changes'
+reset_state
+printf '{"w-rs":{"slug":"w-rs","kind":"tab","space":"sp1","spaceName":"thinking","tab":"tb1","pane":"p1","terminal":"t1","cwd":"%s","mode":"bare","thinking":"xhigh","choiceLevel":"xhigh","model":"openrouter/~openai/gpt-astra-latest","modelProvider":"openrouter","modelId":"~openai/gpt-astra-latest","modelSource":".pi/agent/models.json","rule":"nearest-supported","thinkingStatus":"started","spec":"%s/specs/w-rs.md","report":"%s/reports/w-rs.md"}}\n' "$PRJ" "$SD" "$SD" >"$REC"
+printf '# Worker w-rs\n' >"$SD/specs/w-rs.md"
+OUT=$(timeout 30 env HOME="$home_deep" "$DELEGATE" wait w-rs --forever 2>&1); RC=$?
+if tabs_has '--thinking high' && ! tabs_has '--thinking xhigh'; then pass 'GPT xhigh restarted under DeepSeek passes mapped high, not xhigh, in argv'; else fail 'restart argv not validated mapped level' "$OUT" "$(cat "$WORK/tabs.log")"; fi
+if assert_rec w-rs '{"thinking":"high","choiceLevel":"high","model":"deepseek/deepseek-flash","modelProvider":"deepseek","modelId":"deepseek-flash","rule":"deepseek-reference","thinkingStatus":"started"}'; then
+	pass 'restart record matches validated argv mapping'
+else
+	fail 'restart record not updated with validated resolution' "$(cat "$REC")"
+fi
+reset_state
+printf '{"w-rsmax":{"slug":"w-rsmax","kind":"tab","space":"sp1","spaceName":"thinking","tab":"tb1","pane":"p1","terminal":"t1","cwd":"%s","mode":"bare","thinking":"max","choiceLevel":"max","model":"openrouter/~openai/gpt-astra-latest","modelProvider":"openrouter","modelId":"~openai/gpt-astra-latest","modelSource":".pi/agent/models.json","rule":"nearest-supported","thinkingStatus":"started","spec":"%s/specs/w-rsmax.md","report":"%s/reports/w-rsmax.md"}}\n' "$PRJ" "$SD" "$SD" >"$REC"
+printf '# Worker w-rsmax\n' >"$SD/specs/w-rsmax.md"
+OUT=$(timeout 30 env HOME="$home_deep" "$DELEGATE" wait w-rsmax --forever 2>&1); RC=$?
+if [ "$RC" -ne 0 ] && tabs_empty; then pass 'GPT max record restarted under DeepSeek max refuses with no tab'; else fail "DeepSeek max restart not refused: rc=$RC $OUT tabs=$(cat "$WORK/tabs.log")"; fi
 
 printf '\n%s passed, %s failed\n' "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]
