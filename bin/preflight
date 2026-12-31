@@ -236,6 +236,22 @@ PF_CACHE_DIR=$ROOT/state/preflight
 PF_CACHE_VERSION=""
 export PI_RECEIPT_DIR=$PF_CACHE_DIR
 
+# pf_ci_ledger_use — point the receipts ledger at the space's shared CI ledger,
+# state/spaces/<slug>/cache/ci, the directory bin/ci writes its job receipts to. Only the pure
+# offline and harness checks call this: their verdict is the same script answer bin/ci's `offline`
+# and `harness` jobs take, so one ledger answers both gates. A run no space claims (PF_SPACE empty)
+# keeps the ledger it already had, and every other receipt — the check-level JSON receipts in
+# PF_CACHE_DIR and the suite receipts — stays exactly where it was.
+pf_ci_ledger_use() {
+	local dir
+	[ -n "${PF_SPACE:-}" ] || return 1
+	dir=$(space_dir "$PF_SPACE")/cache/ci
+	mkdir -p "$dir" 2>/dev/null || return 1
+	RECEIPT_DIR=$dir
+	RECEIPT_TIER_NAME=shared
+	return 0
+}
+
 pf_sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
 
 pf_gate_version() { # this file's own bytes, which are part of every verdict it produced
@@ -1087,27 +1103,45 @@ pf_check_suites() {
 # The cap is wall clock, and a capped run is a FAIL for the same reason the mutation gate refuses
 # one: an undecided rule is not a pass.
 pf_check_harness() {
-	local out rc fails summary
+	local out rc fails summary unit started ended ms rest="" ledger=0
 	if [ ! -f "$PF_CWD/scripts/harness-check.sh" ]; then
 		printf 'no scripts/harness-check.sh in %s\n' "$PF_CWD"
 		return 1
 	fi
 	out=$PREFLIGHT_TMP/harness-check.log
-	if command -v timeout >/dev/null 2>&1; then
-		( cd "$PF_CWD" && timeout -k 10 "${PREFLIGHT_HARNESS_CAP:-300}" bash scripts/harness-check.sh ) >"$out" 2>&1
-		rc=$?
+	# The shared space ledger names this script the way bin/ci's harness job does
+	# (`script:scripts/harness-check.sh`), so an answer reached by either gate is one file read
+	# for the other. Outside a space there is no shared ledger and nothing is cached here.
+	[ -n "${RECEIPT_TREE_ROOT:-}" ] || receipt_init "${PF_READ:-$PF_CWD}"
+	local RECEIPT_DIR=${RECEIPT_DIR:-} RECEIPT_TIER_NAME=${RECEIPT_TIER_NAME:-}
+	if pf_ci_ledger_use; then ledger=1; fi
+	unit=$(receipt_unit_name "bash scripts/harness-check.sh")
+	if [ "$ledger" = 1 ] && receipt_lookup "$unit" "$out"; then
+		rc=$RECEIPT_RC
+		rest=" from a receipt $(pf_age_human "$RECEIPT_AGE") old"
 	else
-		( cd "$PF_CWD" && bash scripts/harness-check.sh ) >"$out" 2>&1
-		rc=$?
+		started=$(date +%s%N)
+		if command -v timeout >/dev/null 2>&1; then
+			( cd "$PF_CWD" && timeout -k 10 "${PREFLIGHT_HARNESS_CAP:-300}" bash scripts/harness-check.sh ) >"$out" 2>&1
+			rc=$?
+		else
+			( cd "$PF_CWD" && bash scripts/harness-check.sh ) >"$out" 2>&1
+			rc=$?
+		fi
+		ended=$(date +%s%N)
+		ms=$(((ended - started) / 1000000))
+		[ "$ledger" = 0 ] || receipt_write "$unit" "$rc" "$ms" "$out"
 	fi
 	if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-		printf 'scripts/harness-check.sh hit its %ss cap — an undecided rule is not a pass\n' "${PREFLIGHT_HARNESS_CAP:-300}"
+		printf 'scripts/harness-check.sh hit its %ss cap — an undecided rule is not a pass%s\n' "${PREFLIGHT_HARNESS_CAP:-300}" "$rest"
 		tail -5 "$out" 2>/dev/null
 		return 1
 	fi
 	summary=$(grep -a -E '^[0-9]+ passed,' "$out" 2>/dev/null | tail -1)
 	if [ "$rc" -eq 0 ]; then
-		if command -v timeout >/dev/null 2>&1; then
+		if [ -n "$rest" ]; then
+			printf '%s%s\n' "${summary:-scripts/harness-check.sh exited 0}" "$rest"
+		elif command -v timeout >/dev/null 2>&1; then
 			printf '%s\n' "${summary:-scripts/harness-check.sh exited 0}"
 		else
 			printf '%s (no cap: timeout is not on PATH)\n' "${summary:-scripts/harness-check.sh exited 0}"
@@ -1115,8 +1149,8 @@ pf_check_harness() {
 		return 0
 	fi
 	fails=$(grep -a -c '^FAIL ' "$out" 2>/dev/null || true)
-	printf 'scripts/harness-check.sh exited %s — %s (CI runs this same script and goes red on them)\n' \
-		"$rc" "${fails:-?} FAIL line(s)"
+	printf 'scripts/harness-check.sh exited %s — %s (CI runs this same script and goes red on them)%s\n' \
+		"$rc" "${fails:-?} FAIL line(s)" "$rest"
 	grep -a '^FAIL ' "$out" 2>/dev/null | head -20
 	printf 'the full run: bash scripts/harness-check.sh (a violation that predates the branch belongs in scripts/harness-baseline.txt)
 '
@@ -1140,6 +1174,10 @@ pf_check_offline() {
 	out=$PREFLIGHT_TMP/offline.log
 	# The ledger's handle, when the caller sourced this file instead of running it.
 	[ -n "${RECEIPT_TREE_ROOT:-}" ] || receipt_init "${PF_READ:-$PF_CWD}"
+	# In a space this is the same shared ledger bin/ci's offline job uses
+	# (state/spaces/<slug>/cache/ci, tier `shared`); outside one it keeps the ledger it had.
+	local RECEIPT_DIR=${RECEIPT_DIR:-} RECEIPT_TIER_NAME=${RECEIPT_TIER_NAME:-}
+	pf_ci_ledger_use || true
 	unit=$(receipt_unit_name "bash scripts/ci-offline.sh")
 	if receipt_lookup "$unit" "$out"; then
 		rc=$RECEIPT_RC
@@ -2137,6 +2175,9 @@ preflight_main() {
 	receipt_init "$cwd"
 	if [ "$fresh" = 1 ]; then
 		receipt_forget
+		# --fresh forgets this tree's receipts in the shared CI ledger too: an offline or
+		# harness answer left there would contradict the run that refused to reuse it.
+		( pf_ci_ledger_use && receipt_forget ) || true
 		export PI_RECEIPT_FRESH=1
 	fi
 
