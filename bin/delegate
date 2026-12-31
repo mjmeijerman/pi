@@ -535,7 +535,7 @@ JS
 delegations_final_registration_js() {
 	delegations_validator_js
 	cat <<'JS'
-		const fs=require('fs');const [state,slug,space,tab,pane,terminal,cwd,mode,thinking,spec,report,jevEffort,overridden,reason,branch,acceptance,sourceSpec,spaceName,updates,portSlot,port,portLast,paths,attempt,portFirst,token,extra]=process.argv.slice(1);
+		const fs=require('fs');const [state,slug,space,tab,pane,terminal,cwd,mode,thinking,spec,report,jevEffort,overridden,reason,branch,acceptance,sourceSpec,spaceName,updates,portSlot,port,portLast,paths,attempt,portFirst,token,extra,workType,researchId]=process.argv.slice(1);
 		let j={};
 		try{j=JSON.parse(fs.readFileSync(state,'utf8'))}catch(e){console.error('worker record '+state+' could not be read ('+e.message+')');process.exit(4)}
 		const bad=(m)=>{console.error(m);process.exit(4)};
@@ -546,6 +546,7 @@ delegations_final_registration_js() {
 			process.exit(4);
 		}
 		j[slug]={slug,kind:'tab',space,spaceName,tab,pane,terminal,cwd,mode,thinking,thinkingEffort:jevEffort,spec,report,
+			workType:workType||null,researchId:researchId||null,
 			overridden:overridden==='true',overrideReason:reason||null,branch:branch||null,acceptance:acceptance==='true',
 			updates:updates==='0'?null:Number(updates),paths:paths||null,attempt:Number(attempt||1),
 			// The block itself, not only the index: a restart, `list` and `notify-boss` read this back,
@@ -4517,9 +4518,291 @@ task_recover() {
 	return "$rc"
 }
 
+# research_ledger_file <space> — the per-space research ledger, beside delegations.json under the
+# space's state/ dir (state/spaces/<space>/state/research-tasks.json). Part 1 of the
+# research-enforcement design writes one entry per research task here; later parts read it for the
+# wait state after step 3, which is why it is a file and not a worker record: the record is
+# per-slug and a slug can be reused, the ledger names a task by its researchId.
+research_ledger_file() { printf '%s/state/research-tasks.json' "$(space_dir "${1:?research_ledger_file needs a space}")"; }
+
+# rel_to_root <path> — the repo-relative form of a space path (spec, report) when it lives under
+# ROOT, else the path unchanged. The ledger names specs and reports this way so an entry stays
+# readable from another checkout.
+rel_to_root() {
+	case ${1:-} in
+	"$ROOT"/*) printf '%s' "${1#"$ROOT"/}" ;;
+	*) printf '%s' "${1:-}" ;;
+	esac
+}
+
+# work_type_report_prefix <space> — the repo-relative directory this space's reports live under,
+# with no trailing slash: a declared path under it is a report path. Derived from $REPORTS when it
+# lies under ROOT, and from the canonical layout when a caller points PI_SPACE_ROOT elsewhere.
+work_type_report_prefix() {
+	local space=${1:?work_type_report_prefix needs a space} p
+	case $REPORTS in
+	"$ROOT"/*)
+		p=${REPORTS#"$ROOT"/}
+		printf '%s' "${p%/}"
+		;;
+	*) printf 'state/spaces/%s/reports' "$space" ;;
+	esac
+}
+
+# work_type_spec_line <spec> — the value a hand-written `Work-Type:` line names, empty when the
+# file or the line is absent. Read the way `Files:` is: on its own line, with or without the
+# bullet or emphasis markdown puts around it.
+work_type_spec_line() {
+	[ -f "${1:-}" ] || return 0
+	sed -n -e 's/^[[:space:]*_-]*Work-Type[[:space:]]*:[[:space:]]*//p' "$1" | head -1 | sed -e 's/[[:space:]]*$//'
+}
+
+# research_ledger_query <file> <researchId> <report-rel> [<spec-rel>...] — read the space's
+# research ledger, validate the whole document, and print one JSON object
+# {"state":"missing"|"ok","matchCount":N,"matchId":"…","matchResearchId":"…"} with the entries
+# that name this task (same researchId, same spec or same report). A file that cannot be read, is
+# empty, is corrupt JSON or is not the ledger shape fails with a reason: a ledger nobody can read
+# is not an empty one, and reading it as empty is exactly the gap the ledger exists to close.
+research_ledger_query() {
+	local file=${1:?research_ledger_query needs a file}
+	shift
+	RESEARCH_LEDGER_FILE=$file node -e '
+		const fs = require("fs");
+		const file = process.env.RESEARCH_LEDGER_FILE;
+		const [id, report, ...specs] = process.argv.slice(1);
+		const fail = (m) => { process.stderr.write(m + "\n"); process.exit(4); };
+		let raw;
+		try { raw = fs.readFileSync(file, "utf8"); }
+		catch (e) {
+			if (e.code === "ENOENT") { process.stdout.write(JSON.stringify({ state: "missing", matchCount: 0, matchId: "", matchResearchId: "" })); process.exit(0); }
+			fail("cannot be read (" + e.message + ")");
+		}
+		if (raw.trim() === "") fail("exists but is empty (" + raw.length + " bytes)");
+		let j;
+		try { j = JSON.parse(raw); } catch (e) { fail("is corrupt JSON (" + e.message + ")"); }
+		if (!j || typeof j !== "object" || Array.isArray(j)) fail("is not a JSON object");
+		if (!Array.isArray(j.entries)) fail("has no entries array");
+		const seen = new Set();
+		const matches = [];
+		for (const e of j.entries) {
+			if (!e || typeof e !== "object" || Array.isArray(e)) fail("has an entry that is not an object");
+			if (typeof e.researchId !== "string" || !e.researchId.trim()) fail("has an entry with no researchId");
+			if (e.workType !== "research") fail("entry \"" + e.researchId + "\" has workType " + JSON.stringify(e.workType) + ", and only \"research\" belongs in the research ledger");
+			if (typeof e.status !== "string" || !e.status.trim()) fail("entry \"" + e.researchId + "\" has no status");
+			if (seen.has(e.researchId)) fail("has two entries with researchId \"" + e.researchId + "\"");
+			seen.add(e.researchId);
+			if (e.researchId === id || (report && e.report === report) || (specs.length && specs.includes(e.spec))) matches.push(e);
+		}
+		const first = matches[0] || {};
+		process.stdout.write(JSON.stringify({ state: "ok", matchCount: matches.length, matchId: first.researchId || "", matchResearchId: first.researchId || "" }));
+	' "${1:-}" "${2:-}" "${@:3}"
+}
+
+# research_ledger_record <file> <researchId> <slug> <spec-rel> <report-rel> <attempt> — add the
+# research task to the ledger under the records lock of that file, atomically (temp file beside
+# it, then mv). An entry with the same researchId is continued — its history gets the new spawn
+# line and its slug label follows — so a restart or a second attempt never makes a second entry,
+# and a ledger that is not the shape this writes is refused rather than overwritten.
+research_ledger_record() {
+	local file=${1:?research_ledger_record needs a file} id=${2:?research_ledger_record needs a researchId} slug=${3:?} spec=${4:-} report=${5:-} attempt=${6:-1} out rc=0
+	mkdir -p -- "$(dirname -- "$file")" || return 1
+	records_lock "$file" || return 1
+	out=$(node -e '
+		const fs = require("fs");
+		const [file, id, slug, spec, report, attempt] = process.argv.slice(1);
+		const bad = (m) => { process.stderr.write(m + "\n"); process.exit(4); };
+		let raw = null;
+		try { raw = fs.readFileSync(file, "utf8"); }
+		catch (e) { if (e.code !== "ENOENT") bad("cannot be read (" + e.message + ")"); }
+		let j = { version: 1, entries: [] };
+		if (raw !== null) {
+			if (raw.trim() === "") bad("exists but is empty (" + raw.length + " bytes), so no entry was written");
+			try { j = JSON.parse(raw); } catch (e) { bad("is corrupt JSON (" + e.message + "), so no entry was written"); }
+			if (!j || typeof j !== "object" || Array.isArray(j)) bad("is not a JSON object, so no entry was written");
+			if (!Array.isArray(j.entries)) bad("has no entries array, so no entry was written");
+		}
+		const at = new Date().toISOString();
+		const line = at + " actief: spawn " + slug + " (attempt " + attempt + ")";
+		const found = j.entries.find((e) => e && e.researchId === id);
+		if (found) {
+			if (found.workType !== "research") bad("entry \"" + id + "\" has workType " + JSON.stringify(found.workType) + ", so no research entry was written over it");
+			found.slug = slug;
+			if (!Array.isArray(found.history)) found.history = [];
+			found.history.push(line);
+		} else {
+			j.entries.push({ researchId: id, workType: "research", slug, spec: spec || null, report: report || null,
+				reportSha256: null, status: "actief", step3: null, waitReason: null, createdAt: at, history: [line] });
+		}
+		process.stdout.write(JSON.stringify(j, null, 2) + "\n");
+	' "$file" "$id" "$slug" "$spec" "$report" "$attempt" 2>&1) || rc=$?
+	if [ "$rc" -eq 0 ]; then
+		printf '%s\n' "$out" | records_write "$file" || {
+			rc=$?
+			out="could not be written"
+		}
+	fi
+	records_unlock "$file"
+	if [ "$rc" -ne 0 ]; then
+		printf '%s\n' "$out" >&2
+		return 1
+	fi
+	return 0
+}
+
+# work_type_resolve <slug> <task> <paths-csv> <attempt> <type-flag> <research-id-flag> — decide
+# whether a new spawn is research or development, and set WORK_TYPE, WORK_TYPE_SOURCE,
+# WORK_TYPE_LEDGER and RESEARCH_ID (the id the record and the ledger share), or die with the
+# --type hint. Part 1 of the research-enforcement design: explicit typing and the ledger basis
+# only. Nothing here blocks, asks consent or gates a report — see the spec for what stays for the
+# later parts.
+#
+# Fail closed on every contradiction: an explicit --type must agree with the `Work-Type:` line of
+# an existing spec and with the workType of a closed record for the same slug; a ledger that
+# cannot be read refuses every spawn in the space; a ledger entry that already names this task
+# contradicts --type development. A task with no explicit type is research when its only declared
+# paths are under the space's reports directory (or the ledger already holds it), development
+# when it names other paths and nothing research-like, and refused with the --type hint when it
+# sits between the two.
+work_type_resolve() {
+	local slug=${1:?work_type_resolve needs a slug} task=${2:-} paths_csv=${3:-} attempt=${4:-1} type_flag=${5:-} rid_flag=${6:-}
+	local hand_spec="$SPECS/$slug.md" spawn_spec="$SPECS/$slug.spawn.md" report="$REPORTS/$slug.md"
+	local ledger from_flag from_spec from_record rec wt record_rid="" src val w seen_values="" seen_sources=""
+	local rel_report id_spec q matches match_id match_research_id prefix candidates p report_n=0 other_n=0 task_like=""
+	WORK_TYPE=""
+	WORK_TYPE_SOURCE=""
+	RESEARCH_ID=""
+	ledger=$(research_ledger_file "$SPACE")
+	WORK_TYPE_LEDGER=$ledger
+	from_flag=$type_flag
+	from_spec=""
+	local w
+	# Only the hand-written brief (`specs/<slug>.md`) is a signal: `specs/<slug>.spawn.md` is written
+	# by this command, and reading its own output back would make a reused slug argue with itself.
+	w=$(work_type_spec_line "$hand_spec")
+	if [ -n "$w" ]; then
+		case $w in
+		research | development) ;;
+		*) die "spec $hand_spec has Work-Type '$w'; only research or development is a work type" ;;
+		esac
+		from_spec=$w
+	fi
+	from_record=""
+	rec=$(closed_record "$slug") || rec=""
+	if [ -n "$rec" ]; then
+		wt=$(printf '%s' "$rec" | json_field workType)
+		record_rid=$(printf '%s' "$rec" | json_field researchId)
+		case $wt in
+		"") ;;
+		research | development) from_record=$wt ;;
+		*) die "refusing to spawn $slug: the closed record of $slug has workType '$wt'; only research or development is a work type" ;;
+		esac
+	fi
+	for src in flag spec record; do
+		case $src in
+		flag) val=$from_flag ;;
+		spec) val=$from_spec ;;
+		record) val=$from_record ;;
+		esac
+		[ -n "$val" ] || continue
+		if [ -z "$seen_values" ]; then
+			seen_values=$val
+			seen_sources=$src
+		elif [ "$seen_values" != "$val" ]; then
+			record_decision worktype "$task" refused "contradiction: $seen_sources says $seen_values, $src says $val" false "$slug"
+			die "refusing to spawn $slug: the work type contradicts itself — $seen_sources says '$seen_values' and $src says '$val'.
+A task is one kind of work: make --type, the spec's Work-Type: line and the closed record agree, or start a new slug."
+		fi
+	done
+	WORK_TYPE=$seen_values
+	WORK_TYPE_SOURCE=$seen_sources
+	if [ -n "$rid_flag" ] && [ "$type_flag" = development ]; then
+		die "--research-id names a research task, so it cannot be given with --type development"
+	fi
+	if [ -n "$rid_flag" ] && [ -n "$record_rid" ] && [ "$rid_flag" != "$record_rid" ]; then
+		die "refusing to spawn $slug: the closed record names researchId '$record_rid' and --research-id names '$rid_flag' — one research task has one stable id"
+	fi
+	rel_report=$(rel_to_root "$report")
+	# The default researchId is stable across attempts and restarts: a hash of the canonical spec
+	# name and report path, so the same task gets the same id. A new slug that names --research-id
+	# (or a ledger entry that already holds this spec or report) keeps the old one.
+	id_spec=$(rel_to_root "$SPECS/$slug")
+	if [ -n "$rid_flag" ]; then
+		RESEARCH_ID=$rid_flag
+	elif [ -n "$record_rid" ]; then
+		RESEARCH_ID=$record_rid
+	else
+		RESEARCH_ID=$(node -e 'const c=require("crypto");process.stdout.write("r-"+c.createHash("sha256").update(process.argv[1]+"\n"+process.argv[2]).digest("hex").slice(0,16))' "$id_spec" "$rel_report")
+	fi
+	q=$(research_ledger_query "$ledger" "$RESEARCH_ID" "$rel_report" "$(rel_to_root "$hand_spec")" "$(rel_to_root "$spawn_spec")" 2>&1) ||
+		die "refusing to spawn $slug: research ledger $ledger $q
+A ledger that cannot be read is not an empty one: nothing is spawned in space $SPACE until it is repaired, because a research task missing from its ledger is the gap this ledger exists to close."
+	matches=$(printf '%s' "$q" | json_field matchCount)
+	match_id=$(printf '%s' "$q" | json_field matchId)
+	match_research_id=$(printf '%s' "$q" | json_field matchResearchId)
+	if [ "${matches:-0}" -gt 0 ] 2>/dev/null; then
+		if [ -n "$rid_flag" ] || [ -n "$record_rid" ]; then
+			if [ -n "$match_research_id" ] && [ "$match_research_id" != "$RESEARCH_ID" ]; then
+				die "refusing to spawn $slug: research ledger $ledger already holds researchId '$match_research_id' for this spec or report, and this spawn names '$RESEARCH_ID' — one research task has one stable id"
+			fi
+		else
+			RESEARCH_ID=$match_research_id
+		fi
+	fi
+	if [ -z "$WORK_TYPE" ]; then
+		if [ "${matches:-0}" -gt 0 ] 2>/dev/null; then
+			WORK_TYPE=research
+			WORK_TYPE_SOURCE="ledger entry $match_id"
+		else
+			prefix=$(work_type_report_prefix "$SPACE")
+			candidates=$paths_csv
+			[ -n "$candidates" ] || candidates=$(task_paths "$task" | paste -sd, -)
+			while IFS= read -r p; do
+				[ -n "$p" ] || continue
+				case $p in
+				"$prefix" | "$prefix"/*) report_n=$((report_n + 1)) ;;
+				*) other_n=$((other_n + 1)) ;;
+				esac
+			done < <(printf '%s\n' "$candidates" | tr ',' '\n')
+			if printf '%s' "$task" | grep -qiE 'research|report-only|rapport-only|onderzoek'; then
+				task_like="the task text names research or a report-only job"
+			fi
+			if [ "$report_n" -gt 0 ] && [ "$other_n" -eq 0 ]; then
+				WORK_TYPE=research
+				WORK_TYPE_SOURCE="report-only paths ($prefix)"
+			elif [ "$report_n" -gt 0 ] && [ "$other_n" -gt 0 ]; then
+				record_decision worktype "$task" refused "mixed report and non-report paths without --type" false "$slug"
+				die "refusing to spawn $slug: it names report paths under $prefix/ and other paths too, so it could be research (report-only) or development.
+Say which, once:
+  $self_bin/delegate spawn $slug --cwd $cwd --type research \"<task>\"     # report-only, no branch, no commit
+  $self_bin/delegate spawn $slug --cwd $cwd --type development \"<task>\"  # code, tests, branch, PR"
+			elif [ -n "$task_like" ]; then
+				record_decision worktype "$task" refused "research-like task without --type" false "$slug"
+				die "refusing to spawn $slug: $task_like and no --type says whether this is research or development.
+Say which, once:
+  $self_bin/delegate spawn $slug --cwd $cwd --type research \"<task>\"     # report-only, no branch, no commit
+  $self_bin/delegate spawn $slug --cwd $cwd --type development \"<task>\"  # code, tests, branch, PR"
+			else
+				WORK_TYPE=development
+				WORK_TYPE_SOURCE="default (no research signal)"
+			fi
+		fi
+	fi
+	if [ "$WORK_TYPE" = development ]; then
+		if [ "${matches:-0}" -gt 0 ] 2>/dev/null; then
+			record_decision worktype "$task" refused "ledger entry $match_id contradicts development" false "$slug"
+			die "refusing to spawn $slug: research ledger $ledger already holds entry $match_id for this task (its researchId, spec or report matches), so --type development contradicts it.
+Continue that research task under its researchId, or give the new task its own spec and report paths."
+		fi
+		RESEARCH_ID=""
+	fi
+	record_decision worktype "$task" "$WORK_TYPE" "source: $WORK_TYPE_SOURCE${RESEARCH_ID:+ (researchId $RESEARCH_ID)}" false "$slug"
+	return 0
+}
+
 cmd_spawn() {
 	local slug="" cwd="" space_opt="" mode="" thinking="" task="" override_jev=0 allow_matrix=0 reason="" thinking_reason_input="" deepseek_max_consent="" thinking_reason_given=0 deepseek_max_consent_given=0 runner="" acceptance=0 patch="" patch_given=0 updates=0 paths=""
-	[ "$#" -ge 1 ] || die 'usage: delegate spawn <slug> --cwd DIR [--space SLUG] [--mode M] [--thinking LEVEL] [--paths a,b] [--acceptance] [--patch FILE] [--updates PR] [--allow-matrix --reason TEXT] [--override-jev --reason TEXT] [--thinking-reason TEXT] [--deepseek-max-consent TEXT] "<task>"'
+	local type_flag="" type_given=0 research_id_flag="" research_id_given=0 work_type="" research_id=""
+	[ "$#" -ge 1 ] || die 'usage: delegate spawn <slug> --cwd DIR [--space SLUG] [--mode M] [--thinking LEVEL] [--paths a,b] [--type research|development] [--research-id ID] [--acceptance] [--patch FILE] [--updates PR] [--allow-matrix --reason TEXT] [--override-jev --reason TEXT] [--thinking-reason TEXT] [--deepseek-max-consent TEXT] "<task>"'
 	# A worker that spawns a worker is the mistake above wearing a different hat: two workers, one
 	# slug's worth of waiting, and nobody left to write the report. Refused before jev is asked and
 	# before a space is touched, so a worker that tries costs one line and no money.
@@ -4538,6 +4821,10 @@ cmd_spawn() {
 		--patch) patch=${2:-}; patch_given=1; shift 2 ;;
 		--updates) updates=${2:-}; shift 2 ;;
 		--paths) paths=${2:-}; shift 2 ;;
+		--type) [ "$#" -ge 2 ] || die "--type needs research or development"; type_given=1; type_flag=$2; shift 2 ;;
+		--type=*) type_given=1; type_flag=${1#--type=}; shift ;;
+		--research-id) [ "$#" -ge 2 ] || die "--research-id needs an id"; research_id_given=1; research_id_flag=$2; shift 2 ;;
+		--research-id=*) research_id_given=1; research_id_flag=${1#--research-id=}; shift ;;
 		--allow-matrix) allow_matrix=1; shift ;;
 		--override-jev) override_jev=1; shift ;;
 		--reason) reason=${2:-}; shift 2 ;;
@@ -4551,6 +4838,19 @@ cmd_spawn() {
 	valid_slug "$slug" || die "slug must match [a-z0-9][a-z0-9-]{0,30}: '$slug'"
 	[ -n "$cwd" ] || die "spawn needs --cwd: the directory the worker works in"
 	[ -d "$cwd" ] || die "no such directory: $cwd"
+	# The work type is one optional flag, checked here before a space or jev is touched: an unknown
+	# word for it is a typo the caller can fix without costing a model call.
+	if [ "$type_given" = 1 ]; then
+		case $type_flag in
+		research | development) ;;
+		*) die "--type takes research or development, not '$type_flag'" ;;
+		esac
+	fi
+	if [ "$type_given" = 0 ]; then type_flag=""; fi
+	if [ "$research_id_given" = 1 ]; then
+		printf '%s' "$research_id_flag" | grep -Eq '^[a-z0-9][a-z0-9._-]{0,63}$' ||
+			die "--research-id must match [a-z0-9][a-z0-9._-]{0,63}: '$research_id_flag'"
+	fi
 	# --patch names a change that is already written, so a file that is not there is refused here:
 	# before jev is asked, before a space is touched, and before a tab exists to be left empty.
 	if [ "$patch_given" = 1 ] && [ -z "$patch" ]; then
@@ -4699,6 +4999,13 @@ To open a new one instead:  $BIN/delegate spawn <slug> --cwd $up_project \"<task
 	"" | off | minimal | low | medium | high | xhigh | max | ultra) ;;
 	*) die "thinking must be off, minimal, low, medium, high, xhigh, max or ultra: '$thinking'" ;;
 	esac
+	# Part 1 of the research-enforcement design: every new spawn is typed research or development,
+	# from --type, a `Work-Type:` spec line, the closed record of a reused slug, or the declared
+	# paths, and an unclear or contradicting task is refused here with the --type hint — before
+	# jev costs a call and before a tab exists. No block, no consent, no gate change lives here.
+	work_type_resolve "$slug" "$task" "$paths" "$attempt" "$type_flag" "$research_id_flag"
+	work_type=$WORK_TYPE
+	research_id=$RESEARCH_ID
 	# One measurement, declared on a `Measure:` line (AGENTS.md rule 10: proof proportional to the
 	# diff). The matrix refused here is the one a worker already ran: twenty minutes after its
 	# commit landed, changing no decision. Both shapes are counted — two declared measurements, or
@@ -5164,6 +5471,7 @@ You are the genie. Prove it runs.
 
 - Work in: \`$cwd\`. Report file: \`$report\`.
 - Mode: \`$mode\` ($mode_src$overridden_note), route: $jev_route ($route_src), thinking: \`$jev_level\` ($thinking_src: $jev_effort)
+- Work-Type: $work_type
 - Files: $paths ($paths_src)
 - Ports: $port_first-$port_last — your ports are \$PI_WORKER_PORT-\$PI_WORKER_PORTS; never assume 3000/8080.
 $updates_header- Mission: who is better off and what shows it, in one line. Effort counts are cost, not progress.
@@ -5274,7 +5582,7 @@ Open it again, or make a new space and start there:
 	}
 	res_err=$(node -e "$(delegations_validator_js)
 		const fs=require('fs');
-		const [state,slug,token,spaceName,herdrSpace,cwd,spec,report,portSlot,port,portFirst,portLast,attempt,branch,paths]=process.argv.slice(1);
+		const [state,slug,token,spaceName,herdrSpace,cwd,spec,report,portSlot,port,portFirst,portLast,attempt,branch,paths,workType,researchId]=process.argv.slice(1);
 		const bad=(m)=>{process.stderr.write(m);process.exit(4)};
 		let raw=null;
 		try{raw=fs.readFileSync(state,'utf8')}catch(e){if(e.code!=='ENOENT') bad('worker record '+state+' cannot be read ('+e.message+')')}
@@ -5288,9 +5596,10 @@ Open it again, or make a new space and start there:
 		if(j[slug]) bad('a worker named '+slug+' already exists in the record');
 		j[slug]={slug,kind:'tab',state:'starting',startingToken:token,started:new Date().toISOString(),
 			spaceName,space:herdrSpace,cwd,spec,report,branch:branch||null,paths:paths||null,
+			workType:workType||null,researchId:researchId||null,
 			portSlot:Number(portSlot),port:Number(port),portFirst:Number(portFirst||port),portLast:Number(portLast),attempt:Number(attempt||1)};
 		process.stdout.write(JSON.stringify(j,null,2)+'\n');" "$DELEGATIONS_WRITE" "$spawn_slug" "$SPAWN_RESERVATION_TOKEN" "$SPACE" "$space_id" "$cwd" "$record_spec" "$report" \
-		"$port_slot" "$port_first" "$port_first" "$port_last" "$attempt" "$base_branch" "$paths" 2>&1) || res_rc=$?
+		"$port_slot" "$port_first" "$port_first" "$port_last" "$attempt" "$base_branch" "$paths" "$work_type" "$research_id" 2>&1) || res_rc=$?
 	if [ "$res_rc" -eq 0 ] && ! printf '%s\n' "$res_err" | records_write "$DELEGATIONS_WRITE"; then
 		res_err="worker record $DELEGATIONS_WRITE could not be written"
 		res_rc=1
@@ -5301,6 +5610,17 @@ Open it again, or make a new space and start there:
 		SPAWN_RESERVATION_SLUG=""
 		SPAWN_RESERVATION_TOKEN=""
 		die "refusing to spawn $spawn_slug: worker record $DELEGATIONS_WRITE $res_err. The complete worker inventory cannot be trusted, so no tab was opened."
+	fi
+	# A research task gets its ledger entry here, after the record exists and before the tab: the
+	# ledger is the durable key the later parts read, so a research worker never starts without one.
+	# A failed write exits while the reservation is still this spawn's, and the exit trap clears it.
+	if [ "$work_type" = research ]; then
+		research_ledger_record "$WORK_TYPE_LEDGER" "$research_id" "$spawn_slug" "$(rel_to_root "$record_spec")" "$(rel_to_root "$report")" "$attempt" || {
+			SPAWN_RESERVATION_FILE=""
+			SPAWN_RESERVATION_SLUG=""
+			SPAWN_RESERVATION_TOKEN=""
+			die "refusing to spawn $spawn_slug: research ledger $WORK_TYPE_LEDGER could not be written for researchId $research_id, so no tab was opened"
+		}
 	fi
 	out=$(herdr-app do tab.new --name "$spawn_slug" --space "$space_id" --folder "$cwd" \
 		--argv "$argv" --task "$task_text" --focus false 2>&1) \
@@ -5320,7 +5640,7 @@ Open it again, or make a new space and start there:
 	reg_err=$(records_mutate "$DELEGATIONS_WRITE" "$(delegations_final_registration_js)" \
 		"$spawn_slug" "$space" "$tab" "$pane" "$terminal" "$cwd" "$mode" "$thinking" "$record_spec" "$report" \
 		"$jev_effort" "$overridden" "$override_record_reason" "${updates_branch:-$base_branch}" "$acceptance_bool" "$source_spec" "$SPACE" "$updates" \
-		"$port_slot" "$port_first" "$port_last" "$paths" "$attempt" "$port_first" "$SPAWN_RESERVATION_TOKEN" "$thinking_extra" 2>&1) || reg_rc=$?
+		"$port_slot" "$port_first" "$port_last" "$paths" "$attempt" "$port_first" "$SPAWN_RESERVATION_TOKEN" "$thinking_extra" "$work_type" "$research_id" 2>&1) || reg_rc=$?
 	if [ "$reg_rc" -ne 0 ]; then
 		# Disarm the exit trap: what happens to our reservation and the open tab is decided here,
 		# token-bound, and a replacement reservation is never touched.
