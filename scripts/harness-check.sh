@@ -956,7 +956,7 @@ check_install_docs() {
 mise_major() { # tool -> major declared in mise.toml, or empty when there is none
 	local file="$ROOT/mise.toml" raw=""
 	[ -r "$file" ] || return 0
-	# The same shape setup.sh reads, and sed for the same reason: a bare
+	# The same shape mise.toml uses, and sed for the same reason: a bare
 	# `node = "24"` is the only form mise writes, so a TOML parser is a dependency
 	# bought for four lines.
 	raw=$(sed -n 's/^[[:space:]]*'"$1"'[[:space:]]*=[[:space:]]*["'"'"']\{0,1\}\([0-9][0-9.]*\).*/\1/p' "$file" 2>/dev/null | head -n 1 || true)
@@ -986,7 +986,7 @@ check_mise_pins() {
 	mise_path=$(command -v mise 2>/dev/null || true)
 	if [ -z "$mise_path" ]; then
 		record WARN mise-installed mise.toml \
-			"mise is not on PATH — nothing on this machine installs mise.toml's pin; ./setup.sh installs the binary only, or: curl -fsSL https://mise.run | sh"
+			"mise is not on PATH — nothing on this machine installs mise.toml's pin; restore by hand: docs/recover-linux.md §1 (Node 24 and npm 11 from mise or PATH), or: curl -fsSL https://mise.run | sh"
 	else
 		mise_ver=$(mise --version 2>/dev/null | head -n 1 || true)
 		if [ -z "$mise_ver" ]; then
@@ -1172,9 +1172,9 @@ check_release_age() {
 		return
 		;;
 	esac
-	# The newest readable npm wins: whatever PATH resolves, then setup.sh's install
-	# target, the system prefix, and mise's shim. mise is the last one because
-	# mise.toml is where this repo pins node and npm: the 11.x the installer
+	# The newest readable npm wins: whatever PATH resolves, then the ~/.local/bin
+	# install prefix, the system prefix, and mise's shim. mise is the last one because
+	# mise.toml is where this repo pins node and npm: the 11.x the pinned install
 	# produces is reachable only through that shim, and the sandbox binds
 	# ~/.local/share/mise read-only so the shim answers there too. Leaving it out
 	# is what made a finished install read as a FAIL no agent could repair from
@@ -1226,7 +1226,7 @@ check_release_age() {
 		# paths, so telling an agent to run it costs a turn and leaves a shim
 		# behind. The host can do it; the sandbox can only ask for it.
 		if [ -n "${PI_SANDBOX_MODE:-}" ]; then
-			verdict npm-min-release-age - 0 "npm $best_version ignores min-release-age (needs npm ≥ $npm_pin) — the sandbox cannot install a global npm; from a host shell run: bash $ROOT/setup.sh$dangling"
+			verdict npm-min-release-age - 0 "npm $best_version ignores min-release-age (needs npm ≥ $npm_pin) — the sandbox cannot install a global npm; from a host shell restore by hand: docs/recover-linux.md §1 (Node 24 and npm 11 from mise or PATH)$dangling"
 		else
 			verdict npm-min-release-age - 0 "npm $best_version ignores min-release-age (needs npm ≥ $npm_pin) — install one: npm i -g --prefix ~/.local npm@$npm_pin$dangling"
 		fi
@@ -1805,8 +1805,8 @@ check_settings_packages_live() {
 }
 
 # ----------------------------------------------------------- sandbox marker --
-# A sandbox nobody can see becomes a sandbox nobody checks: once `install.sh`
-# wraps `pi`, the contained session and the one launched with PI_BARE=1 look
+# A sandbox nobody can see becomes a sandbox nobody checks: once the `pi()` shell
+# wrapper calls `pisandbox`, the contained session and the one launched with PI_BARE=1 look
 # identical in Herdr. The marker the launcher exports is the only honest source,
 # so this check keeps the launcher and the display from drifting apart.
 check_self_learn() {

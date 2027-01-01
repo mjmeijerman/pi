@@ -2656,7 +2656,6 @@ export const HARNESS_PATHS = [
 	"scripts/",
 	"docs/",
 	"README.md",
-	"install.mjs",
 ] as const;
 
 /** The half-sentence a harness refusal ends on, so both faces of the rule say one thing. */

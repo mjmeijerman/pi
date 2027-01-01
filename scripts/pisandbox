@@ -31,7 +31,7 @@ EOF
 esac
 
 if [ ! -x "$SANDBOX" ]; then
-	printf 'pisandbox: %s not found — run ~/.pi/install.sh first\n' "$SANDBOX" >&2
+	printf 'pisandbox: %s not found — restore the sandbox by hand: docs/recover-linux.md §2\n' "$SANDBOX" >&2
 	exit 127
 fi
 

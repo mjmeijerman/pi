@@ -17,7 +17,7 @@
 
 ## Sandbox
 
-- `pi` runs sandboxed (`install.sh` wraps it); `pi-bare` quits it; `pisandbox --no-net` for repo scripts, not agents (no net = no model, blip 1); Windows (no bwrap) bare.
+- `pi` runs sandboxed (the `pi()` shell wrapper calls `~/.pi/scripts/pisandbox`); `pi-bare` quits it; `pisandbox --no-net` for repo scripts, not agents (no net = no model, blip 1).
 
 ## Landing changes
 
