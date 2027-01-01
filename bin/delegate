@@ -623,7 +623,10 @@ any_delegations_inventory_error() {
 			if(r!==null){process.stdout.write(file+': '+r);process.exit(1)}
 		}
 		process.exit(0);" "${files[@]}"); then
-		printf '%s' "${err:-${files[0]}: }"
+		for f in "${files[@]}"; do
+			case "$err" in "$f: "*) printf '%s' "$err"; return 1 ;; esac
+		done
+		printf '%s: %s' "${files[0]}" "$err"
 		return 1
 	fi
 	return 0
