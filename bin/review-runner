@@ -148,6 +148,10 @@ let pkg = "";
 let instructionPath = "";
 let outputPath = "";
 let timeoutS = "900";
+let packageSeen = false;
+let instructionSeen = false;
+let outputSeen = false;
+let timeoutSeen = false;
 
 const argv = process.argv.slice(2);
 let i = 0;
@@ -158,7 +162,8 @@ while (i < argv.length) {
 		process.exit(0);
 	}
 	if (arg === "--package" || arg.startsWith("--package=")) {
-		if (pkg !== "") failUsage("duplicate --package");
+		if (packageSeen) failUsage("duplicate --package");
+		packageSeen = true;
 		if (arg === "--package") {
 			if (i + 1 >= argv.length) failUsage("--package needs a directory");
 			i += 1;
@@ -170,7 +175,8 @@ while (i < argv.length) {
 		continue;
 	}
 	if (arg === "--instruction" || arg.startsWith("--instruction=")) {
-		if (instructionPath !== "") failUsage("duplicate --instruction");
+		if (instructionSeen) failUsage("duplicate --instruction");
+		instructionSeen = true;
 		if (arg === "--instruction") {
 			if (i + 1 >= argv.length) failUsage("--instruction needs a file");
 			i += 1;
@@ -182,7 +188,8 @@ while (i < argv.length) {
 		continue;
 	}
 	if (arg === "--output" || arg.startsWith("--output=")) {
-		if (outputPath !== "") failUsage("duplicate --output");
+		if (outputSeen) failUsage("duplicate --output");
+		outputSeen = true;
 		if (arg === "--output") {
 			if (i + 1 >= argv.length) failUsage("--output needs a file");
 			i += 1;
@@ -194,6 +201,8 @@ while (i < argv.length) {
 		continue;
 	}
 	if (arg === "--timeout" || arg.startsWith("--timeout=")) {
+		if (timeoutSeen) failUsage("duplicate --timeout");
+		timeoutSeen = true;
 		if (arg === "--timeout") {
 			if (i + 1 >= argv.length) failUsage("--timeout needs seconds");
 			i += 1;
@@ -265,32 +274,27 @@ requireMarker("report.md", "./report.md", packageBytes.get("report.md"), "Review
 requireMarker("report.md", "./report.md", packageBytes.get("report.md"), "## Evidence");
 
 // --- output path validation (before any call) ---------------------------------------------------
+// A path that cannot be inspected is not evidence that it is absent: only ENOENT means "there
+// is nothing there yet". Any other inspection error is an input error before any call.
+function isEnoent(e) {
+	return !!e && e.code === "ENOENT";
+}
+
+function describeFsError(e) {
+	return e && e.message ? e.message : String(e);
+}
+
 if (outputPath.endsWith("/")) failInput(`output path must not end with a slash: ${outputPath}`);
 const outDir = path.dirname(outputPath);
 const outBase = path.basename(outputPath);
 if (outBase === "" || outBase === "." || outBase === "..") {
 	failInput(`output path has no file name: ${outputPath}`);
 }
-let outputIsDir = false;
-try {
-	outputIsDir = fs.statSync(outputPath).isDirectory();
-} catch (e) {
-	outputIsDir = false;
-}
-if (outputIsDir) failInput(`output path is a directory: ${outputPath}`);
-let outputExists = false;
-try {
-	fs.lstatSync(outputPath);
-	outputExists = true;
-} catch (e) {
-	outputExists = false;
-}
-if (outputExists) failInput(`output path already exists; refusing to overwrite: ${outputPath}`);
 let outDirStat = null;
 try {
 	outDirStat = fs.statSync(outDir);
 } catch (e) {
-	outDirStat = null;
+	if (!isEnoent(e)) failInput(`output directory cannot be inspected: ${outDir}: ${describeFsError(e)}`);
 }
 if (!outDirStat || !outDirStat.isDirectory()) failInput(`output directory does not exist: ${outDir}`);
 try {
@@ -319,6 +323,21 @@ const nameMax = Number(nameMaxText);
 if (outBaseBytes > nameMax) {
 	failInput(`output file name is too long (${outBaseBytes} bytes, NAME_MAX ${nameMax}): ${outputPath}`);
 }
+let outputIsDir = false;
+try {
+	outputIsDir = fs.statSync(outputPath).isDirectory();
+} catch (e) {
+	if (!isEnoent(e)) failInput(`output path cannot be inspected: ${outputPath}: ${describeFsError(e)}`);
+}
+if (outputIsDir) failInput(`output path is a directory: ${outputPath}`);
+let outputExists = false;
+try {
+	fs.lstatSync(outputPath);
+	outputExists = true;
+} catch (e) {
+	if (!isEnoent(e)) failInput(`output path cannot be inspected: ${outputPath}: ${describeFsError(e)}`);
+}
+if (outputExists) failInput(`output path already exists; refusing to overwrite: ${outputPath}`);
 
 // --- review call --------------------------------------------------------------------------------
 let here;
@@ -482,19 +501,14 @@ if (valid !== 1 || (verdict !== "PASS" && verdict !== "BLOCK")) {
 }
 
 // Write the review text unchanged, atomically, without ever overwriting an existing file.
+// The temp file lives in the resolved output directory (outDirReal) and is only removed when
+// this process created it itself through the exclusive "wx" open.
 let tmpOut = "";
 let tmpFd;
 try {
-	tmpOut = path.join(outDir, `.review-runner-out.${process.pid}.${crypto.randomBytes(6).toString("hex")}`);
+	tmpOut = path.join(outDirReal, `.review-runner-out.${process.pid}.${crypto.randomBytes(6).toString("hex")}`);
 	tmpFd = fs.openSync(tmpOut, "wx", 0o600);
 } catch (e) {
-	if (tmpOut) {
-		try {
-			fs.unlinkSync(tmpOut);
-		} catch (ignored) {
-			/* nothing to clean up */
-		}
-	}
 	failTechnical(`cannot create a temporary output file in ${outDir}`);
 }
 try {

@@ -130,7 +130,9 @@ nonzero)
 	;;
 exit65)
 	printf 'Review body line.\nVerdict: PASS\n'
-	printf 'stub exit 65 after producing a plausible verdict\n' >&2
+	# Neutral stderr on purpose: it must never contain the child's own exit code, so an
+	# assertion on "exit 65" can only be satisfied by the runner's own status message.
+	printf 'stub failure after a plausible verdict\n' >&2
 	exit 65
 	;;
 timeout)
@@ -347,6 +349,33 @@ else
 	bad "valid neighbor without the injected read failure succeeds with one call and output" "rc=$RC calls=$(calls) err=$(cat "$LAST_ERR")"
 fi
 
+start "instruction with a NUL byte or invalid UTF-8 is refused before a call"
+new_case instruction-nul
+printf 'Review this\000please.\n' >"$CASE_DIR/instruction.md"
+expect_input_refusal "instruction with a NUL byte"
+if grep -q 'NUL' "$LAST_ERR" && grep -q 'instruction file' "$LAST_ERR"; then ok "NUL error names the instruction file and the NUL byte"; else bad "NUL error names the instruction file and the NUL byte" "$(cat "$LAST_ERR")"; fi
+new_case instruction-invalid-utf8
+printf 'Review this caf\377.\n' >"$CASE_DIR/instruction.md"
+expect_input_refusal "instruction with an invalid UTF-8 byte"
+if grep -q 'UTF-8' "$LAST_ERR" && grep -q 'instruction file' "$LAST_ERR"; then ok "invalid UTF-8 error names the instruction file"; else bad "invalid UTF-8 error names the instruction file" "$(cat "$LAST_ERR")"; fi
+
+start "symlinks as instruction, required package file or optional package file are refused"
+new_case symlink-instruction
+mv -- "$CASE_DIR/instruction.md" "$CASE_DIR/real-instruction.md"
+ln -s "$CASE_DIR/real-instruction.md" "$CASE_DIR/instruction.md"
+expect_input_refusal "symlink instruction"
+if grep -q 'symlink' "$LAST_ERR" && grep -q 'instruction file' "$LAST_ERR"; then ok "symlink instruction error names the symlink rule"; else bad "symlink instruction error names the symlink rule" "$(cat "$LAST_ERR")"; fi
+new_case symlink-required-file
+mv -- "$PKG/delta.patch" "$PKG/delta.real"
+ln -s "$PKG/delta.real" "$PKG/delta.patch"
+expect_input_refusal "symlink required package file"
+if grep -q 'symlink' "$LAST_ERR" && grep -q 'delta.patch' "$LAST_ERR"; then ok "symlink required-file error names delta.patch"; else bad "symlink required-file error names delta.patch" "$(cat "$LAST_ERR")"; fi
+new_case symlink-optional-file
+printf 'previous review\n' >"$CASE_DIR/real-previous.md"
+ln -s "$CASE_DIR/real-previous.md" "$PKG/previous-review.md"
+expect_input_refusal "symlink optional package file"
+if grep -q 'symlink' "$LAST_ERR" && grep -q 'previous-review.md' "$LAST_ERR"; then ok "symlink optional-file error names previous-review.md"; else bad "symlink optional-file error names previous-review.md" "$(cat "$LAST_ERR")"; fi
+
 start "missing package file"
 new_case missing-package-file
 rm -f "$PKG/delta.patch"
@@ -406,6 +435,17 @@ new_case valid-sha-neighbor
 run_runner
 if [ "$RC" -eq 0 ] && [ -f "$OUT" ]; then ok "valid 40 hex + LF SHA neighbor accepted"; else bad "valid 40 hex + LF SHA neighbor accepted" "rc=$RC err=$(cat "$LAST_ERR")"; fi
 
+start "valid 40 hex SHA without any trailing newline is accepted"
+new_case valid-sha-no-newline
+printf '1111111111111111111111111111111111111111' >"$PKG/base.txt"
+printf '2222222222222222222222222222222222222222' >"$PKG/target.txt"
+run_runner
+if [ "$RC" -eq 0 ] && [ "$(calls)" = "1" ] && [ -f "$OUT" ]; then
+	ok "40 hex SHA without a trailing newline is accepted with one call and output"
+else
+	bad "40 hex SHA without a trailing newline is accepted with one call and output" "rc=$RC calls=$(calls) err=$(cat "$LAST_ERR")"
+fi
+
 start "invalid UTF-8 in a valid JSON string is refused before a call; valid non-ASCII neighbor works"
 new_case invalid-utf8-json
 printf '["caf\377.txt"]\n' >"$PKG/changed-files.json"
@@ -456,6 +496,21 @@ if [ "$RC" -eq 2 ] && grep -q 'already exists' "$LAST_ERR"; then ok "existing ou
 if [ "$(cat "$OUT")" = "precious" ]; then ok "existing output content untouched"; else bad "existing output content untouched"; fi
 if [ "$(calls)" = "0" ]; then ok "existing output makes no model call"; else bad "existing output makes no model call"; fi
 
+start "output path that is a symlink (live or dangling) is refused before a call"
+new_case output-symlink
+printf 'precious\n' >"$CASE_DIR/precious.md"
+ln -s "$CASE_DIR/precious.md" "$OUT"
+run_runner
+if [ "$RC" -eq 2 ] && grep -q 'already exists' "$LAST_ERR"; then ok "symlink output path refused"; else bad "symlink output path refused" "rc=$RC err=$(cat "$LAST_ERR")"; fi
+if [ "$(cat "$CASE_DIR/precious.md")" = "precious" ] && [ -L "$OUT" ]; then ok "symlink output target untouched and link intact"; else bad "symlink output target untouched and link intact"; fi
+if [ "$(calls)" = "0" ]; then ok "symlink output path makes no model call"; else bad "symlink output path makes no model call"; fi
+new_case output-dangling-symlink
+ln -s "$CASE_DIR/nowhere.md" "$OUT"
+run_runner
+if [ "$RC" -eq 2 ] && grep -q 'already exists' "$LAST_ERR"; then ok "dangling symlink output path refused"; else bad "dangling symlink output path refused" "rc=$RC err=$(cat "$LAST_ERR")"; fi
+if [ -L "$OUT" ] && [ ! -e "$CASE_DIR/nowhere.md" ]; then ok "dangling output symlink left in place and nothing created"; else bad "dangling output symlink left in place and nothing created"; fi
+if [ "$(calls)" = "0" ]; then ok "dangling symlink output makes no model call"; else bad "dangling symlink output makes no model call"; fi
+
 start "output path ending in a slash is refused before a call; neighbor without slash works"
 new_case output-trailing-slash
 TRAILING_TARGET="$CASE_DIR/out/new.md"
@@ -482,6 +537,57 @@ else
 	if [ "$(calls)" = "0" ] && [ ! -e "$NOEXEC_DIR/out.md" ]; then ok "non-searchable output parent makes no call and no file"; else bad "non-searchable output parent makes no call and no file"; fi
 fi
 chmod 700 "$NOEXEC_DIR"
+
+start "output parent that is searchable but not writable is refused before a call"
+new_case output-parent-not-writable
+NOWRITE_DIR="$CASE_DIR/out-nowrite"
+mkdir "$NOWRITE_DIR"
+chmod 500 "$NOWRITE_DIR"
+if [ "$(id -u)" -eq 0 ]; then
+	ok "non-writable output parent skipped as root (chmod cannot deny root)"
+else
+	run_in "$PKG" "$WORK/bin/review-runner" --package "$PKG" --instruction "$CASE_DIR/instruction.md" --output "$NOWRITE_DIR/out.md"
+	if [ "$RC" -eq 2 ] && grep -q 'not writable' "$LAST_ERR"; then ok "non-writable output parent refused"; else bad "non-writable output parent refused" "rc=$RC err=$(cat "$LAST_ERR")"; fi
+	if [ "$(calls)" = "0" ] && [ ! -e "$NOWRITE_DIR/out.md" ]; then ok "non-writable output parent makes no call and no file"; else bad "non-writable output parent makes no call and no file"; fi
+fi
+chmod 700 "$NOWRITE_DIR"
+
+start "output path that cannot be inspected (ENAMETOOLONG) is refused before a call"
+new_case output-path-inspection-error
+PATH_LIMIT=$(getconf PATH_MAX "$CASE_DIR/out" 2>/dev/null) || PATH_LIMIT=""
+case $PATH_LIMIT in
+'' | *[!0-9]*)
+	bad "getconf PATH_MAX for test output directory" "$PATH_LIMIT"
+	;;
+*)
+	DIR_SEG=$(head -c 50 /dev/zero | tr '\0' k)
+	LONG_DIR="$CASE_DIR/out/long"
+	while [ "${#LONG_DIR}" -le $((PATH_LIMIT - 257)) ]; do
+		LONG_DIR="$LONG_DIR/$DIR_SEG"
+	done
+	LONG_NAME=$(head -c 255 /dev/zero | tr '\0' n)
+	LONG_TARGET="$LONG_DIR/$LONG_NAME"
+	if ! mkdir -p "$LONG_DIR" 2>/dev/null; then
+		bad "create a long output parent for the inspection-error case" "${#LONG_DIR} chars"
+	else
+		run_in "$PKG" "$WORK/bin/review-runner" --package "$PKG" --instruction "$CASE_DIR/instruction.md" --output "$LONG_TARGET"
+		if [ "$RC" -eq 2 ] && grep -q 'invalid input' "$LAST_ERR" && grep -q 'cannot be inspected' "$LAST_ERR" && grep -q 'ENAMETOOLONG' "$LAST_ERR"; then
+			ok "uninspectable output path (ENAMETOOLONG) is an input error before a call"
+		else
+			bad "uninspectable output path (ENAMETOOLONG) is an input error before a call" "rc=$RC err=$(cat "$LAST_ERR")"
+		fi
+		if [ "$(calls)" = "0" ] && [ ! -e "$LONG_TARGET" ]; then ok "uninspectable output path makes no call and creates no file"; else bad "uninspectable output path makes no call and creates no file" "calls=$(calls)"; fi
+		# Neighbor in the same long parent with a short name still works in one call.
+		SHORT_TARGET="$LONG_DIR/out.md"
+		run_in "$PKG" "$WORK/bin/review-runner" --package "$PKG" --instruction "$CASE_DIR/instruction.md" --output "$SHORT_TARGET"
+		if [ "$RC" -eq 0 ] && [ -f "$SHORT_TARGET" ] && [ "$(calls)" = "1" ]; then
+			ok "short neighbor in the same long parent succeeds with one call and output"
+		else
+			bad "short neighbor in the same long parent succeeds with one call and output" "rc=$RC calls=$(calls) err=$(cat "$LAST_ERR")"
+		fi
+	fi
+	;;
+esac
 
 start "output file name component length boundary before a call"
 new_case output-name-max
@@ -566,6 +672,29 @@ run_in "$PKG" "$WORK/bin/review-runner" --bogus x
 if [ "$RC" -eq 2 ] && grep -q 'unknown option' "$LAST_ERR"; then ok "unknown option refused"; else bad "unknown option refused" "rc=$RC err=$(cat "$LAST_ERR")"; fi
 if [ "$(calls)" = "0" ]; then ok "unknown option makes no call"; else bad "unknown option makes no call"; fi
 
+start "duplicate options are refused before a call"
+new_case duplicate-options
+run_in "$PKG" "$WORK/bin/review-runner" --package "$PKG" --package "$PKG" --instruction "$CASE_DIR/instruction.md" --output "$OUT"
+if [ "$RC" -eq 2 ] && grep -q 'duplicate --package' "$LAST_ERR"; then ok "duplicate --package refused"; else bad "duplicate --package refused" "rc=$RC err=$(cat "$LAST_ERR")"; fi
+no_call_or_output "duplicate --package"
+run_in "$PKG" "$WORK/bin/review-runner" --package "$PKG" --instruction "$CASE_DIR/instruction.md" --instruction "$CASE_DIR/instruction.md" --output "$OUT"
+if [ "$RC" -eq 2 ] && grep -q 'duplicate --instruction' "$LAST_ERR"; then ok "duplicate --instruction refused"; else bad "duplicate --instruction refused" "rc=$RC err=$(cat "$LAST_ERR")"; fi
+no_call_or_output "duplicate --instruction"
+run_in "$PKG" "$WORK/bin/review-runner" --package "$PKG" --instruction "$CASE_DIR/instruction.md" --output "$OUT" --output "$OUT"
+if [ "$RC" -eq 2 ] && grep -q 'duplicate --output' "$LAST_ERR"; then ok "duplicate --output refused"; else bad "duplicate --output refused" "rc=$RC err=$(cat "$LAST_ERR")"; fi
+no_call_or_output "duplicate --output"
+run_in "$PKG" "$WORK/bin/review-runner" --package "$PKG" --instruction "$CASE_DIR/instruction.md" --output "$OUT" --timeout 5 --timeout 900
+if [ "$RC" -eq 2 ] && grep -q 'duplicate --timeout' "$LAST_ERR"; then ok "duplicate --timeout refused instead of silently taking the last value"; else bad "duplicate --timeout refused instead of silently taking the last value" "rc=$RC err=$(cat "$LAST_ERR")"; fi
+no_call_or_output "duplicate --timeout"
+
+start "invalid timeout values are refused before a call"
+new_case bad-timeout
+for bad_timeout in 0 00 -1 1.5 abc ""; do
+	run_in "$PKG" "$WORK/bin/review-runner" --package "$PKG" --instruction "$CASE_DIR/instruction.md" --output "$OUT" --timeout "$bad_timeout"
+	if [ "$RC" -eq 2 ] && grep -q 'positive integer' "$LAST_ERR"; then ok "timeout '$bad_timeout' refused"; else bad "timeout '$bad_timeout' refused" "rc=$RC err=$(cat "$LAST_ERR")"; fi
+done
+no_call_or_output "invalid timeout values"
+
 start "optional package files are validated only when present"
 new_case optional-files
 printf 'previous review\n' >"$PKG/previous-review.md"
@@ -594,10 +723,10 @@ new_case child-exit-65
 export STUB_MODE=exit65
 run_runner
 if [ "$RC" -eq 3 ]; then ok "child exit 65 is a technical exit 3"; else bad "child exit 65 is a technical exit 3" "rc=$RC err=$(cat "$LAST_ERR")"; fi
-if grep -q 'technical failure' "$LAST_ERR" && grep -q 'exit 65' "$LAST_ERR" && ! grep -q 'invalid input' "$LAST_ERR"; then
-	ok "child exit 65 is reported as technical and preserves exit 65"
+if grep -q 'technical failure' "$LAST_ERR" && grep -qF 'review call failed (exit 65)' "$LAST_ERR" && grep -qF 'stub failure after a plausible verdict' "$LAST_ERR" && ! grep -q 'invalid input' "$LAST_ERR"; then
+	ok "child exit 65 is reported as technical with the runner's own message 'review call failed (exit 65)' (stub stderr is neutral)"
 else
-	bad "child exit 65 is reported as technical and preserves exit 65" "$(cat "$LAST_ERR")"
+	bad "child exit 65 is reported as technical with the runner's own message 'review call failed (exit 65)' (stub stderr is neutral)" "$(cat "$LAST_ERR")"
 fi
 if [ ! -e "$OUT" ]; then ok "child exit 65 writes no verdict file despite plausible PASS"; else bad "child exit 65 writes no verdict file despite plausible PASS"; fi
 if [ "$(calls)" = "1" ]; then ok "child exit 65 makes exactly one call"; else bad "child exit 65 makes exactly one call" "calls=$(calls)"; fi
@@ -723,6 +852,10 @@ run_in "$PKG" env \
 	PI_CONTEXT_USAGE_METER=1 \
 	PI_CONTEXT_MAX_TOKENS=999999 \
 	PI_CONTEXT_RETENTION=1 \
+	PI_AGENT_DIR="$HOSTILE_AGENT" \
+	PI_OBSERVATIONAL_MEMORY=1 \
+	PI_OM_EXTRA=sentinel \
+	PI_TOOL_CONTEXT_EXTRA=sentinel \
 	PI_CODING_AGENT_DIR="$HOSTILE_AGENT" \
 	PI_HOME="$HOSTILE_HOME" \
 	"$WORK/bin/review-runner" --package "$PKG" --instruction "$CASE_DIR/instruction.md" --output "$OUT"
@@ -751,6 +884,15 @@ if grep -qx 'ENV PI_CODING_AGENT_DIR=__unset__' "$STUB_DIR/env" &&
 	ok "hostile PI_CODING_AGENT_DIR/PI_HOME and extra context vars are not passed through"
 else
 	bad "hostile PI_CODING_AGENT_DIR/PI_HOME and extra context vars are not passed through" "$(cat "$STUB_DIR/env")"
+fi
+leaked=""
+for leaked_name in PI_AGENT_DIR PI_OBSERVATIONAL_MEMORY PI_OM_EXTRA PI_TOOL_CONTEXT_EXTRA; do
+	if grep -qE "^${leaked_name}=" "$STUB_DIR/env.pi"; then leaked="$leaked $leaked_name"; fi
+done
+if [ -z "$leaked" ]; then
+	ok "PI_AGENT_DIR, PI_OBSERVATIONAL_MEMORY and extra PI_OM_*/PI_TOOL_CONTEXT_* vars are not passed through"
+else
+	bad "PI_AGENT_DIR, PI_OBSERVATIONAL_MEMORY and extra PI_OM_*/PI_TOOL_CONTEXT_* vars are not passed through" "leaked:$leaked"
 fi
 if [ -f "$OUT" ]; then ok "valid output written despite hostile env"; else bad "valid output written despite hostile env"; fi
 if [ ! -e "$PWN_MARKER" ]; then ok "instruction shell metacharacters were not evaluated"; else bad "instruction shell metacharacters were not evaluated" "$PWN_MARKER exists"; fi
