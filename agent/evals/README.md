@@ -16,7 +16,8 @@ extension tests already do.
 ## When it runs
 
 Weekly, from `systemd/pi-evals.timer` (Monday 06:17, `Persistent=true`), installed by
-`install.sh` or `make evals-install`. By hand any time:
+`make evals-install` (copies `systemd/pi-evals.service` and `systemd/pi-evals.timer` into
+`~/.config/systemd/user` and enables the timer). By hand any time:
 
 ```bash
 make evals

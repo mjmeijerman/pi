@@ -944,10 +944,10 @@ describe("which space teaches a compaction", () => {
 
 describe("what a learner of each kind may touch", () => {
 	test("harness: the harness paths, and a change outside them is refused", () => {
-		for (const path of [...HARNESS_PATHS, "README.md", "install.mjs"]) {
+		for (const path of [...HARNESS_PATHS, "README.md"]) {
 			assert.equal(learnerPathRefusal("harness", path), null, `${path} is the harness`);
 		}
-		for (const path of ["AGENTS.md", "src/index.ts", "package.json"]) {
+		for (const path of ["AGENTS.md", "src/index.ts", "package.json", "install.mjs"]) {
 			assert.match(learnerPathRefusal("harness", path) ?? "", /belongs to a project space/, `${path} is not the harness`);
 		}
 	});
