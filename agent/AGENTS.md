@@ -35,7 +35,7 @@
 
 ## Harness feedback
 
-- Harness in the way: run `/suggest <what went wrong>`; `/retro` aggregates `~/.pi/agent/retro/`.
+- Harness in the way: run `/suggest <what went wrong>`; `/retro` aggregates to `~/.pi/agent/retro/`.
 
 ## Herdr
 
