@@ -617,19 +617,21 @@ any_delegations_inventory_error() {
 		if [ -e "$f" ]; then files+=("$f"); fi
 	fi
 	[ "${#files[@]}" -gt 0 ] || return 0
-	if ! err=$(node -e "$(delegations_inventory_js)
+	# Exit 3 is this script's own validation verdict (stdout already names the failing file);
+	# any other non-zero status is a failing Node process, whose stdout, whatever it says,
+	# is prefixed with the first selected file exactly as the per-file baseline did.
+	local rc=0
+	err=$(node -e "$(delegations_inventory_js)
 		for(const file of process.argv.slice(1)){
 			const r=delegationsInventoryReason(file);
-			if(r!==null){process.stdout.write(file+': '+r);process.exit(1)}
+			if(r!==null){process.stdout.write(file+': '+r);process.exit(3)}
 		}
-		process.exit(0);" "${files[@]}"); then
-		for f in "${files[@]}"; do
-			case "$err" in "$f: "*) printf '%s' "$err"; return 1 ;; esac
-		done
-		printf '%s: %s' "${files[0]}" "$err"
-		return 1
-	fi
-	return 0
+		process.exit(0);" "${files[@]}") || rc=$?
+	case "$rc" in
+	0) return 0 ;;
+	3) printf '%s' "$err"; return 1 ;;
+	*) printf '%s: %s' "${files[0]}" "$err"; return 1 ;;
+	esac
 }
 
 # blocking_recovery_file <delegations-file> — the durable blocking recovery record kept beside a
