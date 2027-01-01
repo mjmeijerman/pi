@@ -579,7 +579,7 @@ for spec in "INT 130" "TERM 143"; do
 	sig="$1"
 	code="$2"
 	rm -f "$WORK/slow.pid"
-	( trap - INT QUIT TERM; exec env SLOW_PIDFILE="$WORK/slow.pid" STRYKER_BIN="$WORK/slow-stryker" "$REPO/scripts/mutate-changed.sh" --base HEAD~1 ) >"$WORK/out" 2>"$WORK/err" &
+	env --default-signal=INT,QUIT,TERM SLOW_PIDFILE="$WORK/slow.pid" STRYKER_BIN="$WORK/slow-stryker" "$REPO/scripts/mutate-changed.sh" --base HEAD~1 >"$WORK/out" 2>"$WORK/err" &
 	pid=$!
 	i=0
 	while [ ! -f "$WORK/slow.pid" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
