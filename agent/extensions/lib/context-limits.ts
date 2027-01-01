@@ -60,7 +60,7 @@ export function parseContextSettingsKeys(raw: unknown): ContextSettings {
 	const out: ContextSettings = {};
 	for (const key of [MAX_CONTEXT_KEY, OVERLEG_MAX_CONTEXT_KEY] as const) {
 		const value = record[key];
-		if (typeof value === "number" && Number.isInteger(value) && value > 0) out[key] = value;
+		if (Number.isInteger(value) && value > 0) out[key] = value;
 	}
 	return out;
 }
