@@ -4546,12 +4546,13 @@ work_type_report_prefix() {
 	esac
 }
 
-# work_type_spec_line <spec> — the value a hand-written `Work-Type:` line names, empty when the
-# file or the line is absent. Read the way `Files:` is: on its own line, with or without the
-# bullet or emphasis markdown puts around it.
+# work_type_spec_line <spec> — every value a hand-written `Work-Type:` line names, one per line,
+# empty when the file or the line is absent. Read the way `Files:` is: on its own line, with or
+# without the bullet or emphasis markdown puts around it. All lines are returned so a spec that
+# contradicts itself is refused instead of silently following the first line.
 work_type_spec_line() {
 	[ -f "${1:-}" ] || return 0
-	sed -n -e 's/^[[:space:]*_-]*Work-Type[[:space:]]*:[[:space:]]*//p' "$1" | head -1 | sed -e 's/[[:space:]]*$//'
+	sed -n -e 's/^[[:space:]*_-]*Work-Type[[:space:]]*:[[:space:]]*//p' "$1" | sed -e 's/[[:space:]]*$//'
 }
 
 # research_ledger_query <file> <researchId> <report-rel> [<spec-rel>...] — read the space's
@@ -4586,10 +4587,12 @@ research_ledger_query() {
 			if (typeof e.researchId !== "string" || !e.researchId.trim()) fail("has an entry with no researchId");
 			if (e.workType !== "research") fail("entry \"" + e.researchId + "\" has workType " + JSON.stringify(e.workType) + ", and only \"research\" belongs in the research ledger");
 			if (typeof e.status !== "string" || !e.status.trim()) fail("entry \"" + e.researchId + "\" has no status");
+			if (!Array.isArray(e.history)) fail("entry \"" + e.researchId + "\" has history " + JSON.stringify(e.history) + ", and a history must be an array");
 			if (seen.has(e.researchId)) fail("has two entries with researchId \"" + e.researchId + "\"");
 			seen.add(e.researchId);
 			if (e.researchId === id || (report && e.report === report) || (specs.length && specs.includes(e.spec))) matches.push(e);
 		}
+		if (matches.length > 1) fail("has " + matches.length + " conflicting entries matching this task (" + matches.map((e) => e.researchId).join(", ") + "), so which one is this task is ambiguous");
 		const first = matches[0] || {};
 		process.stdout.write(JSON.stringify({ state: "ok", matchCount: matches.length, matchId: first.researchId || "", matchResearchId: first.researchId || "" }));
 	' "${1:-}" "${2:-}" "${@:3}"
@@ -4620,11 +4623,17 @@ research_ledger_record() {
 		}
 		const at = new Date().toISOString();
 		const line = at + " actief: spawn " + slug + " (attempt " + attempt + ")";
-		const found = j.entries.find((e) => e && e.researchId === id);
+		for (const e of j.entries) {
+			if (!e || typeof e !== "object" || Array.isArray(e)) bad("has an entry that is not an object, so no entry was written");
+			if (typeof e.researchId !== "string" || !e.researchId.trim()) bad("has an entry with no researchId, so no entry was written");
+			if (!Array.isArray(e.history)) bad("entry \"" + e.researchId + "\" has history " + JSON.stringify(e.history) + ", and a history must be an array, so no entry was written");
+		}
+		const found = j.entries.find((e) => e.researchId === id);
 		if (found) {
 			if (found.workType !== "research") bad("entry \"" + id + "\" has workType " + JSON.stringify(found.workType) + ", so no research entry was written over it");
 			found.slug = slug;
-			if (!Array.isArray(found.history)) found.history = [];
+			if (spec) found.spec = spec;
+			if (report) found.report = report;
 			found.history.push(line);
 		} else {
 			j.entries.push({ researchId: id, workType: "research", slug, spec: spec || null, report: report || null,
@@ -4672,16 +4681,24 @@ work_type_resolve() {
 	WORK_TYPE_LEDGER=$ledger
 	from_flag=$type_flag
 	from_spec=""
-	local w
+	local w spec_seen=""
 	# Only the hand-written brief (`specs/<slug>.md`) is a signal: `specs/<slug>.spawn.md` is written
 	# by this command, and reading its own output back would make a reused slug argue with itself.
 	w=$(work_type_spec_line "$hand_spec")
 	if [ -n "$w" ]; then
-		case $w in
-		research | development) ;;
-		*) die "spec $hand_spec has Work-Type '$w'; only research or development is a work type" ;;
-		esac
-		from_spec=$w
+		while IFS= read -r val; do
+			[ -n "$val" ] || continue
+			case $val in
+			research | development) ;;
+			*) die "spec $hand_spec has Work-Type '$val'; only research or development is a work type" ;;
+			esac
+			if [ -z "$spec_seen" ]; then
+				spec_seen=$val
+			elif [ "$spec_seen" != "$val" ]; then
+				die "spec $hand_spec contradicts itself: Work-Type '$spec_seen' and Work-Type '$val' — one task is one kind of work"
+			fi
+		done <<<"$w"
+		from_spec=$spec_seen
 	fi
 	from_record=""
 	rec=$(closed_record "$slug") || rec=""
@@ -4712,9 +4729,6 @@ A task is one kind of work: make --type, the spec's Work-Type: line and the clos
 	done
 	WORK_TYPE=$seen_values
 	WORK_TYPE_SOURCE=$seen_sources
-	if [ -n "$rid_flag" ] && [ "$type_flag" = development ]; then
-		die "--research-id names a research task, so it cannot be given with --type development"
-	fi
 	if [ -n "$rid_flag" ] && [ -n "$record_rid" ] && [ "$rid_flag" != "$record_rid" ]; then
 		die "refusing to spawn $slug: the closed record names researchId '$record_rid' and --research-id names '$rid_flag' — one research task has one stable id"
 	fi
@@ -4785,6 +4799,10 @@ Say which, once:
 		fi
 	fi
 	if [ "$WORK_TYPE" = development ]; then
+		if [ -n "$rid_flag" ]; then
+			record_decision worktype "$task" refused "research-id names a research task but the work type is development" false "$slug"
+			die "--research-id names a research task, so it cannot be used for a development task (whatever made this development: --type, a Work-Type: line, the closed record or the task's paths)"
+		fi
 		if [ "${matches:-0}" -gt 0 ] 2>/dev/null; then
 			record_decision worktype "$task" refused "ledger entry $match_id contradicts development" false "$slug"
 			die "refusing to spawn $slug: research ledger $ledger already holds entry $match_id for this task (its researchId, spec or report matches), so --type development contradicts it.
@@ -5608,12 +5626,8 @@ Open it again, or make a new space and start there:
 	# ledger is the durable key the later parts read, so a research worker never starts without one.
 	# A failed write exits while the reservation is still this spawn's, and the exit trap clears it.
 	if [ "$work_type" = research ]; then
-		research_ledger_record "$WORK_TYPE_LEDGER" "$research_id" "$spawn_slug" "$(rel_to_root "$record_spec")" "$(rel_to_root "$report")" "$attempt" || {
-			SPAWN_RESERVATION_FILE=""
-			SPAWN_RESERVATION_SLUG=""
-			SPAWN_RESERVATION_TOKEN=""
+		research_ledger_record "$WORK_TYPE_LEDGER" "$research_id" "$spawn_slug" "$(rel_to_root "$record_spec")" "$(rel_to_root "$report")" "$attempt" || \
 			die "refusing to spawn $spawn_slug: research ledger $WORK_TYPE_LEDGER could not be written for researchId $research_id, so no tab was opened"
-		}
 	fi
 	out=$(herdr-app do tab.new --name "$spawn_slug" --space "$space_id" --folder "$cwd" \
 		--argv "$argv" --task "$task_text" --focus false 2>&1) \

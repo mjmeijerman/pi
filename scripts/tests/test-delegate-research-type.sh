@@ -118,13 +118,14 @@ fail() {
 run() { OUT=$("$@" 2>&1); RC=$?; }
 sd() { printf '%s' "$PI_SPACE_ROOT/state/spaces/$1"; }
 tabs() { grep -cF 'do tab.new' "$HERDR_LOG" 2>/dev/null || true; }
-record_field() { # <slug> <field>
+record_field() { # <slug> <field> -> field value, "" for an absent field, "absent-record" when the record itself is missing
 	node -e '
 		const fs = require("fs");
 		let j = {};
 		try { j = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch {}
 		const e = j[process.argv[2]];
-		const v = e ? e[process.argv[3]] : undefined;
+		if (!e) { process.stdout.write("absent-record"); process.exit(0); }
+		const v = e[process.argv[3]];
 		process.stdout.write(v === undefined || v === null ? "" : String(v));' "$SD/delegations.json" "$1" "$2" 2>/dev/null
 }
 ledger_field() { # <researchId> <field> -> field of the entry, or "absent"
@@ -136,7 +137,7 @@ ledger_field() { # <researchId> <field> -> field of the entry, or "absent"
 		if (process.argv[3] === "count") { process.stdout.write(String(j.entries.length)); process.exit(0); }
 		const e = j.entries.find((x) => x && x.researchId === process.argv[2]);
 		if (!e) { process.stdout.write("absent"); process.exit(0); }
-		const v = process.argv[3] === "history" ? (e.history || []).length : e[process.argv[3]];
+		const v = process.argv[3] === "history" ? (Array.isArray(e.history) ? e.history.length : e.history) : e[process.argv[3]];
 		process.stdout.write(v === undefined || v === null ? "" : String(v));' "$LEDGER" "$1" "$2" 2>/dev/null
 }
 
@@ -165,6 +166,7 @@ mkdir -p "$SD/state" "$SPECDIR" "$REPORTDIR"
 new_case 'a legacy record without workType keeps working and gains no ledger entry'
 printf '{"old1":{"slug":"old1","kind":"tab","space":"s1","spaceName":"research","tab":"tb1","pane":"p1","terminal":"t1","cwd":"%s","mode":"bare","thinking":"low","spec":"%s/old1.md","report":"%s/old1.md","branch":"main"}}\n' \
 	"$PROJ" "$SPECDIR" "$REPORTDIR" >"$SD/delegations.json"
+old1_before=$(node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(JSON.stringify(j.old1))' "$SD/delegations.json")
 
 new_case 'a development task without --type still works'
 run "$DELEGATE" spawn devplain --cwd "$PROJ" --paths p1.txt "write one line in b.txt"
@@ -172,7 +174,9 @@ if [ "$RC" -eq 0 ]; then pass 'the spawn exits 0'; else fail 'a plain developmen
 if [ "$(record_field devplain workType)" = development ]; then pass 'the record says workType development'; else fail "the record's workType is '$(record_field devplain workType)'" "$(cat "$SD/delegations.json")"; fi
 if [ -z "$(record_field devplain researchId)" ]; then pass 'a development record has no researchId'; else fail "a development record carries researchId '$(record_field devplain researchId)'"; fi
 if [ ! -e "$LEDGER" ]; then pass 'no research ledger was created for a development task'; else fail 'a development spawn created a research ledger' "$(cat "$LEDGER")"; fi
-if [ -z "$(record_field old1 workType)" ]; then pass 'the legacy record was left without a workType'; else fail 'the legacy record was rewritten with a workType' "$(cat "$SD/delegations.json")"; fi
+if [ "$(record_field old1 slug)" = old1 ] && [ "$(record_field old1 workType)" = "" ]; then pass 'the legacy record still exists and has no workType field'; else fail "the legacy record is '$(record_field old1 slug)' workType '$(record_field old1 workType)'" "$(cat "$SD/delegations.json")"; fi
+old1_after=$(node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(JSON.stringify(j.old1))' "$SD/delegations.json")
+if [ "$old1_after" = "$old1_before" ]; then pass 'the legacy record old1 is preserved unchanged, field for field'; else fail 'the legacy record old1 changed' "before $old1_before" "after  $old1_after"; fi
 
 new_case '--type development is recorded and writes no ledger entry'
 run "$DELEGATE" spawn devtyped --cwd "$PROJ" --paths p2.txt --type development "write one line in b.txt"
@@ -223,7 +227,7 @@ case $OUT in
 *"--type development"*) pass 'the refusal shows the --type development command' ;;
 *) fail 'the refusal carries no --type development hint' "$OUT" ;;
 esac
-if [ -z "$(record_field mixtext slug)" ]; then pass 'no record was written for the refused spawn'; else fail 'a refused spawn wrote a record'; fi
+if [ "$(record_field mixtext slug)" = absent-record ]; then pass 'no record was written for the refused spawn'; else fail 'a refused spawn wrote a record'; fi
 if [ "$(tabs)" -eq 0 ]; then pass 'no tab was opened'; else fail 'a tab was opened for a refused spawn'; fi
 
 new_case 'mixed report and code paths without --type are refused'
@@ -242,6 +246,16 @@ case $OUT in
 *"contradicts itself"*) pass 'the refusal says the work type contradicts itself' ;;
 *) fail 'the refusal does not name the contradiction' "$OUT" ;;
 esac
+
+new_case 'contradicting Work-Type lines in one spec are refused'
+printf '# Worker wtspec\n\nWork-Type: research\n\nWork-Type: development\n\nFiles: p6.txt\n\nWrite one line.\n' >"$SPECDIR/wtspec.md"
+run "$DELEGATE" spawn wtspec --cwd "$PROJ" --paths p6.txt "write one line"
+if [ "$RC" -ne 0 ]; then pass "the spawn exits $RC, not 0"; else fail 'a spec with two contradicting Work-Type lines was accepted'; fi
+case $OUT in
+*"contradicts itself"*research*development*) pass 'the refusal names both contradicting spec lines' ;;
+*) fail 'the refusal does not name the contradicting Work-Type lines' "$OUT" ;;
+esac
+if [ "$(record_field wtspec slug)" = absent-record ]; then pass 'no record was written for the contradicting spec'; else fail 'a record was written for the contradicting spec'; fi
 
 new_case 'a Work-Type line in the spec alone sets the type'
 printf '# Worker spres\n\nWork-Type: research\n\nFiles: %s/spres.md\n\nWrite the report.\n' "$LEDGER_REL" >"$SPECDIR/spres.md"
@@ -274,6 +288,67 @@ run "$DELEGATE" spawn resid2 --cwd "$PROJ" --paths "$LEDGER_REL/resid2.md" --typ
 if [ "$RC" -eq 0 ]; then pass 'the second spawn exits 0'; else fail 'a second research spawn under one researchId was refused' "$OUT"; fi
 if [ "$(ledger_field rid-alpha history)" = 2 ] && [ "$(ledger_field rid-alpha slug)" = resid2 ]; then pass 'the ledger continued one entry with two history lines'; else fail "entry history '$(ledger_field rid-alpha history)' slug '$(ledger_field rid-alpha slug)'" "$(cat "$LEDGER")"; fi
 if [ "$(ledger_field rid-alpha count)" = 5 ]; then pass 'the ledger holds one entry per research task'; else fail "the ledger holds $(ledger_field rid-alpha count) entries"; fi
+if [ "$(ledger_field rid-alpha report)" = "$LEDGER_REL/resid2.md" ] && [ "$(ledger_field rid-alpha spec)" = "state/spaces/research/specs/resid2.spawn.md" ]; then pass 'the continued entry names the new slug its own report and spec paths'; else fail "continued entry report '$(ledger_field rid-alpha report)' spec '$(ledger_field rid-alpha spec)'" "$(cat "$LEDGER")"; fi
+
+new_case '--research-id cannot be silently dropped for a development task'
+run "$DELEGATE" spawn ridflag --cwd "$PROJ" --paths p4.txt --type development --research-id rid-flag "write one line in b.txt"
+if [ "$RC" -ne 0 ]; then pass "--type development with --research-id exits $RC, not 0"; else fail '--research-id with --type development was accepted'; fi
+case $OUT in
+*"--research-id"*"research task"*) pass 'the refusal says --research-id names a research task' ;;
+*) fail 'the refusal does not explain the --research-id refusal' "$OUT" ;;
+esac
+if [ "$(record_field ridflag slug)" = absent-record ]; then pass 'no record was written for the refused --type development spawn'; else fail 'a record was written for the refused --type development spawn'; fi
+run "$DELEGATE" spawn ridauto --cwd "$PROJ" --paths p4.txt --research-id rid-auto "write one line in b.txt"
+if [ "$RC" -ne 0 ]; then pass "derived development with --research-id exits $RC, not 0"; else fail '--research-id on a derived development task was accepted and its id dropped'; fi
+case $OUT in
+*"--research-id"*"research task"*) pass 'the derived-development refusal names --research-id' ;;
+*) fail 'the derived-development refusal does not explain --research-id' "$OUT" ;;
+esac
+if [ "$(record_field ridauto slug)" = absent-record ]; then pass 'no record was written for the refused derived-development spawn'; else fail 'a record was written for the refused derived-development spawn'; fi
+printf '# Worker ridspec\n\nWork-Type: development\n\nFiles: p4.txt\n\nWrite one line.\n' >"$SPECDIR/ridspec.md"
+run "$DELEGATE" spawn ridspec --cwd "$PROJ" --paths p4.txt --research-id rid-spec "write one line in b.txt"
+if [ "$RC" -ne 0 ]; then pass "spec-typed development with --research-id exits $RC, not 0"; else fail '--research-id on a spec-typed development task was accepted'; fi
+if [ "$(record_field ridspec slug)" = absent-record ]; then pass 'no record was written for the refused spec-typed spawn'; else fail 'a record was written for the refused spec-typed spawn'; fi
+
+new_case 'two conflicting ledger matches are refused in either order'
+cp "$LEDGER" "$WORK/ledger.multi"
+add_multi() { # <order>: a matches researchId rid-multi-a, b matches report of slug multi2
+	node -e '
+		const fs = require("fs");
+		const j = { version: 1, entries: [] };
+		const a = { researchId: "rid-multi-a", workType: "research", slug: "multi1", spec: "state/spaces/research/specs/multi1.spawn.md", report: "state/spaces/research/reports/multi1.md", reportSha256: null, status: "actief", step3: null, waitReason: null, createdAt: "2026-01-01T00:00:00.000Z", history: ["2026-01-01T00:00:00.000Z actief: spawn multi1 (attempt 1)"] };
+		const b = { researchId: "rid-multi-b", workType: "research", slug: "multi2", spec: "state/spaces/research/specs/multi2.spawn.md", report: "state/spaces/research/reports/multi2.md", reportSha256: null, status: "actief", step3: null, waitReason: null, createdAt: "2026-01-01T00:00:00.000Z", history: ["2026-01-01T00:00:00.000Z actief: spawn multi2 (attempt 1)"] };
+		if (process.argv[2] === "ab") j.entries.push(a, b); else j.entries.push(b, a);
+		process.stdout.write(JSON.stringify(j, null, 2) + "\n");' "$LEDGER" "$1" >"$LEDGER"
+}
+for order in ab ba; do
+	add_multi "$order"
+	run "$DELEGATE" spawn multi2 --cwd "$PROJ" --paths "$LEDGER_REL/multi2.md" --type research --research-id rid-multi-a "do the study"
+	if [ "$RC" -ne 0 ]; then pass "order $order: conflicting matches exit $RC, not 0"; else fail "order $order: conflicting ledger matches were accepted"; fi
+	case $OUT in
+	*"conflicting entries"*rid-multi-a*rid-multi-b*|*"conflicting entries"*rid-multi-b*rid-multi-a*) pass "order $order: the refusal names both conflicting entries" ;;
+	*) fail "order $order: the refusal does not name both entries" "$OUT" ;;
+	esac
+	if [ "$(record_field multi2 slug)" = absent-record ]; then pass "order $order: no record was written for the ambiguous task"; else fail "order $order: a record was written for the ambiguous task"; fi
+done
+cp "$WORK/ledger.multi" "$LEDGER"
+
+new_case 'a non-array ledger history is refused and not overwritten'
+cp "$LEDGER" "$WORK/ledger.hist"
+node -e '
+	const fs = require("fs");
+	const file = process.argv[1];
+	const j = JSON.parse(fs.readFileSync(file, "utf8"));
+	j.entries.push({ researchId: "rid-badhist", workType: "research", slug: "badhist", spec: "state/spaces/research/specs/badhist.spawn.md", report: "state/spaces/research/reports/badhist.md", reportSha256: null, status: "actief", step3: null, waitReason: null, createdAt: "2026-01-01T00:00:00.000Z", history: "bestaande historie" });
+	process.stdout.write(JSON.stringify(j, null, 2) + "\n");' "$LEDGER" >"$LEDGER.tmp" && mv -f "$LEDGER.tmp" "$LEDGER"
+run "$DELEGATE" spawn badhist --cwd "$PROJ" --paths "$LEDGER_REL/badhist.md" --type research --research-id rid-badhist "write the report"
+if [ "$RC" -ne 0 ]; then pass "a string history exits $RC, not 0"; else fail 'a ledger entry with a non-array history was accepted'; fi
+case $OUT in
+*"history"*"array"*) pass 'the refusal says history must be an array' ;;
+*) fail 'the refusal does not name the non-array history' "$OUT" ;;
+esac
+if [ "$(ledger_field rid-badhist history)" = "bestaande historie" ]; then pass 'the corrupt history value was left exactly as it was'; else fail "the corrupt history value changed to '$(ledger_field rid-badhist history)'"; fi
+cp "$WORK/ledger.hist" "$LEDGER"
 
 new_case '--type development contradicts a ledger entry that names the task'
 node -e '
@@ -301,7 +376,7 @@ case $OUT in
 *"research ledger"*"corrupt JSON"*) pass 'the refusal says the ledger is corrupt' ;;
 *) fail 'the refusal does not name the corrupt ledger' "$OUT" ;;
 esac
-if [ -z "$(record_field afterbl slug)" ]; then pass 'no record was written'; else fail 'a record was written beside a corrupt ledger'; fi
+if [ "$(record_field afterbl slug)" = absent-record ]; then pass 'no record was written'; else fail 'a record was written beside a corrupt ledger'; fi
 if [ "$(tabs)" -eq 0 ]; then pass 'no tab was opened'; else fail 'a tab was opened beside a corrupt ledger'; fi
 cp "$WORK/ledger.valid" "$LEDGER"
 run "$DELEGATE" spawn afterbl --cwd "$PROJ" --paths p8.txt "write one line in b.txt"
@@ -316,6 +391,21 @@ case $OUT in
 *"has no entries array"*) pass 'the refusal names the missing entries array' ;;
 *) fail 'the refusal does not name the shape problem' "$OUT" ;;
 esac
+
+new_case 'a failed ledger write leaves no starting reservation behind'
+cp "$WORK/ledger.valid" "$LEDGER"
+rm -f "$LEDGER.lock"
+mkdir -p "$LEDGER.lock"
+: >"$HERDR_LOG"
+run "$DELEGATE" spawn ledgerfail --cwd "$PROJ" --paths "$LEDGER_REL/ledgerfail.md" --type research "write the research report"
+rmdir "$LEDGER.lock"
+if [ "$RC" -ne 0 ]; then pass "the ledger write failure exits $RC, not 0"; else fail 'a spawn went ahead although its ledger could not be written'; fi
+case $OUT in
+*"research ledger"*"could not be written"*) pass 'the refusal names the unwritable ledger' ;;
+*) fail 'the refusal does not name the unwritable ledger' "$OUT" ;;
+esac
+if [ "$(record_field ledgerfail slug)" = absent-record ]; then pass 'the exit trap cleared the starting reservation, so no record leaked'; else fail "a record or reservation leaked: slug '$(record_field ledgerfail slug)' state '$(record_field ledgerfail state)'"; fi
+if [ "$(tabs)" -eq 0 ]; then pass 'no tab was opened when the ledger write failed'; else fail 'a tab was opened although the ledger write failed'; fi
 
 printf '\n%s passed, %s failed\n' "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]
