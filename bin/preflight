@@ -2353,15 +2353,18 @@ preflight_main() {
 # be a second reader of the report format bin/review-package validateEvidence owns. Only this
 # worktree's own `--ci [--fresh]`: a fragment about another checkout or another branch is a claim
 # about a run nobody watched. Every refusal leaves no evidence behind — a dirty worktree (untracked
-# included), a HEAD that is not a full commit SHA, a HEAD or worktree that moved under the run, an
-# empty capture, an existing file or a symlink at the target, a target inside a repository, or a
-# destination that cannot be created. Never overwrite, never follow, never claim green on red.
+# included), a git status that cannot answer, a HEAD that is not a full commit SHA, a HEAD or
+# worktree that moved under the run, a capture that cannot be read back or whose last 20 lines hold
+# nothing, an existing file or a symlink at the target (including one that appeared while the gate
+# ran), a target inside a repository, or a destination that cannot be created. Never overwrite,
+# never follow, never claim green on red.
 
 PF_EVIDENCE_ABS=""
 
 pf_evidence_outside() { # <repo root> <target> — die when <target> sits inside that root
 	local real
-	real=$(cd -P -- "$1" 2>/dev/null && pwd) || return 0
+	real=$(cd -P -- "$1" 2>/dev/null && pwd) ||
+		die "--evidence-out: cannot resolve $1, so $2 cannot be proven outside the repository"
 	case $2 in
 	"$real" | "$real"/*) die "--evidence-out must be outside the repository: $2 is under $real" ;;
 	esac
@@ -2379,28 +2382,46 @@ pf_evidence_path() { # <file> — sets PF_EVIDENCE_ABS or dies; refuses symlinks
 	[ -e "$file" ] && die "--evidence-out refuses to overwrite: $file"
 	dir=$(cd -P -- "$dir" 2>/dev/null && pwd) || die "--evidence-out: cannot resolve $dir"
 	PF_EVIDENCE_ABS="$dir/$base"
-	root=$(git -C . rev-parse --show-toplevel 2>/dev/null || true)
-	[ -z "$root" ] || pf_evidence_outside "$root" "$PF_EVIDENCE_ABS"
-	root=$(git -C . rev-parse --git-common-dir 2>/dev/null || true)
-	if [ -n "$root" ]; then
-		case $root in /*) ;; *) root="$PWD/$root" ;; esac
-		root=$(cd -P -- "$root" 2>/dev/null && pwd) || root=""
-		[ -z "$root" ] || pf_evidence_outside "$(dirname -- "$root")" "$PF_EVIDENCE_ABS"
-	fi
+	root=$(git -C . rev-parse --show-toplevel 2>/dev/null) ||
+		die "--evidence-out: not inside a git worktree, so there is nothing to pin the evidence to"
+	pf_evidence_outside "$root" "$PF_EVIDENCE_ABS"
+	root=$(git -C . rev-parse --git-common-dir 2>/dev/null) ||
+		die "--evidence-out: cannot resolve this repository's git dir, so $PF_EVIDENCE_ABS cannot be proven outside it"
+	case $root in /*) ;; *) root="$PWD/$root" ;; esac
+	root=$(cd -P -- "$root" 2>/dev/null && pwd) ||
+		die "--evidence-out: cannot resolve this repository's git dir, so $PF_EVIDENCE_ABS cannot be proven outside it"
+	pf_evidence_outside "$(dirname -- "$root")" "$PF_EVIDENCE_ABS"
 	return 0
 }
 
-pf_evidence_sha() { # HEAD as a full commit SHA, or ""
-	git rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null || true
+# HEAD as a full commit SHA on stdout; git's own refusal is the exit status. The caller checks the
+# 40-hex shape, so a failed read can never pass for a SHA.
+pf_evidence_sha() {
+	git rev-parse --verify --quiet 'HEAD^{commit}'
 }
 
-pf_evidence_status() { # the worktree as git sees it, untracked files included
-	git status --porcelain --untracked-files=all 2>/dev/null || true
+# The worktree as git sees it on stdout, untracked files included; git's refusal is the exit status
+# and its own words stay on stderr. The caller refuses on a nonzero status, so a git that cannot
+# answer is never read as an empty — clean — answer.
+pf_evidence_status() {
+	git status --porcelain --untracked-files=all
+}
+
+# pf_evidence_refuse <cap> <tail> <tmp> <message...> — remove every temporary this run made, then
+# die: a refusal leaves nothing behind, neither a half fragment nor the run's capture.
+pf_evidence_refuse() {
+	local cap=$1 tail_file=$2 tmp=$3
+	shift 3
+	[ -z "$tmp" ] || rm -f -- "$tmp"
+	[ -z "$tail_file" ] || rm -f -- "$tail_file"
+	[ -z "$cap" ] || rm -f -- "$cap"
+	die "$*"
 }
 
 pf_evidence_main() {
-	local file="" arg cmdline="" dur="" before_sha after_sha before_st after_st
-	local rc=0 tee_rc=0 cap="" tmp="" dir="" fence="" start end ms maxrun fence_len ev_count=0 ci=0
+	local file="" arg cmdline="" dur="" before_sha after_sha before_st after_st last_line="" last_byte=""
+	local rc=0 tee_rc=0 cap="" tail_file="" tmp="" dir="" fence="" fence_len="" maxrun="" content_rc=0
+	local start end ms ev_count=0 ci=0
 	local -a keep=() run_args=() ps=()
 	while [ "$#" -gt 0 ]; do
 		case $1 in
@@ -2438,16 +2459,20 @@ pf_evidence_main() {
 	for arg in "${run_args[@]}"; do cmdline="$cmdline $arg"; done
 	cmdline="bin/preflight$cmdline"
 
+	# What the fragment will claim: HEAD before the run, and a worktree git can prove clean. Both
+	# reads are checked for their exit status — a git that cannot answer must refuse the export, not
+	# hand back an empty string that reads as "clean".
 	before_sha=$(pf_evidence_sha)
 	printf '%s' "$before_sha" | grep -qE '^[0-9a-f]{40}$' ||
 		die "--evidence-out: HEAD is not a full commit SHA ('$before_sha'), so nothing pins the evidence"
-	before_st=$(pf_evidence_status)
+	before_st=$(pf_evidence_status) ||
+		die "--evidence-out: git status failed, so the worktree cannot be proven clean; no evidence written"
 	[ -z "$before_st" ] || die "--evidence-out needs a clean worktree, untracked files included — git status lists:
 $before_st"
 
+	# mktemp makes the capture 0600, so the run's own words are never world-readable on the way.
 	cap=$(mktemp "${TMPDIR:-/tmp}/preflight-evidence.XXXXXX" 2>/dev/null) ||
 		die "--evidence-out: cannot make a capture file in ${TMPDIR:-/tmp}"
-	chmod 600 -- "$cap" 2>/dev/null || true
 	start=$(date +%s%N)
 	# The one run, unchanged and visible: the real preflight_main with the real gate argv, its stdout
 	# and stderr where they have always gone, and the same bytes on disk to build the fragment from.
@@ -2459,42 +2484,83 @@ $before_st"
 	tee_rc=${ps[1]:-1}
 	end=$(date +%s%N)
 
-	after_sha=$(pf_evidence_sha)
-	after_st=$(pf_evidence_status)
 	if [ "$tee_rc" != 0 ]; then
-		rm -f -- "$cap"
-		die "--evidence-out: the run's output could not be captured (tee exit $tee_rc); no evidence written"
+		pf_evidence_refuse "$cap" "" "" \
+			"--evidence-out: the run's output could not be captured (tee exit $tee_rc); no evidence written"
 	fi
+	after_sha=$(pf_evidence_sha)
+	printf '%s' "$after_sha" | grep -qE '^[0-9a-f]{40}$' ||
+		pf_evidence_refuse "$cap" "" "" "--evidence-out: HEAD could not be read after the run; no evidence written"
 	if [ "$before_sha" != "$after_sha" ]; then
-		rm -f -- "$cap"
-		die "--evidence-out: HEAD moved under the run ($before_sha -> $after_sha); no evidence written"
+		pf_evidence_refuse "$cap" "" "" \
+			"--evidence-out: HEAD moved under the run ($before_sha -> $after_sha); no evidence written"
 	fi
+	after_st=$(pf_evidence_status) ||
+		pf_evidence_refuse "$cap" "" "" \
+			"--evidence-out: git status failed after the run, so the worktree cannot be proven unchanged; no evidence written"
 	if [ "$before_st" != "$after_st" ]; then
-		rm -f -- "$cap"
-		die "--evidence-out: the worktree changed under the run; no evidence written"
-	fi
-	if ! grep -q '[^[:space:]]' -- "$cap" 2>/dev/null; then
-		rm -f -- "$cap"
-		die "--evidence-out: the run printed nothing; no evidence written"
+		pf_evidence_refuse "$cap" "" "" "--evidence-out: the worktree changed under the run; no evidence written"
 	fi
 
 	ms=$(((end - start) / 1000000))
 	if [ "$ms" -ge 1000 ]; then dur="$((ms / 1000))s"; else dur="${ms}ms"; fi
+
+	# The fragment is built from the tail alone, so the tail is what is read back and checked: a run
+	# whose output ends in twenty blank lines has a non-empty capture and an empty evidence block,
+	# and an empty block is refused here rather than exported as a block that says nothing.
+	tail_file=$(mktemp "${TMPDIR:-/tmp}/preflight-evidence-tail.XXXXXX" 2>/dev/null) ||
+		pf_evidence_refuse "$cap" "" "" \
+			"--evidence-out: cannot make a file for the output tail in ${TMPDIR:-/tmp}; no evidence written"
+	if ! tail -n 20 -- "$cap" >"$tail_file" 2>/dev/null; then
+		pf_evidence_refuse "$cap" "$tail_file" "" \
+			"--evidence-out: the run's output could not be read back for its last 20 lines; no evidence written"
+	fi
+	content_rc=0
+	grep -q '[^[:space:]]' -- "$tail_file" 2>/dev/null || content_rc=$?
+	if [ "$content_rc" -eq 1 ]; then
+		pf_evidence_refuse "$cap" "$tail_file" "" \
+			"--evidence-out: the last 20 lines of the run hold no content; no evidence written"
+	elif [ "$content_rc" -ne 0 ]; then
+		pf_evidence_refuse "$cap" "$tail_file" "" \
+			"--evidence-out: the run's output could not be read back for its last 20 lines; no evidence written"
+	fi
 	# A fence in the output closes a three-backtick block early, so the fence is longer than the
 	# longest backtick run the pasted lines hold; the reader that closes on the same character and at
-	# least that length, bin/review-package validateEvidence, then reads the block whole.
-	maxrun=$(tail -n 20 -- "$cap" | grep -o '`\+' | awk '{ if (length($0) > m) m = length($0) } END { print m + 0 }' || true)
+	# least that length, bin/review-package validateEvidence, then reads the block whole. The length
+	# is measured from the exported tail with awk, whose failure is a refusal and not a silent 3.
+	maxrun=$(awk '
+		{
+			line = $0
+			while (match(line, /`+/)) {
+				if (RLENGTH > m) m = RLENGTH
+				line = substr(line, RSTART + RLENGTH)
+			}
+		}
+		END { print m + 0 }' "$tail_file") ||
+		pf_evidence_refuse "$cap" "$tail_file" "" \
+			"--evidence-out: the output tail could not be measured for its fence; no evidence written"
+	case $maxrun in
+	'' | *[!0-9]*)
+		pf_evidence_refuse "$cap" "$tail_file" "" \
+			"--evidence-out: the output tail could not be measured for its fence; no evidence written"
+		;;
+	esac
 	fence_len=$((maxrun + 1))
 	[ "$fence_len" -ge 3 ] || fence_len=3
-	fence=$(printf '%*s' "$fence_len" '' | tr ' ' '`')
+	fence=$(printf '%*s' "$fence_len" '' | tr ' ' '`') || fence=""
+	if [ "${#fence}" != "$fence_len" ]; then
+		pf_evidence_refuse "$cap" "$tail_file" "" \
+			"--evidence-out: the output fence could not be built; no evidence written"
+	fi
 
+	# The whole fragment is written to a private file beside the target first, every step checked for
+	# its own status, and only a complete one is published: a failure halfway leaves the target
+	# absent instead of a fragment with an empty block in it.
 	dir=$(dirname -- "$PF_EVIDENCE_ABS")
 	tmp=$( (umask 077 && mktemp "$dir/.preflight-evidence.XXXXXX") 2>/dev/null ) || tmp=""
-	if [ -z "$tmp" ]; then
-		rm -f -- "$cap"
-		die "--evidence-out: cannot create a file in $dir; no evidence written"
-	fi
-	if ! {
+	[ -n "$tmp" ] || pf_evidence_refuse "$cap" "$tail_file" "" \
+		"--evidence-out: cannot create a file in $dir; no evidence written"
+	{
 		printf '## Evidence\n\n'
 		printf 'Command: %s\n' "$cmdline"
 		printf 'Commit: %s\n' "$before_sha"
@@ -2502,21 +2568,37 @@ $before_st"
 		printf 'Duration: %s\n' "$dur"
 		printf '\nOutput (last 20 lines):\n\n'
 		printf '%s\n' "$fence"
-		tail -n 20 -- "$cap"
-		[ -z "$(tail -c 1 -- "$cap")" ] || printf '\n'
+	} >"$tmp" 2>/dev/null || pf_evidence_refuse "$cap" "$tail_file" "$tmp" \
+		"--evidence-out: cannot write the fragment in $dir; no evidence written"
+	cat -- "$tail_file" >>"$tmp" 2>/dev/null || pf_evidence_refuse "$cap" "$tail_file" "$tmp" \
+		"--evidence-out: cannot write the fragment in $dir; no evidence written"
+	# A tail whose last line has no newline would glue the closing fence to it: read the last byte
+	# back (checked), and add the newline when there is one missing.
+	last_byte=$(tail -c 1 -- "$tail_file" 2>/dev/null) || pf_evidence_refuse "$cap" "$tail_file" "$tmp" \
+		"--evidence-out: the output tail could not be read back; no evidence written"
+	{
+		[ -z "$last_byte" ] || printf '\n'
 		printf '%s\n' "$fence"
-	} >"$tmp" 2>/dev/null; then
-		rm -f -- "$tmp" "$cap"
-		die "--evidence-out: cannot write the fragment in $dir; no evidence written"
+	} >>"$tmp" 2>/dev/null || pf_evidence_refuse "$cap" "$tail_file" "$tmp" \
+		"--evidence-out: cannot write the fragment in $dir; no evidence written"
+	[ -s "$tmp" ] || pf_evidence_refuse "$cap" "$tail_file" "$tmp" \
+		"--evidence-out: the fragment came out empty; no evidence written"
+	last_line=$(tail -n 1 -- "$tmp" 2>/dev/null) || pf_evidence_refuse "$cap" "$tail_file" "$tmp" \
+		"--evidence-out: the fragment could not be read back before it was published; no evidence written"
+	if [ "$last_line" != "$fence" ]; then
+		pf_evidence_refuse "$cap" "$tail_file" "$tmp" \
+			"--evidence-out: the fragment was not written whole; no evidence written"
 	fi
-	# Linked into place, never written over: link(2) fails on an existing name, a symlink included,
-	# so a file created between the check and now is a refusal and not a silent overwrite. The file
-	# is 0600, made by mktemp in a 077 umask, and nothing publishes it.
-	if ! ln -- "$tmp" "$PF_EVIDENCE_ABS" 2>/dev/null; then
-		rm -f -- "$tmp" "$cap"
-		die "--evidence-out: refusing to overwrite or follow $PF_EVIDENCE_ABS"
+	# Published with one link(2) and no other step: `-T` treats the target as a file and never as a
+	# directory, so the link either creates exactly this name or fails. An existing file, a symlink
+	# (to a directory included) and a directory are all refused by that same call — nothing created
+	# at the target while the gate ran turns into a silent overwrite or a stray file inside another
+	# directory. The file is 0600, made by mktemp in a 077 umask, and nothing publishes it.
+	if ! ln -T -- "$tmp" "$PF_EVIDENCE_ABS" 2>/dev/null; then
+		pf_evidence_refuse "$cap" "$tail_file" "$tmp" \
+			"--evidence-out: refusing to overwrite, follow or link into $PF_EVIDENCE_ABS; something is there now that was not before the run"
 	fi
-	rm -f -- "$tmp" "$cap"
+	rm -f -- "$tmp" "$tail_file" "$cap"
 	printf 'evidence: %s (rc=%s, %s)\n' "$PF_EVIDENCE_ABS" "$rc" "$dur"
 	exit "$rc"
 }

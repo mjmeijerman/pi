@@ -128,6 +128,17 @@ dirty)
 	printf 'ci: 1/1 runnable green, 0 skipped, 0 failed\n'
 	exit 0
 	;;
+failstatus)
+	: >"$PF_EV_CTL/fail-status"
+	printf 'ci: 1/1 runnable green, 0 skipped, 0 failed\n'
+	exit 0
+	;;
+symlinkdir)
+	mkdir -p "$PF_EV_CTL/dir-created"
+	ln -s "$PF_EV_CTL/dir-created" "$(cat "$PF_EV_CTL/symlink-target")"
+	printf 'ci: 1/1 runnable green, 0 skipped, 0 failed\n'
+	exit 0
+	;;
 esac
 printf 'ci: 0/1 runnable green, 0 skipped, 1 failed\n'
 exit 1
@@ -166,6 +177,84 @@ run_pf() {
 	RC=$?
 }
 
+# A git that fails `status` when $CTL/fail-status exists — every other call goes to the real git.
+# That is how "git status cannot answer" is staged before, and after, a real run without touching
+# the fixture or the real git.
+# The real git binary, never the session's git wrapper: a wrapper that resolves `git` from PATH would
+# find this stub first and exec itself in a loop.
+REAL_GIT=""
+for candidate in /usr/bin/git /bin/git /usr/local/bin/git; do
+	[ -x "$candidate" ] && {
+		REAL_GIT=$candidate
+		break
+	}
+done
+[ -n "$REAL_GIT" ] || REAL_GIT=$(command -v git)
+[ -n "$REAL_GIT" ] && [ -x "$REAL_GIT" ] || {
+	printf 'FATAL: no real git binary found\n' >&2
+	exit 1
+}
+mkdir -p "$WORK/gitstub"
+cat >"$WORK/gitstub/git" <<'GITSTUB'
+#!/usr/bin/env bash
+if [ "${1:-}" = status ] && [ -f "$PF_EV_CTL/fail-status" ]; then
+	printf 'fatal: simulated git status failure\n' >&2
+	exit 128
+fi
+exec "$REAL_GIT" "$@"
+GITSTUB
+chmod +x "$WORK/gitstub/git"
+
+# Read/write failures inside the fragment build: a `tail` that fails the `-n 20` read-back, and a
+# `cat` that fails on the tail file. Each is switched on by its own flag, so the rest of the run —
+# and every other `tail`/`cat` the gate itself calls — behaves normally.
+mkdir -p "$WORK/readstub"
+REAL_TAIL=$(command -v tail)
+REAL_CAT=$(command -v cat)
+cat >"$WORK/readstub/tail" <<'TAILSTUB'
+#!/usr/bin/env bash
+if [ "${1:-} ${2:-}" = "-n 20" ] && [ -f "$PF_EV_CTL/fail-tail" ]; then
+	printf 'tail: simulated read-back failure\n' >&2
+	exit 1
+fi
+exec "$REAL_TAIL" "$@"
+TAILSTUB
+cat >"$WORK/readstub/cat" <<'CATSTUB'
+#!/usr/bin/env bash
+if [ -f "$PF_EV_CTL/fail-cat" ]; then
+	case " $* " in
+	*preflight-evidence-tail*)
+		printf 'cat: simulated write-step read failure\n' >&2
+		exit 1
+		;;
+	esac
+fi
+exec "$REAL_CAT" "$@"
+CATSTUB
+# A `tee` that passes the run's output through and then fails, as a capture file on a full disk
+# would: the gate's own output is still seen, the capture is a lie, and the export must refuse.
+REAL_TEE=$(command -v tee)
+cat >"$WORK/readstub/tee" <<'TEESTUB'
+#!/usr/bin/env bash
+if [ -f "$PF_EV_CTL/fail-tee" ]; then
+	"$REAL_CAT" || true
+	exit 1
+fi
+exec "$REAL_TEE" "$@"
+TEESTUB
+chmod +x "$WORK/readstub/tail" "$WORK/readstub/cat" "$WORK/readstub/tee"
+
+# run_pf_with_path <dir> [args...] — run_pf with <dir> in front of PATH (a stub).
+run_pf_with_path() {
+	local dir=$1
+	shift
+	OUT=$(cd "$FIX" && env -i PATH="$dir:$PATH" HOME="$HOME_DIR" TMPDIR="$WORK" \
+		PI_SPACE_ROOT="$ROOT" PI_BOSS_ROOT="$ROOT" PF_EV_CTL="$CTL" REAL_GIT="$REAL_GIT" \
+		REAL_TAIL="$REAL_TAIL" REAL_CAT="$REAL_CAT" REAL_TEE="$REAL_TEE" "${GIT_ENV[@]}" \
+		bash "$PREFLIGHT" "$@" 2>&1)
+	RC=$?
+}
+
 # run_sourced <body> [args...] — bin/preflight sourced (so nothing runs by itself), the function
 # `preflight_main` replaced by the caller, then pf_evidence_dispatch with these arguments: the unit
 # cases that cannot be staged through a real bin/ci.
@@ -179,10 +268,11 @@ run_sourced() {
 	RC=$?
 }
 
-reset_case() { # [green|red|many|fence|movehead|dirty]
+reset_case() { # [green|red|many|fence|movehead|dirty|failstatus|symlinkdir]
 	printf '%s\n' "${1:-green}" >"$CTL/mode"
-	rm -f "$CTL/runs" "$FIX/untracked-by-the-run.txt" "$FIX/untracked.txt"
-	rm -rf "$OUTDIR"
+	rm -f "$CTL/runs" "$CTL/fail-status" "$CTL/fail-tail" "$CTL/fail-cat" "$CTL/fail-tee" "$CTL/symlink-target" \
+		"$FIX/untracked-by-the-run.txt" "$FIX/untracked.txt"
+	rm -rf "$CTL/dir-created" "$OUTDIR"
 	mkdir -p "$OUTDIR"
 }
 
@@ -378,13 +468,26 @@ out_has "worktree changed under the run" "the refusal names the changed worktree
 rm -f "$FIX/untracked-by-the-run.txt"
 
 # ---------------------------------------------------------------------------
-case_start "an empty run prints no evidence"
+case_start "an empty run, and a tail of nothing but blank lines, print no evidence"
 reset_case green
 EV=$OUTDIR/empty.md
 run_sourced 'preflight_main() { :; }' --ci --evidence-out "$EV"
 expect_rc "the refusal exits nonzero" nonzero
-out_has "printed nothing" "the refusal names the empty capture"
+out_has "hold no content" "the refusal names the contentless tail"
 [ ! -e "$EV" ] && pass "no evidence was written" || fail "no evidence was written" "$(cat "$EV")"
+# A non-empty capture whose last 20 lines are all blank: the exported tail is what has to hold
+# content, so this is refused instead of becoming an empty code block in the report.
+EV=$OUTDIR/blank-tail.md
+run_sourced 'preflight_main() {
+	printf "one content line\n"
+	i=0
+	while [ "$i" -lt 20 ]; do printf "\n"; i=$((i + 1)); done
+	return 0
+}' --ci --evidence-out "$EV"
+expect_rc "a content line followed by twenty blank lines is refused" nonzero
+out_has "hold no content" "the refusal names the empty tail, not the capture"
+[ ! -e "$EV" ] && pass "no evidence was written for the blank tail" ||
+	fail "no evidence was written for the blank tail" "$(cat "$EV" 2>/dev/null)"
 
 # ---------------------------------------------------------------------------
 case_start "only this worktree's own --ci [--fresh] is accepted"
@@ -422,6 +525,96 @@ run_pf --ci "--evidence-out=$EV2"
 expect_rc "--evidence-out=FILE works" 0
 [ -f "$EV2" ] && pass "the = form writes the same fragment" || fail "the = form writes the same fragment" "no $EV2"
 file_lacks "$EV2" "--evidence-out" "the fragment never names its own file as the command"
+
+# ---------------------------------------------------------------------------
+case_start "a git status that fails before the run refuses the export and runs nothing"
+reset_case green
+: >"$CTL/fail-status"
+EV=$OUTDIR/gitfail-before.md
+run_pf_with_path "$WORK/gitstub" --ci --evidence-out "$EV"
+expect_rc "the refusal exits nonzero" nonzero
+out_has "git status failed" "the refusal names the failed git status"
+out_has "simulated git status failure" "git's own words reach the reader"
+[ ! -e "$EV" ] && pass "no evidence was written" || fail "no evidence was written" "$(ls -l "$OUTDIR")"
+[ "$(ci_runs)" = 0 ] && pass "the gate did not run" || fail "the gate did not run" "runs=$(ci_runs)"
+
+# ---------------------------------------------------------------------------
+case_start "a git status that fails after the run refuses the export"
+reset_case failstatus
+EV=$OUTDIR/gitfail-after.md
+run_pf_with_path "$WORK/gitstub" --ci --evidence-out "$EV"
+expect_rc "the refusal exits nonzero" nonzero
+out_has "git status failed after the run" "the refusal names the post-run git status failure"
+[ ! -e "$EV" ] && pass "no evidence was written" || fail "no evidence was written" "$(ls -l "$OUTDIR")"
+[ "$(ci_runs)" = 1 ] && pass "the gate ran exactly once before the refusal" ||
+	fail "the gate ran exactly once before the refusal" "runs=$(ci_runs)"
+
+# ---------------------------------------------------------------------------
+case_start "a symlink to a directory that appears while the gate runs is refused, not followed"
+reset_case symlinkdir
+EV=$OUTDIR/late-symlink.md
+printf '%s\n' "$EV" >"$CTL/symlink-target"
+run_pf --ci --evidence-out "$EV"
+expect_rc "the refusal exits nonzero" nonzero
+out_has "refusing to overwrite, follow or link into" "the refusal names the link step"
+[ -L "$EV" ] && pass "the symlink is still a symlink" || fail "the symlink is still a symlink" "$(ls -l "$OUTDIR" 2>/dev/null)"
+[ -z "$(ls -A "$CTL/dir-created" 2>/dev/null)" ] && pass "nothing was written inside the linked directory" ||
+	fail "nothing was written inside the linked directory" "$(ls -A "$CTL/dir-created" 2>/dev/null)"
+[ "$(ls -A "$OUTDIR")" = "$(basename -- "$EV")" ] && pass "nothing was written beside the symlink" ||
+	fail "nothing was written beside the symlink" "$(ls -A "$OUTDIR")"
+
+# ---------------------------------------------------------------------------
+case_start "a fragment that cannot be built or read back leaves no evidence"
+reset_case green
+# A capture tee cannot write: the run's output is still seen, the capture is not what the gate
+# printed, so the export is refused instead of publishing an emptier block than the run.
+reset_case green
+EV=$OUTDIR/capture-unwritable.md
+: >"$CTL/fail-tee"
+run_pf_with_path "$WORK/readstub" --ci --evidence-out "$EV"
+expect_rc "a capture that cannot be written is refused" nonzero
+out_has "could not be captured" "the refusal names the capture write"
+out_has "preflight: 1/1 passed" "the run's own output was still visible to the reader"
+[ ! -e "$EV" ] && pass "no evidence was written for an unwritable capture" ||
+	fail "no evidence was written for an unwritable capture" "$(cat "$EV" 2>/dev/null)"
+[ -z "$(ls -A "$OUTDIR")" ] && pass "no fragment was left behind by the capture failure" ||
+	fail "no fragment was left behind by the capture failure" "$(ls -A "$OUTDIR")"
+# The capture is there and the last-20-lines read fails: refused, and nothing is published.
+reset_case green
+EV=$OUTDIR/unreadable.md
+: >"$CTL/fail-tail"
+run_pf_with_path "$WORK/readstub" --ci --evidence-out "$EV"
+expect_rc "a failed read-back of the tail is refused" nonzero
+out_has "could not be read back" "the refusal names the read-back"
+[ ! -e "$EV" ] && pass "no evidence was written for an unreadable tail" ||
+	fail "no evidence was written for an unreadable tail" "$(cat "$EV" 2>/dev/null)"
+[ -z "$(ls -A "$OUTDIR")" ] && pass "no partial fragment was left behind by the read failure" ||
+	fail "no partial fragment was left behind by the read failure" "$(ls -A "$OUTDIR")"
+# The tail reads, the fragment write step fails: refused before anything is linked into place.
+reset_case green
+EV=$OUTDIR/write-fail.md
+: >"$CTL/fail-cat"
+run_pf_with_path "$WORK/readstub" --ci --evidence-out "$EV"
+expect_rc "a failed fragment write is refused" nonzero
+out_has "cannot write the fragment in" "the refusal names the fragment write"
+[ ! -e "$EV" ] && pass "no evidence was written for a failed fragment write" ||
+	fail "no evidence was written for a failed fragment write" "$(cat "$EV" 2>/dev/null)"
+[ "$(find "$OUTDIR" -name '.preflight-evidence.*' | wc -l | tr -d ' ')" = 0 ] &&
+	pass "no temporary fragment was left in the destination directory" ||
+	fail "no temporary fragment was left in the destination directory" "$(ls -A "$OUTDIR")"
+# A destination directory the run cannot write into: refused at the build step, no partial file.
+reset_case green
+RODIR=$OUTDIR/read-only
+mkdir -p "$RODIR"
+chmod 500 "$RODIR"
+run_pf --ci --evidence-out "$RODIR/ev.md"
+chmod 700 "$RODIR"
+expect_rc "an unwritable destination directory is refused" nonzero
+out_has "cannot create a file in" "the refusal names the write failure"
+[ -z "$(ls -A "$RODIR")" ] && pass "no partial fragment was left behind" ||
+	fail "no partial fragment was left behind" "$(ls -A "$RODIR")"
+[ "$(ci_runs)" = 1 ] && pass "the gate ran once, then the storage failure refused the export" ||
+	fail "the gate ran once, then the storage failure refused the export" "runs=$(ci_runs)"
 
 # ---------------------------------------------------------------------------
 case_start "without --evidence-out the default path is unchanged"
