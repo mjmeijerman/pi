@@ -242,7 +242,23 @@ if [ -f "$PF_EV_CTL/fail-tee" ]; then
 fi
 exec "$REAL_TEE" "$@"
 TEESTUB
-chmod +x "$WORK/readstub/tail" "$WORK/readstub/cat" "$WORK/readstub/tee"
+# A `mktemp` that refuses only the destination fragment template (`<dir>/.preflight-evidence.XXXXXX`)
+# — the run's own capture and tail templates keep working. That is the storage failure at the build
+# step, staged without relying on file permissions that a privileged runner ignores.
+REAL_MKTEMP=$(command -v mktemp)
+cat >"$WORK/readstub/mktemp" <<'MKTEMPSTUB'
+#!/usr/bin/env bash
+if [ -f "$PF_EV_CTL/fail-mktemp" ]; then
+	case "${1:-}" in
+	*/.preflight-evidence.XXXXXX)
+		printf 'mktemp: simulated storage failure\n' >&2
+		exit 1
+		;;
+	esac
+fi
+exec "$REAL_MKTEMP" "$@"
+MKTEMPSTUB
+chmod +x "$WORK/readstub/tail" "$WORK/readstub/cat" "$WORK/readstub/tee" "$WORK/readstub/mktemp"
 
 # run_pf_with_path <dir> [args...] — run_pf with <dir> in front of PATH (a stub).
 run_pf_with_path() {
@@ -250,7 +266,7 @@ run_pf_with_path() {
 	shift
 	OUT=$(cd "$FIX" && env -i PATH="$dir:$PATH" HOME="$HOME_DIR" TMPDIR="$WORK" \
 		PI_SPACE_ROOT="$ROOT" PI_BOSS_ROOT="$ROOT" PF_EV_CTL="$CTL" REAL_GIT="$REAL_GIT" \
-		REAL_TAIL="$REAL_TAIL" REAL_CAT="$REAL_CAT" REAL_TEE="$REAL_TEE" "${GIT_ENV[@]}" \
+		REAL_TAIL="$REAL_TAIL" REAL_CAT="$REAL_CAT" REAL_TEE="$REAL_TEE" REAL_MKTEMP="$REAL_MKTEMP" "${GIT_ENV[@]}" \
 		bash "$PREFLIGHT" "$@" 2>&1)
 	RC=$?
 }
@@ -270,7 +286,7 @@ run_sourced() {
 
 reset_case() { # [green|red|many|fence|movehead|dirty|failstatus|symlinkdir]
 	printf '%s\n' "${1:-green}" >"$CTL/mode"
-	rm -f "$CTL/runs" "$CTL/fail-status" "$CTL/fail-tail" "$CTL/fail-cat" "$CTL/fail-tee" "$CTL/symlink-target" \
+	rm -f "$CTL/runs" "$CTL/fail-status" "$CTL/fail-tail" "$CTL/fail-cat" "$CTL/fail-tee" "$CTL/fail-mktemp" "$CTL/failed-once" "$CTL/symlink-target" \
 		"$FIX/untracked-by-the-run.txt" "$FIX/untracked.txt"
 	rm -rf "$CTL/dir-created" "$OUTDIR"
 	mkdir -p "$OUTDIR"
@@ -602,19 +618,46 @@ out_has "cannot write the fragment in" "the refusal names the fragment write"
 [ "$(find "$OUTDIR" -name '.preflight-evidence.*' | wc -l | tr -d ' ')" = 0 ] &&
 	pass "no temporary fragment was left in the destination directory" ||
 	fail "no temporary fragment was left in the destination directory" "$(ls -A "$OUTDIR")"
-# A destination directory the run cannot write into: refused at the build step, no partial file.
+# The destination fragment file cannot be created: injected through the destination `mktemp`, so the
+# refusal does not depend on file permissions a privileged runner would ignore. No partial fragment.
 reset_case green
-RODIR=$OUTDIR/read-only
-mkdir -p "$RODIR"
-chmod 500 "$RODIR"
-run_pf --ci --evidence-out "$RODIR/ev.md"
-chmod 700 "$RODIR"
-expect_rc "an unwritable destination directory is refused" nonzero
-out_has "cannot create a file in" "the refusal names the write failure"
-[ -z "$(ls -A "$RODIR")" ] && pass "no partial fragment was left behind" ||
-	fail "no partial fragment was left behind" "$(ls -A "$RODIR")"
+EV=$OUTDIR/storage-fail.md
+: >"$CTL/fail-mktemp"
+run_pf_with_path "$WORK/readstub" --ci --evidence-out "$EV"
+expect_rc "a failed destination temp file is refused" nonzero
+out_has "cannot create a file in" "the refusal names the storage failure"
+[ ! -e "$EV" ] && pass "no evidence was written for a failed destination temp file" ||
+	fail "no evidence was written for a failed destination temp file" "$(cat "$EV" 2>/dev/null)"
+[ -z "$(ls -A "$OUTDIR")" ] && pass "no partial fragment was left behind" ||
+	fail "no partial fragment was left behind" "$(ls -A "$OUTDIR")"
 [ "$(ci_runs)" = 1 ] && pass "the gate ran once, then the storage failure refused the export" ||
 	fail "the gate ran once, then the storage failure refused the export" "runs=$(ci_runs)"
+
+# An intermediate header write fails while every later write would succeed: the fragment must not be
+# published with the `Commit:` line missing. Injected in a sourced run by disabling the `printf`
+# builtin and failing exactly one call (the Commit line), everything else passed through.
+reset_case green
+EV=$OUTDIR/header-write-fail.md
+run_sourced 'preflight_main() { printf "gate line\n"; return 0; }
+enable -n printf
+printf() {
+	case ${1:-} in
+	"Commit: %s\n")
+		if [ ! -f "$PF_EV_CTL/failed-once" ]; then
+			: >"$PF_EV_CTL/failed-once"
+			return 1
+		fi
+		;;
+	esac
+	/usr/bin/printf "$@"
+}' --ci --evidence-out "$EV"
+expect_rc "a failing intermediate header write refuses the export" nonzero
+out_has "cannot write the fragment in" "the refusal names the fragment write"
+[ ! -e "$EV" ] && pass "no evidence was published with a header line missing" ||
+	fail "no evidence was published with a header line missing" "$(cat "$EV" 2>/dev/null)"
+[ "$(find "$OUTDIR" -name '.preflight-evidence.*' | wc -l | tr -d ' ')" = 0 ] &&
+	pass "no temporary fragment was left after the failed header write" ||
+	fail "no temporary fragment was left after the failed header write" "$(ls -A "$OUTDIR")"
 
 # ---------------------------------------------------------------------------
 case_start "without --evidence-out the default path is unchanged"

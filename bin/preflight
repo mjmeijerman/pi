@@ -2560,14 +2560,17 @@ $before_st"
 	tmp=$( (umask 077 && mktemp "$dir/.preflight-evidence.XXXXXX") 2>/dev/null ) || tmp=""
 	[ -n "$tmp" ] || pf_evidence_refuse "$cap" "$tail_file" "" \
 		"--evidence-out: cannot create a file in $dir; no evidence written"
+	# Every header write is checked, not just the group's last one: the lines are chained with &&,
+	# so a failing write anywhere in the header (a full disk part-way through, say) fails the group
+	# and the fragment is never published with a line missing.
 	{
-		printf '## Evidence\n\n'
-		printf 'Command: %s\n' "$cmdline"
-		printf 'Commit: %s\n' "$before_sha"
-		printf 'Exit: rc=%s\n' "$rc"
-		printf 'Duration: %s\n' "$dur"
-		printf '\nOutput (last 20 lines):\n\n'
-		printf '%s\n' "$fence"
+		printf '## Evidence\n\n' &&
+			printf 'Command: %s\n' "$cmdline" &&
+			printf 'Commit: %s\n' "$before_sha" &&
+			printf 'Exit: rc=%s\n' "$rc" &&
+			printf 'Duration: %s\n' "$dur" &&
+			printf '\nOutput (last 20 lines):\n\n' &&
+			printf '%s\n' "$fence"
 	} >"$tmp" 2>/dev/null || pf_evidence_refuse "$cap" "$tail_file" "$tmp" \
 		"--evidence-out: cannot write the fragment in $dir; no evidence written"
 	cat -- "$tail_file" >>"$tmp" 2>/dev/null || pf_evidence_refuse "$cap" "$tail_file" "$tmp" \
@@ -2576,10 +2579,11 @@ $before_st"
 	# back (checked), and add the newline when there is one missing.
 	last_byte=$(tail -c 1 -- "$tail_file" 2>/dev/null) || pf_evidence_refuse "$cap" "$tail_file" "$tmp" \
 		"--evidence-out: the output tail could not be read back; no evidence written"
-	{
-		[ -z "$last_byte" ] || printf '\n'
-		printf '%s\n' "$fence"
-	} >>"$tmp" 2>/dev/null || pf_evidence_refuse "$cap" "$tail_file" "$tmp" \
+	if [ -n "$last_byte" ]; then
+		printf '\n' >>"$tmp" 2>/dev/null || pf_evidence_refuse "$cap" "$tail_file" "$tmp" \
+			"--evidence-out: cannot write the fragment in $dir; no evidence written"
+	fi
+	printf '%s\n' "$fence" >>"$tmp" 2>/dev/null || pf_evidence_refuse "$cap" "$tail_file" "$tmp" \
 		"--evidence-out: cannot write the fragment in $dir; no evidence written"
 	[ -s "$tmp" ] || pf_evidence_refuse "$cap" "$tail_file" "$tmp" \
 		"--evidence-out: the fragment came out empty; no evidence written"
