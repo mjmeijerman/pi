@@ -496,7 +496,7 @@ describe("calm footer tokens and limits", () => {
 		}
 	});
 
-	test("calm worker footer uses max_context_tokens and keeps 120k as 120k", async () => {
+	test("calm worker footer defaults to the worker 180k limit", async () => {
 		const t = tempState();
 		try {
 			const lines = await renderFooter({
@@ -506,8 +506,8 @@ describe("calm footer tokens and limits", () => {
 				sessionFile: join(t.root, "worker.jsonl"),
 				env: { PI_HOME: t.root, PI_WORKER: "1", PI_SPACE_ROLE: undefined, PI_SPACE_SLUG: undefined },
 			});
-			assert.match(lines[0], /tokens 120k \/ 120k/);
-			assert.match(lines[0], /limiet 120k · Overleg 16k/);
+			assert.match(lines[0], /tokens 120k \/ 180k/);
+			assert.match(lines[0], /limiet 180k · Overleg 16k/);
 		} finally {
 			t.cleanup();
 		}
@@ -626,9 +626,9 @@ describe("calm footer tokens and limits", () => {
 	});
 
 	test("roleForSession trims the env role and treats overleg.jsonl as overleg", () => {
-		assert.equal(roleForSession(undefined, { PI_SPACE_ROLE: "  OVERLEG  " } as any), "overleg");
+		assert.equal(roleForSession(undefined, { PI_SPACE_ROLE: "  OVERLEG  " } as any), "boss");
 		assert.equal(roleForSession("/tmp/overleg.jsonl", {} as any), "overleg");
-		assert.equal(roleForSession("/tmp/boss.jsonl", { PI_SPACE_ROLE: "worker" } as any), "boss");
+		assert.equal(roleForSession("/tmp/boss.jsonl", { PI_SPACE_ROLE: "worker" } as any), "worker");
 	});
 
 	test("latestAssistantTokens ignores non-assistant messages and invalid totals", () => {
@@ -672,7 +672,7 @@ describe("calm footer tokens and limits", () => {
 					PI_SPACE_ROLE: " overleg ",
 				},
 			});
-			assert.match(lines[0], /tokens 12k \/ 30k/);
+			assert.match(lines[0], /tokens 12k \/ 90k/);
 			assert.match(lines[0], /limiet 90k · Overleg 30k/);
 		} finally {
 			t.cleanup();
@@ -727,7 +727,7 @@ describe("calm footer tokens and limits", () => {
 				cwd: t.project,
 				env: { PI_HOME: t.root, PI_SPACE_ROLE: "overleg", PI_SPACE_SLUG: undefined },
 			});
-			assert.match(fromEnv[0], /tokens 12k \/ 16k/);
+			assert.match(fromEnv[0], /tokens 12k \/ 120k/);
 		} finally {
 			t.cleanup();
 		}

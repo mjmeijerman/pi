@@ -4,9 +4,9 @@
  * Reads the same JSON files as `bin/context-settings` and the Chat mod:
  *   <state>/context-settings.json                 global
  *   <state>/spaces/<slug>/context-settings.json   per space (wins over global)
- * with defaults max_context_tokens=120000 and overleg_max_context_tokens=16000.
- * Overleg sessions use overleg_max_context_tokens; Boss and worker sessions use
- * max_context_tokens.
+ * with defaults max_context_tokens=120000 (Boss) / 180000 (worker) and
+ * overleg_max_context_tokens=16000. Overleg sessions use overleg_max_context_tokens; Boss and
+ * worker sessions use max_context_tokens. The role/default selection is shared with the guard.
  */
 import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
@@ -14,23 +14,118 @@ import { homedir } from "node:os";
 import { fmtUsageTokens } from "./usage-format.ts";
 
 export const DEFAULT_MAX_CONTEXT_TOKENS = 120000;
+export const DEFAULT_WORKER_MAX_CONTEXT_TOKENS = 180000;
 export const DEFAULT_OVERLEG_MAX_CONTEXT_TOKENS = 16000;
 
-function settingObject(value: unknown): Record<string, unknown> {
-	if (typeof value === "string") {
-		try {
-			value = JSON.parse(value);
-		} catch {
-			// Invalid JSON stays a non-object string and is rejected below.
-		}
-	}
-	return value && typeof value === "object" && !Array.isArray(value)
-		? (value as Record<string, unknown>)
-		: {};
+export const ROLE_ENV = "PI_CONTEXT_ROLE";
+export const OVERLEG_ROLE = "overleg";
+export const BOSS_ROLE = "boss";
+export const WORKER_ROLE = "worker";
+export const OVERLEG_SESSION = "overleg.jsonl";
+export const MAX_CONTEXT_KEY = "max_context_tokens";
+export const OVERLEG_MAX_CONTEXT_KEY = "overleg_max_context_tokens";
+
+export type ContextRole = "overleg" | "boss" | "worker";
+
+/** The two keys bin/context-settings writes; anything else in the file is ignored here. */
+export interface ContextSettings {
+	max_context_tokens?: number;
+	overleg_max_context_tokens?: number;
+}
+
+export interface Threshold {
+	tokens: number;
+	source: "space" | "global" | "default";
 }
 
 function positiveTokens(value: unknown): number | undefined {
 	return Number.isInteger(value) && (value as number) > 0 ? (value as number) : undefined;
+}
+
+/**
+ * Parse one context-settings document, keeping only explicitly present positive integers.
+ * A missing key stays absent, so an explicit `120000` is never confused with no setting.
+ */
+export function parseContextSettingsKeys(raw: unknown): ContextSettings {
+	let doc: unknown = raw;
+	if (typeof raw === "string") {
+		try {
+			doc = JSON.parse(raw);
+		} catch {
+			return {};
+		}
+	}
+	if (!doc || typeof doc !== "object" || Array.isArray(doc)) return {};
+	const record = doc as Record<string, unknown>;
+	const out: ContextSettings = {};
+	for (const key of [MAX_CONTEXT_KEY, OVERLEG_MAX_CONTEXT_KEY] as const) {
+		const value = record[key];
+		if (Number.isInteger(value) && value > 0) out[key] = value;
+	}
+	return out;
+}
+
+/** Is this the worker role? A worker marker wins over an inherited role. */
+export function isWorkerRole(env: NodeJS.ProcessEnv = process.env): boolean {
+	const slug = typeof env.AGENT_SLUG === "string" ? env.AGENT_SLUG.trim() : "";
+	if (slug) return true;
+	if (env.PI_WORKER || env.PI_WORKER_PORT || env.PI_WORKER_PORTS) return true;
+	const named = typeof env[ROLE_ENV] === "string" ? env[ROLE_ENV].trim().toLowerCase() : "";
+	if (named) return named === WORKER_ROLE;
+	const spaceRole = typeof env.PI_SPACE_ROLE === "string" ? env.PI_SPACE_ROLE.trim().toLowerCase() : undefined;
+	return spaceRole === WORKER_ROLE;
+}
+
+/**
+ * Is this the Overleg role? `PI_CONTEXT_ROLE` names it (bin/pi-bare exports it for every
+ * launch); a session whose own saved file is `overleg.jsonl` counts too.
+ */
+export function isOverlegRole(env: NodeJS.ProcessEnv = process.env, sessionFile?: string): boolean {
+	const named = typeof env[ROLE_ENV] === "string" ? env[ROLE_ENV].trim().toLowerCase() : "";
+	if (named) return named === OVERLEG_ROLE;
+	return typeof sessionFile === "string" && basename(sessionFile) === OVERLEG_SESSION;
+}
+
+/** The session's role for the max-context threshold: worker wins, then Overleg, then Boss. */
+export function sessionRole(env: NodeJS.ProcessEnv = process.env, sessionFile?: string): ContextRole {
+	if (isWorkerRole(env)) return WORKER_ROLE;
+	if (isOverlegRole(env, sessionFile)) return OVERLEG_ROLE;
+	return BOSS_ROLE;
+}
+
+/** Normalize a role name to the guard's three roles; anything unknown is Boss. */
+function contextRoleOf(role: unknown): ContextRole {
+	const named = String(role).trim().toLowerCase();
+	if (named === OVERLEG_ROLE) return OVERLEG_ROLE;
+	if (named === WORKER_ROLE) return WORKER_ROLE;
+	return BOSS_ROLE;
+}
+
+/** The role default for the threshold key the role uses (guard reference). */
+export function defaultContextThreshold(role: ContextRole): number {
+	if (role === OVERLEG_ROLE) return DEFAULT_OVERLEG_MAX_CONTEXT_TOKENS;
+	if (role === WORKER_ROLE) return DEFAULT_WORKER_MAX_CONTEXT_TOKENS;
+	return DEFAULT_MAX_CONTEXT_TOKENS;
+}
+
+/**
+ * The effective threshold: the per-space override wins, then the global file, then the role
+ * default (16000 for Overleg, 120000 for Boss, 180000 for a worker). The shared
+ * max_context_tokens key is the explicit override for Boss and workers alike; only the default
+ * differs by role. This is the one role/default decision shared by the guard and the lib.
+ */
+export function effectiveThreshold(
+	role: ContextRole | string,
+	global: ContextSettings,
+	space: ContextSettings = {},
+): Threshold {
+	const normalized = contextRoleOf(role);
+	const key = normalized === OVERLEG_ROLE ? OVERLEG_MAX_CONTEXT_KEY : MAX_CONTEXT_KEY;
+	const fromSpace = space[key];
+	if (typeof fromSpace === "number") return { tokens: fromSpace, source: "space" };
+	const fromGlobal = global[key];
+	if (typeof fromGlobal === "number") return { tokens: fromGlobal, source: "global" };
+	return { tokens: defaultContextThreshold(normalized), source: "default" };
 }
 
 export interface ContextLimits {
@@ -38,23 +133,28 @@ export interface ContextLimits {
 	overleg_max_context_tokens: number;
 }
 
-/** Merge global and per-space settings: a valid space key wins over global, then default. */
-export function parseContextSettings(globalSettings?: unknown, spaceSettings?: unknown): ContextLimits {
-	const g = settingObject(globalSettings);
-	const s = settingObject(spaceSettings);
-	const pick = (key: string, def: number) => positiveTokens(s[key]) ?? positiveTokens(g[key]) ?? def;
+/** Merge global and per-space settings: a valid space key wins over global, then the role default. */
+export function parseContextSettings(
+	globalSettings?: unknown,
+	spaceSettings?: unknown,
+	role: ContextRole | string = BOSS_ROLE,
+): ContextLimits {
+	const g = parseContextSettingsKeys(globalSettings);
+	const s = parseContextSettingsKeys(spaceSettings);
+	const normalized = contextRoleOf(role);
 	return {
-		max_context_tokens: pick("max_context_tokens", DEFAULT_MAX_CONTEXT_TOKENS),
-		overleg_max_context_tokens: pick("overleg_max_context_tokens", DEFAULT_OVERLEG_MAX_CONTEXT_TOKENS),
+		max_context_tokens: effectiveThreshold(normalized === WORKER_ROLE ? WORKER_ROLE : BOSS_ROLE, g, s).tokens,
+		overleg_max_context_tokens: effectiveThreshold(OVERLEG_ROLE, g, s).tokens,
 	};
 }
 
-/** The effective limit for a role: Overleg uses overleg_max_context_tokens. */
+/** The effective limit for a role, resolved by the shared threshold selector. */
 export function tokenLimitFor(limits: ContextLimits, role?: string): number {
-	const overleg = String(role).trim().toLowerCase() === "overleg";
-	return overleg
-		? positiveTokens(limits?.overleg_max_context_tokens) ?? DEFAULT_OVERLEG_MAX_CONTEXT_TOKENS
-		: positiveTokens(limits?.max_context_tokens) ?? DEFAULT_MAX_CONTEXT_TOKENS;
+	const parsed: ContextSettings = {
+		max_context_tokens: positiveTokens(limits?.max_context_tokens),
+		overleg_max_context_tokens: positiveTokens(limits?.overleg_max_context_tokens),
+	};
+	return effectiveThreshold(contextRoleOf(role), parsed).tokens;
 }
 
 /** The state folder, resolved like bin/space-lib.sh: SPACE_STATE, PI_SPACE_ROOT/state, PI_HOME/state, ~/.pi/state. */
@@ -74,7 +174,7 @@ function readJsonFile(path: string): unknown {
 	return parsed;
 }
 
-/** Read global and (when the slug is known) per-space context settings with defaults. */
+/** Read global and (when the slug is known) per-space context settings with role defaults. */
 export function readContextSettings(
 	state: string = stateDir(),
 	slug?: string | null,
@@ -84,14 +184,14 @@ export function readContextSettings(
 	const spaceSettings = slug
 		? readJsonFile(join(state, "spaces", slug, "context-settings.json"))
 		: undefined;
-	return parseContextSettings(globalSettings, spaceSettings);
+	return parseContextSettings(globalSettings, spaceSettings, sessionRole(env));
 }
 
-function canonical(folder: string): string {
+function canonical(path: string): string {
 	try {
-		return realpathSync(folder);
+		return realpathSync(path);
 	} catch {
-		return resolve(folder);
+		return resolve(path);
 	}
 }
 
@@ -130,15 +230,12 @@ export function resolveSpaceSlug(
 	return best ? best.name : null;
 }
 
-/** Is this session the Overleg role: PI_SPACE_ROLE=overleg or the overleg.jsonl session? */
+/** Is this session the Overleg or worker role? Uses the same shared role selection as the guard. */
 export function roleForSession(
 	sessionFile: string | undefined,
 	env: NodeJS.ProcessEnv = process.env,
-): "overleg" | "boss" {
-	const role = env.PI_SPACE_ROLE;
-	if (typeof role === "string" && role.trim().toLowerCase() === "overleg") return "overleg";
-	if (typeof sessionFile === "string" && basename(sessionFile) === "overleg.jsonl") return "overleg";
-	return "boss";
+): ContextRole {
+	return sessionRole(env, sessionFile);
 }
 
 /** Latest assistant message usage.totalTokens on the branch, if any. */

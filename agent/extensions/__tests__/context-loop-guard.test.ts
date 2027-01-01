@@ -22,8 +22,9 @@
  *     128 KiB), the visible reason line and the status command.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, test } from "node:test";
@@ -776,6 +777,50 @@ describe("context-loop-guard: same policy as bin/context-loop-replay.mjs", () =>
 		}
 		return null;
 	})();
+
+	test("the effective threshold agrees with bin/context-settings env for Boss, worker and Overleg", () => {
+		if (repoRoot === null) return; // mutation sandbox copies only agent/: nothing to compare against
+		const root = mkdtempSync(join(tmpdir(), "context-cli-parity-"));
+		try {
+			const state = join(root, "state");
+			const spaceDir = join(state, "spaces", "demo");
+			mkdirSync(spaceDir, { recursive: true });
+			mkdirSync(join(root, "project"), { recursive: true });
+			writeFileSync(join(spaceDir, "space.json"), JSON.stringify({ name: "demo", project: join(root, "project") }));
+			const cliThreshold = (role: string, space?: string): number => {
+				const args = [join(repoRoot, "bin", "context-settings"), "env", "--role", role];
+				if (space) args.push("--space", space);
+				const run = spawnSync("bash", args, {
+					encoding: "utf8",
+					env: { ...process.env, SPACE_STATE: state, SPACES_DIR: join(state, "spaces"), PI_SPACE_ROOT: root, PI_CONTEXT_MAX_TOKENS: "" },
+				});
+				assert.equal(run.status, 0, run.stderr);
+				const match = run.stdout.match(/export PI_CONTEXT_MAX_TOKENS=(\d+)/);
+				assert.ok(match, `no threshold in ${JSON.stringify(run.stdout)}`);
+				return Number(match[1]);
+			};
+			const cases: { role: "boss" | "worker" | "overleg"; global?: Record<string, number>; space?: Record<string, number>; useSpace?: boolean; expected: number }[] = [
+				{ role: "boss", expected: 120000 },
+				{ role: "worker", expected: 180000 },
+				{ role: "worker", global: { max_context_tokens: 120000 }, expected: 120000 },
+				{ role: "overleg", expected: 16000 },
+				{ role: "worker", global: { max_context_tokens: 200000 }, space: { max_context_tokens: 100000 }, useSpace: true, expected: 100000 },
+			];
+			for (const c of cases) {
+				rmSync(join(state, "context-settings.json"), { force: true });
+				rmSync(join(spaceDir, "context-settings.json"), { force: true });
+				if (c.global) writeFileSync(join(state, "context-settings.json"), JSON.stringify(c.global));
+				if (c.space) writeFileSync(join(spaceDir, "context-settings.json"), JSON.stringify(c.space));
+				const cli = cliThreshold(c.role, c.useSpace ? "demo" : undefined);
+				const guard = effectiveThreshold(c.role, c.global ?? {}, c.space ?? {}).tokens;
+				assert.equal(cli, c.expected, `${c.role} CLI`);
+				assert.equal(guard, c.expected, `${c.role} guard`);
+				assert.equal(cli, guard, `${c.role} CLI and guard agree`);
+			}
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
 
 	test("the constants are the replay module's, when the checkout has bin/", async () => {
 		if (repoRoot === null) return; // mutation sandbox copies only agent/: nothing to compare against
