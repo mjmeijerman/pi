@@ -41,14 +41,10 @@
  *     unavailability - as an HTTP status, a response header or the assistant's error message -
  *     opens the breaker for the window and keeps every human turn on DeepSeek until it ends or the
  *     person retries explicitly. A failed Astra attempt is never left in place: the turn falls back. *
- * Per-turn Astra call cap:
- *   - One human-typed Overleg turn spends at most `MAX_ASTRA_CALLS` (3) Astra model calls,
- *     tool-continuation calls included: `turn_start` fires once per provider request, so the
- *     first three Astra calls are counted and any further continuation of that turn is switched to
- *     DeepSeek Flash high with one short notice.
- *   - The count lives on `RouterState.astraCalls` (compact per-human-turn metadata), reset on
- *     every human `input` event. Research and terminal work belongs on DeepSeek via the Werk-Boss
- *     handoff, so this is the ceiling for what an Overleg conversation may spend on Astra.
+ * Per-turn Astra call measurement:
+ *   - `RouterState.astraCalls` counts the Astra calls actually sent in the current human-typed
+ *     turn (tool-continuation calls included) as compact per-turn metadata, reset on every human
+ *     `input` event. It is a measurement only: it never caps, blocks or switches a turn.
  *   - Automated turns are never counted: a non-interactive `input` marks the turn non-human and
  *     its `turn_start` calls never touch the counter.
  *
@@ -65,8 +61,8 @@
  *     condensed text is model-facing only: the session keeps the original.
  *   - When there is no OM summary, the condensation fails, or the request is still over the limit,
  *     the call is stopped before dispatch on every model with one clear visible notice; no model
- *     switch, no retry/fallback loop and nothing dropped from the session or memory. The three-call
- *     cap still counts only the Astra calls that were actually sent, and a new human question
+ *     switch, no retry/fallback loop and nothing dropped from the session or memory. The Astra
+ *     call counter still counts only the calls that were actually sent, and a new human question
  *     still resets it.
  *   - Every estimate is labelled `~N tokens (estimate, ceil(chars/4))`; provider-reported usage
  *     (input, cache read, cache write, output) is recorded per call as exact by
@@ -144,9 +140,6 @@ export const WINDOW_ENV = "PI_OVERLEG_ROUTER_WINDOW_MS";
 export const OVERLEG_SESSION = "overleg.jsonl";
 /** Default limit window: one hour. */
 export const DEFAULT_WINDOW_MS = 60 * 60 * 1000;
-/** Most Astra model calls one human-typed Overleg turn may spend, continuations included. */
-export const MAX_ASTRA_CALLS = 3;
-
 /** Human-typed Overleg turns run here, with no budget cap. */
 export const ASTRA = { provider: "openai", id: "gpt-6.3-astra", thinking: "medium" } as const;
 /** Automated Overleg turns, and the fallback for every failure, run here. */
@@ -174,12 +167,10 @@ export interface RouterState {
 	notified: boolean;
 	model: RoleModel | undefined;
 	thinking: string | undefined;
-	/** Astra calls spent in the current human-typed turn; compact metadata for the cap. */
+	/** Astra calls sent in the current human-typed turn; a measurement, never a cap. */
 	astraCalls: number;
 	/** Is the running turn a human-typed one? Automated turns are never counted. */
 	humanTurn: boolean;
-	/** Has the cap notice shown for this human turn? One notice per turn. */
-	capNotified: boolean;
 	/** Tokens of the request projected before the current Astra call (system + tools + transcript). */
 	projectedTokens: number;
 	/** Tokens of the last real Astra payload pi serialized, measured in before_provider_request. */
@@ -221,7 +212,6 @@ export function createRouterState(): RouterState {
 		thinking: undefined,
 		astraCalls: 0,
 		humanTurn: false,
-		capNotified: false,
 		projectedTokens: 0,
 		payloadTokens: 0,
 		traces: [],
@@ -388,11 +378,6 @@ export function noticeText(reason: FailureReason, windowMilliseconds: number): s
 
 export function breakerOpen(state: RouterState, now: number): boolean {
 	return state.openUntil > now;
-}
-
-/** One short notice when a human turn reaches the Astra call cap. */
-export function capNoticeText(limit: number = MAX_ASTRA_CALLS): string {
-	return `overleg-router: ${limit} Astra calls for this turn reached — continuation on DeepSeek Flash high.`;
 }
 
 /** Reset an expired breaker: the window is over, so the next failure may notify again. */
@@ -889,16 +874,6 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 			await applyModel(pi, ctx, state, DEEPSEEK);
 			return;
 		}
-		if (state.astraCalls >= MAX_ASTRA_CALLS && state.manual !== "astra") {
-			// The cap is reached: this request and every continuation run on DeepSeek.
-			if (await applyModel(pi, ctx, state, DEEPSEEK)) {
-				if (!state.capNotified) {
-					state.capNotified = true;
-					notify(ctx, capNoticeText(MAX_ASTRA_CALLS));
-				}
-			}
-			return;
-		}
 		const unavailable = astraAvailability(ctx);
 		if (unavailable) {
 			await fallbackToDeepSeek(ctx, unavailable);
@@ -938,7 +913,6 @@ export function createOverlegRouter(pi: ExtensionAPI, options: RouterOptions = {
 		const gated = handleStatusInput(event, ctx, { env, now });
 		if (gated?.handled) return { action: "handled" };
 		state.astraCalls = 0;
-		state.capNotified = false;
 		state.omOverride = null;
 		state.budgetNotified = false;
 		state.blockedNotified = false;
