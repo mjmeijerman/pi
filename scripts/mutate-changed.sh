@@ -312,22 +312,32 @@ specs="$(printf '%s\n' "$ranges" | paste -sd, -)"
 # No config is derived for list-only, list-tests, cap listing or empty refusals:
 # those paths already returned above and never reach a real stryker run.
 TMP_CONF=""
+CHILD_PID=""
+stop_child() {
+	local sig="$1"
+	if [ -n "$CHILD_PID" ]; then
+		kill -"$sig" "$CHILD_PID" 2>/dev/null || true
+		wait "$CHILD_PID" 2>/dev/null || true
+		CHILD_PID=""
+	fi
+}
 cleanup() {
+	[ -n "$CHILD_PID" ] && stop_child TERM
 	if [ -n "$TMP_CONF" ]; then
 		rm -f -- "$TMP_CONF"
 		TMP_CONF=""
 	fi
 }
-trap cleanup EXIT
-CHILD_PID=""
-forward_signal() {
+handle_signal() {
 	local sig="$1" code="$2"
-	trap - "$sig"
-	if [ -n "$CHILD_PID" ]; then kill -"$sig" "$CHILD_PID" 2>/dev/null || true; fi
+	trap - INT TERM
+	stop_child "$sig"
+	cleanup
 	exit "$code"
 }
-trap 'forward_signal INT 130' INT
-trap 'forward_signal TERM 143' TERM
+trap cleanup EXIT
+trap 'handle_signal INT 130' INT
+trap 'handle_signal TERM 143' TERM
 
 TMP_CONF="$(mktemp "$ROOT/agent/.stryker-changed.XXXXXX.conf.json")" || {
 	printf 'mutate-changed: could not create a temporary break-100 stryker config in %s/agent\n' "$ROOT" >&2
@@ -345,7 +355,10 @@ if ! node -e '
 fi
 
 run_stryker() {
-	"$@" &
+	# Reset ignored signals in the async child: a non-interactive shell starts
+	# background jobs with SIGINT/SIGQUIT ignored, which would leave stryker
+	# running after Ctrl+C. Then wait for it to exit before cleanup runs.
+	( trap - INT QUIT TERM; exec "$@" ) &
 	CHILD_PID=$!
 	wait "$CHILD_PID"
 	local rc=$?
