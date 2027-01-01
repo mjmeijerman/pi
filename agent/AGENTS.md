@@ -26,7 +26,7 @@
 - `gh pr checks` prose proves nothing; local CI gates hand-over: `bin/preflight --ci`; `delegate finish` refuses without it. Worker start/report: not news.
 - Vague request, >1 file or design choice → `/grill` first; no code before answers (blip 13).
 - Work agreements (`space-rules.md`): smaller, independently publishable changes; max two correction rounds per change (previous rounds count, worker switch doesn't reset), then stop, rethink design; no scope expansion in corrections; out-of-diff problems on the agenda separately unless affecting safety or this change's correct operation; all gates kept, every finding answered, no bypass/narrowing; no merge-authority exceptions.
-- Cut scope first. One owner per duty, one source per fact. Prefer proven tools; skip speculative work. Weigh value vs build/upkeep. Set complexity limits upfront; pause and simplify on overrun. Review for excess too. Preserve safety, correctness and gates.
+- Cut scope first. One owner per duty, one source per fact. Prefer proven tools; skip speculation. Weigh value vs build/upkeep. Set complexity limits upfront; pause and simplify on overrun. Review for excess. Preserve safety, correctness and gates.
 
 ## Models
 
