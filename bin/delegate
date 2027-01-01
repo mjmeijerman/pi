@@ -3951,9 +3951,11 @@ record_decision() {
 		"$DECISIONS" "$cmd" "$task" "$decision" "$reason" "$overridden" "$slug" "$jev" "$extra"
 }
 
-# worker_thinking_level <effort> — map an abstract effort (off|minimal|low|medium|high|xhigh|max|ultra)
+# worker_thinking_level <effort> [context] — map an abstract effort (off|minimal|low|medium|high|xhigh|max|ultra)
 # to the level the worker's model actually supports; prints one JSON object with level, map, model,
-# provider, modelId, source, supported, rule, deepseek, input and requested.
+# provider, modelId, source, supported, rule, deepseek, input and requested. The optional context
+# `jev-advice` is the one real Jev-advice translation: DeepSeek's medium advice starts Low, while
+# every other caller/direct mapping keeps the DeepSeek reference (medium->high).
 #
 # The model is the one a fresh `pi` starts with: settings.json defaultProvider/defaultModel. Its
 # `reasoning` flag and `thinkingLevelMap` come from the user's models.json first and the generated
@@ -3965,10 +3967,11 @@ record_decision() {
 # supported level, ties to the lower one. A non-reasoning model runs "off". Nothing readable: the
 # effort is passed through as unknown/fallback and pi clamps it, which its docs say it does.
 worker_thinking_level() {
-	local effort=$1 out
+	local effort=$1 context=${2:-} out
 	out=$(node -e '
 		const fs = require("fs"), path = require("path");
 		const effort = process.argv[1];
+		const context = process.argv[2] || "";
 		const requested = effort === "ultra" ? "max" : effort;
 		const ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 		const emit = (o) => { process.stdout.write(JSON.stringify(o)); process.exit(0); };
@@ -4054,7 +4057,7 @@ worker_thinking_level() {
 		let rule = "nearest-supported";
 		if (deepseek) {
 			rule = "deepseek-reference";
-			const ref = { off: "off", minimal: "low", low: "low", medium: "high", high: "high", xhigh: "high", max: "max" };
+			const ref = { off: "off", minimal: "low", low: "low", medium: context === "jev-advice" ? "low" : "high", high: "high", xhigh: "high", max: "max" };
 			const wanted = ref[requested] ?? requested;
 			if (!supported.includes(wanted))
 				emit({ level: "", map: effort + "→" + wanted + " (unsupported)", model: label, provider: chosenProvider,
@@ -4075,7 +4078,7 @@ worker_thinking_level() {
 		emit({ level, map: level === effort ? effort + " (supported)" : effort + "→" + level,
 			model: label, provider: chosenProvider, modelId: model, source: from, supported, rule, deepseek,
 			input: effort, requested });
-	' "$effort") || out=""
+	' "$effort" "$context") || out=""
 	if [ -n "$out" ]; then printf '%s' "$out"; return 0; fi
 	printf '{"level":"","map":"unverifiable","model":"unknown","provider":"","modelId":"","source":"unverifiable","rule":"unverifiable","supported":[],"deepseek":null,"input":"%s","requested":"%s","error":"worker_thinking_level failed"}' "$effort" "$effort"
 }
@@ -5120,9 +5123,15 @@ Declare the one measurement, or re-run with --allow-matrix --reason '<why this o
 	mode_reason=$plan_reason
 	route_reason=$plan_reason
 	thinking_reason=$plan_reason
-	# The effort is Jev's; the level is the model's. See worker_thinking_level.
+	# The effort is Jev's; the level is the model's. See worker_thinking_level. A real,
+	# non-defaulted Jev advice carries the explicit jev-advice context (DeepSeek medium->Low); a
+	# defaulted/weak answer keeps the conservative fallback translation.
 	local thinking_map jev_level jev_effort_level
-	thinking_map=$(worker_thinking_level "$jev_effort")
+	local thinking_defaulted=false
+	case " $JEV_DEFAULTS " in *" thinking "*) thinking_defaulted=true ;; esac
+	local thinking_context=""
+	[ "$thinking_defaulted" = true ] || thinking_context="jev-advice"
+	thinking_map=$(worker_thinking_level "$jev_effort" "$thinking_context")
 	jev_level=$(printf '%s' "$thinking_map" | json_field level)
 	if [ -z "$jev_level" ] && [ "$jev_effort" != max ] && [ "$jev_effort" != ultra ] && [ ! -e "$HOME/.pi/agent/settings.json" ]; then
 		# Compatibility for model-less fixture homes that predate model settings. It is marked
@@ -5163,8 +5172,6 @@ Declare the one measurement, or re-run with --allow-matrix --reason '<why this o
 		printf '%s: note: %s; using mode=%s route=%s thinking=%s.\n' \
 			"$prog" "$JEV_DEFAULTS_NOTE" "$jev_mode" "$jev_route" "$jev_effort" >&2
 	fi
-	local thinking_defaulted=false
-	case " $JEV_DEFAULTS " in *" thinking "*) thinking_defaulted=true ;; esac
 	local advice_effort=$jev_effort
 	[ "$thinking_defaulted" = true ] && advice_effort=$JEV_ANSWER_THINKING
 	local advice_level=$ev_thinking_answer

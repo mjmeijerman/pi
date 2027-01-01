@@ -242,13 +242,13 @@ new_case 'Jev advice is followed, applied is unknown, and fields are recorded se
 reset_state
 run_spawn bare remote medium '' '' w-adv --paths a.txt --cwd "$PRJ" "task w-adv"
 if [ "$RC" -eq 0 ]; then pass 'spawn exits 0'; else fail "spawn failed: $OUT"; fi
-if tabs_has '--thinking high'; then pass 'worker argv carries mapped high'; else fail 'worker was not started at high' "$(cat "$WORK/tabs.log")"; fi
-if assert_rec w-adv '{"thinking":"high","thinkingEffort":"medium","adviceEffort":"medium","adviceLevel":"high","adviceDefaulted":false,"choiceLevel":"high","applied":null,"appliedSource":"niet geobserveerd","model":"deepseek/deepseek-flash","modelProvider":"deepseek","modelSource":".pi/agent/models.json","rule":"deepseek-reference","deepseekMaxConsent":false}'; then
+if tabs_has '--thinking low'; then pass 'worker argv carries mapped low'; else fail 'worker was not started at low' "$(cat "$WORK/tabs.log")"; fi
+if assert_rec w-adv '{"thinking":"low","thinkingEffort":"medium","adviceEffort":"medium","adviceLevel":"low","adviceDefaulted":false,"choiceLevel":"low","applied":null,"appliedSource":"niet geobserveerd","model":"deepseek/deepseek-flash","modelProvider":"deepseek","modelSource":".pi/agent/models.json","rule":"deepseek-reference","deepseekMaxConsent":false,"thinkingReason":"jev","thinkingOverridden":false,"overridden":false}'; then
 	pass 'delegation record has advice, choice, applied=null, model and source'
 else
 	fail 'delegation record is missing the separate thinking fields' "$(cat "$REC")"
 fi
-if assert_dec thinking '{"decision":"high","jev":"high","overridden":false,"adviceEffort":"medium","adviceLevel":"high","adviceDefaulted":false,"choiceLevel":"high","applied":null,"appliedSource":"niet geobserveerd","model":"deepseek/deepseek-flash"}'; then
+if assert_dec thinking '{"decision":"low","jev":"low","overridden":false,"thinkingReason":"jev","adviceEffort":"medium","adviceLevel":"low","adviceDefaulted":false,"choiceLevel":"low","applied":null,"appliedSource":"niet geobserveerd","model":"deepseek/deepseek-flash"}'; then
 	pass 'thinking decision row has advice, choice, applied=null and model'
 else
 	fail 'thinking decision row is missing separate fields' "$(tail -1 "$DEC")"
@@ -263,12 +263,23 @@ else
 	fail 'raw task text leaked into a reason'
 fi
 
+new_case 'non-defaulted Jev advice high stays High on DeepSeek'
+reset_state
+run_spawn bare remote high '' '' w-high --paths a.txt --cwd "$PRJ" "task w-high"
+if [ "$RC" -eq 0 ]; then pass 'Jev high spawn exits 0'; else fail "spawn failed: $OUT"; fi
+if tabs_has '--thinking high' && ! tabs_has '--thinking low'; then pass 'High stays High in argv'; else fail 'High was remapped' "$(cat "$WORK/tabs.log")"; fi
+if assert_rec w-high '{"thinking":"high","adviceEffort":"high","adviceLevel":"high","choiceLevel":"high","thinkingReason":"jev","thinkingOverridden":false}'; then
+	pass 'High record stays High with raw adviceEffort high'
+else
+	fail 'High record wrong' "$(cat "$REC")"
+fi
+
 new_case 'mode/network override leaves thinking untouched and reasons separate'
 reset_state
 run_spawn bare remote medium '' '' w-mode --paths a.txt --cwd "$PRJ" --mode sandboxed --override-jev --reason 'netwerk nodig voor test' "task w-mode"
 if [ "$RC" -eq 0 ]; then pass 'spawn exits 0'; else fail "mode override spawn failed: $OUT"; fi
-if tabs_has '--thinking high'; then pass 'worker still starts at Jev mapped high'; else fail 'mode override changed thinking' "$(cat "$WORK/tabs.log")"; fi
-if assert_rec w-mode '{"mode":"sandboxed","thinking":"high","modeReason":"caller-override","thinkingReason":"jev","modeOverridden":true,"thinkingOverridden":false}'; then
+if tabs_has '--thinking low'; then pass 'worker still starts at Jev mapped low'; else fail 'mode override changed thinking' "$(cat "$WORK/tabs.log")"; fi
+if assert_rec w-mode '{"mode":"sandboxed","thinking":"low","modeReason":"caller-override","thinkingReason":"jev","modeOverridden":true,"thinkingOverridden":false}'; then
 	pass 'record keeps modeReason and thinkingReason separate'
 else
 	fail 'mode/network reason leaked into thinking or was missing' "$(cat "$REC")"
@@ -286,25 +297,25 @@ fi
 
 new_case 'a shared mode override reason cannot authorize a thinking deviation'
 reset_state
-run_spawn bare remote medium '' '' w-shared --paths a.txt --cwd "$PRJ" --mode sandboxed --override-jev --reason 'netwerk reden' --thinking low "task w-shared"
+run_spawn bare remote medium '' '' w-shared --paths a.txt --cwd "$PRJ" --mode sandboxed --override-jev --reason 'netwerk reden' --thinking high "task w-shared"
 if [ "$RC" -ne 0 ] && tabs_empty; then pass 'thinking deviation without --thinking-reason is refused, no tab'; else fail "spawn was not refused: rc=$RC out=$OUT tabs=$(cat "$WORK/tabs.log" 2>/dev/null)"; fi
 case $OUT in *--thinking-reason*) pass 'refusal names --thinking-reason' ;; *) fail 'refusal does not name --thinking-reason' "$OUT" ;; esac
 
 # ------------------------------------------- 3: separate thinking reason --
 new_case 'thinking deviation needs its own reason; with it only thinking is overridden'
 reset_state
-run_spawn bare remote medium '' '' w-tref --paths a.txt --cwd "$PRJ" --thinking low "task w-tref"
+run_spawn bare remote medium '' '' w-tref --paths a.txt --cwd "$PRJ" --thinking high "task w-tref"
 if [ "$RC" -ne 0 ] && tabs_empty; then pass 'deviation without reason refused, no tab'; else fail "expected refusal: rc=$RC out=$OUT"; fi
 reset_state
-run_spawn bare remote medium '' '' w-tok --paths a.txt --cwd "$PRJ" --thinking low --thinking-reason 'kortere taak Bearer secret-token-123 api_key=abcdef' "task w-tok"
+run_spawn bare remote medium '' '' w-tok --paths a.txt --cwd "$PRJ" --thinking high --thinking-reason 'kortere taak Bearer secret-token-123 api_key=abcdef' "task w-tok"
 if [ "$RC" -eq 0 ]; then pass 'deviation with separate thinking reason spawns'; else fail "spawn failed: $OUT"; fi
-if tabs_has '--thinking low'; then pass 'worker argv carries overridden low'; else fail 'override level missing from argv' "$(cat "$WORK/tabs.log")"; fi
-if assert_rec w-tok '{"thinking":"low","choiceLevel":"low","thinkingReason":"caller-override","modeReason":"jev","modeOverridden":false,"thinkingOverridden":true}'; then
+if tabs_has '--thinking high'; then pass 'worker argv carries overridden high'; else fail 'override level missing from argv' "$(cat "$WORK/tabs.log")"; fi
+if assert_rec w-tok '{"thinking":"high","choiceLevel":"high","thinkingReason":"caller-override","modeReason":"jev","modeOverridden":false,"thinkingOverridden":true}'; then
 	pass 'only thinking is overridden and its safe reason is recorded'
 else
 	fail 'thinking override record wrong or secret not redacted' "$(cat "$REC")"
 fi
-if assert_dec thinking '{"decision":"low","overridden":true,"thinkingReason":"caller-override","modeReason":"jev"}'; then
+if assert_dec thinking '{"decision":"high","overridden":true,"thinkingReason":"caller-override","modeReason":"jev"}'; then
 	pass 'thinking row overridden with separate safe reason'
 else
 	fail 'thinking row did not record the override separately' "$(tail -1 "$DEC")"
@@ -328,6 +339,22 @@ if assert_dec thinking '{"adviceEffort":"low","adviceLevel":"low","adviceDefault
 	pass 'thinking row carries defaults and separate advice/choice'
 else
 	fail 'thinking row defaults wrong' "$(tail -1 "$DEC")"
+fi
+
+new_case 'a defaulted/weak Jev medium answer keeps the conservative DeepSeek High fallback'
+reset_state
+run_spawn bare remote medium thinking medium w-defmed --paths a.txt --cwd "$PRJ" "task w-defmed"
+if [ "$RC" -eq 0 ]; then pass 'defaulted medium spawn exits 0'; else fail "spawn failed: $OUT"; fi
+if tabs_has '--thinking high' && ! tabs_has '--thinking low'; then pass 'defaulted medium is not silently lowered to Low'; else fail 'defaulted medium argv wrong' "$(cat "$WORK/tabs.log")"; fi
+if assert_rec w-defmed '{"thinking":"high","adviceEffort":"medium","adviceLevel":"high","adviceDefaulted":true,"choiceLevel":"high"}'; then
+	pass 'defaulted medium keeps advice/default fallback separate'
+else
+	fail 'defaulted medium record wrong' "$(cat "$REC")"
+fi
+if assert_dec thinking '{"decision":"high","adviceEffort":"medium","adviceLevel":"high","adviceDefaulted":true,"choiceLevel":"high","defaults":["thinking"]}'; then
+	pass 'defaulted medium decision row keeps High'
+else
+	fail 'defaulted medium decision row wrong' "$(tail -1 "$DEC")"
 fi
 
 # ------------------------------------------- 1b: DeepSeek max guard --
@@ -476,7 +503,7 @@ new_case 'B3 whitespace-only consent and thinking reason are refused, not normal
 for label in tab cr lf mixed; do
 	case $label in tab) ws=$'\t' ;; cr) ws=$'\r' ;; lf) ws=$'\n' ;; mixed) ws=$' \t\r\n ' ;; esac
 	reset_state
-	run_spawn bare remote medium '' '' "w-ws-$label" --paths a.txt --cwd "$PRJ" --thinking low --thinking-reason "$ws" "task w-ws"
+	run_spawn bare remote medium '' '' "w-ws-$label" --paths a.txt --cwd "$PRJ" --thinking high --thinking-reason "$ws" "task w-ws"
 	if [ "$RC" -ne 0 ] && tabs_empty; then pass "thinking-reason $label whitespace refused, no tab"; else fail "thinking-reason $label accepted: rc=$RC $OUT"; fi
 	reset_state
 	run_spawn bare remote max '' '' "w-wc-$label" --paths a.txt --cwd "$PRJ" --deepseek-max-consent "$ws" "task w-wc"
@@ -491,7 +518,7 @@ else
 	fail 'safe_reason echoed caller text'
 fi
 reset_state
-run_spawn bare remote medium '' '' w-bearer --paths a.txt --cwd "$PRJ" --thinking low --thinking-reason 'taak: klant X BEARER dummy-123 password = test' "task w-bearer klant X"
+run_spawn bare remote medium '' '' w-bearer --paths a.txt --cwd "$PRJ" --thinking high --thinking-reason 'taak: klant X BEARER dummy-123 password = test' "task w-bearer klant X"
 if [ "$RC" -eq 0 ]; then pass 'spawn with task-like/reason-like text succeeds using bounded category'; else fail "spawn failed: $OUT"; fi
 if node -e '
 	const fs=require("fs");const rec=JSON.parse(fs.readFileSync(process.argv[1],"utf8"))["w-bearer"]||{};
@@ -549,6 +576,28 @@ printf '{"w-rsmax":{"slug":"w-rsmax","kind":"tab","space":"sp1","spaceName":"thi
 printf '# Worker w-rsmax\n' >"$SD/specs/w-rsmax.md"
 OUT=$(timeout 30 env HOME="$home_deep" "$DELEGATE" wait w-rsmax --forever 2>&1); RC=$?
 if [ "$RC" -ne 0 ] && tabs_empty; then pass 'GPT max record restarted under DeepSeek max refuses with no tab'; else fail "DeepSeek max restart not refused: rc=$RC $OUT tabs=$(cat "$WORK/tabs.log")"; fi
+
+new_case 'resume uses the stored choice and does not silently recompute Jev-medium to Low'
+reset_state
+printf '{"w-rslow":{"slug":"w-rslow","kind":"tab","space":"sp1","spaceName":"thinking","tab":"tb1","pane":"p1","terminal":"t1","cwd":"%s","mode":"bare","thinking":"low","choiceLevel":"low","model":"deepseek/deepseek-flash","modelProvider":"deepseek","modelId":"deepseek-flash","modelSource":".pi/agent/models.json","rule":"deepseek-reference","thinkingStatus":"started","spec":"%s/specs/w-rslow.md","report":"%s/reports/w-rslow.md"}}\n' "$PRJ" "$SD" "$SD" >"$REC"
+printf '# Worker w-rslow\n' >"$SD/specs/w-rslow.md"
+OUT=$(timeout 30 "$DELEGATE" wait w-rslow --forever 2>&1); RC=$?
+if tabs_has '--thinking low'; then pass 'stored Low resume keeps Low in argv'; else fail "stored Low resume failed: rc=$RC $OUT tabs=$(cat "$WORK/tabs.log")"; fi
+if assert_rec w-rslow '{"thinking":"low","choiceLevel":"low","thinkingStatus":"started"}'; then
+	pass 'stored Low resume record keeps Low'
+else
+	fail 'stored Low resume record wrong' "$(cat "$REC")"
+fi
+reset_state
+printf '{"w-rsmed":{"slug":"w-rsmed","kind":"tab","space":"sp1","spaceName":"thinking","tab":"tb1","pane":"p1","terminal":"t1","cwd":"%s","mode":"bare","thinking":"medium","choiceLevel":"medium","model":"deepseek/deepseek-flash","modelProvider":"deepseek","modelId":"deepseek-flash","modelSource":".pi/agent/models.json","rule":"deepseek-reference","thinkingStatus":"started","spec":"%s/specs/w-rsmed.md","report":"%s/reports/w-rsmed.md"}}\n' "$PRJ" "$SD" "$SD" >"$REC"
+printf '# Worker w-rsmed\n' >"$SD/specs/w-rsmed.md"
+OUT=$(timeout 30 "$DELEGATE" wait w-rsmed --forever 2>&1); RC=$?
+if tabs_has '--thinking high' && ! tabs_has '--thinking low'; then pass 'stored medium resume keeps existing High mapping, not the Jev-medium Low'; else fail "stored medium resume wrong: rc=$RC $OUT tabs=$(cat "$WORK/tabs.log")"; fi
+if assert_rec w-rsmed '{"thinking":"high","choiceLevel":"high","thinkingStatus":"started"}'; then
+	pass 'stored medium resume record uses validated high'
+else
+	fail 'stored medium resume record wrong' "$(cat "$REC")"
+fi
 
 printf '\n%s passed, %s failed\n' "$PASS_N" "$FAIL_N"
 [ "$FAIL_N" -eq 0 ]
