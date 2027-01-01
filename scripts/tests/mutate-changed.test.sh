@@ -339,9 +339,204 @@ case "$weekly" in
 *) pass "the schedule/dispatch job passes no cap, so --cap 0 there" ;;
 esac
 
-printf '\n== mutate-changed: %d case(s), %d ok, %d failed\n' \
-	"$CASE_N" "$PASS_N" "$FAIL_N"
-[ "$FAIL_N" -eq 0 ]
+# ------------------------------------------------ the local break-100 config ---
+# agent/stryker.conf.json keeps break null for the weekly score while CI derives
+# a break-100 config. A changed-run must give the same verdict locally, so it
+# derives one temp config from the source with JSON tooling and removes it once
+# stryker exits. These cases pin all three runner paths, the source left alone,
+# the real exit status, cleanup on failure and signal, and no fallback on a
+# malformed source config.
+make_break_repo() {
+	local repo="$WORK/break-repo-$1"
+	rm -rf -- "$repo"
+	mkdir -p "$repo/scripts" "$repo/bin" "$repo/agent/extensions"
+	cp "$SCRIPT" "$repo/scripts/mutate-changed.sh"
+	chmod +x "$repo/scripts/mutate-changed.sh"
+	cat >"$repo/agent/stryker.conf.json" <<'EOF'
+{
+  "$schema": "./node_modules/@stryker-mutator/core/schema/stryker-schema.json",
+  "testRunner": "command",
+  "commandRunner": { "command": "node --test ${STRYKER_TEST_FILES:-extensions/__tests__/*.test.ts}" },
+  "mutate": ["extensions/lib/**/*.ts", "extensions/merge-guard.ts"],
+  "incremental": false,
+  "timeoutMS": 15000,
+  "reporters": ["clear-text", "json"],
+  "thresholds": { "high": 80, "low": 60, "break": null },
+  "customKeep": { "relative": "reports/x.json" }
+}
+EOF
+	(
+		cd "$repo" || exit 1
+		git init -q
+		git config user.email t@example.test
+		git config user.name test
+		printf 'const a = 1;\n' >agent/extensions/x.ts
+		git add -A
+		git commit -qm base
+		printf 'const a = 1;\nconst b = 2;\n' >agent/extensions/x.ts
+		git add -A
+		git commit -qm next
+	)
+	printf '%s' "$repo"
+}
+
+cat >"$WORK/inspect-stryker" <<'EOF'
+#!/usr/bin/env bash
+printf 'argv=%s\n' "$*"
+conf=""
+prev=""
+for a in "$@"; do
+	if [ "$prev" = "run" ]; then conf="$a"; fi
+	prev="$a"
+done
+printf 'conf=%s\n' "$conf"
+node -e '
+const fs = require("node:fs");
+const c = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const base = JSON.parse(fs.readFileSync("stryker.conf.json", "utf8"));
+const b = c.thresholds || {};
+console.log(JSON.stringify({
+  break: b.break,
+  high: b.high,
+  low: b.low,
+  testRunner: c.testRunner,
+  mutate: c.mutate,
+  incremental: c.incremental,
+  commandRunner: c.commandRunner,
+  customKeep: c.customKeep,
+  baseBreak: (base.thresholds || {}).break,
+}));
+' "$conf"
+if [ -n "${FAKE_STARTED:-}" ]; then : >"$FAKE_STARTED"; fi
+exit "${FAKE_EXIT:-0}"
+EOF
+chmod +x "$WORK/inspect-stryker"
+
+check_derived_output() {
+	local out="$1"
+	case "$out" in
+	*'"break":100,"high":80,"low":60'*) pass "thresholds.break is 100 and high/low are kept" ;;
+	*) fail "derived config does not set break 100" "got: $out" ;;
+	esac
+	case "$out" in
+	*'"baseBreak":null'*) pass "source config still has break null" ;;
+	*) fail "source config was modified" "got: $out" ;;
+	esac
+	case "$out" in
+	*'"customKeep":{"relative":"reports/x.json"}'*) pass "unrelated settings and relative paths survive" ;;
+	*) fail "derived config dropped settings" "got: $out" ;;
+	esac
+	case "$out" in
+	*'--mutate extensions/x.ts:2-2 --force'*) pass "mutate selection and --force are unchanged" ;;
+	*) fail "mutate arguments changed" "got: $out" ;;
+	esac
+}
+
+check_no_temp_conf() {
+	local repo="$1"
+	if find "$repo/agent" -maxdepth 1 -name '.stryker-changed.*.conf.json' | grep -q .; then
+		fail "temporary stryker config was left behind"
+	else
+		pass "temporary stryker config was removed"
+	fi
+}
+
+case_start "a changed-run via STRYKER_BIN uses a derived break-100 config and keeps the exit status"
+REPO="$(make_break_repo a)"
+before="$(sha256sum "$REPO/agent/stryker.conf.json" | cut -d' ' -f1)"
+OUT="$(FAKE_EXIT=7 STRYKER_BIN="$WORK/inspect-stryker" "$REPO/scripts/mutate-changed.sh" --base HEAD~1 2>"$WORK/err")"
+STATUS=$?
+[ "$STATUS" -eq 7 ] && pass "the real stryker exit status 7 is passed through" || fail "exit status was masked: got $STATUS" "$OUT"
+check_derived_output "$OUT"
+conf_path="$(printf '%s\n' "$OUT" | sed -n 's/^conf=//p')"
+case "$conf_path" in
+"$REPO"/agent/.stryker-changed.*.conf.json) pass "the derived config lives in agent/ under a unique temp name" ;;
+*) fail "derived config is not a unique agent/ temp file" "got: $conf_path" ;;
+esac
+after="$(sha256sum "$REPO/agent/stryker.conf.json" | cut -d' ' -f1)"
+[ "$before" = "$after" ] && pass "source config bytes are untouched" || fail "source config changed"
+check_no_temp_conf "$REPO"
+
+case_start "the local node_modules stryker runner gets the same break-100 config"
+REPO="$(make_break_repo b)"
+mkdir -p "$REPO/agent/node_modules/.bin"
+cp "$WORK/inspect-stryker" "$REPO/agent/node_modules/.bin/stryker"
+chmod +x "$REPO/agent/node_modules/.bin/stryker"
+OUT="$(env -u STRYKER_BIN "$REPO/scripts/mutate-changed.sh" --base HEAD~1 2>"$WORK/err")"
+STATUS=$?
+[ "$STATUS" -eq 0 ] && pass "clean run exits 0" || fail "expected exit 0, got $STATUS" "$OUT"
+check_derived_output "$OUT"
+check_no_temp_conf "$REPO"
+
+case_start "the npx stryker runner gets the same break-100 config"
+REPO="$(make_break_repo c)"
+mkdir -p "$WORK/npxbin"
+cat >"$WORK/npxbin/npx" <<EOF
+#!/usr/bin/env bash
+[ "\$1" = "stryker" ] || { printf 'npx expected stryker, got %s\n' "\$*" >&2; exit 97; }
+shift
+exec "$WORK/inspect-stryker" "\$@"
+EOF
+chmod +x "$WORK/npxbin/npx"
+OUT="$(env -u STRYKER_BIN PATH="$WORK/npxbin:$PATH" "$REPO/scripts/mutate-changed.sh" --base HEAD~1 2>"$WORK/err")"
+STATUS=$?
+[ "$STATUS" -eq 0 ] && pass "clean npx run exits 0" || fail "expected exit 0, got $STATUS" "$OUT"
+check_derived_output "$OUT"
+check_no_temp_conf "$REPO"
+
+case_start "list-only, capped list and empty selection never derive or start stryker"
+REPO="$(make_break_repo d)"
+before="$(sha256sum "$REPO/agent/stryker.conf.json" | cut -d' ' -f1)"
+OUT="$(FAKE_STARTED="$WORK/never-started" STRYKER_BIN="$WORK/inspect-stryker" "$REPO/scripts/mutate-changed.sh" --base HEAD~1 --list-only 2>"$WORK/err")"
+STATUS=$?
+[ "$STATUS" -eq 0 ] && [ "$OUT" = "extensions/x.ts:2-2" ] && pass "list-only prints the range" || fail "list-only changed" "status=$STATUS out=$OUT"
+[ ! -e "$WORK/never-started" ] && pass "list-only did not start stryker" || fail "list-only started stryker"
+OUT="$(FAKE_STARTED="$WORK/never-started" STRYKER_BIN="$WORK/inspect-stryker" "$REPO/scripts/mutate-changed.sh" --base HEAD~1 --cap 1 --list-only 2>"$WORK/err")"
+[ ! -e "$WORK/never-started" ] && pass "capped list did not start stryker" || fail "capped list started stryker"
+printf 'diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1,0 +2 @@\n+hello\n' >"$WORK/empty.patch"
+OUT="$(FAKE_STARTED="$WORK/never-started" STRYKER_BIN="$WORK/inspect-stryker" "$REPO/scripts/mutate-changed.sh" --patch-file "$WORK/empty.patch" 2>"$WORK/err")"
+STATUS=$?
+[ "$STATUS" -ne 0 ] && pass "empty selection still refuses loudly" || fail "empty selection unexpectedly succeeded"
+[ ! -e "$WORK/never-started" ] && pass "empty selection did not start stryker" || fail "empty selection started stryker"
+check_no_temp_conf "$REPO"
+[ "$before" = "$(sha256sum "$REPO/agent/stryker.conf.json" | cut -d' ' -f1)" ] && pass "source config stayed untouched" || fail "source config changed"
+
+case_start "a malformed source config stops the run with no fallback and no leftover"
+REPO="$(make_break_repo e)"
+printf '{not json\n' >"$REPO/agent/stryker.conf.json"
+before="$(sha256sum "$REPO/agent/stryker.conf.json" | cut -d' ' -f1)"
+OUT="$(FAKE_STARTED="$WORK/never-started" STRYKER_BIN="$WORK/inspect-stryker" "$REPO/scripts/mutate-changed.sh" --base HEAD~1 2>"$WORK/err")"
+STATUS=$?
+[ "$STATUS" -ne 0 ] && pass "config error exits nonzero: $STATUS" || fail "config error fell through with 0" "$OUT"
+[ ! -e "$WORK/never-started" ] && pass "stryker was not started, so there is no fallback" || fail "stryker ran with a broken config"
+case "$(cat "$WORK/err")" in
+*"could not derive the break-100 config"*) pass "error names the failed derivation" ;;
+*) fail "error does not name the config failure" "$(cat "$WORK/err")" ;;
+esac
+check_no_temp_conf "$REPO"
+[ "$before" = "$(sha256sum "$REPO/agent/stryker.conf.json" | cut -d' ' -f1)" ] && pass "broken source config was not rewritten" || fail "broken source config changed"
+
+case_start "an interrupted run still removes the temporary config"
+REPO="$(make_break_repo f)"
+cat >"$WORK/slow-stryker" <<'EOF'
+#!/usr/bin/env bash
+: >"$SLOW_STARTED"
+exec sleep 30
+EOF
+chmod +x "$WORK/slow-stryker"
+SLOW_STARTED="$WORK/slow.started" STRYKER_BIN="$WORK/slow-stryker" "$REPO/scripts/mutate-changed.sh" --base HEAD~1 >"$WORK/out" 2>"$WORK/err" &
+pid=$!
+i=0
+while [ ! -f "$WORK/slow.started" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+if [ ! -f "$WORK/slow.started" ]; then
+	fail "stryker never started in the abort case"
+else
+	kill -TERM "$pid"
+	wait "$pid"
+	STATUS=$?
+	[ "$STATUS" -eq 143 ] && pass "the interrupted run exits 143" || fail "expected 143, got $STATUS"
+	check_no_temp_conf "$REPO"
+fi
 
 # ---------------------------------------------------- the mutant test scope ---
 # The per-mutant test command runs the suites bin/test-changed selects for the
@@ -353,6 +548,7 @@ make_scope_repo() {
 	mkdir -p "$repo/scripts" "$repo/bin" "$repo/agent/extensions"
 	cp "$SCRIPT" "$repo/scripts/mutate-changed.sh"
 	chmod +x "$repo/scripts/mutate-changed.sh"
+	printf '{"thresholds":{"high":80,"low":60,"break":null}}\n' >"$repo/agent/stryker.conf.json"
 	(
 		cd "$repo" || exit 1
 		git init -q
@@ -449,3 +645,7 @@ case "$OUT" in
 *"mutant tests scoped to 2 file(s)"*) pass "the scope is printed, not silent" ;;
 *) fail "the run did not print the scope" "stdout: $OUT" ;;
 esac
+
+printf '\n== mutate-changed: %d case(s), %d ok, %d failed\n' \
+	"$CASE_N" "$PASS_N" "$FAIL_N"
+[ "$FAIL_N" -eq 0 ]

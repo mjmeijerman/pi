@@ -31,6 +31,14 @@
 # purpose), while a bare run with nothing to mutate refuses loudly instead of
 # scoring files the branch never touched.
 #
+# `break: 100` locally. agent/stryker.conf.json leaves thresholds.break null so
+# the weekly full run can report a score, while CI derives a PR config with
+# break 100. A local changed-run derives the same config from the base with
+# standard JSON tooling, in the agent workdir and under a unique temp name, so
+# a survivor fails here too instead of waiting for the push. The source config
+# is never edited, the temp file is always removed, and a config error stops
+# the run rather than falling back to break null.
+#
 # `--force` because incremental mode would otherwise answer from the cache:
 # stryker 10.1.1 rejects `--incremental false` as a parse error, and --force is
 # the documented way to re-run despite the incremental file (see
@@ -298,12 +306,59 @@ cd "$ROOT/agent" || {
 # the value on commas and keeps only the last --mutate it is given, so a
 # repeated flag silently mutates one hunk and calls the rest covered.
 specs="$(printf '%s\n' "$ranges" | paste -sd, -)"
+
+# Derive the break-100 config the same way the PR job does, but under a unique
+# temporary name in agent/ so every relative path and the workdir stay intact.
+# No config is derived for list-only, list-tests, cap listing or empty refusals:
+# those paths already returned above and never reach a real stryker run.
+TMP_CONF=""
+cleanup() {
+	if [ -n "$TMP_CONF" ]; then
+		rm -f -- "$TMP_CONF"
+		TMP_CONF=""
+	fi
+}
+trap cleanup EXIT
+CHILD_PID=""
+forward_signal() {
+	local sig="$1" code="$2"
+	trap - "$sig"
+	if [ -n "$CHILD_PID" ]; then kill -"$sig" "$CHILD_PID" 2>/dev/null || true; fi
+	exit "$code"
+}
+trap 'forward_signal INT 130' INT
+trap 'forward_signal TERM 143' TERM
+
+TMP_CONF="$(mktemp "$ROOT/agent/.stryker-changed.XXXXXX.conf.json")" || {
+	printf 'mutate-changed: could not create a temporary break-100 stryker config in %s/agent\n' "$ROOT" >&2
+	exit 1
+}
+if ! node -e '
+	const fs = require("node:fs");
+	const [basePath, outPath] = process.argv.slice(1);
+	const base = JSON.parse(fs.readFileSync(basePath, "utf8"));
+	const derived = { ...base, thresholds: { ...base.thresholds, break: 100 } };
+	fs.writeFileSync(outPath, JSON.stringify(derived, null, 2) + "\n");
+' stryker.conf.json "$TMP_CONF"; then
+	printf 'mutate-changed: could not derive the break-100 config from %s/agent/stryker.conf.json\n' "$ROOT" >&2
+	exit 1
+fi
+
+run_stryker() {
+	"$@" &
+	CHILD_PID=$!
+	wait "$CHILD_PID"
+	local rc=$?
+	CHILD_PID=""
+	exit "$rc"
+}
+
 # An explicit binary wins: the caller may be a worktree borrowing the main
 # checkout's install through STRYKER_BIN (git-hooks/scan-mutation.sh).
 if [ -n "${STRYKER_BIN:-}" ] && [ -x "${STRYKER_BIN}" ]; then
-	exec "$STRYKER_BIN" run --mutate "$specs" --force
+	run_stryker "$STRYKER_BIN" run "$TMP_CONF" --mutate "$specs" --force
 fi
 if [ -x ./node_modules/.bin/stryker ]; then
-	exec ./node_modules/.bin/stryker run --mutate "$specs" --force
+	run_stryker ./node_modules/.bin/stryker run "$TMP_CONF" --mutate "$specs" --force
 fi
-exec npx stryker run --mutate "$specs" --force
+run_stryker npx stryker run "$TMP_CONF" --mutate "$specs" --force
