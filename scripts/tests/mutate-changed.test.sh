@@ -426,10 +426,10 @@ check_derived_output() {
 	*'baseBreak=null'*) pass "source config still has break null" ;;
 	*) fail "source config was modified" "got: $out" ;;
 	esac
-	printf '%s\n' "$out" | grep -Fxq 'argc=5' && pass "exactly five arguments reach stryker" || fail "argument count is not 5" "got: $out"
+	grep -Fxq 'argc=5' <<<"$out" && pass "exactly five arguments reach stryker" || fail "argument count is not 5" "got: $out"
 	for expected in run "$conf" --mutate extensions/x.ts:2-2 --force; do
 		i=$((i + 1))
-		printf '%s\n' "$out" | grep -Fxq "arg$i=$expected" || fail "argv[$i] is not $expected" "got: $out"
+		grep -Fxq "arg$i=$expected" <<<"$out" || fail "argv[$i] is not $expected" "got: $out"
 	done
 	[ "$i" -eq 5 ] && pass "the full argument vector matches, with one config argument" || fail "argument vector mismatch" "got: $out"
 }
@@ -575,9 +575,7 @@ while :; do sleep 0.05; done
 EOF
 chmod +x "$WORK/slow-stryker"
 for spec in "INT 130" "TERM 143"; do
-	set -- $spec
-	sig="$1"
-	code="$2"
+	read -r sig code <<<"$spec"
 	rm -f "$WORK/slow.pid"
 	env --default-signal=INT,QUIT,TERM SLOW_PIDFILE="$WORK/slow.pid" STRYKER_BIN="$WORK/slow-stryker" "$REPO/scripts/mutate-changed.sh" --base HEAD~1 >"$WORK/out" 2>"$WORK/err" &
 	pid=$!
