@@ -7,7 +7,14 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import {
 	parseContextSettings,
+	parseContextSettingsKeys,
 	tokenLimitFor,
+	DEFAULT_WORKER_MAX_CONTEXT_TOKENS,
+	effectiveThreshold,
+	isOverlegRole,
+	isWorkerRole,
+	sessionRole,
+	roleForSession,
 	roleSignal,
 	retentionRole,
 	toolRole,
@@ -2637,5 +2644,134 @@ describe("role-specific retention: Overleg/Boss state vs worker operational stat
 			assert.equal(overlegIds.includes("c1"), false, `${failed}: Overleg drops the older failed unit`);
 			assert.ok(overlegIds.includes("c13"), "Overleg keeps the newest tool result");
 		}
+	});
+});
+
+describe("context limit role/default parity with the guard", () => {
+	test("roleForSession follows the guard's sessionRole for every role signal and conflict", () => {
+		const cases: { env: NodeJS.ProcessEnv; sessionFile?: string; role: "overleg" | "boss" | "worker" }[] = [
+			// Real Overleg: PI_CONTEXT_ROLE or the saved overleg.jsonl file.
+			{ env: { PI_CONTEXT_ROLE: "overleg" }, sessionFile: "/x/boss.jsonl", role: "overleg" },
+			{ env: { PI_CONTEXT_ROLE: " OVERLEG " }, sessionFile: "/x/boss.jsonl", role: "overleg" },
+			{ env: {}, sessionFile: "/x/overleg.jsonl", role: "overleg" },
+			{ env: { PI_SPACE_ROLE: "boss" }, sessionFile: "/x/overleg.jsonl", role: "overleg" },
+			// PI_SPACE_ROLE is worker's fallback, not a promotion to PI_CONTEXT_ROLE.
+			{ env: { PI_SPACE_ROLE: "overleg" }, sessionFile: "/x/boss.jsonl", role: "boss" },
+			{ env: { PI_SPACE_ROLE: "boss" }, sessionFile: "/x/boss.jsonl", role: "boss" },
+			{ env: {}, sessionFile: "/x/boss.jsonl", role: "boss" },
+			{ env: {}, role: "boss" },
+			// Worker signals, including worker markers beating an inherited Overleg role.
+			{ env: { PI_SPACE_ROLE: "worker" }, sessionFile: "/x/boss.jsonl", role: "worker" },
+			{ env: { PI_CONTEXT_ROLE: "worker" }, sessionFile: "/x/boss.jsonl", role: "worker" },
+			{ env: { PI_CONTEXT_ROLE: " WORKER " }, sessionFile: "/x/boss.jsonl", role: "worker" },
+			{ env: { PI_WORKER: "1" }, sessionFile: "/x/overleg.jsonl", role: "worker" },
+			{ env: { PI_WORKER_PORT: "3440" }, sessionFile: "/x/boss.jsonl", role: "worker" },
+			{ env: { PI_WORKER_PORTS: "3449" }, sessionFile: "/x/boss.jsonl", role: "worker" },
+			{ env: { AGENT_SLUG: "w1", PI_CONTEXT_ROLE: "overleg" }, sessionFile: "/x/overleg.jsonl", role: "worker" },
+			{ env: { PI_SPACE_ROLE: "overleg", PI_WORKER_PORTS: "3449" }, sessionFile: "/x/boss.jsonl", role: "worker" },
+			// Conflicting signals: PI_CONTEXT_ROLE wins Overleg detection; worker markers still win.
+			{ env: { PI_CONTEXT_ROLE: "boss", PI_SPACE_ROLE: "overleg" }, sessionFile: "/x/boss.jsonl", role: "boss" },
+			{ env: { PI_CONTEXT_ROLE: "boss" }, sessionFile: "/x/overleg.jsonl", role: "boss" },
+			{ env: { PI_CONTEXT_ROLE: "overleg", PI_SPACE_ROLE: "worker" }, sessionFile: "/x/boss.jsonl", role: "overleg" },
+			{ env: { PI_CONTEXT_ROLE: "boss", PI_SPACE_ROLE: "worker" }, sessionFile: "/x/boss.jsonl", role: "boss" },
+		];
+		for (const c of cases) {
+			assert.equal(sessionRole(c.env, c.sessionFile), c.role, JSON.stringify(c));
+			assert.equal(roleForSession(c.sessionFile, c.env), c.role, JSON.stringify(c));
+		}
+		assert.equal(isOverlegRole({ PI_SPACE_ROLE: "overleg" }), false);
+		assert.equal(isOverlegRole({ PI_CONTEXT_ROLE: "boss" }, "/x/overleg.jsonl"), false);
+		assert.equal(isOverlegRole({}, "/x/overleg.jsonl"), true);
+		assert.equal(isWorkerRole({ AGENT_SLUG: "w1", PI_CONTEXT_ROLE: "overleg" }), true);
+		assert.equal(isWorkerRole({ PI_WORKER: "1" }), true);
+		assert.equal(isWorkerRole({ PI_WORKER_PORT: "3440" }), true);
+		assert.equal(isWorkerRole({ PI_WORKER_PORTS: "3449" }), true);
+		assert.equal(isWorkerRole({ PI_CONTEXT_ROLE: "WORKER" }), true);
+		assert.equal(isWorkerRole({ PI_SPACE_ROLE: "worker" }), true);
+		assert.equal(isWorkerRole({ PI_CONTEXT_ROLE: "boss", PI_SPACE_ROLE: "worker" }), false);
+		assert.equal(isWorkerRole({ PI_SPACE_ROLE: "boss" }), false);
+		assert.equal(isWorkerRole({}), false);
+	});
+
+	test("real Overleg and Boss/worker defaults agree with effectiveThreshold; PI_SPACE_ROLE-only is Boss", () => {
+		assert.equal(DEFAULT_WORKER_MAX_CONTEXT_TOKENS, 180000);
+		assert.deepEqual(effectiveThreshold("worker", {}, {}), { tokens: 180000, source: "default" });
+		assert.deepEqual(effectiveThreshold("boss", {}, {}), { tokens: 120000, source: "default" });
+		assert.deepEqual(effectiveThreshold("overleg", {}, {}), { tokens: 16000, source: "default" });
+		// Real Overleg threshold via PI_CONTEXT_ROLE or overleg.jsonl is 16000; PI_SPACE_ROLE-only is Boss 120000.
+		const overlegContextRole = sessionRole({ PI_CONTEXT_ROLE: "overleg" }, "/x/boss.jsonl");
+		const overlegFile = sessionRole({}, "/x/overleg.jsonl");
+		const spaceRoleOnly = sessionRole({ PI_SPACE_ROLE: "overleg" }, "/x/boss.jsonl");
+		assert.equal(effectiveThreshold(overlegContextRole, {}, {}).tokens, 16000);
+		assert.equal(effectiveThreshold(overlegFile, {}, {}).tokens, 16000);
+		assert.equal(effectiveThreshold(spaceRoleOnly, {}, {}).tokens, 120000);
+		assert.equal(tokenLimitFor(parseContextSettings(undefined, undefined, overlegContextRole), overlegContextRole), 16000);
+		assert.equal(tokenLimitFor(parseContextSettings(undefined, undefined, spaceRoleOnly), spaceRoleOnly), 120000);
+		assert.equal(tokenLimitFor(parseContextSettings(undefined, undefined, "worker"), "worker"), 180000);
+		assert.equal(tokenLimitFor(null as any, "worker"), 180000);
+		assert.equal(tokenLimitFor(null as any, "boss"), 120000);
+		assert.equal(tokenLimitFor(null as any, "overleg"), 16000);
+		// Invalid values fall back through the same role selector.
+		assert.equal(tokenLimitFor({ max_context_tokens: 0 as any, overleg_max_context_tokens: 0 as any }, "worker"), 180000);
+		assert.equal(tokenLimitFor({ max_context_tokens: 1.5 as any, overleg_max_context_tokens: 1.5 as any }, "boss"), 120000);
+		assert.equal(tokenLimitFor({ max_context_tokens: "9000" as any, overleg_max_context_tokens: "9000" as any }, "overleg"), 16000);
+		assert.equal(tokenLimitFor({ max_context_tokens: 120000, overleg_max_context_tokens: 16000 }, "worker"), 120000);
+	});
+
+	test("explicit 120000 stays 120000 while missing settings take the role default", () => {
+		assert.deepEqual(effectiveThreshold("worker", { max_context_tokens: 120000 }, {}), {
+			tokens: 120000,
+			source: "global",
+		});
+		assert.deepEqual(effectiveThreshold("boss", { max_context_tokens: 120000 }, {}), {
+			tokens: 120000,
+			source: "global",
+		});
+		assert.deepEqual(
+			effectiveThreshold("worker", { max_context_tokens: 120000 }, { max_context_tokens: 100000 }),
+			{ tokens: 100000, source: "space" },
+		);
+		assert.deepEqual(effectiveThreshold("overleg", { overleg_max_context_tokens: 120000 }, {}), {
+			tokens: 120000,
+			source: "global",
+		});
+		assert.deepEqual(effectiveThreshold("overleg", { overleg_max_context_tokens: 120000 }, { overleg_max_context_tokens: 100000 }), {
+			tokens: 100000,
+			source: "space",
+		});
+		assert.deepEqual(effectiveThreshold("worker", { overleg_max_context_tokens: 20000 }, {}), {
+			tokens: 180000,
+			source: "default",
+		});
+		assert.deepEqual(effectiveThreshold("boss", { overleg_max_context_tokens: 20000 }, {}), {
+			tokens: 120000,
+			source: "default",
+		});
+		assert.deepEqual(parseContextSettings(undefined, undefined, "worker"), {
+			max_context_tokens: 180000,
+			overleg_max_context_tokens: 16000,
+		});
+		assert.deepEqual(parseContextSettings({ max_context_tokens: 120000 }, undefined, "worker"), {
+			max_context_tokens: 120000,
+			overleg_max_context_tokens: 16000,
+		});
+		assert.deepEqual(parseContextSettings(undefined, undefined), {
+			max_context_tokens: 120000,
+			overleg_max_context_tokens: 16000,
+		});
+		assert.deepEqual(parseContextSettings({ max_context_tokens: 120000 }, undefined, "overleg"), {
+			max_context_tokens: 120000,
+			overleg_max_context_tokens: 16000,
+		});
+		assert.deepEqual(parseContextSettingsKeys({ max_context_tokens: 0, overleg_max_context_tokens: 1.5 }), {});
+		assert.deepEqual(parseContextSettingsKeys("not json"), {});
+		assert.deepEqual(
+			parseContextSettings({ max_context_tokens: 200000, overleg_max_context_tokens: 40000 }, { max_context_tokens: 100000, overleg_max_context_tokens: 20000 }, "worker"),
+			{ max_context_tokens: 100000, overleg_max_context_tokens: 20000 },
+		);
+		assert.deepEqual(parseContextSettings({ max_context_tokens: 200000 }, { max_context_tokens: 100000 }, "boss"), {
+			max_context_tokens: 100000,
+			overleg_max_context_tokens: 16000,
+		});
 	});
 });
