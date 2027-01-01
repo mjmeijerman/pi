@@ -1,0 +1,533 @@
+#!/usr/bin/env node
+// review-runner — one small, standalone review call over a complete review package.
+//
+// The runner validates the package from the package directory (which must be the real
+// working directory), reads the instruction file as bytes and hands it unchanged as one
+// argv argument to one review call through bin/pi-bare. A technical failure is never
+// presented as a PASS or BLOCK verdict, and no retry is made.
+//
+// One program, one input route: every required and optional input is read by the same
+// readInput(label, path) -> Buffer function, which checks regular file (never a symlink)
+// and non-empty on bytes, and every validator works on those original bytes. Nothing is
+// decoded to a string before validation, and no Bash layer or adapter process sits between
+// the inputs and the review call.
+"use strict";
+
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+const { spawnSync } = require("child_process");
+
+const prog = path.basename(process.argv[1] || "review-runner");
+
+const USAGE = `usage: review-runner --package DIR --instruction FILE --output FILE [--timeout SECONDS]
+
+Runs exactly one review call for the review package in DIR. DIR must be the current
+working directory (its realpath must equal the runner's real working directory).
+
+  --package DIR       package directory, and current working directory
+  --instruction FILE  instruction text, read verbatim as one argument (no shell eval)
+  --output FILE       new file to write the review text to; must not already exist
+  --timeout SECONDS   positive integer timeout for the review call (default: 900)
+
+Package requirements (all from the package cwd):
+  - base.txt, target.txt, delta.patch, changed-files.json, diffstat.txt, head.txt,
+    report.md, spec.md: regular, readable, non-empty
+  - base.txt/target.txt: a full 40-hex SHA
+  - changed-files.json: a non-empty JSON list of non-empty path strings
+  - report.md: contains "Review tier:" and "## Evidence"
+  - previous-review.md / open-findings.md: if present, regular, readable and non-empty
+
+The review call prints exactly one verdict line, either:
+  Verdict: PASS
+or
+  Verdict: BLOCK
+Any other verdict shape — missing, malformed, duplicate or conflicting—is a technical
+failure. On success the complete review text is written unchanged to --output.
+
+Exit codes:
+  0  a valid verdict was written to --output
+  2  invalid arguments or invalid input; no model call, no output file
+  3  technical failure of the review call (nonzero/timeout/killed/empty/bad verdict);
+     no output file is written
+`;
+
+function failUsage(message) {
+	process.stderr.write(`${prog}: ${message}\n`);
+	process.exit(2);
+}
+
+function failInput(message) {
+	process.stderr.write(`${prog}: invalid input: ${message}\n`);
+	process.exit(2);
+}
+
+function failTechnical(message) {
+	process.stderr.write(`${prog}: technical failure: ${message}\n`);
+	process.exit(3);
+}
+
+// --- the one input route ------------------------------------------------------------------------
+// Every required and optional input goes through this function, and only this function:
+// lstat (exists, regular file, never a symlink), one readFileSync without an encoding, and
+// a non-empty check on the original bytes. The validator gets the very same Buffer.
+function readInput(label, p) {
+	let st;
+	try {
+		st = fs.lstatSync(p);
+	} catch (e) {
+		if (e && e.code === "ENOENT") failInput(`${label} is missing: ${p}`);
+		failInput(`${label} cannot be inspected: ${p}: ${e && e.message ? e.message : String(e)}`);
+	}
+	if (st.isSymbolicLink()) failInput(`${label} must be a regular file, not a symlink: ${p}`);
+	if (!st.isFile()) failInput(`${label} is not a regular file: ${p}`);
+	let bytes;
+	try {
+		bytes = fs.readFileSync(p);
+	} catch (e) {
+		failInput(`cannot read ${label}: ${p}: ${e && e.message ? e.message : String(e)}`);
+	}
+	if (!Buffer.isBuffer(bytes)) bytes = Buffer.from(bytes);
+	if (bytes.length === 0) failInput(`${label} is empty: ${p}`);
+	return bytes;
+}
+
+function readOptionalInput(label, p) {
+	try {
+		fs.lstatSync(p);
+	} catch (e) {
+		if (e && e.code === "ENOENT") return null;
+	}
+	return readInput(label, p);
+}
+
+// Fatal UTF-8 check on the original bytes: an invalid byte sequence becomes U+FFFD on
+// decode and can never round-trip, so the byte comparison catches it before any parser runs.
+function decodeUtf8Fatal(label, bytes) {
+	const text = bytes.toString("utf8");
+	if (!Buffer.from(text, "utf8").equals(bytes)) failInput(`${label} is not valid UTF-8 text`);
+	return text;
+}
+
+// --- validators on bytes ------------------------------------------------------------------------
+function validateShaBytes(label, p, bytes) {
+	let hex;
+	if (bytes.length === 40) hex = bytes;
+	else if (bytes.length === 41 && bytes[40] === 0x0a) hex = bytes.subarray(0, 40);
+	else failInput(`${label} must be a full 40-hex SHA (40 hex, optional single trailing LF): ${p}`);
+	for (let i = 0; i < 40; i += 1) {
+		const c = hex[i];
+		const isHex = (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66) || (c >= 0x41 && c <= 0x46);
+		if (!isHex) failInput(`${label} must be a full 40-hex SHA (40 hex, optional single trailing LF): ${p}`);
+	}
+}
+
+function validateChangedFilesBytes(p, bytes) {
+	const text = decodeUtf8Fatal("changed-files.json", bytes);
+	let list;
+	try {
+		list = JSON.parse(text);
+	} catch (e) {
+		failInput(`changed-files.json is not a valid JSON list of paths: invalid JSON: ${e.message}`);
+	}
+	if (!Array.isArray(list)) failInput("changed-files.json is not a valid JSON list of paths: not a JSON list");
+	if (list.length === 0) failInput("changed-files.json is not a valid JSON list of paths: empty list");
+	for (const entry of list) {
+		if (typeof entry !== "string" || entry.length === 0) {
+			failInput("changed-files.json is not a valid JSON list of paths: every entry must be a non-empty path string");
+		}
+	}
+}
+
+function requireMarker(label, p, bytes, marker) {
+	if (!bytes.includes(Buffer.from(marker, "latin1"))) failInput(`${label} does not contain '${marker}'`);
+}
+
+// --- arguments ----------------------------------------------------------------------------------
+let pkg = "";
+let instructionPath = "";
+let outputPath = "";
+let timeoutS = "900";
+
+const argv = process.argv.slice(2);
+let i = 0;
+while (i < argv.length) {
+	const arg = argv[i];
+	if (arg === "-h" || arg === "--help") {
+		process.stdout.write(USAGE);
+		process.exit(0);
+	}
+	if (arg === "--package" || arg.startsWith("--package=")) {
+		if (pkg !== "") failUsage("duplicate --package");
+		if (arg === "--package") {
+			if (i + 1 >= argv.length) failUsage("--package needs a directory");
+			i += 1;
+			pkg = argv[i];
+		} else {
+			pkg = arg.slice("--package=".length);
+		}
+		i += 1;
+		continue;
+	}
+	if (arg === "--instruction" || arg.startsWith("--instruction=")) {
+		if (instructionPath !== "") failUsage("duplicate --instruction");
+		if (arg === "--instruction") {
+			if (i + 1 >= argv.length) failUsage("--instruction needs a file");
+			i += 1;
+			instructionPath = argv[i];
+		} else {
+			instructionPath = arg.slice("--instruction=".length);
+		}
+		i += 1;
+		continue;
+	}
+	if (arg === "--output" || arg.startsWith("--output=")) {
+		if (outputPath !== "") failUsage("duplicate --output");
+		if (arg === "--output") {
+			if (i + 1 >= argv.length) failUsage("--output needs a file");
+			i += 1;
+			outputPath = argv[i];
+		} else {
+			outputPath = arg.slice("--output=".length);
+		}
+		i += 1;
+		continue;
+	}
+	if (arg === "--timeout" || arg.startsWith("--timeout=")) {
+		if (arg === "--timeout") {
+			if (i + 1 >= argv.length) failUsage("--timeout needs seconds");
+			i += 1;
+			timeoutS = argv[i];
+		} else {
+			timeoutS = arg.slice("--timeout=".length);
+		}
+		i += 1;
+		continue;
+	}
+	if (arg === "--") {
+		i += 1;
+		if (i < argv.length) failUsage(`unexpected argument: ${argv[i]}`);
+		continue;
+	}
+	if (arg.startsWith("-")) failUsage(`unknown option: ${arg}`);
+	failUsage(`unexpected argument: ${arg}`);
+}
+
+if (pkg === "") failUsage("missing --package");
+if (instructionPath === "") failUsage("missing --instruction");
+if (outputPath === "") failUsage("missing --output");
+if (!/^[1-9][0-9]*$/.test(timeoutS)) {
+	failUsage(`--timeout must be a positive integer number of seconds: ${timeoutS}`);
+}
+
+// --- package directory must be the real working directory ---------------------------------------
+let pkgStat = null;
+try {
+	pkgStat = fs.statSync(pkg);
+} catch (e) {
+	pkgStat = null;
+}
+if (!pkgStat || !pkgStat.isDirectory()) failInput(`package directory is missing or not a directory: ${pkg}`);
+let packageReal;
+try {
+	packageReal = fs.realpathSync(pkg);
+} catch (e) {
+	failInput(`cannot resolve package directory: ${pkg}`);
+}
+let cwdReal;
+try {
+	cwdReal = fs.realpathSync(process.cwd());
+} catch (e) {
+	failInput("cannot resolve current working directory");
+}
+if (packageReal !== cwdReal) {
+	failInput(`package directory is not the working directory (package: ${packageReal}, cwd: ${cwdReal})`);
+}
+
+// --- instruction and package validation from the cwd (all through readInput) --------------------
+const instructionBytes = readInput("instruction file", instructionPath);
+if (instructionBytes.includes(0)) failInput("instruction file contains a NUL byte");
+const prompt = decodeUtf8Fatal("instruction file", instructionBytes);
+
+const required = ["base.txt", "target.txt", "delta.patch", "changed-files.json", "diffstat.txt", "head.txt", "report.md", "spec.md"];
+const packageBytes = new Map();
+for (const name of required) {
+	packageBytes.set(name, readInput(`package file ${name}`, `./${name}`));
+}
+for (const name of ["previous-review.md", "open-findings.md"]) {
+	readOptionalInput(`optional package file ${name}`, `./${name}`);
+}
+
+validateShaBytes("base.txt", "./base.txt", packageBytes.get("base.txt"));
+validateShaBytes("target.txt", "./target.txt", packageBytes.get("target.txt"));
+validateChangedFilesBytes("./changed-files.json", packageBytes.get("changed-files.json"));
+requireMarker("report.md", "./report.md", packageBytes.get("report.md"), "Review tier:");
+requireMarker("report.md", "./report.md", packageBytes.get("report.md"), "## Evidence");
+
+// --- output path validation (before any call) ---------------------------------------------------
+if (outputPath.endsWith("/")) failInput(`output path must not end with a slash: ${outputPath}`);
+const outDir = path.dirname(outputPath);
+const outBase = path.basename(outputPath);
+if (outBase === "" || outBase === "." || outBase === "..") {
+	failInput(`output path has no file name: ${outputPath}`);
+}
+let outputIsDir = false;
+try {
+	outputIsDir = fs.statSync(outputPath).isDirectory();
+} catch (e) {
+	outputIsDir = false;
+}
+if (outputIsDir) failInput(`output path is a directory: ${outputPath}`);
+let outputExists = false;
+try {
+	fs.lstatSync(outputPath);
+	outputExists = true;
+} catch (e) {
+	outputExists = false;
+}
+if (outputExists) failInput(`output path already exists; refusing to overwrite: ${outputPath}`);
+let outDirStat = null;
+try {
+	outDirStat = fs.statSync(outDir);
+} catch (e) {
+	outDirStat = null;
+}
+if (!outDirStat || !outDirStat.isDirectory()) failInput(`output directory does not exist: ${outDir}`);
+try {
+	fs.accessSync(outDir, fs.constants.X_OK);
+} catch (e) {
+	failInput(`output directory is not searchable: ${outDir}`);
+}
+try {
+	fs.accessSync(outDir, fs.constants.W_OK);
+} catch (e) {
+	failInput(`output directory is not writable: ${outDir}`);
+}
+let outDirReal;
+try {
+	outDirReal = fs.realpathSync(outDir);
+} catch (e) {
+	failInput(`cannot resolve output directory: ${outDir}`);
+}
+const nameMaxRes = spawnSync("getconf", ["NAME_MAX", outDirReal], { encoding: "utf8" });
+const nameMaxText = nameMaxRes && !nameMaxRes.error && nameMaxRes.status === 0 ? String(nameMaxRes.stdout || "").replace(/\s+/g, "") : "";
+if (!/^[0-9]+$/.test(nameMaxText)) {
+	failTechnical(`invalid maximum file name length for output directory: ${outDir}`);
+}
+const outBaseBytes = Buffer.byteLength(outBase, "utf8");
+const nameMax = Number(nameMaxText);
+if (outBaseBytes > nameMax) {
+	failInput(`output file name is too long (${outBaseBytes} bytes, NAME_MAX ${nameMax}): ${outputPath}`);
+}
+
+// --- review call --------------------------------------------------------------------------------
+let here;
+try {
+	here = path.dirname(fs.realpathSync(process.argv[1]));
+} catch (e) {
+	failTechnical("cannot resolve the runner's own directory");
+}
+const root = path.dirname(here);
+const piBare = path.join(here, "pi-bare");
+try {
+	fs.accessSync(piBare, fs.constants.X_OK);
+} catch (e) {
+	failTechnical(`bin/pi-bare is missing or not executable: ${piBare}`);
+}
+const oauthGuard = path.join(root, "agent", "extensions", "boss-oauth-only.ts");
+let guardStat = null;
+try {
+	guardStat = fs.statSync(oauthGuard);
+} catch (e) {
+	guardStat = null;
+}
+if (!guardStat || !guardStat.isFile()) failTechnical(`OAuth-only guard is missing: ${oauthGuard}`);
+
+function findOnPath(name) {
+	const pathEnv = process.env.PATH || "";
+	for (const dir of pathEnv.split(path.delimiter)) {
+		if (dir === "") continue;
+		const candidate = path.join(dir, name);
+		try {
+			fs.accessSync(candidate, fs.constants.X_OK);
+			if (fs.statSync(candidate).isFile()) return candidate;
+		} catch (e) {
+			/* keep looking */
+		}
+	}
+	return null;
+}
+const timeoutBin = findOnPath("timeout");
+if (!timeoutBin) failTechnical("the timeout command is not available");
+
+// The environment for the one review call is built in exactly one place.
+function reviewCallEnv() {
+	const env = { ...process.env };
+	for (const key of Object.keys(env)) {
+		if (/^PI_CONTEXT_/.test(key) || /^PI_OM_/.test(key) || /^PI_TOOL_CONTEXT_/.test(key)) delete env[key];
+	}
+	delete env.PI_CODING_AGENT_DIR;
+	delete env.PI_HOME;
+	delete env.PI_AGENT_DIR;
+	delete env.PI_OBSERVATIONAL_MEMORY;
+	// Explicitly disable context-memory/context-saving helpers for this one process. This is
+	// belt-and-braces with --no-extensions below: no observer/consolidator can be started.
+	const disabled = {
+		PI_CONTEXT_SAVINGS: "0",
+		PI_OM_AUTOSTART: "0",
+		PI_TOOL_CONTEXT_BUDGET: "0",
+		PI_CONTEXT_USAGE_METER: "0",
+		PI_CONTEXT_READ_WINDOW: "0",
+		PI_CONTEXT_MEMORY_WINDOW: "0",
+		PI_CONTEXT_RETRIEVAL: "0",
+		PI_CONTEXT_LOOP_GUARD: "0",
+		PI_CONTEXT_SKILL_ROUTING: "0",
+	};
+	return Object.assign(env, disabled);
+}
+
+const callArgs = [
+	"--kill-after=2s",
+	`${timeoutS}s`,
+	piBare,
+	"--provider",
+	"openai",
+	"--model",
+	"gpt-6.3-astra",
+	"--thinking",
+	"medium",
+	"--tools",
+	"read",
+	"--no-session",
+	"--no-extensions",
+	"--no-mcp",
+	"--no-skills",
+	"--no-prompt-templates",
+	"--no-context-files",
+	"-e",
+	oauthGuard,
+	"-p",
+	"--",
+	prompt,
+];
+
+const res = spawnSync(timeoutBin, callArgs, {
+	env: reviewCallEnv(),
+	cwd: process.cwd(),
+	stdio: ["ignore", "pipe", "pipe"],
+	maxBuffer: 64 * 1024 * 1024,
+});
+
+function toBuffer(value) {
+	if (Buffer.isBuffer(value)) return value;
+	if (value === undefined || value === null) return Buffer.alloc(0);
+	return Buffer.from(String(value), "utf8");
+}
+
+function firstDetailLine(text) {
+	const first = text.split("\n")[0] || "";
+	return first.replace(/\r/g, "");
+}
+
+const stdoutBytes = toBuffer(res.stdout);
+const stderrText = toBuffer(res.stderr).toString("latin1");
+
+if (res.error) failTechnical(`cannot start review call: ${res.error.message}`);
+const detail = firstDetailLine(stderrText);
+if (typeof res.status !== "number") {
+	failTechnical(`review call was killed by signal ${res.signal || "unknown"}; no verdict written`);
+}
+if (res.status === 124) {
+	failTechnical(`review call timed out after ${timeoutS}s (exit 124); no verdict written`);
+}
+if (res.status === 137) {
+	failTechnical(`review call was killed by the ${timeoutS}s timeout (exit 137); no verdict written`);
+}
+if (res.status !== 0) {
+	if (detail !== "") failTechnical(`review call failed (exit ${res.status}): ${detail}; no verdict written`);
+	failTechnical(`review call failed (exit ${res.status}); no verdict written`);
+}
+
+// ------------------------------------------------------------------------------------------------
+const outputText = stdoutBytes.toString("latin1");
+if (!/[^ \t\n\v\f\r]/.test(outputText)) failTechnical("review call produced empty output; no verdict written");
+
+const verdictHead = /^[ \t\v\f\r]*[Vv][Ee][Rr][Dd][Ii][Cc][Tt][ \t]*:/;
+const verdictValid = /^[ \t\v\f\r]*[Vv][Ee][Rr][Dd][Ii][Cc][Tt][ \t]*:[ \t]*(PASS|BLOCK)[ \t]*$/;
+const verdictPass = /PASS[ \t]*$/;
+let total = 0;
+let valid = 0;
+let malformed = 0;
+let verdict = "";
+for (let line of outputText.split("\n")) {
+	line = line.replace(/\r$/, "");
+	if (verdictHead.test(line)) {
+		total += 1;
+		if (verdictValid.test(line)) {
+			valid += 1;
+			verdict = verdictPass.test(line) ? "PASS" : "BLOCK";
+		} else {
+			malformed += 1;
+		}
+	}
+}
+
+if (malformed !== 0 || (total === 1 && valid !== 1)) {
+	failTechnical("review output contains a malformed verdict line; no verdict written");
+}
+if (total === 0) failTechnical("review output contains no verdict line; no verdict written");
+if (total > 1) failTechnical("review output contains multiple verdict lines (ambiguous); no verdict written");
+if (valid !== 1 || (verdict !== "PASS" && verdict !== "BLOCK")) {
+	failTechnical("review output has no unambiguous PASS/BLOCK verdict; no verdict written");
+}
+
+// Write the review text unchanged, atomically, without ever overwriting an existing file.
+let tmpOut = "";
+let tmpFd;
+try {
+	tmpOut = path.join(outDir, `.review-runner-out.${process.pid}.${crypto.randomBytes(6).toString("hex")}`);
+	tmpFd = fs.openSync(tmpOut, "wx", 0o600);
+} catch (e) {
+	if (tmpOut) {
+		try {
+			fs.unlinkSync(tmpOut);
+		} catch (ignored) {
+			/* nothing to clean up */
+		}
+	}
+	failTechnical(`cannot create a temporary output file in ${outDir}`);
+}
+try {
+	fs.writeFileSync(tmpFd, stdoutBytes);
+	fs.closeSync(tmpFd);
+} catch (e) {
+	try {
+		fs.closeSync(tmpFd);
+	} catch (ignored) {
+		/* already closed */
+	}
+	try {
+		fs.unlinkSync(tmpOut);
+	} catch (ignored) {
+		/* nothing to clean up */
+	}
+	failTechnical(`cannot write review output in ${outDir}`);
+}
+try {
+	fs.linkSync(tmpOut, outputPath);
+} catch (e) {
+	try {
+		fs.unlinkSync(tmpOut);
+	} catch (ignored) {
+		/* nothing to clean up */
+	}
+	failTechnical(`output path exists or cannot be created; refusing to overwrite: ${outputPath}`);
+}
+try {
+	fs.unlinkSync(tmpOut);
+} catch (ignored) {
+	/* the verdict file is already in place */
+}
+
+process.stdout.write(`${prog}: review written to ${outputPath}\n`);
+process.exit(0);
