@@ -13,17 +13,13 @@ export function rowLabel(space, record) {
 	return String(space?.id ?? "").trim();
 }
 
-/** The recorded space that belongs to a live space: by id first, then by name. */
+/** The unique recorded space that belongs to a live space: by stable id only; duplicates fail closed. */
 export function recordForSpace(records, space) {
 	const list = Array.isArray(records) ? records : [];
 	const id = String(space?.id ?? "").trim();
-	if (id) {
-		const byId = list.find((record) => String(record?.id ?? "").trim() === id);
-		if (byId) return byId;
-	}
-	const name = String(space?.name ?? "").trim();
-	if (!name) return null;
-	return list.find((record) => String(record?.name ?? "").trim() === name) ?? null;
+	if (!id) return null;
+	const matches = list.filter((record) => String(record?.id ?? "").trim() === id);
+	return matches.length === 1 ? matches[0] : null;
 }
 
 /**
@@ -51,17 +47,20 @@ export function bossTabId(record, space) {
 }
 
 /**
- * The Overleg tab's id: the record's `overleg_tab`, else a live tab named like `overleg`, else
- * empty (a record from the single-tab past has no Overleg role).
+ * The Overleg tab's id: the recorded stable tab id, validated against the live space's tabs.
+ * An absent, stale or name-only role is empty — a display name is never used as identity.
  */
 export function overlegTabId(record, space) {
 	const tabs = Array.isArray(space?.tabs) ? space.tabs : [];
 	const tabId = String(record?.overleg_tab ?? "").trim();
-	if (tabId && tabs.some((tab) => String(tab?.id ?? "").trim() === tabId)) return tabId;
-	const name = String(record?.overleg ?? "").trim();
-	if (!name) return "";
-	const named = tabs.find((tab) => String(tab?.name ?? "").trim() === name);
-	return named ? String(named.id ?? "").trim() : "";
+	if (!tabId) return "";
+	const live = tabs.some((tab) => tabIdOf(tab) === tabId);
+	return live ? tabId : "";
+}
+
+/** A tab's stable id, from the legacy `id` or the live API's `tab_id`. */
+function tabIdOf(tab) {
+	return String(tab?.id ?? tab?.tab_id ?? "").trim();
 }
 
 /**
@@ -193,13 +192,100 @@ export function clickPlan({ space, record, panes } = {}) {
 	return commands;
 }
 
+function isSpaceActive(space) {
+	return Boolean(space && (space.active === true || space.is_active === true || space.focused === true));
+}
+
+function isTabActive(space, tabId) {
+	if (!space || !tabId) return false;
+	const active = String(space.activeTab ?? space.active_tab ?? space.activeTabId ?? space.active_tab_id ?? "").trim();
+	if (active && active === tabId) return true;
+	const tabs = Array.isArray(space.tabs) ? space.tabs : [];
+	const tab = tabs.find((one) => tabIdOf(one) === tabId);
+	return Boolean(tab && (tab.active === true || tab.focused === true));
+}
+
+/**
+ * The sidebar's own navigation route: click a row and open that live space's existing Overleg
+ * tab. The target is resolved again at click time from stable ids (row id -> live space id ->
+ * record id -> live tab id); a stale row, space, record or tab is never used. When Overleg is
+ * already the active tab and the space is active it is a no-op; when Overleg is missing or its
+ * id is stale, only the native space focus runs, which restores the space's last active tab.
+ */
+export function overlegNavPlan({ space, spaces, records, panes } = {}) {
+	const spaceId = String(space?.id ?? "").trim();
+	if (!spaceId) return [];
+	const liveSpaces = Array.isArray(spaces) ? spaces : [space].filter(Boolean);
+	const liveSpace = liveSpaces.find((one) => String(one?.id ?? "").trim() === spaceId);
+	if (!liveSpace) return [];
+	const liveRecord = recordForSpace(records, liveSpace);
+	const tabId = overlegTabId(liveRecord, liveSpace);
+	if (!tabId) return [{ name: "space.select", args: { id: spaceId } }];
+	const spaceActive = isSpaceActive(liveSpace);
+	const tabActive = isTabActive(liveSpace, tabId);
+	if (spaceActive && tabActive) return [];
+	const commands = [];
+	if (!spaceActive) commands.push({ name: "space.select", args: { id: spaceId } });
+	if (!tabActive) commands.push({ name: "tab.select", args: { id: tabId } });
+	return commands;
+}
+
 const WORKING_STATUS = /^(working|busy|running|thinking|generating)$/i;
+const WAITING_STATUS = /^(waiting|waiting[-_ ]?(for)?[-_ ]?(input|user|approval|permission|review)?|awaiting([-_ ].*)?|input[-_ ]?needed|needs[-_ ]?input|paused)$/i;
+const SHELL_NAME = /^(shell|bash|zsh|sh|dash|ksh|tcsh|fish|cmd|cmd\.exe|powershell|pwsh|nu|nushell)$/i;
 const ERROR_STATUS = /^(error|errors|errored|failed|failure|blocked|dead|crashed|unhealthy|exited-with-error)$/i;
+
+function statusWords(item) {
+	return [item?.status, item?.state, item?.activity, item?.phase, item?.agent_status, item?.agentState, item?.health]
+		.map((value) => String(value ?? "").trim())
+		.filter(Boolean);
+}
+
+/** A shell is a terminal, never an AI agent; a null `agent` field marks a non-agent pane. */
+export function isShell(item) {
+	if (!item || typeof item !== "object") return false;
+	if (item.shell === true || item.isShell === true || item.is_shell === true) return true;
+	if (Object.prototype.hasOwnProperty.call(item, "agent") && (item.agent === null || item.agent === "")) return true;
+	const markers = [item.kind, item.type, item.app, item.agent, item.program, item.process, item.shellName, item.shell_name];
+	for (const marker of markers) {
+		const value = String(marker ?? "").trim();
+		if (!value) continue;
+		const base = value.split(/[\\/]/).pop() ?? value;
+		if (SHELL_NAME.test(value) || SHELL_NAME.test(base)) return true;
+	}
+	return false;
+}
+
+const AI_KIND = /^(agent|ai|assistant|llm)$/i;
+
+/** Positive AI-agent identification: shells and unclassified processes never qualify. */
+export function isAiAgent(item) {
+	if (!item || typeof item !== "object") return false;
+	if (isShell(item)) return false;
+	for (const marker of [item.agent, item.display_agent, item.displayAgent, item.agent_name, item.agentName]) {
+		if (typeof marker !== "string") continue;
+		const value = marker.trim();
+		if (!value) continue;
+		const base = value.split(/[\\/]/).pop() ?? value;
+		if (!SHELL_NAME.test(value) && !SHELL_NAME.test(base)) return true;
+	}
+	if (item.isAgent === true || item.is_agent === true || item.is_ai === true || item.isAI === true || item.ai === true) return true;
+	const kind = typeof (item.kind ?? item.type) === "string" ? String(item.kind ?? item.type).trim() : "";
+	return Boolean(kind && AI_KIND.test(kind));
+}
+
+/** A waiting agent is not working: its turn is blocked on the person or another event. */
+export function isWaiting(item) {
+	if (!item || typeof item !== "object") return false;
+	if (item.waiting === true || item.isWaiting === true || item.is_waiting === true || item.awaiting === true) return true;
+	if (item.agent_status === "blocked" || item.status === "blocked") return true;
+	return statusWords(item).some((word) => WAITING_STATUS.test(word));
+}
 
 /** An agent/terminal item is busy when herdr says its status is working. */
 export function isWorking(item) {
-	const raw = item?.status ?? item?.state ?? item?.activity ?? item?.phase ?? "";
-	return WORKING_STATUS.test(String(raw).trim());
+	if (!item || isShell(item) || isWaiting(item)) return false;
+	return statusWords(item).some((word) => WORKING_STATUS.test(word));
 }
 
 /** An agent/terminal item is in error when herdr or hc ls says error/blocked/failed/dead. */
@@ -230,53 +316,210 @@ export function spaceTerminalIds(space, record, panes) {
 	return ids;
 }
 
-/**
- * The agents and terminals of this space that match a status predicate, in list order and
- * deduped by terminal id: one worker listed as both an agent and a terminal counts once.
- */
-function spaceItems(space, record, panes, agents, terminals, matches) {
-	if (!space) return [];
-	const ids = spaceTerminalIds(space, record, panes);
-	const spaceId = String(space?.id ?? "").trim();
-	const spaceName = String(space?.name ?? "").trim();
-	const seen = new Set();
-	const out = [];
-	let at = 0;
-	for (const item of [...(Array.isArray(agents) ? agents : []), ...(Array.isArray(terminals) ? terminals : [])]) {
-		const index = at++;
-		if (!matches(item)) continue;
-		const tid = String(item?.terminal ?? item?.address ?? item?.id ?? "").trim();
-		let member = Boolean(tid && ids.has(tid));
-		if (!member) {
-			const where = item?.spaceId ?? item?.space?.id ?? item?.spaceName ?? item?.space?.name ?? item?.space ?? "";
-			const label = typeof where === "string" ? where.trim() : "";
-			member = Boolean(label && (label === spaceId || label === spaceName));
-		}
-		if (!member) continue;
-		const key = tid ? `t:${tid}` : `i:${index}`;
-		if (seen.has(key)) continue;
-		seen.add(key);
-		out.push(item);
-	}
-	return out;
+function paneTerminalId(pane) {
+	return String(pane?.terminal ?? pane?.terminal_id ?? pane?.address ?? "").trim();
 }
 
-/** How many workers (agents/terminals) in this space are busy right now, deduped. */
-export function spaceWorkingCount(space, record, panes, agents, terminals) {
-	return spaceItems(space, record, panes, agents, terminals, isWorking).length;
+function paneTabId(pane) {
+	return String(pane?.tab ?? pane?.tab_id ?? "").trim();
+}
+
+function itemTerminalId(item, source = "agents") {
+	const direct = String(item?.terminal ?? item?.terminal_id ?? item?.address ?? "").trim();
+	if (direct) return direct;
+	// In the terminals() collection `id` is the terminal id; in agents() it is an agent id.
+	return source === "terminals" ? String(item?.id ?? "").trim() : "";
+}
+
+function itemAgentId(item, source = "agents") {
+	const direct = String(item?.agent_id ?? item?.agentId ?? "").trim();
+	if (direct) return direct;
+	return source === "agents" ? String(item?.id ?? "").trim() : "";
+}
+
+function itemSpaceId(item) {
+	return String(
+		item?.spaceId ??
+			item?.space_id ??
+			item?.workspace_id ??
+			item?.workspaceId ??
+			item?.space?.id ??
+			(typeof item?.space === "string" ? item.space : ""),
+	).trim();
+}
+
+function itemSpaceName(item) {
+	return String(
+		item?.spaceName ??
+			item?.space_name ??
+			item?.workspaceName ??
+			item?.workspace?.label ??
+			item?.workspace?.name ??
+			item?.space?.name ??
+			"",
+	).trim();
+}
+
+function itemStableKey(item, source) {
+	const tid = itemTerminalId(item, source);
+	if (tid) return `t:${tid}`;
+	const aid = itemAgentId(item, source);
+	return aid ? `a:${aid}` : "";
+}
+
+/** Live terminal -> owning space ids, from live panes and live tabs only (never a record snapshot). */
+function terminalOwners(liveSpaces, panes) {
+	const owners = new Map();
+	const liveIds = new Set();
+	const tabOwners = new Map();
+	const addOwner = (tid, owner) => {
+		if (!tid || !owner) return;
+		if (!owners.has(tid)) owners.set(tid, new Set());
+		owners.get(tid).add(owner);
+	};
+	for (const live of liveSpaces) {
+		const id = String(live?.id ?? "").trim();
+		if (!id) continue;
+		liveIds.add(id);
+		for (const tab of Array.isArray(live?.tabs) ? live.tabs : []) {
+			const tabId = tabIdOf(tab);
+			if (!tabId) continue;
+			if (!tabOwners.has(tabId)) tabOwners.set(tabId, new Set());
+			tabOwners.get(tabId).add(id);
+			for (const term of Array.isArray(tab?.terminals) ? tab.terminals : []) {
+				const tid = String(term?.terminal ?? term?.terminal_id ?? term?.address ?? term?.id ?? term ?? "").trim();
+				addOwner(tid, id);
+			}
+		}
+	}
+	for (const pane of Array.isArray(panes) ? panes : []) {
+		const tid = paneTerminalId(pane);
+		if (!tid) continue;
+		const direct = itemSpaceId(pane);
+		if (direct && liveIds.has(direct)) addOwner(tid, direct);
+		const tab = paneTabId(pane);
+		if (tab && tabOwners.has(tab)) {
+			for (const owner of tabOwners.get(tab)) addOwner(tid, owner);
+		}
+	}
+	return owners;
+}
+
+function uniqueSpaceNames(liveSpaces) {
+	const index = new Map();
+	for (const live of liveSpaces) {
+		const id = String(live?.id ?? "").trim();
+		const name = String(live?.name ?? "").trim();
+		if (!id || !name) continue;
+		if (!index.has(name)) index.set(name, []);
+		index.get(name).push(id);
+	}
+	return index;
+}
+
+/**
+ * Resolve one activity item to its stable owning space id, fail-closed: conflicting stable ids
+ * have no owner; a live terminal owner beats a display name; a unique live name is only the
+ * last fallback when no stable space id or live terminal owner exists.
+ */
+function itemSpaceOwner(item, source, liveSpaces, liveIds, owners, nameIndex) {
+	const sid = itemSpaceId(item);
+	const tid = itemTerminalId(item, source);
+	const terminalSet = tid ? owners.get(tid) : null;
+	let paneOwner = "";
+	if (terminalSet) {
+		if (terminalSet.size !== 1) return "";
+		paneOwner = [...terminalSet][0];
+	}
+	if (sid) {
+		if (!liveIds.has(sid)) return "";
+		if (paneOwner && paneOwner !== sid) return "";
+		return sid;
+	}
+	if (paneOwner) return paneOwner;
+	const name = itemSpaceName(item);
+	if (!name) return "";
+	const ids = nameIndex.get(name) ?? [];
+	return ids.length === 1 ? ids[0] : "";
+}
+
+/**
+ * Resolve every stable terminal/agent identity across all spaces once, before counting any row.
+ * agents() wins over terminals() for the same identity (so a stale terminal snapshot never
+ * overrides fresh agent state); conflicting owners for one identity count nowhere. Each identity
+ * has at most one winning item and one owning space, so no terminal can count in two rows.
+ */
+function resolvedItemsBySpace(liveSpaces, panes, agents, terminals) {
+	const liveIds = new Set(liveSpaces.map((live) => String(live.id).trim()));
+	const owners = terminalOwners(liveSpaces, panes);
+	const nameIndex = uniqueSpaceNames(liveSpaces);
+	const byKey = new Map();
+	const collect = (source, list) => {
+		for (const item of Array.isArray(list) ? list : []) {
+			if (!item || typeof item !== "object") continue;
+			if (!isAiAgent(item)) continue;
+			const key = itemStableKey(item, source);
+			if (!key) continue;
+			const owner = itemSpaceOwner(item, source, liveSpaces, liveIds, owners, nameIndex);
+			if (!byKey.has(key)) byKey.set(key, { agents: [], terminals: [] });
+			byKey.get(key)[source].push({ item, owner });
+		}
+	};
+	collect("agents", agents);
+	collect("terminals", terminals);
+	const bySpace = new Map();
+	for (const entry of byKey.values()) {
+		const chosen = entry.agents.length > 0 ? entry.agents : entry.terminals;
+		const ownerSet = new Set();
+		for (const candidate of chosen) if (candidate.owner) ownerSet.add(candidate.owner);
+		if (ownerSet.size !== 1) continue;
+		const owner = [...ownerSet][0];
+		const winner = chosen.find((candidate) => candidate.owner === owner);
+		if (!winner) continue;
+		if (!bySpace.has(owner)) bySpace.set(owner, []);
+		bySpace.get(owner).push(winner.item);
+	}
+	return bySpace;
+}
+
+/**
+ * The agents and terminals of this live space that match a status predicate. Only positive AI
+ * agents with a stable terminal/agent id count, associated by stable ids first (space id and
+ * live terminal ownership); a unique live name is the last unambiguous fallback. Identity and
+ * source precedence are resolved globally across all spaces first.
+ */
+function spaceItems(space, record, panes, agents, terminals, matches, spaces) {
+	if (!space) return [];
+	const spaceId = String(space?.id ?? "").trim();
+	if (!spaceId) return [];
+	const liveSpaces = (Array.isArray(spaces) && spaces.length > 0 ? spaces : [space]).filter(
+		(live) => live && String(live?.id ?? "").trim(),
+	);
+	const bySpace = resolvedItemsBySpace(liveSpaces, panes, agents, terminals);
+	return (bySpace.get(spaceId) ?? []).filter((item) => matches(item));
+}
+
+/** How many truly working AI agents (including Overleg) are live in this space right now. */
+export function spaceWorkingCount(space, record, panes, agents, terminals, spaces) {
+	return spaceItems(space, record, panes, agents, terminals, isWorking, spaces).length;
+}
+
+/** The working-AI count for a row, from the live Herdr lists with no stored snapshot. */
+export function spaceActiveCount(space, spaces, panes, agents, terminals) {
+	return spaceWorkingCount(space, null, panes, agents, terminals, spaces);
 }
 
 /**
  * Whether anything in this space is working: an agent or terminal whose status says so, named
- * either by a terminal id in the space or by the space itself.
+ * by a stable terminal or space id (a unique live space name only as a last, unambiguous fallback).
  */
-export function spaceWorking(space, record, panes, agents, terminals) {
-	return spaceWorkingCount(space, record, panes, agents, terminals) > 0;
+export function spaceWorking(space, record, panes, agents, terminals, spaces) {
+	return spaceWorkingCount(space, record, panes, agents, terminals, spaces) > 0;
 }
 
 /** Whether anything in this space is in error: an agent or terminal with an error status. */
-export function spaceErrored(space, record, panes, agents, terminals) {
-	return spaceItems(space, record, panes, agents, terminals, isErrored).length > 0;
+export function spaceErrored(space, record, panes, agents, terminals, spaces) {
+	return spaceItems(space, record, panes, agents, terminals, isErrored, spaces).length > 0;
 }
 
 /**

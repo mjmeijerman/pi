@@ -43,7 +43,10 @@ import {
 	chatViewed,
 	clickPlan,
 	dropStaleReads,
+	isAiAgent,
 	isErrored,
+	isShell,
+	isWaiting,
 	isWorking,
 	dirnameOf,
 	messageCount,
@@ -52,12 +55,14 @@ import {
 	newestSessionName,
 	nextScanLimit,
 	openReadPlan,
+	overlegNavPlan,
 	parseBaselineOutput,
 	parseChatRead,
 	parseChatSeen,
 	parseScanFile,
 	parseSeenFile,
 	readCountOf,
+	recordForSpace,
 	resumeEntryFile,
 	resumeSessionPath,
 	rowLabel,
@@ -67,6 +72,7 @@ import {
 	serializeSeenFile,
 	sessionMessages,
 	sessionsDirFor,
+	spaceActiveCount,
 	spaceErrored,
 	spaceTerminalIds,
 	spaceWorking,
@@ -86,7 +92,7 @@ const HELPER = readFileSync(`${HERE}../../herdr-mods/chats/chats.mjs`, "utf8");
 const MOD = JSON.parse(readFileSync(`${HERE}../../herdr-mods/chats/mod.json`, "utf8"));
 
 const space = (id, name, tabs = [], extra = {}) => ({ id, name, named: true, index: 1, active: false, tabs, ...extra });
-const tab = (id, name) => ({ id, name, index: 1, active: false });
+const tab = (id, name, extra = {}) => ({ id, name, index: 1, active: false, ...extra });
 const record = (id, name, extra = {}) => ({ id, name, boss: "Boss", terminals: [], ...extra });
 
 test("rows: one per space, flat, in the Spaces list's order, label = space name", () => {
@@ -198,15 +204,15 @@ test("activity: a row is working when an agent or terminal in that space has a w
 		{ pane: "p3", terminal: "t-other", tab: "tb-elsewhere" },
 	];
 	assert.deepEqual([...spaceTerminalIds(sp, rec, panes)].sort(), ["t-boss", "t-worker"]);
-	assert.equal(spaceWorking(sp, rec, panes, [], [{ terminal: "t-boss", status: "idle" }]), false);
-	assert.equal(spaceWorking(sp, rec, panes, [{ terminal: "t-worker", status: "working" }], []), true);
+	assert.equal(spaceWorking(sp, rec, panes, [], [{ terminal: "t-boss", agent: "pi", status: "idle" }]), false);
+	assert.equal(spaceWorking(sp, rec, panes, [{ terminal: "t-worker", agent: "pi", status: "working" }], []), true);
 	// State/activity/phase are the other words herdr's agent list uses for the same thing.
-	assert.equal(spaceWorking(sp, rec, panes, [{ address: "t-boss", state: "thinking" }], []), true);
-	assert.equal(spaceWorking(sp, rec, panes, [], [{ terminal: "t-boss", activity: "busy" }]), true);
+	assert.equal(spaceWorking(sp, rec, panes, [{ address: "t-boss", agent: "pi", state: "thinking" }], []), true);
+	assert.equal(spaceWorking(sp, rec, panes, [], [{ terminal: "t-boss", agent: "pi", activity: "busy" }]), true);
 	// A working terminal in another space does not light this row.
-	assert.equal(spaceWorking(sp, rec, panes, [{ terminal: "t-other", status: "working" }], []), false);
+	assert.equal(spaceWorking(sp, rec, panes, [{ terminal: "t-other", agent: "pi", status: "working" }], []), false);
 	// An agent that names its space directly also counts.
-	assert.equal(spaceWorking(sp, rec, [], [{ id: "a1", spaceName: "harness", status: "working" }], []), true);
+	assert.equal(spaceWorking(sp, rec, [], [{ id: "a1", agent: "pi", spaceName: "harness", status: "working" }], []), true);
 	assert.equal(isWorking({ status: "idle" }), false);
 	assert.equal(isWorking({ status: "running" }), true);
 });
@@ -411,7 +417,7 @@ test("unread survives a hidden chat tab: the sidebar's own seen count drives bad
 	assert.deepEqual(parseChatSeen({ " t-x ": 3, bad: -1, worse: "x" }), { "t-x": 3 });
 });
 
-test("silent: the sidebar renders no Nieuw section, badge or spinner; rows and read state stay", () => {
+test("the sidebar renders no Nieuw section or unread/error badges; rows and read state stay", () => {
 	assert.match(MAIN, /chats-seen\.json/);
 	assert.match(MAIN, /SEEN_FILE/);
 	assert.match(MAIN, /syncSeen\(/);
@@ -420,7 +426,8 @@ test("silent: the sidebar renders no Nieuw section, badge or spinner; rows and r
 	assert.doesNotMatch(MAIN, /unreadRows\(/);
 	assert.doesNotMatch(MAIN, /chats-new-section/);
 	assert.doesNotMatch(MAIN, /child\("Nieuw"\)/);
-	assert.doesNotMatch(MAIN, /-activity-|-unread-|-error-/);
+	assert.doesNotMatch(MAIN, /-unread-|-error-/);
+	assert.match(MAIN, /chats-activity-/, "the working activity count renders");
 	const openStart = MAIN.indexOf("open(row, cx)");
 	const openBody = MAIN.slice(openStart, MAIN.indexOf("run(command.name", openStart));
 	assert.ok(openBody.includes("this.markRead(row, cx"), "opening still records read state");
@@ -458,19 +465,24 @@ test("incremental reads: byte offsets, folders and the mod's live follow hooks",
 	assert.deepEqual(parseScanFile(JSON.stringify({ "t-a": base })), { version: null, states: {} }, "a versionless file is ignored");
 });
 
-test("silent: the sidebar has no worker spinner or animation timer", () => {
-	assert.doesNotMatch(MAIN, /SPIN_MS/);
-	assert.doesNotMatch(MAIN, /spinTick/);
-	assert.doesNotMatch(MAIN, /anyWorking\(/);
-	assert.doesNotMatch(MAIN, /spinnerFrame\(/);
-	assert.doesNotMatch(MAIN, /chats-activity-/);
+test("the sidebar has a working-AI spinner and an animation timer that only repaints while active", () => {
+	assert.match(MAIN, /const SPIN_MS = 120/);
+	assert.match(MAIN, /this\.spinTick = 0/);
+	assert.match(MAIN, /cx\.timer\.every\(SPIN_MS, \(cx\) => \{/);
+	assert.match(MAIN, /if \(!this\.anyWorking\(\)\) return;/);
+	assert.match(MAIN, /spinnerFrame\(this\.spinTick\)/);
+	assert.match(MAIN, /chats-activity-/);
+	assert.equal(spinnerFrame(0), SPINNER_FRAMES[0]);
+	assert.equal(spinnerFrame(SPINNER_FRAMES.length), SPINNER_FRAMES[0]);
 });
 
-test("the mod: rows and chat clicks stay, without spinner, badges or Nieuw", () => {
+test("the mod: rows, activity and the separate Overleg route stay, without unwanted badges or Nieuw", () => {
 	assert.match(MAIN, /\bagents\b/);
 	assert.match(MAIN, /\bterminals\b/);
 	assert.match(MAIN, /chatRows\(this\.spaces, this\.records\)/);
-	assert.match(MAIN, /clickPlan\(/);
+	assert.match(MAIN, /clickPlan\(/, "Todo keeps its own chat route");
+	assert.match(MAIN, /overlegNavPlan\(/);
+	assert.match(MAIN, /spaceActiveCount\(/);
 	assert.match(MAIN, /chat-read\.json/);
 	assert.match(MAIN, /writeTextFile\(READ_FILE/);
 	assert.match(MAIN, /parseChatRead\(/);
@@ -483,7 +495,7 @@ test("the mod: rows and chat clicks stay, without spinner, badges or Nieuw", () 
 	assert.match(MAIN, /refreshLater\(/);
 	assert.match(MAIN, /dirnameOf\(/);
 	assert.match(MAIN, /markRead\(row, cx\)/);
-	assert.doesNotMatch(MAIN, /spaceWorking\(|spaceWorkingCount|spaceErrored\(|unreadRows\(|spinnerFrame\(|-activity-|-unread-|-error-|chats-new-section|child\("Nieuw"\)/);
+	assert.doesNotMatch(MAIN, /spaceErrored\(|unreadRows\(|-unread-|-error-|chats-new-section|child\("Nieuw"\)/);
 	assert.doesNotMatch(MAIN, /"Agents"/, "the panel is Chats, never a second heading");
 });
 
@@ -798,6 +810,7 @@ function makeView(cx) {
 		seenRaw: null,
 		seenWrites: 0,
 		spinTick: 0,
+		navGeneration: 0,
 		counts: {},
 		sessionFiles: {},
 		sessionStates: {},
@@ -1281,38 +1294,542 @@ test("helpers: versioned seen file, stale reads, chunk math and baseline boundar
 });
 
 
-test("workers: busy status is counted internally but the sidebar renders no spinner", async () => {
+test("functional: the real mod renders the spinner around the working AI count and hides it at zero and after working→idle", async () => {
 	twoSpaceEnv();
 	const cx = makeContext();
 	const view = makeView(cx);
 	view.refresh(cx);
 	await cx.settle();
 
+	let tree = view.render(cx);
+	assert.equal(byId(tree, "chats-activity-0"), null, "zero working agents renders nothing");
+	assert.equal(byId(tree, "chats-activity-1"), null, "zero working agents renders nothing on the other row");
+
 	stub.panes = [
 		{ pane: "pa", terminal: "t-a", tab: "tb-a" },
 		{ pane: "pa2", terminal: "t-extra", tab: "tb-a" },
+		{ pane: "pshell", terminal: "t-shell", tab: "tb-a" },
+		{ pane: "pwait", terminal: "t-wait", tab: "tb-a" },
 		{ pane: "pb", terminal: "t-b", tab: "tb-b" },
 	];
 	stub.agents = [
-		{ terminal: "t-a", status: "working" },
-		{ terminal: "t-extra", state: "busy" },
-		{ terminal: "t-b", status: "idle" },
-		{ terminal: "t-elsewhere", status: "working" },
+		{ terminal: "t-a", agent: "pi", status: "working" },
+		{ terminal: "t-extra", agent: "claude", state: "busy" },
+		{ terminal: "t-b", agent: "codex", status: "idle" },
+	];
+	stub.terminals = [
+		{ terminal: "t-a", agent: "pi", status: "working" },
+		{ terminal: "t-shell", agent: "pi", status: "working", kind: "shell" },
+		{ terminal: "t-wait", agent: "pi", status: "working", waiting: true },
 	];
 	view.refresh(cx);
 	await cx.settle();
 
+	tree = view.render(cx);
+	const activity = byId(tree, "chats-activity-0");
+	assert.ok(activity, "a working row renders its activity count");
+	const activityText = treeTexts(activity).join("");
+	assert.ok(activityText.includes("2"), `overlap deduped and shells/waiting excluded: ${activityText}`);
+	assert.ok(SPINNER_FRAMES.some((frame) => activityText.includes(frame)), "the count is wrapped in the spinner");
+	assert.equal(byId(tree, "chats-activity-1"), null, "an idle row renders no activity");
+	assert.equal(view.anyWorking(), true, "anyWorking sees the active row");
+
+	// working -> idle: both working agents go idle; the old terminal working status for t-a must not linger.
+	stub.agents = [
+		{ terminal: "t-a", agent: "pi", status: "idle" },
+		{ terminal: "t-extra", agent: "claude", status: "idle" },
+		{ terminal: "t-b", agent: "codex", status: "idle" },
+	];
+	view.refresh(cx);
+	await cx.settle();
+	tree = view.render(cx);
+	assert.equal(byId(tree, "chats-activity-0"), null, "working→idle hides the spinner");
+	assert.equal(view.anyWorking(), false, "anyWorking is false after working→idle");
+
+	// Spinner animation frames change only while there is activity.
+	stub.agents = [{ terminal: "t-a", agent: "pi", status: "working" }];
+	view.refresh(cx);
+	await cx.settle();
+	view.spinTick = 0;
+	const frame0 = treeTexts(byId(view.render(cx), "chats-activity-0")).join("");
+	view.spinTick = 1;
+	const frame1 = treeTexts(byId(view.render(cx), "chats-activity-0")).join("");
+	assert.notEqual(frame0, frame1, "an active count animates its spinner frames");
+});
+
+test("identity: rows stay in Herdr order and bind records by stable id only, never by name", () => {
+	const spaces = [
+		space("sp-miss", "zonder-record", []),
+		space("sp-ren", "nieuwe-naam", [tab("tb-ov-ren", "Overleg")]),
+		space("sp-1", "dubbel", [tab("tb-ov-1", "Overleg")]),
+		space("sp-2", "dubbel", [tab("tb-ov-2", "Overleg")]),
+		space("sp-stale", "stale", [tab("tb-boss-stale", "Boss")]),
+	];
+	const records = [
+		{ id: "sp-oud", name: "zonder-record", overleg_tab: "tb-wrong" },
+		record("sp-ren", "oude-naam", { overleg: "Overleg", overleg_tab: "tb-ov-ren" }),
+		record("sp-1", "dubbel", { overleg_tab: "tb-ov-1" }),
+		record("sp-2", "dubbel", { overleg_tab: "tb-ov-2" }),
+		{ id: "sp-stale", name: "stale", overleg: "Overleg" },
+	];
+	const rows = chatRows(spaces, records);
+	assert.deepEqual(
+		rows.map((row) => row.id),
+		["sp-miss", "sp-ren", "sp-1", "sp-2", "sp-stale"],
+		"all live spaces stay in fixed spaces() order, also without a record",
+	);
+	assert.equal(rows[0].record, null, "a record with another id and the same name is never guessed");
+	assert.equal(rows[0].label, "zonder-record");
+	assert.equal(rows[1].label, "nieuwe-naam", "a rename is display; identity stays the stable record id");
+	assert.equal(rows[1].record.id, "sp-ren");
+	assert.equal(rows[2].record.id, "sp-1");
+	assert.equal(rows[3].record.id, "sp-2");
+	assert.deepEqual(overlegNavPlan({ space: rows[2].space, spaces, records, panes: [] }), [
+		{ name: "space.select", args: { id: "sp-1" } },
+		{ name: "tab.select", args: { id: "tb-ov-1" } },
+	]);
+	assert.equal(overlegNavPlan({ space: rows[3].space, spaces, records, panes: [] })[1].args.id, "tb-ov-2");
+	assert.deepEqual(
+		overlegNavPlan({ space: rows[4].space, spaces, records, panes: [] }),
+		[{ name: "space.select", args: { id: "sp-stale" } }],
+		"a name-only Overleg role is not identity and falls back to native space focus",
+	);
+	const dupSpace = space("sp-dup", "dubbel-record", [tab("tb-ov-1", "Overleg"), tab("tb-ov-2", "Overleg")]);
+	const dupRecords = [
+		record("sp-dup", "dubbel-record", { overleg_tab: "tb-ov-1" }),
+		record("sp-dup", "dubbel-record", { overleg_tab: "tb-ov-2" }),
+	];
+	assert.equal(recordForSpace(dupRecords, dupSpace), null, "duplicate stable record ids fail closed");
+	assert.equal(chatRows([dupSpace], dupRecords)[0].record, null);
+	assert.deepEqual(
+		overlegNavPlan({ space: dupSpace, spaces: [dupSpace], records: dupRecords, panes: [] }),
+		[{ name: "space.select", args: { id: "sp-dup" } }],
+		"ambiguous records never pick an arbitrary Overleg tab",
+	);
+});
+
+test("navigation: live Overleg tab wins, active is a no-op, missing/stale Overleg uses native space focus for old and new Pi", () => {
+	const liveSpaces = [
+		space("sp-old", "oud", [tab("tb-boss-old", "Boss")]),
+		space("sp-new", "nieuw", [tab("tb-boss-new", "Boss"), tab("tb-ov-new", "Overleg")]),
+		space("sp-stale", "stale", [tab("tb-boss-stale", "Boss")]),
+		space("sp-active", "actief", [tab("tb-boss-act", "Boss"), tab("tb-ov-act", "Overleg", { active: true })], {
+			active: true,
+			activeTab: "tb-ov-act",
+		}),
+	];
+	const records = [
+		record("sp-old", "oud"),
+		record("sp-new", "nieuw", { overleg_tab: "tb-ov-new" }),
+		record("sp-stale", "stale", { overleg_tab: "tb-gone" }),
+		record("sp-active", "actief", { overleg_tab: "tb-ov-act" }),
+	];
+	const plan = (id) =>
+		overlegNavPlan({ space: liveSpaces.find((sp) => sp.id === id), spaces: liveSpaces, records, panes: [] });
+	assert.deepEqual(plan("sp-old"), [{ name: "space.select", args: { id: "sp-old" } }], "old Pi: native space focus, no invented tab");
+	assert.deepEqual(plan("sp-new"), [
+		{ name: "space.select", args: { id: "sp-new" } },
+		{ name: "tab.select", args: { id: "tb-ov-new" } },
+	], "new Pi: existing Overleg tab");
+	assert.deepEqual(plan("sp-stale"), [{ name: "space.select", args: { id: "sp-stale" } }], "stale tab id never selected");
+	assert.deepEqual(plan("sp-active"), [], "already active Overleg tab is a no-op");
+	assert.equal(plan("sp-new").some((c) => c.name === "tab.new"), false, "sidebar route never opens a chat tab");
+	const gone = space("sp-gone", "weg", [tab("tb-ov-gone", "Overleg")]);
+	assert.deepEqual(
+		overlegNavPlan({ space: gone, spaces: liveSpaces, records: records.concat(record("sp-gone", "weg", { overleg_tab: "tb-ov-gone" })), panes: [] }),
+		[],
+		"a stale row target is revalidated at click time",
+	);
+	const todoPlan = clickPlan({
+		space: liveSpaces[0],
+		record: records[0],
+		panes: [{ pane: "p", terminal: "t-old", tab: "tb-boss-old" }],
+	});
+	assert.ok(todoPlan.some((command) => command.name === "tab.new"), "Todo keeps its own chat-open navigation route");
+});
+
+test("activity: only live working AI agents count, deduped, never shells, waiting, name guesses or stale snapshots", () => {
+	const spaces = [
+		space("sp-a", "alpha", [tab("tb-a", "Boss")]),
+		space("sp-b", "dubbel", [tab("tb-b", "Boss")]),
+		space("sp-c", "dubbel", [tab("tb-c", "Boss")]),
+	];
+	const panes = [
+		{ pane: "pa1", terminal: "t-a1", tab: "tb-a" },
+		{ pane: "pa2", terminal: "t-a2", tab: "tb-a" },
+		{ pane: "pa3", terminal: "t-a3", tab: "tb-a" },
+		{ pane: "pb1", terminal: "t-b1", tab: "tb-b" },
+		{ pane: "pc1", terminal: "t-c1", tab: "tb-c" },
+	];
+	const countA = (agents, terminals = []) => spaceActiveCount(spaces[0], spaces, panes, agents, terminals);
+	assert.equal(countA([]), 0, "zero active agents is empty");
+	assert.equal(countA([{ terminal: "t-a1", agent: "pi", status: "working" }]), 1);
+	assert.equal(
+		countA([
+			{ terminal: "t-a1", agent: "pi", agent_status: "working" },
+			{ terminal: "t-a2", agent: "claude", state: "busy" },
+			{ terminal: "t-a3", agent: "codex", activity: "thinking" },
+		]),
+		3,
+		"multiple active agents count",
+	);
+	assert.equal(
+		countA(
+			[{ terminal: "t-a1", agent: "pi", status: "working" }],
+			[{ terminal: "t-a1", agent: "pi", status: "working" }],
+		),
+		1,
+		"overlap between agents() and terminals() counts once",
+	);
+	assert.equal(
+		countA(
+			[{ terminal: "t-a1", agent: "pi", status: "idle" }],
+			[{ terminal: "t-a1", agent: "pi", status: "working" }],
+		),
+		0,
+		"fresh agent idle beats an old terminal working snapshot",
+	);
+	assert.equal(
+		countA(
+			[
+				{ terminal: "t-a1", agent: "pi", status: "working", kind: "shell" },
+				{ terminal: "t-a2", agent: null, status: "working" },
+			],
+			[{ terminal: "t-a3", agent: "pi", status: "working", app: "/bin/bash" }],
+		),
+		0,
+		"shells never count",
+	);
+	assert.equal(
+		countA([
+			{ terminal: "t-a1", agent: "pi", status: "working", waiting: true },
+			{ terminal: "t-a2", agent: "pi", status: "waiting" },
+			{ terminal: "t-a3", agent: "pi", status: "working", agent_status: "blocked" },
+		]),
+		0,
+		"waiting agents never count",
+	);
+	const staleRecord = record("sp-a", "alpha", { terminals: ["t-old"] });
+	assert.equal(
+		spaceActiveCount(spaces[0], spaces, panes, [{ terminal: "t-old", agent: "pi", status: "working" }], []),
+		0,
+		"a stored record terminal snapshot is not live",
+	);
+	assert.equal(
+		spaceWorking(spaces[0], staleRecord, panes, [{ terminal: "t-old", agent: "pi", status: "working" }], []),
+		false,
+	);
+	assert.equal(
+		spaceActiveCount(spaces[1], spaces, panes, [{ id: "a1", agent: "pi", spaceName: "dubbel", status: "working" }], []),
+		0,
+		"colliding names make a name match ambiguous: no guess",
+	);
+	assert.equal(
+		spaceActiveCount(spaces[2], spaces, panes, [{ id: "a1", agent: "pi", spaceName: "dubbel", status: "working" }], []),
+		0,
+	);
+	assert.equal(
+		spaceActiveCount(
+			spaces[2],
+			spaces,
+			panes,
+			[{ id: "a1", agent: "pi", spaceId: "sp-c", spaceName: "alpha", status: "working" }],
+			[],
+		),
+		1,
+		"an explicit space id beats the display name",
+	);
+	assert.equal(
+		spaceActiveCount(
+			spaces[0],
+			spaces,
+			panes,
+			[{ id: "a1", agent: "pi", spaceId: "sp-c", spaceName: "alpha", status: "working" }],
+			[],
+		),
+		0,
+		"a conflicting display name never moves activity to the wrong space",
+	);
+	assert.equal(
+		spaceActiveCount(spaces[0], spaces, panes, [{ id: "a1", agent: "pi", spaceName: "alpha", status: "working" }], []),
+		1,
+		"a unique live space name stays the last fallback when no id conflicts",
+	);
+	// Positive AI identification and stable-id ownership: unclassified terminals and id-less
+	// items never count, and stable terminal/space ids beat names or conflict fail-closed.
+	assert.equal(
+		countA([{ terminal: "t-a1", status: "running" }]),
+		0,
+		"an unclassified running terminal is not a known AI agent",
+	);
+	assert.equal(
+		countA([{ terminal: "t-a1", agent: "pi", kind: "agent", agent_status: "working" }]),
+		1,
+		"a positive agent marker with a stable terminal id counts",
+	);
+	assert.equal(
+		spaceActiveCount(spaces[0], spaces, panes, [{ agent: "pi", spaceId: "sp-a", status: "working" }], []),
+		0,
+		"an item without a terminal or agent id never counts",
+	);
+	assert.equal(isAiAgent({ agent: "pi" }), true);
+	assert.equal(isAiAgent({ kind: "agent" }), true);
+	assert.equal(isAiAgent({ terminal: "t-a1", status: "running" }), false);
+	assert.equal(isAiAgent({ agent: null }), false);
+	assert.equal(isAiAgent({ agent: "bash" }), false);
+	const gamma = space("sp-d", "gamma", [tab("tb-d", "Boss")]);
+	const liveSpaces = [...spaces, gamma];
+	const workingInA = { terminal: "t-a1", agent: "pi", agent_status: "working" };
+	assert.equal(
+		spaceActiveCount(spaces[0], liveSpaces, panes, [{ ...workingInA, spaceName: "gamma" }], []),
+		1,
+		"a live terminal owner in A wins over a conflicting display name",
+	);
+	assert.equal(
+		spaceActiveCount(gamma, liveSpaces, panes, [{ ...workingInA, spaceName: "gamma" }], []),
+		0,
+		"a conflicting display name never counts the same terminal in B too",
+	);
+	assert.equal(
+		spaceActiveCount(spaces[0], liveSpaces, panes, [{ ...workingInA, spaceId: "sp-d" }], []),
+		0,
+		"an explicit space id conflicting with live terminal ownership counts nowhere",
+	);
+	assert.equal(spaceActiveCount(gamma, liveSpaces, panes, [{ ...workingInA, spaceId: "sp-d" }], []), 0);
+	assert.equal(
+		spaceActiveCount(spaces[0], liveSpaces, panes, [{ ...workingInA, spaceId: "sp-a", spaceName: "gamma" }], []),
+		1,
+		"matching stable ids stay authoritative despite a different display name",
+	);
+	assert.equal(
+		spaceActiveCount(
+			space("sp-e", "live", [tab("tb-e", "Boss")]),
+			[space("sp-e", "live", [tab("tb-e", "Boss")])],
+			[{ pane: "pe1", terminal_id: "t-e1", tab_id: "tb-e", workspace_id: "sp-e" }],
+			[{ terminal_id: "t-e1", workspace_id: "sp-e", tab_id: "tb-e", agent: "pi", agent_status: "working" }],
+			[],
+		),
+		1,
+		"the live Herdr AgentInfo/PaneInfo shape counts by stable ids",
+	);
+	// Cross-source conflicts: one stable terminal can never count in two spaces, and
+	// terminals() id-only snapshots normalize to the same terminal key as agents() snapshots.
+	const crossAgents = [{ terminal: "t1", agent: "pi", status: "working", spaceId: "sp-a" }];
+	const crossTerminals = [{ id: "t1", agent: "pi", status: "working", spaceId: "sp-b" }];
+	const crossA = spaceActiveCount(spaces[0], spaces, panes, crossAgents, crossTerminals);
+	const crossB = spaceActiveCount(spaces[1], spaces, panes, crossAgents, crossTerminals);
+	assert.equal(crossA, 1, "agents() wins for the same stable terminal across spaces");
+	assert.equal(crossB, 0, "the conflicting terminals() snapshot counts nowhere else");
+	assert.ok(crossA + crossB <= 1, "the combined count for one stable terminal never exceeds one");
+	assert.equal(
+		spaceActiveCount(spaces[0], spaces, panes, [], [{ id: "t1", agent: "pi", status: "working", spaceId: "sp-a" }]),
+		1,
+		"an id-only terminal still resolves its stable terminal id and space",
+	);
+	const terminalConflict = [
+		{ id: "t2", agent: "pi", status: "working", spaceId: "sp-a" },
+		{ id: "t2", agent: "pi", status: "working", spaceId: "sp-b" },
+	];
+	assert.equal(
+		spaceActiveCount(spaces[0], spaces, panes, [], terminalConflict) +
+			spaceActiveCount(spaces[1], spaces, panes, [], terminalConflict),
+		0,
+		"two conflicting terminal snapshots for one id fail closed everywhere",
+	);
+	const mixedSpace = space("sp-m", "mixed", [tab("tb-m", "Boss")]);
+	const mixedPanes = [{ pane: "pm1", terminal: "t1", tab: "tb-m" }];
+	const mixedAgents = [{ terminal: "t1", agent: "pi", status: "working" }];
+	const mixedTerminals = [{ id: "t1", spaceId: "sp-m", agent: "pi", status: "working" }];
+	assert.equal(
+		spaceActiveCount(mixedSpace, [mixedSpace], mixedPanes, mixedAgents, mixedTerminals),
+		1,
+		"mixed agent/terminal representations dedupe to one terminal",
+	);
+	assert.equal(
+		spaceActiveCount(mixedSpace, [mixedSpace], mixedPanes, [], [{ id: "t1", agent: "pi", status: "working" }]),
+		1,
+		"an id-only terminal keeps live pane ownership",
+	);
+	assert.equal(isShell({ kind: "shell" }), true);
+	assert.equal(isShell({ agent: null }), true);
+	assert.equal(isShell({ agent: "pi" }), false);
+	assert.equal(isWaiting({ status: "waiting" }), true);
+	assert.equal(isWaiting({ status: "working", waiting: true }), true);
+	assert.equal(isWorking({ status: "working", agent: "pi" }), true);
+	assert.equal(isWorking({ status: "working", kind: "shell" }), false);
+});
+
+test("functional: clicking a row fetches the live target at click time, opens the Overleg tab or native space focus, and never opens a chat", async () => {
+	resetEnv();
+	const sessionA = `${STATE_DIR}/session-a.jsonl`;
+	writeFileSync(sessionA, `${msg("user", "hoi")}\n${msg("assistant", "hallo")}\n`);
+	const recordA = {
+		id: "sp-a",
+		name: "harness",
+		boss: "Boss",
+		overleg: "Overleg",
+		overleg_tab: "tb-ov",
+		uberboss_tab: "tb-a",
+		terminals: ["t-a"],
+		boss_argv: ["pi", "--session", sessionA],
+	};
+	for (const [slug, data] of [
+		["harness", recordA],
+		["jury", { id: "sp-b", name: "jury", boss: "Boss", uberboss_tab: "tb-b", terminals: ["t-b"] }],
+	]) {
+		mkdirSync(`${SPACES_PATH}/${slug}`, { recursive: true });
+		writeFileSync(`${SPACES_PATH}/${slug}/space.json`, JSON.stringify(data));
+	}
+	stub.spaces = [
+		{ id: "sp-a", name: "harness", active: false, tabs: [{ id: "tb-a", name: "Boss" }, { id: "tb-ov", name: "Overleg" }] },
+		{ id: "sp-b", name: "jury", active: false, tabs: [{ id: "tb-b", name: "Boss" }] },
+	];
+	stub.panes = [
+		{ pane: "pa", terminal: "t-a", tab: "tb-a" },
+		{ pane: "pb", terminal: "t-b", tab: "tb-b" },
+	];
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+	view.render(cx);
 	const rowA = rowOf(view, "sp-a");
 	const rowB = rowOf(view, "sp-b");
-	assert.equal(spaceWorkingCount(rowA.space, rowA.record, stub.panes, stub.agents, stub.terminals), 2);
-	assert.equal(spaceWorkingCount(rowB.space, rowB.record, stub.panes, stub.agents, stub.terminals), 0);
-	assert.equal(
-		spaceWorkingCount(rowA.space, rowA.record, stub.panes, [{ terminal: "t-a", status: "working" }], [{ terminal: "t-a", status: "working" }]),
-		1,
+
+	stub.runs = [];
+	view.open(rowA, cx);
+	await cx.settle();
+	assert.deepEqual(stub.runs, [
+		{ name: "space.select", args: { id: "sp-a" } },
+		{ name: "tab.select", args: { id: "tb-ov" } },
+	], "new Pi: the existing Overleg tab is selected from the live lists");
+
+	stub.runs = [];
+	view.open(rowB, cx);
+	await cx.settle();
+	assert.deepEqual(stub.runs, [{ name: "space.select", args: { id: "sp-b" } }], "old Pi without Overleg: native space focus, no invented tab or chat");
+
+	// Mutate the underlying record after render, without a refresh: the click fetches it live.
+	const { overleg_tab: _removed, ...recordWithoutRole } = recordA;
+	writeFileSync(`${SPACES_PATH}/harness/space.json`, JSON.stringify(recordWithoutRole));
+	stub.runs = [];
+	view.open(rowA, cx);
+	await cx.settle();
+	assert.deepEqual(stub.runs, [{ name: "space.select", args: { id: "sp-a" } }], "a stale Overleg role from the render snapshot is not used");
+	writeFileSync(`${SPACES_PATH}/harness/space.json`, JSON.stringify(recordA));
+
+	// Mutate live active state after render, without a refresh.
+	stub.spaces = stub.spaces.map((sp) =>
+		sp.id === "sp-a"
+			? { ...sp, active: true, activeTab: "tb-ov", tabs: sp.tabs.map((one) => (one.id === "tb-ov" ? { ...one, active: true } : one)) }
+			: sp,
 	);
-	const tree = view.render(cx);
-	assert.ok(!treeIds(tree).some((id) => id.startsWith("chats-activity-")), "no spinner count renders");
-	assert.equal(byId(tree, "chats-activity-0"), null);
+	stub.runs = [];
+	view.open(rowA, cx);
+	await cx.settle();
+	assert.deepEqual(stub.runs, [], "an already active Overleg tab is a live click-time no-op");
+
+	// Remove the Overleg tab from the underlying live state after render, without a refresh.
+	stub.spaces = stub.spaces.map((sp) =>
+		sp.id === "sp-a"
+			? { ...sp, active: false, activeTab: "tb-a", tabs: sp.tabs.filter((one) => one.id !== "tb-ov") }
+			: sp,
+	);
+	stub.runs = [];
+	view.open(rowA, cx);
+	await cx.settle();
+	assert.deepEqual(stub.runs, [{ name: "space.select", args: { id: "sp-a" } }], "a tab removed after render is never selected");
+
+	// Remove the space itself from the underlying live state after render, without a refresh.
+	stub.spaces = stub.spaces.filter((sp) => sp.id !== "sp-a");
+	stub.runs = [];
+	view.open(rowA, cx);
+	await cx.settle();
+	assert.deepEqual(stub.runs, [], "a space removed after render gets no selection command at click time");
+});
+
+test("functional: a working Overleg agent counts in the sidebar spinner and idle hides it", async () => {
+	twoSpaceEnv();
+	stub.spaces[0].tabs.push({ id: "tb-ov", name: "Overleg" });
+	stub.panes.push({ pane: "pov", terminal: "t-ov", tab: "tb-ov" });
+	stub.agents = [
+		{ terminal_id: "t-ov", workspace_id: "sp-a", tab_id: "tb-ov", agent: "pi", agent_status: "working" },
+	];
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+	const active = byId(view.render(cx), "chats-activity-0");
+	assert.ok(active, "the working Overleg agent renders the activity count");
+	assert.match(treeTexts(active).join(""), /\b1\b/, "the Overleg agent counts once");
+	stub.agents = [{ ...stub.agents[0], agent_status: "idle" }];
+	view.refresh(cx);
+	await cx.settle();
+	assert.equal(byId(view.render(cx), "chats-activity-0"), null, "zero active hides the count");
+});
+
+test("functional: a slower older click never overwrites or navigates after a newer click", async () => {
+	twoSpaceEnv();
+	for (const [slug, id, name, tab, ovTab, terminal, session] of [
+		["harness", "sp-a", "harness", "tb-a", "tb-ov-a", "t-a", `${STATE_DIR}/session-a.jsonl`],
+		["jury", "sp-b", "jury", "tb-b", "tb-ov-b", "t-b", `${STATE_DIR}/session-b.jsonl`],
+	]) {
+		writeFileSync(
+			`${SPACES_PATH}/${slug}/space.json`,
+			JSON.stringify({
+				id,
+				name,
+				boss: "Boss",
+				overleg_tab: ovTab,
+				uberboss_tab: tab,
+				terminals: [terminal],
+				boss_argv: ["pi", "--session", session],
+			}),
+		);
+	}
+	stub.spaces = [
+		{ id: "sp-a", name: "harness", active: false, tabs: [{ id: "tb-a", name: "Boss" }, { id: "tb-ov-a", name: "Overleg" }] },
+		{ id: "sp-b", name: "jury", active: false, tabs: [{ id: "tb-b", name: "Boss" }, { id: "tb-ov-b", name: "Overleg" }] },
+	];
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+	const rowA = rowOf(view, "sp-a");
+	const rowB = rowOf(view, "sp-b");
+	const originalSpaces = stub.api.spaces;
+	const calls = [];
+	const liveA = [
+		{ id: "sp-a", name: "A-from-A", active: false, tabs: [{ id: "tb-a", name: "Boss" }, { id: "tb-ov-a", name: "Overleg" }] },
+		{ id: "sp-b", name: "B-stale-A", active: false, tabs: [{ id: "tb-b", name: "Boss" }, { id: "tb-ov-b", name: "Overleg" }] },
+	];
+	const liveB = [
+		{ id: "sp-a", name: "A-from-B", active: false, tabs: [{ id: "tb-a", name: "Boss" }, { id: "tb-ov-a", name: "Overleg" }] },
+		{ id: "sp-b", name: "B-from-B", active: false, tabs: [{ id: "tb-b", name: "Boss" }, { id: "tb-ov-b", name: "Overleg" }] },
+	];
+	try {
+		stub.api.spaces = () => new Promise((resolve) => calls.push(resolve));
+		stub.runs = [];
+		view.open(rowA, cx);
+		view.open(rowB, cx);
+		assert.equal(calls.length, 2, "both clicks started a live fetch");
+		calls[1](liveB);
+		for (let i = 0; i < 50 && stub.runs.length === 0; i++) await new Promise((resolve) => setImmediate(resolve));
+		const runsAfterB = [...stub.runs];
+		const namesAfterB = view.spaces.map((sp) => sp.name);
+		calls[0](liveA);
+		await cx.settle();
+		assert.deepEqual(runsAfterB, [
+			{ name: "space.select", args: { id: "sp-b" } },
+			{ name: "tab.select", args: { id: "tb-ov-b" } },
+		], "click B navigates first");
+		assert.deepEqual(stub.runs, runsAfterB, "the older click A executes no command after B");
+		assert.deepEqual(view.spaces.map((sp) => sp.name), namesAfterB, "the older click A does not overwrite B's cache");
+		assert.deepEqual(namesAfterB, ["A-from-B", "B-from-B"], "the winning cache is B's live fetch");
+	} finally {
+		for (const resolve of calls) resolve([]);
+		stub.api.spaces = originalSpaces;
+	}
 });
 
 test("the Chats root stays transparent so the layout gradient runs through the sidebar", async () => {

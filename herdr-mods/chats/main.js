@@ -1,10 +1,12 @@
 /**
- * chats — the left-bottom sidebar panel: one flat row per space, its Boss chat.
+ * chats — the left-bottom sidebar panel: one flat row per Herdr space, its Overleg tab.
  *
- * Silent agents: rows carry only the space name; no worker spinner/count, unread badge,
- * error badge or "Nieuw" section is rendered. Status is visible only on the person's own
- * initiative by opening the chat. Rows and click/open behaviour stay; the read-state
- * bookkeeping remains for compatibility, without displaying attention signals.
+ * Every live space appears in Herdr's fixed order, also without a space record. The left of a
+ * row shows the deduplicated count of truly working AI terminals in that space (including
+ * Overleg, never shells or waiting agents) wrapped in a spinner that animates only while at
+ * least one row is active; zero renders nothing. No unread, error or "Nieuw" badges are shown.
+ * Clicking a row opens that space's existing Overleg tab (stable ids only); a missing or stale
+ * Overleg role falls back to the native space focus, which restores the last active tab.
  */
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
@@ -14,6 +16,7 @@ import {
 	BASELINE_SH,
 	SCAN_VERSION,
 	SEEN_VERSION,
+	SPINNER_FRAMES,
 	applyScanChunk,
 	boundedChunk,
 	bossSessionPath,
@@ -29,6 +32,7 @@ import {
 	newScan,
 	newestSessionName,
 	nextScanLimit,
+	overlegNavPlan,
 	overlegTerminal,
 	openReadPlan,
 	parseBaselineOutput,
@@ -43,6 +47,8 @@ import {
 	serializeScanFile,
 	serializeSeenFile,
 	sessionsDirFor,
+	spaceActiveCount,
+	spinnerFrame,
 	syncSeen,
 	todoGroups,
 	todoOpenCount,
@@ -55,6 +61,7 @@ import {
 } from "./chats.mjs";
 
 const REFRESH_MS = 1500;
+const SPIN_MS = 120;
 // Counting a session never reads or parses more than a bounded chunk at a time: the app
 // interrupts a task that runs too long ("interrupted" on a promise continuation), so a big
 // Boss session is scanned in slices across refreshes and the progress is saved each slice.
@@ -124,9 +131,9 @@ async function listDir(dir) {
 		.filter(Boolean);
 }
 
-// Silent agents: no row spinner/count, unread badge, error badge or "Nieuw"
-// section is rendered. The rows, click/open and read-state persistence stay; status is
-// visible only on the person's own initiative by opening the space.
+// Rows render only the live working-AI activity count/spinner and the space name; no unread,
+// error or "Nieuw" badges are rendered in this step. The click/open and read-state persistence
+// stay, with the sidebar's own Overleg navigation route.
 export default class Chats extends View {
 	init(_props, cx) {
 		this.handle = cx.focus_handle();
@@ -141,6 +148,8 @@ export default class Chats extends View {
 		this.seen = {};
 		this.seenRaw = null;
 		this.seenWrites = 0;
+		this.spinTick = 0;
+		this.navGeneration = 0;
 		this.counts = {};
 		this.sessionFiles = {};
 		this.sessionStates = {};
@@ -186,6 +195,23 @@ export default class Chats extends View {
 
 		this.refresh(cx);
 		cx.timer.every(REFRESH_MS, (cx) => this.refresh(cx));
+		cx.timer.every(SPIN_MS, (cx) => {
+			if (!this.anyWorking()) return;
+			this.spinTick = (this.spinTick + 1) % SPINNER_FRAMES.length;
+			cx.notify();
+		});
+	}
+
+	/** Whether any row has working AI activity; the spinner timer only repaints then. */
+	anyWorking() {
+		return chatRows(this.spaces, this.records).some(
+			(row) => spaceActiveCount(row.space, this.spaces, this.panes, this.agents, this.terminals) > 0,
+		);
+	}
+
+	/** The live working-AI count for one sidebar row. */
+	activeCount(row) {
+		return spaceActiveCount(row.space, this.spaces, this.panes, this.agents, this.terminals);
 	}
 
 	refresh(cx) {
@@ -652,15 +678,38 @@ export default class Chats extends View {
 	open(row, cx) {
 		// Clear the badge right away, before any open command can throw or take time.
 		this.markRead(row, cx, true);
-		try {
-			for (const command of clickPlan({ space: row.space, record: row.record, panes: this.panes })) {
-				run(command.name, command.args);
+		this._cx = cx ?? this._cx;
+		const generation = (this.navGeneration = (this.navGeneration ?? 0) + 1);
+		const doOpen = async (acx) => {
+			try {
+				// Fetch the live target lists on the click moment; the rendered row and cached
+				// lists may be stale. Only then plan the Overleg route, never the Todo one.
+				const [liveSpaces, livePanes, liveRecords] = await Promise.all([
+					callList(spaces),
+					callList(panes),
+					this.loadRecords(),
+				]);
+				// A newer click superseded this fetch: never overwrite its cache or navigate.
+				if (generation !== this.navGeneration) return;
+				this.spaces = liveSpaces;
+				this.panes = livePanes;
+				this.records = liveRecords;
+				const plan = overlegNavPlan({
+					space: { id: row?.id ?? row?.space?.id },
+					spaces: liveSpaces,
+					records: liveRecords,
+					panes: livePanes,
+				});
+				for (const command of plan) run(command.name, command.args);
+				this.error = "";
+			} catch (e) {
+				if (generation !== this.navGeneration) return;
+				this.error = String(e?.message ?? e).trim().split("\n")[0];
 			}
-			this.error = "";
-		} catch (e) {
-			this.error = String(e?.message ?? e).trim().split("\n")[0];
-		}
-		cx.notify();
+			acx?.notify?.();
+		};
+		if (cx && typeof cx.spawn === "function") cx.spawn(async (acx) => doOpen(acx));
+		else void doOpen(cx);
 	}
 
 	/** Persist read state without clobbering entries another view wrote meanwhile. */
@@ -782,6 +831,7 @@ export default class Chats extends View {
 	}
 
 	rowView(row, t, cx, at) {
+		const workingCount = this.activeCount(row);
 		return h_flex()
 			.id(`chats-row-${at}`)
 			.w_full()
@@ -794,6 +844,18 @@ export default class Chats extends View {
 			.hover((s) => s.bg(t.hover))
 			.cursor_pointer()
 			.on_click((_e, cx) => this.open(row, cx))
+			.when(workingCount > 0, (el) =>
+				el.child(
+					div()
+						.id(`chats-activity-${at}`)
+						.flex_none()
+						.text_size(12)
+						.text_color(t.working)
+						.child(
+							`${spinnerFrame(this.spinTick)} ${workingCount} ${spinnerFrame((this.spinTick + 1) % SPINNER_FRAMES.length)}`,
+						),
+				),
+			)
 			.child(div().flex_1().min_w(0).truncate().text_size(12.5).child(row.label));
 	}
 
