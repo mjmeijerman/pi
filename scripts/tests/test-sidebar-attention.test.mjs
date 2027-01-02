@@ -280,7 +280,76 @@ test("invalid snapshots fail closed with errors and no destructive change", () =
 		assert.ok(projected.errors.length > 0);
 		assert.deepEqual(projected.rows, []);
 		assert.deepEqual(projected.attention, []);
+		assert.deepEqual(projected.stale, []);
 		assert.deepEqual(input, before, JSON.stringify(input));
+	}
+});
+
+test("non-compact snapshots with extra history, seen sets, answer arrays, text payloads or unknown keys fail closed", () => {
+	const live = [liveSpace("sp1", "t1")];
+	const base = () =>
+		snapshot(space("sp1", tab("t1", { answer_id: "a1", decision_ids: ["d1"], blocked_ids: ["b1"] })));
+	const withSpace = (extra) => ({
+		schema: 1,
+		spaces: [
+			{
+				space_id: "sp1",
+				tabs: [tab("t1", { answer_id: "a1", decision_ids: ["d1"], blocked_ids: ["b1"] })],
+				...extra,
+			},
+		],
+	});
+	const withTab = (extra) => ({
+		schema: 1,
+		spaces: [space("sp1", { tab_id: "t1", answer_id: "a1", decision_ids: ["d1"], blocked_ids: ["b1"], ...extra })],
+	});
+	const cases = [
+		["snapshot history", { ...base(), history: [{ id: "b1" }] }],
+		["snapshot seen_ids", { ...base(), seen_ids: ["b1"] }],
+		["snapshot text payload", { ...base(), text: "vrije tekst" }],
+		["snapshot unknown key", { ...base(), unknown_extra: true }],
+		["space answer_ids", withSpace({ answer_ids: ["a1"] })],
+		["space text payload", withSpace({ text: "vrije tekst" })],
+		["space unknown key", withSpace({ unknown_extra: "x" })],
+		["tab answer_ids", withTab({ answer_ids: ["a1", "a2"] })],
+		["tab history", withTab({ history: ["seen"] })],
+		["tab seen_ids", withTab({ seen_ids: ["a1"] })],
+		["tab text payload", withTab({ text: "vrije tekst" })],
+		["tab unknown key", withTab({ unknown_extra: 1 })],
+	];
+	for (const [label, rawInput] of cases) {
+		const input = frozen(rawInput);
+		const before = structuredClone(input);
+		const raw = JSON.stringify(input);
+		const validated = validateAttentionSnapshot(input);
+		assert.equal(validated.ok, false, label);
+		assert.ok(validated.errors.some((error) => error.includes("not allowed")), label);
+		assert.equal("snapshot" in validated, false, label);
+
+		const resolved = resolveAttention(input, { space_id: "sp1", tab_id: "t1", list: "blocked", ref: "b1" });
+		assert.equal(resolved.ok, false, label);
+		assert.equal(resolved.changed, false, label);
+		assert.equal("snapshot" in resolved, false, label);
+		assert.ok(resolved.errors.some((error) => error.includes("not allowed")), label);
+
+		const read = markAnswerRead(
+			input,
+			{ space_id: "sp1", tab_id: "t1", answer_id: "a1" },
+			{ focused: { space_id: "sp1", tab_id: "t1" }, live },
+		);
+		assert.equal(read.ok, false, label);
+		assert.equal(read.changed, false, label);
+		assert.equal("snapshot" in read, false, label);
+		assert.ok(read.errors.some((error) => error.includes("not allowed")), label);
+
+		const projected = projectAttention(input, live);
+		assert.equal(projected.ok, false, label);
+		assert.ok(projected.errors.some((error) => error.includes("not allowed")), label);
+		assert.deepEqual(projected.rows, [], label);
+		assert.deepEqual(projected.attention, [], label);
+		assert.deepEqual(projected.stale, [], label);
+		assert.deepEqual(input, before, label);
+		assert.equal(JSON.stringify(input), raw, label);
 	}
 });
 

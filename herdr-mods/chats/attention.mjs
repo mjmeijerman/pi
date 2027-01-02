@@ -18,6 +18,14 @@ function isStableId(value) {
 	return typeof value === "string" && value.length > 0 && value.trim() === value;
 }
 
+function rejectExtraProperties(errors, value, allowed, path) {
+	for (const key of Object.keys(value)) {
+		if (!allowed.includes(key)) {
+			errors.push(`${path}.${key} is not allowed in the compact snapshot`);
+		}
+	}
+}
+
 function pushEvent(errors, seen, value, path) {
 	if (!isStableId(value)) {
 		errors.push(`${path} must be a non-empty stable ID`);
@@ -92,6 +100,7 @@ function validateLive(live) {
 export function validateAttentionSnapshot(input) {
 	const errors = [];
 	if (!isObject(input)) return { ok: false, errors: ["snapshot must be an object"] };
+	rejectExtraProperties(errors, input, ["schema", "spaces"], "snapshot");
 	if (input.schema !== SCHEMA) errors.push("snapshot.schema must be 1");
 	if (!Array.isArray(input.spaces)) errors.push("snapshot.spaces must be an array");
 	const seenSpaces = new Set();
@@ -104,6 +113,7 @@ export function validateAttentionSnapshot(input) {
 				errors.push(`${base} must be an object`);
 				return;
 			}
+			rejectExtraProperties(errors, space, ["space_id", "tabs"], base);
 			if (!isStableId(space.space_id)) {
 				errors.push(`${base}.space_id must be a non-empty stable ID`);
 			} else if (seenSpaces.has(space.space_id)) {
@@ -123,6 +133,12 @@ export function validateAttentionSnapshot(input) {
 					errors.push(`${tbase} must be an object`);
 					return;
 				}
+				rejectExtraProperties(
+					errors,
+					tab,
+					["tab_id", "answer_id", "decision_ids", "blocked_ids"],
+					tbase,
+				);
 				if (!isStableId(tab.tab_id)) {
 					errors.push(`${tbase}.tab_id must be a non-empty stable ID`);
 				} else if (seenTabs.has(tab.tab_id)) {
