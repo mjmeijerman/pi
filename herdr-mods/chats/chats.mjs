@@ -324,12 +324,17 @@ function paneTabId(pane) {
 	return String(pane?.tab ?? pane?.tab_id ?? "").trim();
 }
 
-function itemTerminalId(item) {
-	return String(item?.terminal ?? item?.terminal_id ?? item?.address ?? "").trim();
+function itemTerminalId(item, source = "agents") {
+	const direct = String(item?.terminal ?? item?.terminal_id ?? item?.address ?? "").trim();
+	if (direct) return direct;
+	// In the terminals() collection `id` is the terminal id; in agents() it is an agent id.
+	return source === "terminals" ? String(item?.id ?? "").trim() : "";
 }
 
-function itemAgentId(item) {
-	return String(item?.agent_id ?? item?.agentId ?? item?.id ?? "").trim();
+function itemAgentId(item, source = "agents") {
+	const direct = String(item?.agent_id ?? item?.agentId ?? "").trim();
+	if (direct) return direct;
+	return source === "agents" ? String(item?.id ?? "").trim() : "";
 }
 
 function itemSpaceId(item) {
@@ -355,10 +360,10 @@ function itemSpaceName(item) {
 	).trim();
 }
 
-function itemStableKey(item) {
-	const tid = itemTerminalId(item);
+function itemStableKey(item, source) {
+	const tid = itemTerminalId(item, source);
 	if (tid) return `t:${tid}`;
-	const aid = itemAgentId(item);
+	const aid = itemAgentId(item, source);
 	return aid ? `a:${aid}` : "";
 }
 
@@ -417,9 +422,9 @@ function uniqueSpaceNames(liveSpaces) {
  * have no owner; a live terminal owner beats a display name; a unique live name is only the
  * last fallback when no stable space id or live terminal owner exists.
  */
-function itemSpaceOwner(item, liveSpaces, liveIds, owners, nameIndex) {
+function itemSpaceOwner(item, source, liveSpaces, liveIds, owners, nameIndex) {
 	const sid = itemSpaceId(item);
-	const tid = itemTerminalId(item);
+	const tid = itemTerminalId(item, source);
 	const terminalSet = tid ? owners.get(tid) : null;
 	let paneOwner = "";
 	if (terminalSet) {
@@ -439,11 +444,49 @@ function itemSpaceOwner(item, liveSpaces, liveIds, owners, nameIndex) {
 }
 
 /**
+ * Resolve every stable terminal/agent identity across all spaces once, before counting any row.
+ * agents() wins over terminals() for the same identity (so a stale terminal snapshot never
+ * overrides fresh agent state); conflicting owners for one identity count nowhere. Each identity
+ * has at most one winning item and one owning space, so no terminal can count in two rows.
+ */
+function resolvedItemsBySpace(liveSpaces, panes, agents, terminals) {
+	const liveIds = new Set(liveSpaces.map((live) => String(live.id).trim()));
+	const owners = terminalOwners(liveSpaces, panes);
+	const nameIndex = uniqueSpaceNames(liveSpaces);
+	const byKey = new Map();
+	const collect = (source, list) => {
+		for (const item of Array.isArray(list) ? list : []) {
+			if (!item || typeof item !== "object") continue;
+			if (!isAiAgent(item)) continue;
+			const key = itemStableKey(item, source);
+			if (!key) continue;
+			const owner = itemSpaceOwner(item, source, liveSpaces, liveIds, owners, nameIndex);
+			if (!byKey.has(key)) byKey.set(key, { agents: [], terminals: [] });
+			byKey.get(key)[source].push({ item, owner });
+		}
+	};
+	collect("agents", agents);
+	collect("terminals", terminals);
+	const bySpace = new Map();
+	for (const entry of byKey.values()) {
+		const chosen = entry.agents.length > 0 ? entry.agents : entry.terminals;
+		const ownerSet = new Set();
+		for (const candidate of chosen) if (candidate.owner) ownerSet.add(candidate.owner);
+		if (ownerSet.size !== 1) continue;
+		const owner = [...ownerSet][0];
+		const winner = chosen.find((candidate) => candidate.owner === owner);
+		if (!winner) continue;
+		if (!bySpace.has(owner)) bySpace.set(owner, []);
+		bySpace.get(owner).push(winner.item);
+	}
+	return bySpace;
+}
+
+/**
  * The agents and terminals of this live space that match a status predicate. Only positive AI
  * agents with a stable terminal/agent id count, associated by stable ids first (space id and
- * live terminal ownership); a unique live name is the last unambiguous fallback. Conflicting
- * ownership is rejected in every row, so one item never counts in two spaces. agents() wins up
- * over terminals() for the same terminal id so a stale terminal snapshot never overrides it.
+ * live terminal ownership); a unique live name is the last unambiguous fallback. Identity and
+ * source precedence are resolved globally across all spaces first.
  */
 function spaceItems(space, record, panes, agents, terminals, matches, spaces) {
 	if (!space) return [];
@@ -452,25 +495,8 @@ function spaceItems(space, record, panes, agents, terminals, matches, spaces) {
 	const liveSpaces = (Array.isArray(spaces) && spaces.length > 0 ? spaces : [space]).filter(
 		(live) => live && String(live?.id ?? "").trim(),
 	);
-	const liveIds = new Set(liveSpaces.map((live) => String(live.id).trim()));
-	const owners = terminalOwners(liveSpaces, panes);
-	const nameIndex = uniqueSpaceNames(liveSpaces);
-	const seen = new Set();
-	const out = [];
-	for (const source of [agents, terminals]) {
-		for (const item of Array.isArray(source) ? source : []) {
-			if (!item || typeof item !== "object") continue;
-			if (!isAiAgent(item)) continue;
-			const key = itemStableKey(item);
-			if (!key) continue;
-			const owner = itemSpaceOwner(item, liveSpaces, liveIds, owners, nameIndex);
-			if (!owner || owner !== spaceId) continue;
-			if (seen.has(key)) continue;
-			seen.add(key);
-			if (matches(item)) out.push(item);
-		}
-	}
-	return out;
+	const bySpace = resolvedItemsBySpace(liveSpaces, panes, agents, terminals);
+	return (bySpace.get(spaceId) ?? []).filter((item) => matches(item));
 }
 
 /** How many truly working AI agents (including Overleg) are live in this space right now. */

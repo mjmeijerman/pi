@@ -810,6 +810,7 @@ function makeView(cx) {
 		seenRaw: null,
 		seenWrites: 0,
 		spinTick: 0,
+		navGeneration: 0,
 		counts: {},
 		sessionFiles: {},
 		sessionStates: {},
@@ -1611,6 +1612,44 @@ test("activity: only live working AI agents count, deduped, never shells, waitin
 		1,
 		"the live Herdr AgentInfo/PaneInfo shape counts by stable ids",
 	);
+	// Cross-source conflicts: one stable terminal can never count in two spaces, and
+	// terminals() id-only snapshots normalize to the same terminal key as agents() snapshots.
+	const crossAgents = [{ terminal: "t1", agent: "pi", status: "working", spaceId: "sp-a" }];
+	const crossTerminals = [{ id: "t1", agent: "pi", status: "working", spaceId: "sp-b" }];
+	const crossA = spaceActiveCount(spaces[0], spaces, panes, crossAgents, crossTerminals);
+	const crossB = spaceActiveCount(spaces[1], spaces, panes, crossAgents, crossTerminals);
+	assert.equal(crossA, 1, "agents() wins for the same stable terminal across spaces");
+	assert.equal(crossB, 0, "the conflicting terminals() snapshot counts nowhere else");
+	assert.ok(crossA + crossB <= 1, "the combined count for one stable terminal never exceeds one");
+	assert.equal(
+		spaceActiveCount(spaces[0], spaces, panes, [], [{ id: "t1", agent: "pi", status: "working", spaceId: "sp-a" }]),
+		1,
+		"an id-only terminal still resolves its stable terminal id and space",
+	);
+	const terminalConflict = [
+		{ id: "t2", agent: "pi", status: "working", spaceId: "sp-a" },
+		{ id: "t2", agent: "pi", status: "working", spaceId: "sp-b" },
+	];
+	assert.equal(
+		spaceActiveCount(spaces[0], spaces, panes, [], terminalConflict) +
+			spaceActiveCount(spaces[1], spaces, panes, [], terminalConflict),
+		0,
+		"two conflicting terminal snapshots for one id fail closed everywhere",
+	);
+	const mixedSpace = space("sp-m", "mixed", [tab("tb-m", "Boss")]);
+	const mixedPanes = [{ pane: "pm1", terminal: "t1", tab: "tb-m" }];
+	const mixedAgents = [{ terminal: "t1", agent: "pi", status: "working" }];
+	const mixedTerminals = [{ id: "t1", spaceId: "sp-m", agent: "pi", status: "working" }];
+	assert.equal(
+		spaceActiveCount(mixedSpace, [mixedSpace], mixedPanes, mixedAgents, mixedTerminals),
+		1,
+		"mixed agent/terminal representations dedupe to one terminal",
+	);
+	assert.equal(
+		spaceActiveCount(mixedSpace, [mixedSpace], mixedPanes, [], [{ id: "t1", agent: "pi", status: "working" }]),
+		1,
+		"an id-only terminal keeps live pane ownership",
+	);
 	assert.equal(isShell({ kind: "shell" }), true);
 	assert.equal(isShell({ agent: null }), true);
 	assert.equal(isShell({ agent: "pi" }), false);
@@ -1727,6 +1766,70 @@ test("functional: a working Overleg agent counts in the sidebar spinner and idle
 	view.refresh(cx);
 	await cx.settle();
 	assert.equal(byId(view.render(cx), "chats-activity-0"), null, "zero active hides the count");
+});
+
+test("functional: a slower older click never overwrites or navigates after a newer click", async () => {
+	twoSpaceEnv();
+	for (const [slug, id, name, tab, ovTab, terminal, session] of [
+		["harness", "sp-a", "harness", "tb-a", "tb-ov-a", "t-a", `${STATE_DIR}/session-a.jsonl`],
+		["jury", "sp-b", "jury", "tb-b", "tb-ov-b", "t-b", `${STATE_DIR}/session-b.jsonl`],
+	]) {
+		writeFileSync(
+			`${SPACES_PATH}/${slug}/space.json`,
+			JSON.stringify({
+				id,
+				name,
+				boss: "Boss",
+				overleg_tab: ovTab,
+				uberboss_tab: tab,
+				terminals: [terminal],
+				boss_argv: ["pi", "--session", session],
+			}),
+		);
+	}
+	stub.spaces = [
+		{ id: "sp-a", name: "harness", active: false, tabs: [{ id: "tb-a", name: "Boss" }, { id: "tb-ov-a", name: "Overleg" }] },
+		{ id: "sp-b", name: "jury", active: false, tabs: [{ id: "tb-b", name: "Boss" }, { id: "tb-ov-b", name: "Overleg" }] },
+	];
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+	const rowA = rowOf(view, "sp-a");
+	const rowB = rowOf(view, "sp-b");
+	const originalSpaces = stub.api.spaces;
+	const calls = [];
+	const liveA = [
+		{ id: "sp-a", name: "A-from-A", active: false, tabs: [{ id: "tb-a", name: "Boss" }, { id: "tb-ov-a", name: "Overleg" }] },
+		{ id: "sp-b", name: "B-stale-A", active: false, tabs: [{ id: "tb-b", name: "Boss" }, { id: "tb-ov-b", name: "Overleg" }] },
+	];
+	const liveB = [
+		{ id: "sp-a", name: "A-from-B", active: false, tabs: [{ id: "tb-a", name: "Boss" }, { id: "tb-ov-a", name: "Overleg" }] },
+		{ id: "sp-b", name: "B-from-B", active: false, tabs: [{ id: "tb-b", name: "Boss" }, { id: "tb-ov-b", name: "Overleg" }] },
+	];
+	try {
+		stub.api.spaces = () => new Promise((resolve) => calls.push(resolve));
+		stub.runs = [];
+		view.open(rowA, cx);
+		view.open(rowB, cx);
+		assert.equal(calls.length, 2, "both clicks started a live fetch");
+		calls[1](liveB);
+		for (let i = 0; i < 50 && stub.runs.length === 0; i++) await new Promise((resolve) => setImmediate(resolve));
+		const runsAfterB = [...stub.runs];
+		const namesAfterB = view.spaces.map((sp) => sp.name);
+		calls[0](liveA);
+		await cx.settle();
+		assert.deepEqual(runsAfterB, [
+			{ name: "space.select", args: { id: "sp-b" } },
+			{ name: "tab.select", args: { id: "tb-ov-b" } },
+		], "click B navigates first");
+		assert.deepEqual(stub.runs, runsAfterB, "the older click A executes no command after B");
+		assert.deepEqual(view.spaces.map((sp) => sp.name), namesAfterB, "the older click A does not overwrite B's cache");
+		assert.deepEqual(namesAfterB, ["A-from-B", "B-from-B"], "the winning cache is B's live fetch");
+	} finally {
+		for (const resolve of calls) resolve([]);
+		stub.api.spaces = originalSpaces;
+	}
 });
 
 test("the Chats root stays transparent so the layout gradient runs through the sidebar", async () => {

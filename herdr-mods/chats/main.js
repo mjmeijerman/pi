@@ -149,6 +149,7 @@ export default class Chats extends View {
 		this.seenRaw = null;
 		this.seenWrites = 0;
 		this.spinTick = 0;
+		this.navGeneration = 0;
 		this.counts = {};
 		this.sessionFiles = {};
 		this.sessionStates = {};
@@ -678,6 +679,7 @@ export default class Chats extends View {
 		// Clear the badge right away, before any open command can throw or take time.
 		this.markRead(row, cx, true);
 		this._cx = cx ?? this._cx;
+		const generation = (this.navGeneration = (this.navGeneration ?? 0) + 1);
 		const doOpen = async (acx) => {
 			try {
 				// Fetch the live target lists on the click moment; the rendered row and cached
@@ -687,6 +689,8 @@ export default class Chats extends View {
 					callList(panes),
 					this.loadRecords(),
 				]);
+				// A newer click superseded this fetch: never overwrite its cache or navigate.
+				if (generation !== this.navGeneration) return;
 				this.spaces = liveSpaces;
 				this.panes = livePanes;
 				this.records = liveRecords;
@@ -699,6 +703,7 @@ export default class Chats extends View {
 				for (const command of plan) run(command.name, command.args);
 				this.error = "";
 			} catch (e) {
+				if (generation !== this.navGeneration) return;
 				this.error = String(e?.message ?? e).trim().split("\n")[0];
 			}
 			acx?.notify?.();
