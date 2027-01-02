@@ -13,12 +13,13 @@ export function rowLabel(space, record) {
 	return String(space?.id ?? "").trim();
 }
 
-/** The recorded space that belongs to a live space: by its stable id only, never by name. */
+/** The unique recorded space that belongs to a live space: by stable id only; duplicates fail closed. */
 export function recordForSpace(records, space) {
 	const list = Array.isArray(records) ? records : [];
 	const id = String(space?.id ?? "").trim();
 	if (!id) return null;
-	return list.find((record) => String(record?.id ?? "").trim() === id) ?? null;
+	const matches = list.filter((record) => String(record?.id ?? "").trim() === id);
+	return matches.length === 1 ? matches[0] : null;
 }
 
 /**
@@ -255,6 +256,24 @@ export function isShell(item) {
 	return false;
 }
 
+const AI_KIND = /^(agent|ai|assistant|llm)$/i;
+
+/** Positive AI-agent identification: shells and unclassified processes never qualify. */
+export function isAiAgent(item) {
+	if (!item || typeof item !== "object") return false;
+	if (isShell(item)) return false;
+	for (const marker of [item.agent, item.display_agent, item.displayAgent, item.agent_name, item.agentName]) {
+		if (typeof marker !== "string") continue;
+		const value = marker.trim();
+		if (!value) continue;
+		const base = value.split(/[\\/]/).pop() ?? value;
+		if (!SHELL_NAME.test(value) && !SHELL_NAME.test(base)) return true;
+	}
+	if (item.isAgent === true || item.is_agent === true || item.is_ai === true || item.isAI === true || item.ai === true) return true;
+	const kind = typeof (item.kind ?? item.type) === "string" ? String(item.kind ?? item.type).trim() : "";
+	return Boolean(kind && AI_KIND.test(kind));
+}
+
 /** A waiting agent is not working: its turn is blocked on the person or another event. */
 export function isWaiting(item) {
 	if (!item || typeof item !== "object") return false;
@@ -297,26 +316,20 @@ export function spaceTerminalIds(space, record, panes) {
 	return ids;
 }
 
-/** Terminal ids that are live in a space: its live panes and its live tabs (never a record snapshot). */
-function liveSpaceTerminalIds(space, panes) {
-	const ids = new Set();
-	const tabIds = new Set((Array.isArray(space?.tabs) ? space.tabs : []).map((tab) => tabIdOf(tab)).filter(Boolean));
-	for (const pane of Array.isArray(panes) ? panes : []) {
-		const tab = String(pane?.tab ?? pane?.tab_id ?? "").trim();
-		const terminal = String(pane?.terminal ?? pane?.terminal_id ?? pane?.address ?? pane?.id ?? "").trim();
-		if (tab && tabIds.has(tab) && terminal) ids.add(terminal);
-	}
-	for (const tab of Array.isArray(space?.tabs) ? space.tabs : []) {
-		for (const term of Array.isArray(tab?.terminals) ? tab.terminals : []) {
-			const id = String(term?.terminal ?? term?.terminal_id ?? term?.address ?? term?.id ?? term ?? "").trim();
-			if (id) ids.add(id);
-		}
-	}
-	return ids;
+function paneTerminalId(pane) {
+	return String(pane?.terminal ?? pane?.terminal_id ?? pane?.address ?? "").trim();
+}
+
+function paneTabId(pane) {
+	return String(pane?.tab ?? pane?.tab_id ?? "").trim();
 }
 
 function itemTerminalId(item) {
-	return String(item?.terminal ?? item?.terminal_id ?? item?.address ?? item?.id ?? "").trim();
+	return String(item?.terminal ?? item?.terminal_id ?? item?.address ?? "").trim();
+}
+
+function itemAgentId(item) {
+	return String(item?.agent_id ?? item?.agentId ?? item?.id ?? "").trim();
 }
 
 function itemSpaceId(item) {
@@ -342,41 +355,116 @@ function itemSpaceName(item) {
 	).trim();
 }
 
+function itemStableKey(item) {
+	const tid = itemTerminalId(item);
+	if (tid) return `t:${tid}`;
+	const aid = itemAgentId(item);
+	return aid ? `a:${aid}` : "";
+}
+
+/** Live terminal -> owning space ids, from live panes and live tabs only (never a record snapshot). */
+function terminalOwners(liveSpaces, panes) {
+	const owners = new Map();
+	const liveIds = new Set();
+	const tabOwners = new Map();
+	const addOwner = (tid, owner) => {
+		if (!tid || !owner) return;
+		if (!owners.has(tid)) owners.set(tid, new Set());
+		owners.get(tid).add(owner);
+	};
+	for (const live of liveSpaces) {
+		const id = String(live?.id ?? "").trim();
+		if (!id) continue;
+		liveIds.add(id);
+		for (const tab of Array.isArray(live?.tabs) ? live.tabs : []) {
+			const tabId = tabIdOf(tab);
+			if (!tabId) continue;
+			if (!tabOwners.has(tabId)) tabOwners.set(tabId, new Set());
+			tabOwners.get(tabId).add(id);
+			for (const term of Array.isArray(tab?.terminals) ? tab.terminals : []) {
+				const tid = String(term?.terminal ?? term?.terminal_id ?? term?.address ?? term?.id ?? term ?? "").trim();
+				addOwner(tid, id);
+			}
+		}
+	}
+	for (const pane of Array.isArray(panes) ? panes : []) {
+		const tid = paneTerminalId(pane);
+		if (!tid) continue;
+		const direct = itemSpaceId(pane);
+		if (direct && liveIds.has(direct)) addOwner(tid, direct);
+		const tab = paneTabId(pane);
+		if (tab && tabOwners.has(tab)) {
+			for (const owner of tabOwners.get(tab)) addOwner(tid, owner);
+		}
+	}
+	return owners;
+}
+
+function uniqueSpaceNames(liveSpaces) {
+	const index = new Map();
+	for (const live of liveSpaces) {
+		const id = String(live?.id ?? "").trim();
+		const name = String(live?.name ?? "").trim();
+		if (!id || !name) continue;
+		if (!index.has(name)) index.set(name, []);
+		index.get(name).push(id);
+	}
+	return index;
+}
+
 /**
- * The agents and terminals of this live space that match a status predicate. Only live panes and
- * tabs identify a space's terminals (no stored record snapshot); agents() wins over terminals()
- * for the same terminal so an old terminal snapshot never double counts or overrides fresh state.
+ * Resolve one activity item to its stable owning space id, fail-closed: conflicting stable ids
+ * have no owner; a live terminal owner beats a display name; a unique live name is only the
+ * last fallback when no stable space id or live terminal owner exists.
+ */
+function itemSpaceOwner(item, liveSpaces, liveIds, owners, nameIndex) {
+	const sid = itemSpaceId(item);
+	const tid = itemTerminalId(item);
+	const terminalSet = tid ? owners.get(tid) : null;
+	let paneOwner = "";
+	if (terminalSet) {
+		if (terminalSet.size !== 1) return "";
+		paneOwner = [...terminalSet][0];
+	}
+	if (sid) {
+		if (!liveIds.has(sid)) return "";
+		if (paneOwner && paneOwner !== sid) return "";
+		return sid;
+	}
+	if (paneOwner) return paneOwner;
+	const name = itemSpaceName(item);
+	if (!name) return "";
+	const ids = nameIndex.get(name) ?? [];
+	return ids.length === 1 ? ids[0] : "";
+}
+
+/**
+ * The agents and terminals of this live space that match a status predicate. Only positive AI
+ * agents with a stable terminal/agent id count, associated by stable ids first (space id and
+ * live terminal ownership); a unique live name is the last unambiguous fallback. Conflicting
+ * ownership is rejected in every row, so one item never counts in two spaces. agents() wins up
+ * over terminals() for the same terminal id so a stale terminal snapshot never overrides it.
  */
 function spaceItems(space, record, panes, agents, terminals, matches, spaces) {
 	if (!space) return [];
-	const ids = liveSpaceTerminalIds(space, panes);
 	const spaceId = String(space?.id ?? "").trim();
-	const spaceName = String(space?.name ?? "").trim();
-	const liveSpaces = Array.isArray(spaces) && spaces.length > 0 ? spaces : [space];
-	const nameCount = new Map();
-	for (const live of liveSpaces) {
-		const name = String(live?.name ?? "").trim();
-		if (name) nameCount.set(name, (nameCount.get(name) ?? 0) + 1);
-	}
-	const uniqueName = Boolean(spaceName && nameCount.get(spaceName) === 1);
+	if (!spaceId) return [];
+	const liveSpaces = (Array.isArray(spaces) && spaces.length > 0 ? spaces : [space]).filter(
+		(live) => live && String(live?.id ?? "").trim(),
+	);
+	const liveIds = new Set(liveSpaces.map((live) => String(live.id).trim()));
+	const owners = terminalOwners(liveSpaces, panes);
+	const nameIndex = uniqueSpaceNames(liveSpaces);
 	const seen = new Set();
 	const out = [];
-	let at = 0;
 	for (const source of [agents, terminals]) {
 		for (const item of Array.isArray(source) ? source : []) {
-			const index = at++;
-			if (!item || typeof item === "object" && isShell(item)) continue;
-			const tid = itemTerminalId(item);
-			const sid = itemSpaceId(item);
-			let member = false;
-			if (sid) member = sid === spaceId;
-			else if (tid && ids.has(tid)) member = true;
-			else if (uniqueName) {
-				const name = itemSpaceName(item);
-				member = Boolean(name && name === spaceName);
-			}
-			if (!member) continue;
-			const key = tid ? `t:${tid}` : `i:${index}`;
+			if (!item || typeof item !== "object") continue;
+			if (!isAiAgent(item)) continue;
+			const key = itemStableKey(item);
+			if (!key) continue;
+			const owner = itemSpaceOwner(item, liveSpaces, liveIds, owners, nameIndex);
+			if (!owner || owner !== spaceId) continue;
 			if (seen.has(key)) continue;
 			seen.add(key);
 			if (matches(item)) out.push(item);

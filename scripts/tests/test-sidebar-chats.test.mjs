@@ -43,6 +43,7 @@ import {
 	chatViewed,
 	clickPlan,
 	dropStaleReads,
+	isAiAgent,
 	isErrored,
 	isShell,
 	isWaiting,
@@ -61,6 +62,7 @@ import {
 	parseScanFile,
 	parseSeenFile,
 	readCountOf,
+	recordForSpace,
 	resumeEntryFile,
 	resumeSessionPath,
 	rowLabel,
@@ -202,15 +204,15 @@ test("activity: a row is working when an agent or terminal in that space has a w
 		{ pane: "p3", terminal: "t-other", tab: "tb-elsewhere" },
 	];
 	assert.deepEqual([...spaceTerminalIds(sp, rec, panes)].sort(), ["t-boss", "t-worker"]);
-	assert.equal(spaceWorking(sp, rec, panes, [], [{ terminal: "t-boss", status: "idle" }]), false);
-	assert.equal(spaceWorking(sp, rec, panes, [{ terminal: "t-worker", status: "working" }], []), true);
+	assert.equal(spaceWorking(sp, rec, panes, [], [{ terminal: "t-boss", agent: "pi", status: "idle" }]), false);
+	assert.equal(spaceWorking(sp, rec, panes, [{ terminal: "t-worker", agent: "pi", status: "working" }], []), true);
 	// State/activity/phase are the other words herdr's agent list uses for the same thing.
-	assert.equal(spaceWorking(sp, rec, panes, [{ address: "t-boss", state: "thinking" }], []), true);
-	assert.equal(spaceWorking(sp, rec, panes, [], [{ terminal: "t-boss", activity: "busy" }]), true);
+	assert.equal(spaceWorking(sp, rec, panes, [{ address: "t-boss", agent: "pi", state: "thinking" }], []), true);
+	assert.equal(spaceWorking(sp, rec, panes, [], [{ terminal: "t-boss", agent: "pi", activity: "busy" }]), true);
 	// A working terminal in another space does not light this row.
-	assert.equal(spaceWorking(sp, rec, panes, [{ terminal: "t-other", status: "working" }], []), false);
+	assert.equal(spaceWorking(sp, rec, panes, [{ terminal: "t-other", agent: "pi", status: "working" }], []), false);
 	// An agent that names its space directly also counts.
-	assert.equal(spaceWorking(sp, rec, [], [{ id: "a1", spaceName: "harness", status: "working" }], []), true);
+	assert.equal(spaceWorking(sp, rec, [], [{ id: "a1", agent: "pi", spaceName: "harness", status: "working" }], []), true);
 	assert.equal(isWorking({ status: "idle" }), false);
 	assert.equal(isWorking({ status: "running" }), true);
 });
@@ -1310,14 +1312,14 @@ test("functional: the real mod renders the spinner around the working AI count a
 		{ pane: "pb", terminal: "t-b", tab: "tb-b" },
 	];
 	stub.agents = [
-		{ terminal: "t-a", status: "working" },
-		{ terminal: "t-extra", state: "busy" },
-		{ terminal: "t-b", status: "idle" },
+		{ terminal: "t-a", agent: "pi", status: "working" },
+		{ terminal: "t-extra", agent: "claude", state: "busy" },
+		{ terminal: "t-b", agent: "codex", status: "idle" },
 	];
 	stub.terminals = [
-		{ terminal: "t-a", status: "working" },
-		{ terminal: "t-shell", status: "working", kind: "shell" },
-		{ terminal: "t-wait", status: "working", waiting: true },
+		{ terminal: "t-a", agent: "pi", status: "working" },
+		{ terminal: "t-shell", agent: "pi", status: "working", kind: "shell" },
+		{ terminal: "t-wait", agent: "pi", status: "working", waiting: true },
 	];
 	view.refresh(cx);
 	await cx.settle();
@@ -1333,9 +1335,9 @@ test("functional: the real mod renders the spinner around the working AI count a
 
 	// working -> idle: both working agents go idle; the old terminal working status for t-a must not linger.
 	stub.agents = [
-		{ terminal: "t-a", status: "idle" },
-		{ terminal: "t-extra", status: "idle" },
-		{ terminal: "t-b", status: "idle" },
+		{ terminal: "t-a", agent: "pi", status: "idle" },
+		{ terminal: "t-extra", agent: "claude", status: "idle" },
+		{ terminal: "t-b", agent: "codex", status: "idle" },
 	];
 	view.refresh(cx);
 	await cx.settle();
@@ -1344,7 +1346,7 @@ test("functional: the real mod renders the spinner around the working AI count a
 	assert.equal(view.anyWorking(), false, "anyWorking is false after working→idle");
 
 	// Spinner animation frames change only while there is activity.
-	stub.agents = [{ terminal: "t-a", status: "working" }];
+	stub.agents = [{ terminal: "t-a", agent: "pi", status: "working" }];
 	view.refresh(cx);
 	await cx.settle();
 	view.spinTick = 0;
@@ -1390,6 +1392,18 @@ test("identity: rows stay in Herdr order and bind records by stable id only, nev
 		overlegNavPlan({ space: rows[4].space, spaces, records, panes: [] }),
 		[{ name: "space.select", args: { id: "sp-stale" } }],
 		"a name-only Overleg role is not identity and falls back to native space focus",
+	);
+	const dupSpace = space("sp-dup", "dubbel-record", [tab("tb-ov-1", "Overleg"), tab("tb-ov-2", "Overleg")]);
+	const dupRecords = [
+		record("sp-dup", "dubbel-record", { overleg_tab: "tb-ov-1" }),
+		record("sp-dup", "dubbel-record", { overleg_tab: "tb-ov-2" }),
+	];
+	assert.equal(recordForSpace(dupRecords, dupSpace), null, "duplicate stable record ids fail closed");
+	assert.equal(chatRows([dupSpace], dupRecords)[0].record, null);
+	assert.deepEqual(
+		overlegNavPlan({ space: dupSpace, spaces: [dupSpace], records: dupRecords, panes: [] }),
+		[{ name: "space.select", args: { id: "sp-dup" } }],
+		"ambiguous records never pick an arbitrary Overleg tab",
 	);
 });
 
@@ -1448,60 +1462,69 @@ test("activity: only live working AI agents count, deduped, never shells, waitin
 	];
 	const countA = (agents, terminals = []) => spaceActiveCount(spaces[0], spaces, panes, agents, terminals);
 	assert.equal(countA([]), 0, "zero active agents is empty");
-	assert.equal(countA([{ terminal: "t-a1", status: "working" }]), 1);
+	assert.equal(countA([{ terminal: "t-a1", agent: "pi", status: "working" }]), 1);
 	assert.equal(
 		countA([
-			{ terminal: "t-a1", agent_status: "working" },
-			{ terminal: "t-a2", state: "busy" },
-			{ terminal: "t-a3", activity: "thinking" },
+			{ terminal: "t-a1", agent: "pi", agent_status: "working" },
+			{ terminal: "t-a2", agent: "claude", state: "busy" },
+			{ terminal: "t-a3", agent: "codex", activity: "thinking" },
 		]),
 		3,
 		"multiple active agents count",
 	);
 	assert.equal(
-		countA([{ terminal: "t-a1", status: "working" }], [{ terminal: "t-a1", status: "working" }]),
+		countA(
+			[{ terminal: "t-a1", agent: "pi", status: "working" }],
+			[{ terminal: "t-a1", agent: "pi", status: "working" }],
+		),
 		1,
 		"overlap between agents() and terminals() counts once",
 	);
 	assert.equal(
-		countA([{ terminal: "t-a1", status: "idle" }], [{ terminal: "t-a1", status: "working" }]),
+		countA(
+			[{ terminal: "t-a1", agent: "pi", status: "idle" }],
+			[{ terminal: "t-a1", agent: "pi", status: "working" }],
+		),
 		0,
 		"fresh agent idle beats an old terminal working snapshot",
 	);
 	assert.equal(
 		countA(
 			[
-				{ terminal: "t-a1", status: "working", kind: "shell" },
-				{ terminal: "t-a2", status: "working", agent: null },
+				{ terminal: "t-a1", agent: "pi", status: "working", kind: "shell" },
+				{ terminal: "t-a2", agent: null, status: "working" },
 			],
-			[{ terminal: "t-a3", status: "working", app: "/bin/bash" }],
+			[{ terminal: "t-a3", agent: "pi", status: "working", app: "/bin/bash" }],
 		),
 		0,
 		"shells never count",
 	);
 	assert.equal(
 		countA([
-			{ terminal: "t-a1", status: "working", waiting: true },
-			{ terminal: "t-a2", status: "waiting" },
-			{ terminal: "t-a3", status: "working", agent_status: "blocked" },
+			{ terminal: "t-a1", agent: "pi", status: "working", waiting: true },
+			{ terminal: "t-a2", agent: "pi", status: "waiting" },
+			{ terminal: "t-a3", agent: "pi", status: "working", agent_status: "blocked" },
 		]),
 		0,
 		"waiting agents never count",
 	);
 	const staleRecord = record("sp-a", "alpha", { terminals: ["t-old"] });
 	assert.equal(
-		spaceActiveCount(spaces[0], spaces, panes, [{ terminal: "t-old", status: "working" }], []),
+		spaceActiveCount(spaces[0], spaces, panes, [{ terminal: "t-old", agent: "pi", status: "working" }], []),
 		0,
 		"a stored record terminal snapshot is not live",
 	);
-	assert.equal(spaceWorking(spaces[0], staleRecord, panes, [{ terminal: "t-old", status: "working" }], []), false);
 	assert.equal(
-		spaceActiveCount(spaces[1], spaces, panes, [{ id: "a1", spaceName: "dubbel", status: "working" }], []),
+		spaceWorking(spaces[0], staleRecord, panes, [{ terminal: "t-old", agent: "pi", status: "working" }], []),
+		false,
+	);
+	assert.equal(
+		spaceActiveCount(spaces[1], spaces, panes, [{ id: "a1", agent: "pi", spaceName: "dubbel", status: "working" }], []),
 		0,
 		"colliding names make a name match ambiguous: no guess",
 	);
 	assert.equal(
-		spaceActiveCount(spaces[2], spaces, panes, [{ id: "a1", spaceName: "dubbel", status: "working" }], []),
+		spaceActiveCount(spaces[2], spaces, panes, [{ id: "a1", agent: "pi", spaceName: "dubbel", status: "working" }], []),
 		0,
 	);
 	assert.equal(
@@ -1509,7 +1532,7 @@ test("activity: only live working AI agents count, deduped, never shells, waitin
 			spaces[2],
 			spaces,
 			panes,
-			[{ id: "a1", spaceId: "sp-c", spaceName: "alpha", status: "working" }],
+			[{ id: "a1", agent: "pi", spaceId: "sp-c", spaceName: "alpha", status: "working" }],
 			[],
 		),
 		1,
@@ -1520,16 +1543,73 @@ test("activity: only live working AI agents count, deduped, never shells, waitin
 			spaces[0],
 			spaces,
 			panes,
-			[{ id: "a1", spaceId: "sp-c", spaceName: "alpha", status: "working" }],
+			[{ id: "a1", agent: "pi", spaceId: "sp-c", spaceName: "alpha", status: "working" }],
 			[],
 		),
 		0,
 		"a conflicting display name never moves activity to the wrong space",
 	);
 	assert.equal(
-		spaceActiveCount(spaces[0], spaces, panes, [{ id: "a1", spaceName: "alpha", status: "working" }], []),
+		spaceActiveCount(spaces[0], spaces, panes, [{ id: "a1", agent: "pi", spaceName: "alpha", status: "working" }], []),
 		1,
 		"a unique live space name stays the last fallback when no id conflicts",
+	);
+	// Positive AI identification and stable-id ownership: unclassified terminals and id-less
+	// items never count, and stable terminal/space ids beat names or conflict fail-closed.
+	assert.equal(
+		countA([{ terminal: "t-a1", status: "running" }]),
+		0,
+		"an unclassified running terminal is not a known AI agent",
+	);
+	assert.equal(
+		countA([{ terminal: "t-a1", agent: "pi", kind: "agent", agent_status: "working" }]),
+		1,
+		"a positive agent marker with a stable terminal id counts",
+	);
+	assert.equal(
+		spaceActiveCount(spaces[0], spaces, panes, [{ agent: "pi", spaceId: "sp-a", status: "working" }], []),
+		0,
+		"an item without a terminal or agent id never counts",
+	);
+	assert.equal(isAiAgent({ agent: "pi" }), true);
+	assert.equal(isAiAgent({ kind: "agent" }), true);
+	assert.equal(isAiAgent({ terminal: "t-a1", status: "running" }), false);
+	assert.equal(isAiAgent({ agent: null }), false);
+	assert.equal(isAiAgent({ agent: "bash" }), false);
+	const gamma = space("sp-d", "gamma", [tab("tb-d", "Boss")]);
+	const liveSpaces = [...spaces, gamma];
+	const workingInA = { terminal: "t-a1", agent: "pi", agent_status: "working" };
+	assert.equal(
+		spaceActiveCount(spaces[0], liveSpaces, panes, [{ ...workingInA, spaceName: "gamma" }], []),
+		1,
+		"a live terminal owner in A wins over a conflicting display name",
+	);
+	assert.equal(
+		spaceActiveCount(gamma, liveSpaces, panes, [{ ...workingInA, spaceName: "gamma" }], []),
+		0,
+		"a conflicting display name never counts the same terminal in B too",
+	);
+	assert.equal(
+		spaceActiveCount(spaces[0], liveSpaces, panes, [{ ...workingInA, spaceId: "sp-d" }], []),
+		0,
+		"an explicit space id conflicting with live terminal ownership counts nowhere",
+	);
+	assert.equal(spaceActiveCount(gamma, liveSpaces, panes, [{ ...workingInA, spaceId: "sp-d" }], []), 0);
+	assert.equal(
+		spaceActiveCount(spaces[0], liveSpaces, panes, [{ ...workingInA, spaceId: "sp-a", spaceName: "gamma" }], []),
+		1,
+		"matching stable ids stay authoritative despite a different display name",
+	);
+	assert.equal(
+		spaceActiveCount(
+			space("sp-e", "live", [tab("tb-e", "Boss")]),
+			[space("sp-e", "live", [tab("tb-e", "Boss")])],
+			[{ pane: "pe1", terminal_id: "t-e1", tab_id: "tb-e", workspace_id: "sp-e" }],
+			[{ terminal_id: "t-e1", workspace_id: "sp-e", tab_id: "tb-e", agent: "pi", agent_status: "working" }],
+			[],
+		),
+		1,
+		"the live Herdr AgentInfo/PaneInfo shape counts by stable ids",
 	);
 	assert.equal(isShell({ kind: "shell" }), true);
 	assert.equal(isShell({ agent: null }), true);
@@ -1540,24 +1620,22 @@ test("activity: only live working AI agents count, deduped, never shells, waitin
 	assert.equal(isWorking({ status: "working", kind: "shell" }), false);
 });
 
-test("functional: clicking a row validates the live target, opens the Overleg tab or native space focus, and never opens a chat", async () => {
+test("functional: clicking a row fetches the live target at click time, opens the Overleg tab or native space focus, and never opens a chat", async () => {
 	resetEnv();
 	const sessionA = `${STATE_DIR}/session-a.jsonl`;
 	writeFileSync(sessionA, `${msg("user", "hoi")}\n${msg("assistant", "hallo")}\n`);
+	const recordA = {
+		id: "sp-a",
+		name: "harness",
+		boss: "Boss",
+		overleg: "Overleg",
+		overleg_tab: "tb-ov",
+		uberboss_tab: "tb-a",
+		terminals: ["t-a"],
+		boss_argv: ["pi", "--session", sessionA],
+	};
 	for (const [slug, data] of [
-		[
-			"harness",
-			{
-				id: "sp-a",
-				name: "harness",
-				boss: "Boss",
-				overleg: "Overleg",
-				overleg_tab: "tb-ov",
-				uberboss_tab: "tb-a",
-				terminals: ["t-a"],
-				boss_argv: ["pi", "--session", sessionA],
-			},
-		],
+		["harness", recordA],
 		["jury", { id: "sp-b", name: "jury", boss: "Boss", uberboss_tab: "tb-b", terminals: ["t-b"] }],
 	]) {
 		mkdirSync(`${SPACES_PATH}/${slug}`, { recursive: true });
@@ -1575,44 +1653,80 @@ test("functional: clicking a row validates the live target, opens the Overleg ta
 	const view = makeView(cx);
 	view.refresh(cx);
 	await cx.settle();
-	view.records = [
-		{ slug: "harness", id: "sp-a", name: "harness", boss: "Boss", overleg: "Overleg", overleg_tab: "tb-ov", uberboss_tab: "tb-a", terminals: ["t-a"] },
-		{ slug: "jury", id: "sp-b", name: "jury", boss: "Boss", uberboss_tab: "tb-b", terminals: ["t-b"] },
-	];
+	view.render(cx);
+	const rowA = rowOf(view, "sp-a");
+	const rowB = rowOf(view, "sp-b");
 
 	stub.runs = [];
-	view.open(rowOf(view, "sp-a"), cx);
+	view.open(rowA, cx);
 	await cx.settle();
 	assert.deepEqual(stub.runs, [
 		{ name: "space.select", args: { id: "sp-a" } },
 		{ name: "tab.select", args: { id: "tb-ov" } },
-	], "new Pi: the existing Overleg tab is selected");
+	], "new Pi: the existing Overleg tab is selected from the live lists");
 
 	stub.runs = [];
-	view.open(rowOf(view, "sp-b"), cx);
+	view.open(rowB, cx);
 	await cx.settle();
 	assert.deepEqual(stub.runs, [{ name: "space.select", args: { id: "sp-b" } }], "old Pi without Overleg: native space focus, no invented tab or chat");
 
+	// Mutate the underlying record after render, without a refresh: the click fetches it live.
+	const { overleg_tab: _removed, ...recordWithoutRole } = recordA;
+	writeFileSync(`${SPACES_PATH}/harness/space.json`, JSON.stringify(recordWithoutRole));
+	stub.runs = [];
+	view.open(rowA, cx);
+	await cx.settle();
+	assert.deepEqual(stub.runs, [{ name: "space.select", args: { id: "sp-a" } }], "a stale Overleg role from the render snapshot is not used");
+	writeFileSync(`${SPACES_PATH}/harness/space.json`, JSON.stringify(recordA));
+
+	// Mutate live active state after render, without a refresh.
 	stub.spaces = stub.spaces.map((sp) =>
 		sp.id === "sp-a"
 			? { ...sp, active: true, activeTab: "tb-ov", tabs: sp.tabs.map((one) => (one.id === "tb-ov" ? { ...one, active: true } : one)) }
 			: sp,
 	);
-	view.refresh(cx);
-	await cx.settle();
 	stub.runs = [];
-	const rowA = rowOf(view, "sp-a");
 	view.open(rowA, cx);
 	await cx.settle();
-	assert.deepEqual(stub.runs, [], "an already active Overleg tab is a no-op");
+	assert.deepEqual(stub.runs, [], "an already active Overleg tab is a live click-time no-op");
 
+	// Remove the Overleg tab from the underlying live state after render, without a refresh.
+	stub.spaces = stub.spaces.map((sp) =>
+		sp.id === "sp-a"
+			? { ...sp, active: false, activeTab: "tb-a", tabs: sp.tabs.filter((one) => one.id !== "tb-ov") }
+			: sp,
+	);
 	stub.runs = [];
-	stub.spaces = stub.spaces.filter((sp) => sp.id !== "sp-a");
-	view.refresh(cx);
-	await cx.settle();
 	view.open(rowA, cx);
 	await cx.settle();
-	assert.deepEqual(stub.runs, [], "the click revalidates the live space at click time");
+	assert.deepEqual(stub.runs, [{ name: "space.select", args: { id: "sp-a" } }], "a tab removed after render is never selected");
+
+	// Remove the space itself from the underlying live state after render, without a refresh.
+	stub.spaces = stub.spaces.filter((sp) => sp.id !== "sp-a");
+	stub.runs = [];
+	view.open(rowA, cx);
+	await cx.settle();
+	assert.deepEqual(stub.runs, [], "a space removed after render gets no selection command at click time");
+});
+
+test("functional: a working Overleg agent counts in the sidebar spinner and idle hides it", async () => {
+	twoSpaceEnv();
+	stub.spaces[0].tabs.push({ id: "tb-ov", name: "Overleg" });
+	stub.panes.push({ pane: "pov", terminal: "t-ov", tab: "tb-ov" });
+	stub.agents = [
+		{ terminal_id: "t-ov", workspace_id: "sp-a", tab_id: "tb-ov", agent: "pi", agent_status: "working" },
+	];
+	const cx = makeContext();
+	const view = makeView(cx);
+	view.refresh(cx);
+	await cx.settle();
+	const active = byId(view.render(cx), "chats-activity-0");
+	assert.ok(active, "the working Overleg agent renders the activity count");
+	assert.match(treeTexts(active).join(""), /\b1\b/, "the Overleg agent counts once");
+	stub.agents = [{ ...stub.agents[0], agent_status: "idle" }];
+	view.refresh(cx);
+	await cx.settle();
+	assert.equal(byId(view.render(cx), "chats-activity-0"), null, "zero active hides the count");
 });
 
 test("the Chats root stays transparent so the layout gradient runs through the sidebar", async () => {

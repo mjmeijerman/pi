@@ -677,18 +677,34 @@ export default class Chats extends View {
 	open(row, cx) {
 		// Clear the badge right away, before any open command can throw or take time.
 		this.markRead(row, cx, true);
-		try {
-			// Validate the target again on the click moment against the live lists; the row's
-			// snapshot may be stale. The sidebar uses its own Overleg route, never the Todo one.
-			const plan = overlegNavPlan({ space: row.space, spaces: this.spaces, records: this.records, panes: this.panes });
-			for (const command of plan) {
-				run(command.name, command.args);
+		this._cx = cx ?? this._cx;
+		const doOpen = async (acx) => {
+			try {
+				// Fetch the live target lists on the click moment; the rendered row and cached
+				// lists may be stale. Only then plan the Overleg route, never the Todo one.
+				const [liveSpaces, livePanes, liveRecords] = await Promise.all([
+					callList(spaces),
+					callList(panes),
+					this.loadRecords(),
+				]);
+				this.spaces = liveSpaces;
+				this.panes = livePanes;
+				this.records = liveRecords;
+				const plan = overlegNavPlan({
+					space: { id: row?.id ?? row?.space?.id },
+					spaces: liveSpaces,
+					records: liveRecords,
+					panes: livePanes,
+				});
+				for (const command of plan) run(command.name, command.args);
+				this.error = "";
+			} catch (e) {
+				this.error = String(e?.message ?? e).trim().split("\n")[0];
 			}
-			this.error = "";
-		} catch (e) {
-			this.error = String(e?.message ?? e).trim().split("\n")[0];
-		}
-		cx.notify();
+			acx?.notify?.();
+		};
+		if (cx && typeof cx.spawn === "function") cx.spawn(async (acx) => doOpen(acx));
+		else void doOpen(cx);
 	}
 
 	/** Persist read state without clobbering entries another view wrote meanwhile. */
